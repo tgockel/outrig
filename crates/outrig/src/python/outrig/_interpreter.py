@@ -5444,16 +5444,23 @@ def _notify(message):
 
 
 # How long a request about a skill waits for the host's answer. The host gives up on a source
-# well before this, so only an answer that was lost reaches it -- and a child's kernel, which no
-# interrupt reaches, still never waits for good.
+# well before this, so only an answer that was lost reaches it.
 ASK_TIMEOUT = 60
 # Where the reader thread puts the host's answer to each request about a skill still waited for,
 # by the request's id.
 _answers = {}
-# This thread's request about a skill that an interrupt may end, as `left`: a list where an
-# interrupt's signal that could not raise where it landed -- in the line's write, say -- leaves its
-# exception, for the wait to raise.
-_asking = threading.local()
+# Each thread's pending host request, by thread ident: its execution and `left`, a list where
+# the reader thread or a signal leaves an interrupt for the wait to raise. `left` is None for
+# this program's own requests, which an interrupt may not end.
+_asking = {}
+# Serialize registration/retirement with reader-thread delivery. The signal handler must not
+# take this lock: it can run while the interrupted thread holds it, and only reads that thread's
+# record and appends to its list. Retirement removes the record before the final exception check.
+# GC can run a finalizer that asks the host while a registry operation holds the lock, so it must
+# be reentrant. A nested request's condition wait releases every recursive hold, letting the
+# reader deliver an interrupt even while the outer registry operation is suspended.
+_asking_lock = threading.RLock()
+_asking_ready = threading.Condition(_asking_lock)
 
 
 def _ask_host(line, timeout=ASK_TIMEOUT):
@@ -5470,11 +5477,11 @@ def _await_host(ask_id, line, timeout):
     the host. Blocks only the calling thread, which may be any but the reader's: an import on a
     kernel's loop holds that loop meanwhile, as a hosted call does.
 
-    An interrupt of the primary raises in the wait -- or, by `_on_sigint`'s rule, is left for it
-    when it landed in this program's machinery, and raised rather than any answer, for a request
-    agent code made: one this program makes for itself is not an interrupt's to end. The wait
-    looks for one every `SIGNAL_CHECK` seconds, since the handler cannot wake it. An answer that
-    comes after its asker gave up is dropped."""
+    An interrupt is left for the wait by the reader thread, or by `_on_sigint` when the signal
+    landed in this program's machinery, and raised rather than any answer, for a request agent
+    code made: one this program makes for itself is not an interrupt's to end. The wait looks
+    for one every `SIGNAL_CHECK` seconds, since the handler cannot wake it. An answer that comes
+    after its asker gave up is dropped."""
     if threading.current_thread() is _reader_thread or _PROTO_OUT is None:
         where = "from a forked process" if _PROTO_OUT is None else "from the reader thread"
         return {"error": {"code": "source-error", "message": f"the host cannot be asked {where}"}}
@@ -5482,26 +5489,44 @@ def _await_host(ask_id, line, timeout):
     interruptible = execution is not None and _agent_code_outward(
         sys._getframe(), execution.kernel
     )
-    outer = getattr(_asking, "left", None)
+    ident = threading.get_ident()
+    outer = _asking.get(ident)
+    left = [] if interruptible else None
     try:
         answers = _answers[ask_id] = queue.SimpleQueue()
-        left = _asking.left = [] if interruptible else None
+        with _asking_lock:
+            _asking[ident] = (execution, left)
         _write_line(line)
         deadline = None if timeout is None else time.monotonic() + timeout
         answer = None
-        while answer is None and not left:
-            wait = SIGNAL_CHECK if deadline is None else deadline - time.monotonic()
-            if wait <= 0:
-                text = f"the host did not answer within {timeout} s"
-                return {"error": {"code": "source-error", "message": text}}
-            with contextlib.suppress(queue.Empty):
-                answer = answers.get(timeout=min(wait, SIGNAL_CHECK))
-        if left:
-            raise left[0]
+        with _asking_ready:
+            while answer is None and not left:
+                with contextlib.suppress(queue.Empty):
+                    answer = answers.get(block=False)
+                if answer is not None:
+                    break
+                wait = SIGNAL_CHECK if deadline is None else deadline - time.monotonic()
+                if wait <= 0:
+                    text = f"the host did not answer within {timeout} s"
+                    return {"error": {"code": "source-error", "message": text}}
+                _asking_ready.wait(min(wait, SIGNAL_CHECK))
         return answer
     finally:
+        # No waker may claim delivery after our last check. Retire under the same lock the
+        # reader holds through lookup and delivery, then raise anything it left before retiring.
+        # The signal handler is lock-free and runs on this thread, so it either appends before
+        # retirement (and is checked below), or sees no record for this request.
+        with _asking_lock:
+            if outer is None:
+                _asking.pop(ident, None)
+            else:
+                _asking[ident] = outer
         _answers.pop(ask_id, None)
-        _asking.left = outer
+        if left:
+            exc = left[0]
+            kernel = execution.kernel
+            kernel._landed = (exc, asyncio.current_task(kernel.loop), execution)
+            raise exc
 
 
 def _refuse_long(message, what, how, limit=MESSAGE_MAX, encode=None):
@@ -7779,9 +7804,9 @@ class Kernel:
         execution.task.cancel()
 
     def interrupt(self, exec_id, runaway):
-        """Interrupt `exec_id`'s agent code: wake the hosted call its thread is waiting in, on
-        any kernel, or aim a SIGINT at the loop's thread, on the primary. Runs on the reader
-        thread.
+        """Interrupt `exec_id`'s agent code: wake the hosted call or host request its thread is
+        waiting in, on any kernel, or aim a SIGINT at the loop's thread, on the primary. Runs on
+        the reader thread.
 
         Handled here rather than through the loop, whose queue is exactly what a wedged loop is
         not draining. A thread waiting for a binding to answer waits on a condition variable
@@ -7795,6 +7820,8 @@ class Kernel:
         signalled = self is _primary and signal.getsignal(signal.SIGINT) is _on_sigint
         woken = None
         if self._holds(exec_id):
+            if self._wake_ask(exec_id, runaway):
+                return
             woken = self._wake(
                 exec_id,
                 runaway,
@@ -7806,7 +7833,7 @@ class Kernel:
         if self is not _primary:
             # Python runs signal handlers on the main thread alone, and only the primary is
             # there. A wedged sub-agent is contained, not recoverable -- unless it is inside a
-            # hosted call, which raises at its next check.
+            # hosted call or host request, which raises at its next check.
             later = (
                 "; it will raise when its hosted call next waits or ends" if woken == "busy" else ""
             )
@@ -7824,6 +7851,30 @@ class Kernel:
             return
         self._interrupting, self._landed = (exec_id, runaway), None
         signal.pthread_kill(self.thread.ident, signal.SIGINT)
+
+    def _wake_ask(self, exec_id, runaway):
+        """Leave an interrupt for the host request on this kernel's thread, under the same
+        ownership rule as `_wake`. Runs on the reader thread; the wait checks the list within
+        `SIGNAL_CHECK` seconds, even on a child's thread, which takes no signal."""
+        with _asking_lock:
+            thread = self.thread
+            asking = _asking.get(thread.ident) if thread is not None else None
+            if asking is None:
+                return False
+            execution, left = asking
+            running = self.running
+            if left is None or (
+                not runaway
+                and running is not None
+                and running.id == exec_id
+                and running.started
+                and execution is not running
+            ):
+                return False
+            if not left:
+                left.append(KeyboardInterrupt("interrupted by outrig"))
+            _asking_ready.notify_all()
+            return True
 
     def _wake(self, exec_id, runaway, make_exc, signalled=False):
         """Leave the exception `make_exc(wait)` builds for this kernel's thread to raise from
@@ -8077,7 +8128,8 @@ def _on_sigint(signum, frame):
     if wait is not None and wait.interruptible and wait.exc is None:
         wait.exc, wait.by = KeyboardInterrupt(_woken_text(wait, "interrupted")), kernel
         return
-    left = getattr(_asking, "left", None)
+    asking = _asking.get(threading.get_ident())
+    left = asking[1] if asking is not None else None
     if left is not None and not left:
         exc = KeyboardInterrupt("interrupted by outrig")
         kernel._landed = (exc, asyncio.current_task(kernel.loop), _CURRENT.get())
@@ -9439,6 +9491,8 @@ def _route(line):
         answers = _answers.pop(message.get("id"), None)
         if answers is not None:
             answers.put(message)
+            with _asking_ready:
+                _asking_ready.notify_all()
         return
     handle = _ROUTES.get(kind) if isinstance(kind, str) else None
     if handle is None:

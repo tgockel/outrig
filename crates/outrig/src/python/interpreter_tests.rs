@@ -8221,39 +8221,306 @@ impl Interpreter {
     }
 }
 
-/// An interrupt ends an import waiting on the host for a skill's listing, and the import fails
-/// as interrupted. The host's answer, when it comes, is dropped, and importing again asks again.
+/// An interrupt ends a primary or child's import waiting on the host for a skill's listing.
+/// The late answer is dropped, and importing again asks again and succeeds.
 #[test]
 fn an_interrupt_ends_an_import_waiting_on_the_host() {
+    for agent in [PRIMARY, "child"] {
+        let mut k = Interpreter::start();
+        if agent != PRIMARY {
+            k.open(agent);
+        }
+        k.skills(&["held"]);
+        k.submit_in(agent, 1, "import outrig_skills.held");
+        let first = k.skill_line("skill.load");
+        assert_eq!(
+            (&first["skill"], &first["agent"]),
+            (&json!("held"), &json!(agent))
+        );
+        let interrupted = Instant::now();
+        k.send(json!({"t": "interrupt", "agent": agent, "id": 1, "runaway": false}));
+        let notice = k.skill_line("skill.imported");
+        assert_eq!(notice["error"]["code"], "import-failed", "{notice}");
+        let result = k.recv();
+        assert_eq!(result["raised"], "KeyboardInterrupt", "{result}");
+        assert!(interrupted.elapsed() < Duration::from_secs(1), "{result}");
+
+        k.loaded(&first, "late");
+        k.submit_in(
+            agent,
+            2,
+            "import outrig_skills.held\nprint(outrig_skills.held.__outrig_skill__.digest)",
+        );
+        let second = k.skill_line("skill.load");
+        assert_ne!(second["id"], first["id"]);
+        k.loaded(&second, "fresh");
+        assert!(k.skill_line("skill.imported")["error"].is_null());
+        let result = k.recv();
+        assert_eq!(
+            (&result["agent"], &result["id"], &result["output"]),
+            (&json!(agent), &json!(2), &json!("fresh\n")),
+            "{result}"
+        );
+    }
+}
+
+/// Once a host request is returning its answer, a waker must not claim an interrupt that the
+/// request will never check. Exercise the cleanup boundary on both kernel kinds without sleeps.
+#[test]
+fn a_returning_host_request_is_retired_before_its_last_interrupt_check() {
+    for agent in [PRIMARY, "child"] {
+        let mut k = Interpreter::start();
+        if agent != PRIMARY {
+            k.open(agent);
+        }
+        k.skills(&["held"]);
+        k.submit_in(
+            agent,
+            1,
+            &py(r#"
+                import __main__ as m, threading
+                execution = m._CURRENT.get()
+                kernel = execution.kernel
+                wakes = []
+                original = m._answers
+                class Answers(dict):
+                    def pop(self, key, default=None):
+                        if threading.current_thread() is kernel.thread:
+                            wakes.append(kernel._wake_ask(execution.id, False))
+                        return super().pop(key, default)
+                m._answers = Answers(original)
+                try:
+                    import outrig_skills.held
+                    print(wakes)
+                finally:
+                    m._answers = original
+            "#),
+        );
+        let request = k.skill_line("skill.load");
+        k.loaded(&request, "fresh");
+        assert!(k.skill_line("skill.imported")["error"].is_null());
+        let result = k.recv();
+        assert_eq!(result["status"], "ok", "{result}");
+        assert_eq!(result["output"], "[False]\n", "{result}");
+    }
+}
+
+/// GC in request retirement can run a cyclic object's finalizer that imports another skill.
+/// Reentry must complete, and the nested wait must still admit reader-thread interrupts.
+#[test]
+fn a_host_request_finalizer_can_reenter_during_retirement() {
+    for agent in [PRIMARY, "child"] {
+        for interrupted in [false, true] {
+            let mut k = Interpreter::start();
+            if agent != PRIMARY {
+                k.open(agent);
+            }
+            k.skills(&["held", "nested"]);
+            k.submit_in(
+                agent,
+                1,
+                &py(r#"
+                    import __main__ as m, gc
+                    original = m._asking
+                    enabled = gc.isenabled()
+                    gc.disable()
+                    events = []
+                    class Cycle:
+                        def __del__(self):
+                            try:
+                                import outrig_skills.nested
+                                events.append('nested loaded')
+                            except BaseException as e:
+                                events.append(type(e).__name__)
+                    cycle = Cycle()
+                    cycle.self = cycle
+                    del cycle
+                    class Asking(dict):
+                        retired = False
+                        def pop(self, key, default=None):
+                            if not self.retired:
+                                self.retired = True
+                                gc.collect()
+                            return super().pop(key, default)
+                    m._asking = Asking(original)
+                    try:
+                        import outrig_skills.held
+                        print(events)
+                    finally:
+                        m._asking = original
+                        if enabled:
+                            gc.enable()
+                "#),
+            );
+            let held = k.skill_line("skill.load");
+            assert_eq!(held["skill"], "held", "{held}");
+            k.loaded(&held, "held");
+            let nested = k.skill_line("skill.load");
+            assert_eq!(nested["skill"], "nested", "{nested}");
+            if interrupted {
+                k.send(json!({"t": "interrupt", "agent": agent, "id": 1, "runaway": false}));
+            } else {
+                k.loaded(&nested, "nested");
+            }
+            let notice = k.skill_line("skill.imported");
+            assert_eq!(notice["skill"], "nested", "{notice}");
+            assert_eq!(notice["error"].is_null(), !interrupted, "{notice}");
+            let notice = k.skill_line("skill.imported");
+            assert_eq!(notice["skill"], "held", "{notice}");
+            assert!(notice["error"].is_null(), "{notice}");
+            let result = k.recv();
+            assert_eq!(result["status"], "ok", "{result}");
+            let expected = if interrupted {
+                "['KeyboardInterrupt']\n"
+            } else {
+                "['nested loaded']\n"
+            };
+            assert_eq!(result["output"], expected, "{result}");
+            if interrupted {
+                k.loaded(&nested, "late");
+                k.submit_in(agent, 2, "import outrig_skills.nested");
+                let retry = k.skill_line("skill.load");
+                assert_ne!(retry["id"], nested["id"]);
+                k.loaded(&retry, "fresh");
+                assert!(k.skill_line("skill.imported")["error"].is_null());
+                assert_eq!(k.recv()["status"], "ok");
+            }
+        }
+    }
+}
+
+/// Delivery after the answer arrives but before retirement still raises instead of returning
+/// the answer. Cover the other side of the retirement boundary on both kernel kinds.
+#[test]
+fn an_answered_host_request_raises_an_interrupt_delivered_before_retirement() {
+    for agent in [PRIMARY, "child"] {
+        let mut k = Interpreter::start();
+        if agent != PRIMARY {
+            k.open(agent);
+        }
+        k.skills(&["held"]);
+        k.submit_in(
+            agent,
+            1,
+            &py(r#"
+                import __main__ as m
+                execution = m._CURRENT.get()
+                wakes = []
+                original = m.queue.SimpleQueue
+                class Queue(original):
+                    def get(self, *args, **kwargs):
+                        answer = super().get(*args, **kwargs)
+                        wakes.append(execution.kernel._wake_ask(execution.id, False))
+                        return answer
+                m.queue.SimpleQueue = Queue
+                try:
+                    import outrig_skills.held
+                except KeyboardInterrupt:
+                    print(wakes)
+                    raise
+                finally:
+                    m.queue.SimpleQueue = original
+            "#),
+        );
+        let request = k.skill_line("skill.load");
+        k.loaded(&request, "fresh");
+        let notice = k.skill_line("skill.imported");
+        assert_eq!(notice["error"]["code"], "import-failed", "{notice}");
+        let result = k.recv();
+        assert_eq!(result["raised"], "KeyboardInterrupt", "{result}");
+        assert_eq!(result["output"], "[True]\n", "{result}");
+    }
+}
+
+/// A signal can run on the primary while it holds the request lock. Its handler must leave
+/// the interrupt without acquiring that lock again; the wait raises it after retiring.
+#[test]
+fn a_host_request_signal_handler_does_not_take_the_request_lock() {
     let mut k = Interpreter::start();
     k.skills(&["held"]);
-    k.submit(1, "import outrig_skills.held");
-    let first = k.skill_line("skill.load");
-    assert_eq!(
-        (&first["skill"], &first["agent"]),
-        (&json!("held"), &json!(PRIMARY))
+    k.submit(
+        1,
+        &py(r#"
+            import __main__ as m, signal, sys
+            execution = m._CURRENT.get()
+            kernel = execution.kernel
+            original = m._write_line
+            signalled = []
+            def write(line):
+                original(line)
+                if not signalled:
+                    signalled.append(True)
+                    with m._asking_lock:
+                        kernel._interrupting = (execution.id, False)
+                        m._on_sigint(signal.SIGINT, sys._getframe(1))
+            m._write_line = write
+            try:
+                import outrig_skills.held
+            finally:
+                m._write_line = original
+        "#),
     );
-    k.interrupt(1, false);
+    let request = k.skill_line("skill.load");
     let notice = k.skill_line("skill.imported");
     assert_eq!(notice["error"]["code"], "import-failed", "{notice}");
     let result = k.recv();
     assert_eq!(result["raised"], "KeyboardInterrupt", "{result}");
+    k.loaded(&request, "late");
+    assert_eq!(k.output(2, "2"), "2\n");
+}
 
-    k.loaded(&first, "late");
-    k.submit(
-        2,
-        "import outrig_skills.held\nprint(outrig_skills.held.__outrig_skill__.digest)",
-    );
-    let second = k.skill_line("skill.load");
-    assert_ne!(second["id"], first["id"]);
-    k.loaded(&second, "fresh");
-    assert!(k.skill_line("skill.imported")["error"].is_null());
-    let result = k.recv();
-    assert_eq!(
-        (&result["id"], &result["output"]),
-        (&json!(2), &json!("fresh\n")),
-        "{result}"
-    );
+/// A request made by a background task is not a suspended execution's to interrupt, unless
+/// the host judged it a runaway. When interrupted, its death is billed to its own execution.
+#[test]
+fn a_skill_request_interrupt_respects_execution_ownership() {
+    for agent in [PRIMARY, "child"] {
+        for runaway in [false, true] {
+            let mut k = Interpreter::start();
+            if agent != PRIMARY {
+                k.open(agent);
+            }
+            k.skills(&["held"]);
+            k.output_in(
+                agent,
+                1,
+                &py(r#"
+                    go = asyncio.Event()
+                    async def load():
+                        await go.wait()
+                        import outrig_skills.held
+                    loader = asyncio.create_task(load())
+                "#),
+            );
+            k.submit_in(
+                agent,
+                2,
+                "go.set()\nawait asyncio.get_running_loop().create_future()",
+            );
+            let request = k.skill_line("skill.load");
+            k.send(json!({"t": "interrupt", "agent": agent, "id": 2, "runaway": runaway}));
+            if !runaway {
+                k.loaded(&request, "d");
+            }
+            let notice = k.skill_line("skill.imported");
+            if runaway {
+                assert_eq!(notice["error"]["code"], "import-failed", "{notice}");
+                k.loaded(&request, "late");
+            } else {
+                assert!(notice["error"].is_null(), "{notice}");
+            }
+            k.send(json!({"t": "cancel", "agent": agent, "id": 2}));
+            let result = k.recv();
+            assert_eq!(result["raised"], "CancelledError", "{result}");
+            let billed = background_text(&result, 1);
+            if runaway {
+                assert!(billed.contains("outrig interrupted a task"), "{result}");
+                assert!(billed.contains(INTERRUPTED), "{result}");
+            } else {
+                assert_eq!(billed, "", "{result}");
+            }
+            assert_eq!(k.output_in(agent, 3, "loader.done()"), "True\n");
+        }
+    }
 }
 
 /// A kernel waiting on the host for a skill holds only that skill's import: another imports what

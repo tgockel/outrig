@@ -1345,6 +1345,12 @@ without touching each other, from one ensured image. [The container facade besid
 
 ### Fixed
 
+- Interrupts end a child kernel's skill import waiting on the host, discard late answers, and
+  allow a fresh import to retry, while preserving execution ownership. Retire requests before
+  their final interrupt check so an arriving answer cannot silently discard an interrupt. Allow
+  GC finalizers to make nested requests during retirement without deadlocking, including when
+  the nested wait is interrupted (#699).
+
 - A trailing bare Python expression nested past the recursion limit now compiles and echoes its
   value, just as the same expression assigned to a name runs (#680).
 
