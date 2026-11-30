@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `init` create-only writes now report the already-exists conflict when a file appears at
+  the destination, even if its metadata cannot be adopted. (#962)
+
 - `image init` without `--force` now preserves a `Dockerfile` or `image.toml` created
   after its initial conflict check, reporting the conflict instead of replacing the entry. (#966)
 

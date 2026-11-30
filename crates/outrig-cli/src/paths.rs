@@ -133,7 +133,7 @@ pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<()> {
 /// [`write_atomic`], this never replaces an existing directory entry, even
 /// one created after staging or a dangling symlink.
 pub(crate) fn write_atomic_noclobber(path: &Path, contents: &str) -> Result<()> {
-    stage(path, contents)?.persist_noclobber(path).map_err(|err| {
+    stage(path, contents, StageMode::CreateOnly)?.persist_noclobber(path).map_err(|err| {
         if err.error.kind() == ErrorKind::AlreadyExists {
             OutrigError::Configuration(format!(
                 "{} already exists; pass --force to overwrite.",
@@ -176,7 +176,7 @@ pub(crate) fn write_if_absent(path: &Path, contents: &str) -> Result<bool> {
 pub(crate) fn write_atomic_all(files: &[(&Path, &str)]) -> Result<()> {
     let staged = files
         .iter()
-        .map(|&(path, contents)| stage(path, contents).map(|tmp| (tmp, path)))
+        .map(|&(path, contents)| stage(path, contents, StageMode::Replace).map(|tmp| (tmp, path)))
         .collect::<Result<Vec<_>>>()?;
     for (tmp, path) in staged {
         tmp.persist(path).map_err(OutrigError::from)?;
@@ -184,8 +184,17 @@ pub(crate) fn write_atomic_all(files: &[(&Path, &str)]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StageMode {
+    CreateOnly,
+    Replace,
+}
+
 /// `contents` in a synced temp file in `path`'s directory, created if
 /// missing. Dropped instead of persisted, the temp file is removed.
+///
+/// For create-only publication, do not inspect the target: even if it appeared
+/// while prompting, its metadata must not prevent the already-exists conflict.
 ///
 /// The rename keeps the temp file's mode, so it is set here before any
 /// content is written. A new target gets `0666` under the umask, as `open(2)`
@@ -195,13 +204,18 @@ pub(crate) fn write_atomic_all(files: &[(&Path, &str)]) -> Result<()> {
 /// and the temp file starts `0600`, never broader than the target, so nobody
 /// can open it in the window before it takes the target's mode and keep a
 /// descriptor to what is written next.
-fn stage(path: &Path, contents: &str) -> Result<NamedTempFile> {
+fn stage(path: &Path, contents: &str, mode: StageMode) -> Result<NamedTempFile> {
     let parent = path.parent().ok_or_else(|| {
         OutrigError::Configuration(format!("path has no parent: {}", path.display()))
     })?;
     std::fs::create_dir_all(parent).path_ctx("create directory", parent)?;
-    let mut tmp = match std::fs::metadata(path) {
-        Ok(existing) => {
+    let existing = if mode == StageMode::Replace {
+        std::fs::metadata(path).ok()
+    } else {
+        None
+    };
+    let mut tmp = match existing {
+        Some(existing) => {
             let tmp = NamedTempFile::new_in(parent)?;
             // A new file takes its directory's group, which can be a broader one
             // than the target's: the group is part of who the mode and ACL grant
@@ -214,7 +228,7 @@ fn stage(path: &Path, contents: &str) -> Result<NamedTempFile> {
             tmp.as_file().set_permissions(existing.permissions())?;
             tmp
         }
-        Err(_) => tempfile::Builder::new()
+        None => tempfile::Builder::new()
             .permissions(Permissions::from_mode(0o666))
             .tempfile_in(parent)?,
     };
@@ -1224,6 +1238,58 @@ mod tests {
         assert_eq!(fs::read_link(&path).unwrap(), missing);
         assert!(!missing.exists());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn write_atomic_noclobber_does_not_adopt_a_resolvable_symlinks_metadata() {
+        // Another test temporarily changes the process-wide umask. Compare
+        // new-file modes in a child running only this test so its two stages
+        // cannot observe different umasks in a parallel test run.
+        if std::env::var_os("OUTRIG_NOCLOBBER_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "paths::tests::write_atomic_noclobber_does_not_adopt_a_resolvable_symlinks_metadata",
+                ])
+                .env("OUTRIG_NOCLOBBER_CHILD", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("target");
+        let path = dir.path().join("config.toml");
+        fs::write(&target, "old").unwrap();
+        // Choose a target mode distinct from the new-file mode under any umask.
+        let fresh = stage(&dir.path().join("absent"), "new", StageMode::CreateOnly).unwrap();
+        let fresh_mode = fresh.as_file().metadata().unwrap().permissions().mode() & 0o777;
+        let target_mode = if fresh_mode == 0 { 0o600 } else { 0 };
+        fs::set_permissions(&target, Permissions::from_mode(target_mode)).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        // Create-only staging must use the same permissions as a new file,
+        // rather than copying the permissions (or group/ACL) of the link's target.
+        let staged = stage(&path, "new", StageMode::CreateOnly).unwrap();
+        assert_eq!(
+            staged.as_file().metadata().unwrap().permissions().mode() & 0o777,
+            fresh_mode,
+        );
+        drop((fresh, staged));
+
+        let err = write_atomic_noclobber(&path, "new").unwrap_err();
+        assert!(err.to_string().contains("already exists; pass --force"));
+        assert_eq!(fs::read_link(&path).unwrap(), target);
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, target_mode);
+        fs::set_permissions(&target, Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     /// A file that can't be staged fails the write before any file changes,
