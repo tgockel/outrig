@@ -20,8 +20,8 @@ use super::runner;
 use super::stop_tests::ready_root_with;
 use crate::harness::event::{Received, RequestEnd};
 use crate::harness::{
-    AgentKind, AgentRow, AgentState, ConstructSpec, Parent, RootError, RootHandle, Roster,
-    RosterState, Session, SessionBuilder,
+    AgentKind, AgentRow, AgentState, ConstructSpec, FailureClass, Parent, RootError, RootHandle,
+    Roster, RosterState, Session, SessionBuilder,
 };
 use crate::python::testing::{Flag, py, within};
 
@@ -179,6 +179,7 @@ async fn retrying(watch: Watch) {
     );
     let Some(RosterState::Agent(
         unavailable @ AgentState::Unavailable {
+            error,
             class,
             since,
             next_attempt,
@@ -188,7 +189,8 @@ async fn retrying(watch: Watch) {
     else {
         panic!("{watch:?}: {a:?}");
     };
-    assert!(class.starts_with("HTTP 500"), "{class}");
+    assert!(error.starts_with("HTTP 500"), "{error}");
+    assert_eq!(*class, Some(FailureClass::Outage));
     let wait = next_attempt.duration_since(*since).expect("later");
     assert!(
         wait >= Duration::from_secs(2) && wait <= Duration::from_secs(16),

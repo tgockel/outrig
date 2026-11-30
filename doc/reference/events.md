@@ -605,8 +605,24 @@ between a child's failed rounds is in that read and has no event of its own.
   - `call_id`, and `attempt_id`: the request that failed.
 - `model.failover` -- a model call that moved to the next of an alias's models, once the one
   before had failed past its retries, or could not take the call: `from` and `to`, each a
-  `[models.<name>]` row; `error`, why `from` was given up; `call_id`; and `attempt_id`, the last
-  request `from` was sent, or `null` when it was passed over without one.
+  `[models.<name>]` row; `error`, why `from` was given up; `class`, what kind of failure that was
+  -- `rate-limited`, `outage`, `authentication`, `content-policy`, `context-window` or `other`;
+  `call_id`; and `attempt_id`, the last request `from` was sent, or `null` when it was passed over
+  without one. On an alias whose `selection` is `sticky`, only an `outage`, a `context-window`,
+  and a `rate-limited` past the alias's `strikes` move a call on.
+- `model.selection.moved` -- the member of a sticky alias an agent's calls start at moved: a call
+  left the member it started at for a failure that moves it, and another member answered, which
+  every later call of the agent starts at. `alias`; `from`, the member left; `to`, the member
+  that answered; `class`, as `model.failover`'s; and `call_id`. Once per move. A call passed over
+  for its size moves nothing.
+- `model.selection.restored` -- an agent attached to a conversation whose continuation metadata
+  saved which member of an alias its calls started at. `alias`, the alias the agent runs on now,
+  or `null` for a model named directly; `member`, the member its calls start at, or `null` when
+  the saved one was not applied; `requested`, the member saved; `order`, the agent's models now;
+  `fallback`, whether no member is named `requested`, so its calls start at the head; and
+  `policy`, the alias's `selection` now -- `sticky` or `head` -- or `null` for a model named
+  directly. Only a sticky alias applies it: under `head`, or on a model named directly, it is
+  kept, and the agent's next export carries it unchanged.
 - `model.withheld` -- a model refused a call for what it carried, ending a reply with a
   finish reason of `content_filter` or `refusal`, and the call is sent to that
   model once more, without retries, with a notice in place of each result of the turn it answers:

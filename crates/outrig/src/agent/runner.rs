@@ -100,9 +100,9 @@ use tokio::time::Instant;
 use super::children::{Registry, Summary};
 use super::{Agent, AgentError};
 use super::{channel, orientation};
-use crate::harness::RoundStop;
 use crate::harness::event::{AttemptId, ChildKind, Payload};
 use crate::harness::stop::{AgentState, RoundFacts};
+use crate::harness::{FailureClass, RoundStop};
 
 /// How long a child waits after a round fails before the next opens. Each
 /// failure in a row doubles it, up to [`RETRY_MAX`]. Short under test, where
@@ -233,7 +233,8 @@ pub(crate) async fn run(
                 children.stopped(
                     &id,
                     AgentState::Failed {
-                        class: format!("the session's token-budget ({budget} tokens) is spent"),
+                        error: format!("the session's token-budget ({budget} tokens) is spent"),
+                        class: None,
                         round,
                         attempt: None,
                     },
@@ -582,11 +583,17 @@ fn cause_of(cut: Option<&(u64, String)>, submission: u64) -> Option<&str> {
 
 /// Why `agent`'s latest model call failed, as its last request's
 /// `model.attempt` says, whichever of an alias's models it went to, or
-/// `failed`, the round's error, when it says none; and that request.
-fn failure(agent: &Agent, failed: &str) -> (String, Option<AttemptId>) {
+/// `failed`, the round's error, when it says none; the class of the failure it
+/// met last; and that request.
+fn failure(agent: &Agent, failed: &str) -> (String, Option<FailureClass>, Option<AttemptId>) {
+    let class = agent.slot().class();
     match agent.slot().last_recorded() {
-        Some((attempt, error)) => (error.unwrap_or_else(|| failed.to_string()), Some(attempt)),
-        None => (failed.to_string(), None),
+        Some((attempt, error)) => (
+            error.unwrap_or_else(|| failed.to_string()),
+            class,
+            Some(attempt),
+        ),
+        None => (failed.to_string(), class, None),
     }
 }
 
@@ -594,13 +601,14 @@ fn failure(agent: &Agent, failed: &str) -> (String, Option<AttemptId>) {
 /// failed with `failed`, is: failed, with the last request of a model call
 /// that failed, and the error itself for anything else.
 fn broken_by(agent: &Agent, failed: &AgentError, round: u32) -> AgentState {
-    let (class, attempt) = match failed {
+    let (error, class, attempt) = match failed {
         AgentError::Prompt(cause)
         | AgentError::PromptTerminal(cause)
         | AgentError::PromptAfterWorkTerminal(cause) => failure(agent, cause),
-        other => (other.to_string(), None),
+        other => (other.to_string(), None, None),
     };
     AgentState::Failed {
+        error,
         class,
         round: Some(round),
         attempt,
@@ -619,8 +627,9 @@ fn unavailable(
     wait: Duration,
 ) -> AgentState {
     let now = SystemTime::now();
-    let (class, attempt) = failure(agent, failed);
+    let (error, class, attempt) = failure(agent, failed);
     AgentState::Unavailable {
+        error,
         class,
         since: *since.get_or_insert(now),
         next_attempt: now + wait,
@@ -633,7 +642,7 @@ fn unavailable(
 /// is the runner's retry, not a retry within a model call: the call's own
 /// retries and failover have already ended.
 fn record_retry(agent: &Agent, failed: &str, round: u32, delay: Duration, after_work: bool) {
-    let (error, attempt_id) = failure(agent, failed);
+    let (error, _, attempt_id) = failure(agent, failed);
     agent.slot().events().emit(Payload::AgentRoundRetry {
         round,
         delay,

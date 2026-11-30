@@ -1,10 +1,10 @@
 //! The config keys only `outrig run-new` reads, and the startup warning
 //! `outrig run` prints when a config sets one.
 //!
-//! `[models.<name>].context-window`, `[events] mode = "record"`, the limits on
-//! `run-new`'s children and model calls, and `[agents.<name>].repo-instructions`
-//! live on types both loops share, so `run` parses them and does nothing with
-//! them.
+//! `[models.<name>].context-window`, an alias's `selection = "sticky"`,
+//! `[events] mode = "record"`, the limits on `run-new`'s children and model
+//! calls, and `[agents.<name>].repo-instructions` live on types both loops
+//! share, so `run` parses them and does nothing with them.
 //! Honoring them in `run`'s loop would be a second implementation of what
 //! `run-new` does; saying so at startup is the cheap fix. See
 //! `plan/phase/0003-python/crate-split-tradeoffs.md`.
@@ -12,7 +12,7 @@
 //! A key belongs here when `run` ignoring it changes what the session does.
 //! Delete this module when `run` is retargeted at the Python loop.
 
-use outrig::config::{Config, EventsMode};
+use outrig::config::{Config, EventsMode, Selection};
 
 /// The single warning `outrig run` prints for keys `cfg` sets that only
 /// `outrig run-new` reads. Empty when it sets none.
@@ -20,10 +20,12 @@ use outrig::config::{Config, EventsMode};
 /// `models` is every row the session may run against, so a failover chain's
 /// fallback is named too, naming each row that sets a window.
 /// `agent` is the session's agent, whose own limits count as the top
-/// level's do.
+/// level's do. `alias` is the alias the session runs on, if it does, whose
+/// calls `run` starts at its head whatever its `selection`.
 pub(crate) fn warnings<'a>(
     cfg: &Config,
     agent: Option<&str>,
+    alias: Option<&str>,
     models: impl IntoIterator<Item = &'a str>,
 ) -> Vec<String> {
     let mut keys = Vec::new();
@@ -39,6 +41,15 @@ pub(crate) fn warnings<'a>(
         .collect();
     if !windowed.is_empty() {
         keys.push(format!("context-window on {}", windowed.join(", ")));
+    }
+
+    if let Some(alias) = alias
+        && cfg
+            .models
+            .get(alias)
+            .is_some_and(|model| model.selection == Some(Selection::Sticky))
+    {
+        keys.push(format!("selection = \"sticky\" on [models.{alias}]"));
     }
 
     if matches!(cfg.events.mode(), EventsMode::Record) {
@@ -113,7 +124,7 @@ provider       = "openai"
 context-window = 32000
 "#,
         );
-        assert!(warnings(&cfg, None, ["fast"]).is_empty());
+        assert!(warnings(&cfg, None, None, ["fast"]).is_empty());
     }
 
     #[test]
@@ -128,7 +139,7 @@ provider = "openai"
 "#,
         );
         assert_eq!(
-            warnings(&cfg, None, ["fast"]),
+            warnings(&cfg, None, None, ["fast"]),
             [ignored("[events] mode = \"record\"")]
         );
     }
@@ -156,7 +167,7 @@ context-window = 64000
 "#,
         );
         assert_eq!(
-            warnings(&cfg, None, ["first", "second", "third"]),
+            warnings(&cfg, None, None, ["first", "second", "third"]),
             [ignored(
                 "context-window on [models.second], [models.third]; [events] mode = \"record\""
             )]
@@ -183,11 +194,11 @@ requests-max = 4
 "#,
         );
         assert_eq!(
-            warnings(&cfg, Some("coding"), ["fast"]),
+            warnings(&cfg, Some("coding"), None, ["fast"]),
             [ignored("children-max; token-budget")]
         );
         assert_eq!(
-            warnings(&cfg, None, ["fast"]),
+            warnings(&cfg, None, None, ["fast"]),
             [ignored("token-budget")]
         );
     }
@@ -208,11 +219,11 @@ model-request-limit = 40
 "#,
         );
         assert_eq!(
-            warnings(&cfg, Some("coding"), ["fast"]),
+            warnings(&cfg, Some("coding"), None, ["fast"]),
             [ignored("model-request-limit; model-request-warnings")]
         );
         assert_eq!(
-            warnings(&cfg, None, ["fast"]),
+            warnings(&cfg, None, None, ["fast"]),
             [ignored("model-request-warnings")]
         );
     }
@@ -247,7 +258,7 @@ repo-instructions = "agents-md"
 "#,
         );
         assert_eq!(
-            warnings(&cfg, Some("coding"), ["fast"]),
+            warnings(&cfg, Some("coding"), None, ["fast"]),
             [ignored(
                 "context-window on [models.fast]; [events] mode = \"record\"; \
                  children-max; model-concurrency-max; requests-max; token-budget; \
@@ -277,10 +288,41 @@ preamble = "You write Python."
 "#,
         );
         assert_eq!(
-            warnings(&cfg, Some("coding"), ["fast"]),
+            warnings(&cfg, Some("coding"), None, ["fast"]),
             [ignored("repo-instructions")]
         );
-        assert!(warnings(&cfg, Some("plain"), ["fast"]).is_empty());
-        assert!(warnings(&cfg, None, ["fast"]).is_empty());
+        assert!(warnings(&cfg, Some("plain"), None, ["fast"]).is_empty());
+        assert!(warnings(&cfg, None, None, ["fast"]).is_empty());
+    }
+
+    /// `run` starts every call at an alias's head, so a sticky alias the
+    /// session runs on is named, and one it does not, or one set to `head`,
+    /// is not.
+    #[test]
+    fn a_sticky_alias_is_named() {
+        let cfg = config(
+            r#"
+[models.fast]
+provider = "openai"
+
+[models.slow]
+provider = "openai"
+
+[models.smart]
+alias     = ["fast", "slow"]
+selection = "sticky"
+strikes   = 2
+
+[models.plain]
+alias     = ["fast", "slow"]
+selection = "head"
+"#,
+        );
+        assert_eq!(
+            warnings(&cfg, None, Some("smart"), ["fast", "slow"]),
+            [ignored("selection = \"sticky\" on [models.smart]")]
+        );
+        assert!(warnings(&cfg, None, Some("plain"), ["fast", "slow"]).is_empty());
+        assert!(warnings(&cfg, None, None, ["fast"]).is_empty());
     }
 }

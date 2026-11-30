@@ -2753,7 +2753,7 @@ async fn every_cut_driven(
     agent.primary().history.set_window(NARROW);
     // Room for either of round 5's large turns and what else there is, not
     // both: the model's own budget, its window shrunk to leave that room.
-    let real = agent.primary().agent.model.head_budget();
+    let real = agent.primary().agent.model.start_budget();
     let window = real.reserve + u32::try_from(real.overhead).expect("small") + 10_000;
     agent.primary_mut().agent.narrow_head(window);
     let seen = manifests(&agent);
@@ -2847,7 +2847,7 @@ async fn each_calls_manifest_reconstructs_what_the_provider_received() {
         let (agent, recorded, manifests) = every_cut(style, &var).await;
         for (n, manifest) in manifests.iter().enumerate() {
             assert_eq!(manifest.call, n as u64);
-            assert_eq!(manifest.budget, agent.primary().agent.model.head_budget());
+            assert_eq!(manifest.budget, agent.primary().agent.model.start_budget());
         }
         each_call_reconstructs(style, &agent, &recorded, &manifests);
     }
@@ -3030,7 +3030,7 @@ async fn an_explicit_context_window_is_the_budget_a_call_is_held_to() {
             vec![text_reply("ok")],
         )
         .await;
-        let budget = agent.primary().agent.model.head_budget();
+        let budget = agent.primary().agent.model.start_budget();
         assert_eq!(
             (
                 budget.model.as_str(),
@@ -3045,7 +3045,7 @@ async fn an_explicit_context_window_is_the_budget_a_call_is_held_to() {
         let manifest = seen.lock().expect("manifests")[0].clone();
         assert_eq!(
             manifest.budget,
-            agent.primary().agent.model.head_budget(),
+            agent.primary().agent.model.start_budget(),
             "the call was held to it"
         );
     }
@@ -3132,7 +3132,7 @@ async fn no_context_window_assumes_one_whatever_the_identifier() {
             vec![style.text("ok")],
         )
         .await;
-        let budget = agent.primary().agent.model.head_budget();
+        let budget = agent.primary().agent.model.start_budget();
         assert_eq!(
             (budget.window, budget.window_source, budget.reserve),
             (ASSUMED_CONTEXT_WINDOW, WindowSource::Assumed, reserve),
@@ -3154,7 +3154,7 @@ async fn no_context_window_is_held_to_what_its_provider_reports() {
             style.window(MODEL, Some(1_000_000)),
         )
         .await;
-        let budget = agent.primary().agent.model.head_budget();
+        let budget = agent.primary().agent.model.start_budget();
         assert_eq!(
             (budget.window, budget.window_source),
             (1_000_000, WindowSource::Provider),
@@ -3183,7 +3183,7 @@ async fn no_context_window_is_held_to_what_its_provider_reports() {
             style.window(MODEL, Some(1_000_000)),
         )
         .await;
-        let budget = agent.primary().agent.model.head_budget();
+        let budget = agent.primary().agent.model.start_budget();
         assert_eq!(
             (budget.window, budget.window_source),
             (200_000, WindowSource::Configured),

@@ -870,11 +870,19 @@ alias = ["opus-5-bedrock", "opus-5-anthropic", "opus-5-azure"]
 # opus-5-anthropic, opus-5-azure, haiku-5.
 [models.default]
 alias = ["smart", "haiku-5"]
+
+# Calls stay on the member that last answered.
+[models.steady]
+alias     = ["opus-5-bedrock", "opus-5-anthropic"]
+selection = "sticky"
+strikes   = 2
 ```
 
-| Key     | Type    | Required | Default | Description                                     |
-|---------|---------|----------|---------|-------------------------------------------------|
-| `alias` | str/arr | yes      | --      | Other model names, in preference order.         |
+| Key         | Type    | Required | Default | Description                                         |
+|-------------|---------|----------|---------|-----------------------------------------------------|
+| `alias`     | str/arr | yes      | --      | Other model names, in preference order.             |
+| `selection` | str     | no       | `head`  | Where each call starts: `head` or `sticky`.         |
+| `strikes`   | int     | no       | 1       | `sticky` only: rate limits in a row before a move.  |
 
 An alias **is** a model. It lives in the same table, and every place that accepts a model
 name accepts it unchanged: `--model`, `default-model`, `[agents.<name>].model`, and the
@@ -892,15 +900,33 @@ session, naming each candidate and why it was skipped.
 
 The order is a runtime fallback as well. A model call that fails against one candidate --
 after that endpoint's own retries are spent, or immediately on a failure no retry fixes,
-such as a `401` -- moves to the next, and prints that it did. Every call starts again at
-the head of the list, so one rate-limit window does not demote the preferred vendor for the
-rest of the session.
+such as a `401` -- moves to the next, and prints that it did. Where the next call starts is
+the alias's `selection`:
+
+- `head`, the default: every call starts again at the head of the list, so one rate-limit
+  window does not demote the preferred vendor for the rest of the session.
+- `sticky`: in `outrig run-new`, an agent's calls start at the member that last answered one.
+  A call moves on only for a failure another member may not share -- a server error, a refused
+  or dropped connection, a timeout, a `200` with no usable reply, a call too large for the
+  member's window, or a `429` that outlasted the retry budget on `strikes` calls in a row --
+  and the member that answers it is where the agent's calls start from then on. A refused key
+  (`401`, `403`), a reply the provider ended for its content, and any other failure end the
+  call on that member instead, so a broken key is reported rather than hidden behind the next
+  member. A call that reaches the last member goes on from the head, so none is skipped, and
+  nothing else moves calls back toward the head. A call passed over for its size leaves where
+  calls start as it was.
+
+Under `sticky`, each move is a `model.selection.moved` event. An exported conversation saves
+the member by name, and an agent attached to it on a sticky alias starts there, wherever the
+member now stands in the order -- or at the head, when no member has that name. A child agent
+launched on its parent's alias starts where its parent's calls start, and moves on its own
+after. `outrig run` ignores the key, starting every call at the head, and says so at startup.
 
 The whole chain is bounded by one `retry-budget-secs` rather than one per candidate, and
 the value used is the one on the **first selectable candidate's** provider -- a
-`retry-budget-secs` set on any later candidate's provider is not consulted. So a `0` there
-disables retries for the whole chain, and reordering an alias can change which budget
-governs it.
+`retry-budget-secs` set on any later candidate's provider is not consulted, under `sticky`
+as under `head`. So a `0` there disables retries for the whole chain, and reordering an
+alias can change which budget governs it.
 
 When every candidate has failed the report names each one's reason, and what ends depends
 on why. If at least one failed recoverably -- a rate limit, an unusable response -- `outrig run`'s
@@ -2105,6 +2131,9 @@ image-config in the merged config but does not require agent/model/provider wiri
 - Alias entries must not form a cycle. The error names the cycle, e.g. `a -> b -> a`.
 - An `alias` chain may be at most 32 hops deep. A graph that deep is a mistake rather than a
   configuration, and the limit is what makes it report as one.
+- `selection` and `strikes` belong to an alias row: either on a provider row is an error naming
+  the key. `strikes` needs `selection = "sticky"` and must be at least 1. Checked on every path,
+  as the shape rule above is.
 - Every `agents.<name>.image` (if set) must name an existing `[images.<name>]`.
 - Every `providers.<name>.style` and `models.<name>.style` must be one of
   `{"chat-completions", "responses", "messages"}`. Either may also be the deprecated

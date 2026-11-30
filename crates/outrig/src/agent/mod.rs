@@ -39,6 +39,7 @@ mod resolve;
 mod retry;
 pub(crate) mod round;
 mod runner;
+mod selection;
 mod tool;
 pub(crate) mod window;
 
@@ -66,6 +67,7 @@ use self::ledger::CallSlot;
 use self::resolve::LlmResolveError;
 pub(crate) use self::resolve::{ResolvedAgent, find_agent};
 use self::round::{Finished, Quiet};
+pub(crate) use self::selection::Pin;
 use self::tool::{Interrupts, SubmitPython};
 
 /// How long the interpreter has to say which tasks a round left running. It
@@ -125,9 +127,10 @@ impl Agent {
         self.agent.model.slot().ledger()
     }
 
-    /// The `[models.<name>]` row every model call is tried against first.
+    /// The `[models.<name>]` row the next model call is tried against first:
+    /// an alias's head, or the member a sticky alias's calls stay on.
     pub(crate) fn model(&self) -> &str {
-        self.agent.model.head_name()
+        self.agent.model.start_name()
     }
 
     /// What stops the Python the current round waits on: see
@@ -181,7 +184,7 @@ impl Agent {
         let notices = limit.for_opening();
         let opening = self
             .history
-            .open_round(&self.agent.model.head_budget(), |omitted| {
+            .open_round(&self.agent.model.start_budget(), |omitted| {
                 opening(omitted, &notices)
             });
         self.history.events().emit(Payload::RoundStarted {
@@ -344,16 +347,18 @@ impl Agent {
     }
 
     /// Seed this agent's conversation, before its first round, with `attached`:
-    /// a conversation its owner attached, judged by the model each call starts
-    /// at for what of it that model cannot be sent.
+    /// a conversation its owner attached, judged by the model its next call
+    /// starts at for what of it that model cannot be sent. Where that call
+    /// starts was settled from the conversation as the agent was built
+    /// ([`Pin::new`]), and is said now, when the conversation saved it.
     pub(crate) fn attach(&self, attached: Prepared) {
-        let head = self
-            .agent
-            .model
-            .budgets()
-            .next()
-            .expect("a chain is never empty");
-        self.history.seed(attached, head);
+        let restored = attached
+            .selection()
+            .map(|saved| self.slot().pin().restored(saved));
+        self.history.seed(attached, self.agent.model.start_built());
+        if let Some(restored) = restored {
+            self.history.events().emit(restored);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -392,12 +397,9 @@ impl Agent {
         // is the ceiling that reaches the wire, which building may fill in or
         // lower.
         let agent = build::build_agent(resolved, &preamble, tool, &history, slot, overhead)?;
-        let budget = agent
-            .model
-            .budgets()
-            .next()
-            .expect("a chain is never empty")
-            .clone();
+        // The model its first call starts at: an alias's head, or the member
+        // a sticky alias's pin was restored or inherited to.
+        let budget = agent.model.start_built().clone();
         let events = history.events();
         events.emit(Payload::AgentStarted {
             model: budget.model.clone(),
@@ -606,3 +608,7 @@ mod roster_tests;
 #[cfg(test)]
 #[path = "limit_tests.rs"]
 mod limit_tests;
+
+#[cfg(test)]
+#[path = "selection_tests.rs"]
+mod selection_tests;

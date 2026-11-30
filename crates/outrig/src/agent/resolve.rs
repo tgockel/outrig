@@ -17,6 +17,7 @@ use thiserror::Error;
 
 use super::AgentError;
 use super::budget::Budget;
+use super::selection::Policy;
 use crate::config::{
     Agent, ApiStyle, Config, DEFAULT_TOOL_CALL_MAX, DEFAULT_TOOL_RESULT_MAX_BYTES, LlmProvider,
     RepoInstructions, RoleAlternation, Secrets,
@@ -222,6 +223,10 @@ pub(crate) struct ResolvedAgent {
     /// stays an alias. What a child it launches runs on unless the child
     /// names another.
     pub(crate) model: String,
+    /// How the alias the agent runs on -- `model`, when that row is an alias
+    /// -- chooses the member each call starts at: its own `selection`, never
+    /// that of an alias among its members. `None` for a model named directly.
+    pub(crate) selection: Option<Policy>,
     /// The rows the agent may run against, in preference order, and never
     /// empty. One for a model named directly or an alias of one model; an
     /// alias of several keeps each this build can reach.
@@ -415,6 +420,7 @@ pub(crate) fn resolve_agent(
 
     Ok(ResolvedAgent {
         model: model_name.to_string(),
+        selection: root.alias.is_some().then(|| Policy::of(root)),
         candidates,
         preamble: agent.preamble.clone(),
         repo_instructions: agent.repo_instructions.unwrap_or_default(),

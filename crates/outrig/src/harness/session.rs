@@ -30,7 +30,7 @@ use crate::agent::ledger::{CallSlot, Ledger};
 use crate::agent::orientation::Holdings;
 use crate::agent::request_limit::{Change, RequestLimit};
 use crate::agent::window::Windows;
-use crate::agent::{Agent, AgentError, Prepared as Attached, ResolvedAgent};
+use crate::agent::{Agent, AgentError, Pin, Prepared as Attached, ResolvedAgent};
 use crate::config::{Config, Secrets};
 use crate::python::host::{Interpreter, InterpreterError, PRIMARY, Waits, bindings_message};
 use crate::python::hosted::Relay;
@@ -209,6 +209,13 @@ impl Session {
         if let Some(saved) = attached.as_ref().and_then(Attached::model_requests) {
             limit.restore(saved);
         }
+        // Before the agent is built, which names the model its first call
+        // starts at.
+        let pin = Pin::new(
+            resolved,
+            attached.as_ref().and_then(Attached::selection),
+            None,
+        );
         let mut agent = Agent::build(
             resolved,
             self.interpreter.clone(),
@@ -222,7 +229,8 @@ impl Session {
                 channels: &self.channels.manifest_of(PRIMARY),
             },
             CallSlot::new(self.ledger.clone(), self.interpreter.events().clone(), None)
-                .limited(limit),
+                .limited(limit)
+                .pinned(pin),
             Arc::clone(&self.lifecycle),
         )
         .await?;
@@ -308,12 +316,13 @@ impl Session {
         &self.id
     }
 
-    /// The `[models.<name>]` row every model call of the primary agent is
-    /// tried against first, or `None` for a session with no primary agent. An
-    /// alias has already been resolved to its models, so this never names an
-    /// alias: it is the first of them this build can reach. A call that fails
-    /// there moves to the next, and the session's events name the model that
-    /// answered each call.
+    /// The `[models.<name>]` row the primary agent's next model call is tried
+    /// against first, or `None` for a session with no primary agent. An alias
+    /// has already been resolved to its models, so this never names an alias:
+    /// it is the first of them this build can reach, or, on an alias whose
+    /// `selection` is `sticky`, the member the agent's calls stay on, which a
+    /// call can move. A call that fails there moves to the next, and the
+    /// session's events name the model that answered each call.
     pub fn model(&self) -> Option<&str> {
         self.agent.as_ref().map(Agent::model)
     }
@@ -526,7 +535,8 @@ impl Session {
     /// model, and the requests made of it that have not ended (see [`Roster`]).
     ///
     /// Read in one hold of the lock the session's record of its agents is changed under, so it
-    /// lags any change by that one lock at most and never mixes two moments; it waits on
+    /// lags any change by that one lock at most and never mixes two moments -- save each row's
+    /// `member`, which the agent's own calls move outside that lock; it waits on
     /// nothing -- not the interpreter, not a kernel busy in code that never yields -- and no event
     /// subscription, or the lack of one, changes it. Taken once admission has closed, what it
     /// lists outstanding is in the [`ShutdownReport`]'s `requests`, each ended `closed` or, if the
@@ -583,6 +593,11 @@ impl Session {
         conversation.sequence = Some(sequence);
         conversation.agent = Some(record);
         conversation.continuation.model_requests = Some(slot.limit().read());
+        // An agent on no sticky alias keeps whatever selection it was attached
+        // with, unapplied.
+        if let Some(selection) = slot.pin().read() {
+            conversation.continuation.selection = Some(selection);
+        }
         self.interpreter
             .events()
             .for_agent(agent)

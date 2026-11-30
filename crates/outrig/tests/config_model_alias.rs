@@ -10,7 +10,7 @@ use std::path::Path;
 
 use tempfile::tempdir;
 
-use outrig::config::{Config, ConfigValidationError, Model};
+use outrig::config::{Config, ConfigValidationError, Model, Selection};
 use outrig::error::OutrigError;
 
 fn parse(s: &str) -> Config {
@@ -715,4 +715,67 @@ fn an_alias_onto_a_shapeless_leaf_is_rejected() {
         matches!(&err, ConfigValidationError::ModelSourceMissing { model, .. } if model == "shapeless"),
         "got: {err:?}"
     );
+}
+
+/// `selection` and `strikes` say how an alias chooses among its members, so
+/// either on a provider row is an error naming the key.
+#[test]
+fn selection_on_a_provider_row_fails_validate() {
+    for key in ["selection = \"sticky\"", "strikes = 2"] {
+        let cfg = with_aliases(&format!(
+            "[models.solo]\nprovider = \"p\"\nidentifier = \"x\"\n{key}\n"
+        ));
+        let err = expect_validation_err(&cfg, None);
+        let field = key.split(' ').next().expect("a key");
+        assert!(
+            matches!(
+                &err,
+                ConfigValidationError::ModelSelectionOnProvider { model, field: named, .. }
+                    if model == "solo" && *named == field
+            ),
+            "{key}: {err:?}"
+        );
+        assert!(err.to_string().contains(&format!("`{field}`")), "{err}");
+    }
+}
+
+/// `strikes` counts toward a sticky alias's move, so it is refused on an
+/// alias under `head`, set or by default, and below 1 anywhere.
+#[test]
+fn strikes_need_a_sticky_alias_and_at_least_one() {
+    for row in [
+        "alias = [\"opus-5-bedrock\", \"opus-5-anthropic\"]\nstrikes = 2\n",
+        "alias = [\"opus-5-bedrock\", \"opus-5-anthropic\"]\nselection = \"head\"\nstrikes = 2\n",
+    ] {
+        let cfg = with_aliases(&format!("[models.smart]\n{row}"));
+        let err = expect_validation_err(&cfg, None);
+        assert!(
+            matches!(&err, ConfigValidationError::ModelStrikesWithoutSticky { model, .. } if model == "smart"),
+            "{row}: {err:?}"
+        );
+    }
+    let cfg = with_aliases(
+        "[models.smart]\nalias = [\"opus-5-bedrock\"]\nselection = \"sticky\"\nstrikes = 0\n",
+    );
+    let err = expect_validation_err(&cfg, None);
+    assert!(
+        matches!(&err, ConfigValidationError::ModelStrikesZero { model, .. } if model == "smart"),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("`strikes`"), "{err}");
+}
+
+/// A sticky alias, with or without `strikes`, is a well-formed row.
+#[test]
+fn a_sticky_alias_validates() {
+    for row in [
+        "selection = \"sticky\"\n",
+        "selection = \"sticky\"\nstrikes = 3\n",
+    ] {
+        let cfg = with_aliases(&format!(
+            "[models.smart]\nalias = [\"opus-5-bedrock\", \"opus-5-anthropic\"]\n{row}"
+        ));
+        cfg.validate(None).unwrap_or_else(|e| panic!("{row}: {e}"));
+        assert_eq!(cfg.models["smart"].selection, Some(Selection::Sticky));
+    }
 }

@@ -59,6 +59,14 @@
 //! * **A failure must not disappear.** Each candidate's reason for being
 //!   abandoned is kept, and exhausting the chain reports all of them together
 //!   rather than only the last.
+//! * **Where a call starts is the alias's to say.** Under its default policy,
+//!   `head`, every call starts at the first candidate and any failure moves
+//!   it on. Under `selection = "sticky"` it starts at the agent's [`Pin`],
+//!   moves only for a failure the next candidate may not share -- an outage,
+//!   a call too large for the candidate, a rate limit on the `strikes`-th
+//!   call in a row -- goes on past the last candidate from the head, and
+//!   moves the pin to whichever candidate answers. What kind of failure each
+//!   is, [`classify`] says, from what the retry loops already read.
 //! * **A refusal of what a call carried is not the last word.** A candidate
 //!   that ends a reply for its content -- `content_filter`, `refusal`
 //!   -- is sent the call once more, without identical retries, with the results of the
@@ -97,6 +105,7 @@
 //! [`retry`]: super::retry
 //! [`Wire`]: super::budget::Wire
 //! [`Calibration`]: super::budget::Calibration
+//! [`Pin`]: super::selection::Pin
 
 // rig's `ProviderError` is what each candidate hands back by value, and what
 // the chain carries from one to the next; boxing it in OutRig's own functions
@@ -117,7 +126,10 @@ use rig::serve::{Dispatch, Reply, Serve};
 use super::budget::{Budget, Calibration, Wire};
 use super::history::{Adjacent, History, Refused, TooLarge, Why};
 use super::ledger::CallSlot;
-use super::retry::{BudgetSpent, RetryPolicy, RetryingModel, candidate_failure_label};
+use super::retry::{
+    BudgetSpent, RetryPolicy, RetryingModel, candidate_failure_label, is_content_refusal, status_of,
+};
+use crate::harness::FailureClass;
 use crate::harness::event::{CallId, Payload};
 use rig::providers::openai::extension::OpenAiOptions;
 
@@ -386,21 +398,28 @@ impl View for History {
 struct Abandoned {
     model_name: String,
     error: ProviderError,
+    /// What kind of failure `error` is.
+    class: FailureClass,
 }
 
 /// The agent's model: an ordered set of provider-equivalent candidates, moving
 /// to the next when the current one's own retry stack has given up.
 ///
-/// The move rule is **any `Err`**, including ones that are terminal for that
-/// candidate. A `401` is not retryable -- but in a chain it is a reason to try
-/// the next candidate, whose key may be fine. So is a call whose latest turn
-/// does not fit a candidate's window: that candidate is passed over for the
-/// call, with the reason. What must not happen is a failure disappearing, so
-/// every reason is kept and reported together on exhaustion -- unless every
-/// one is a window too small, which is no failure of any model's but the call
-/// not being made ([`unfit`]). The exception is a request the session's spent
-/// token budget refused ([`BudgetSpent`]), which ends the call: every
-/// candidate would be refused the same.
+/// Under an alias's default policy the move rule is **any `Err`**, including
+/// ones that are terminal for that candidate. A `401` is not retryable -- but
+/// in a chain it is a reason to try the next candidate, whose key may be fine.
+/// So is a call whose latest turn does not fit a candidate's window: that
+/// candidate is passed over for the call, with the reason. What must not
+/// happen is a failure disappearing, so every reason is kept and reported
+/// together on exhaustion -- unless every one is a window too small, which is
+/// no failure of any model's but the call not being made ([`unfit`]). The
+/// exception is a request the session's spent token budget refused
+/// ([`BudgetSpent`]), which ends the call: every candidate would be refused
+/// the same.
+///
+/// A sticky alias moves on fewer, starting where the agent's calls stay, and
+/// ends the call on the candidate for the rest ([`Pin::failed`]): a `401` there
+/// is reported rather than hidden behind the next candidate.
 ///
 /// A candidate that refused the call for what it carried is first sent it once
 /// more without the results of the turn it answers ([`Refused`]), and only
@@ -412,10 +431,12 @@ struct Abandoned {
 ///
 /// `Clone` so the agent and the chain's builder can both hold it: the agent's
 /// handler table owns one, and what the round reads of the chain -- its slot,
-/// its budgets -- is read through another. Every field shares rather than
-/// rebuilds: the candidates behind an `Arc`, since a boxed trait object cannot
-/// be cloned, and the policy's own clone deliberately shares the chain
-/// deadline.
+/// its budgets, where its next call starts -- is read through another. Every
+/// field shares rather than rebuilds: the candidates behind an `Arc`, since a
+/// boxed trait object cannot be cloned, and the policy's own clone
+/// deliberately shares the chain deadline.
+///
+/// [`Pin::failed`]: super::selection::Pin::failed
 #[derive(Clone)]
 pub(crate) struct FailoverModel {
     candidates: Arc<Vec<Box<dyn Candidate>>>,
@@ -479,6 +500,7 @@ impl FailoverModel {
 
     /// What a call to each candidate may carry, in the chain's order: the
     /// head's first.
+    #[cfg(test)]
     pub(crate) fn budgets(&self) -> impl Iterator<Item = &Budget> {
         self.candidates.iter().map(|candidate| candidate.budget())
     }
@@ -498,16 +520,29 @@ impl FailoverModel {
         }
     }
 
-    /// The `[models.<name>]` row every call is tried against first.
-    pub(crate) fn head_name(&self) -> &str {
-        self.candidates[0].model_name()
+    /// The place of the candidate the next call is tried against first: the
+    /// head, or, on a sticky alias, the member the agent's calls stay on.
+    fn start(&self) -> usize {
+        self.slot.pin().start()
     }
 
-    /// What a call to the head is held to now. A round opens against it, so the
-    /// count of turns the opening says its first call leaves out is the count
-    /// that call leaves out.
-    pub(crate) fn head_budget(&self) -> Budget {
-        self.held_to(0)
+    /// The `[models.<name>]` row the next call is tried against first.
+    pub(crate) fn start_name(&self) -> &str {
+        self.candidates[self.start()].model_name()
+    }
+
+    /// What a call to the candidate the next call is tried against first may
+    /// carry, as it was built.
+    pub(crate) fn start_built(&self) -> &Budget {
+        self.candidates[self.start()].budget()
+    }
+
+    /// What a call to the candidate the next call is tried against first is
+    /// held to now. A round opens against it, so the count of turns the
+    /// opening says its first call leaves out is the count that call leaves
+    /// out.
+    pub(crate) fn start_budget(&self) -> Budget {
+        self.held_to(self.start())
     }
 
     /// Hold calls to the head to a `window` of tokens in place of the one it
@@ -524,13 +559,21 @@ impl FailoverModel {
     /// what a config typo can silently do; a chain that moves mid-round means
     /// one round can be half one model's work, which is the stronger version of
     /// the same hazard and wants the same mitigation.
-    fn announce(&self, from: &str, to: &str, error: &ProviderError, call: CallId) {
+    fn announce(
+        &self,
+        from: &str,
+        to: &str,
+        error: &ProviderError,
+        class: FailureClass,
+        call: CallId,
+    ) {
         let error = candidate_failure_label(error);
         tracing::warn!("model {from} failed ({error}); trying {to}");
         self.slot.events().emit(Payload::ModelFailover {
             from: from.to_string(),
             to: to.to_string(),
             error,
+            class,
             call_id: call,
             attempt_id: self.slot.last_attempt(),
         });
@@ -548,17 +591,25 @@ impl FailoverModel {
 /// afternoon on. It says whether any reason could clear without a change to the
 /// config -- one vendor rate-limiting while another's key is revoked is still
 /// worth waiting out, because the rate limit is the one that can lift.
+///
+/// On a sticky alias a call can also end on a candidate whose failure moves
+/// it nowhere, after earlier ones failed: it says so, and is worth another
+/// round when any candidate's reason could clear, as an exhaustion is.
 #[derive(Debug)]
 pub(crate) struct Exhausted {
-    /// Every candidate, in the chain's order: the head's reason first.
+    /// Every candidate the call was sent to, in the order it was: the reason
+    /// of the one it started at first.
     abandoned: Vec<Abandoned>,
+    /// Whether the call ended on the last of them because its class moves a
+    /// sticky alias's calls nowhere.
+    stopped: bool,
 }
 
 impl Exhausted {
-    fn into_error(abandoned: Vec<Abandoned>) -> ProviderError {
+    fn into_error(abandoned: Vec<Abandoned>, stopped: bool) -> ProviderError {
         // By value: a boxed reason would be boxed again, as a `Box<Self>`
         // rather than a `Self`, and `of` could not read it back.
-        ProviderError::request(Self { abandoned })
+        ProviderError::request(Self { abandoned, stopped })
     }
 
     /// The exhaustion `err` is, if it is one.
@@ -596,10 +647,14 @@ impl fmt::Display for Exhausted {
             .iter()
             .map(|a| (a.model_name.as_str(), candidate_failure_label(&a.error)))
             .collect();
-        let failed = if self.may_clear() {
-            "every model candidate failed"
-        } else {
-            "every model candidate failed terminally"
+        let failed = match self.abandoned.last() {
+            Some(last) if self.stopped => format!(
+                "the call ended at model {}, whose failure ({}) moves no call of a sticky alias \
+                 on",
+                last.model_name, last.class
+            ),
+            _ if self.may_clear() => "every model candidate failed".to_string(),
+            _ => "every model candidate failed terminally".to_string(),
         };
         write!(
             f,
@@ -659,6 +714,33 @@ fn candidate_may_clear(err: &ProviderError) -> bool {
             true
         }
         other => super::retry::is_recoverable(other),
+    }
+}
+
+/// What kind of failure `err`, a candidate's, is: what a sticky alias decides
+/// on whether to move, and what the owner reads of a failed call. `filtered`
+/// is the finish reason the provider ended the candidate's last reply with, if
+/// it ended it for its content ([`CallSlot::filtered`]).
+///
+/// Built on the predicates the retry loops apply, so a class means what was
+/// retried: a rate limit and an outage are what [`candidate_may_clear`] says
+/// may clear, told apart by the `429`; a call too large for the candidate is
+/// one it passed over, or one its provider rejected as over its input limit
+/// after the resends; anything else is a refused key or `other`. A request the
+/// spent token budget refused is none of these: it ends the call before it is
+/// classified.
+pub(crate) fn classify(err: &ProviderError, filtered: Option<&str>) -> FailureClass {
+    if filtered.is_some_and(is_content_refusal) {
+        return FailureClass::ContentPolicy;
+    }
+    if too_large(err).is_some() || rejected_for_size(err) {
+        return FailureClass::ContextWindow;
+    }
+    match status_of(err).map(|status| status.as_u16()) {
+        Some(429) => FailureClass::RateLimited,
+        Some(401 | 403) => FailureClass::Authentication,
+        _ if candidate_may_clear(err) => FailureClass::Outage,
+        _ => FailureClass::Other,
     }
 }
 
@@ -859,12 +941,23 @@ impl FailoverModel {
         // here: what is cloned for each request is the system prompt and the
         // tool, never the prompt or a view.
         template.chat_history = after_system(&template.chat_history, Vec::new());
-        // Every call starts at the head. The list is a preference order, and
-        // sticking to candidate two for the rest of a session because of one
-        // rate-limit window would silently downgrade the user's choice. The
-        // cost is one attempt against a still-dead endpoint per call, which the
-        // short pre-first-byte connect bound makes cheap.
-        for (index, candidate) in self.candidates.iter().enumerate() {
+        // Under an alias's default policy every call starts at the head. The
+        // list is a preference order, and sticking to candidate two for the
+        // rest of a session because of one rate-limit window would silently
+        // downgrade the user's choice. The cost is one attempt against a
+        // still-dead endpoint per call, which the short pre-first-byte connect
+        // bound makes cheap. An alias whose row asks for `sticky` starts at its
+        // pin instead, a move of which is an event and no downgrade the row did
+        // not ask for, and goes on past the end of the list from the head, so
+        // that no candidate is skipped.
+        let pin = self.slot.pin();
+        let start = self.start();
+        let count = self.candidates.len();
+        let order: Vec<usize> = (0..count).map(|step| (start + step) % count).collect();
+        // Whether the call ended on a candidate without trying the rest.
+        let mut stopped = false;
+        for (step, &index) in order.iter().enumerate() {
+            let candidate = &self.candidates[index];
             // Lowered when the candidate rejects the call for its size.
             let mut budget = self.held_to(index);
             let mut resent = 0u32;
@@ -927,6 +1020,18 @@ impl FailoverModel {
                         // would be measured against a correction of the last.
                         self.calibrations[index]
                             .learn(budget.wire.reported_input(&response.usage), estimate);
+                        self.slot.failed_as(None);
+                        // Why the call left the candidate it started at.
+                        let left = abandoned.first().map(|abandoned| abandoned.class);
+                        if let Some(class) = pin.answered(index, left) {
+                            self.slot.events().emit(Payload::ModelSelectionMoved {
+                                alias: pin.alias().unwrap_or_default().to_string(),
+                                from: self.candidates[start].model_name().to_string(),
+                                to: candidate.model_name().to_string(),
+                                class,
+                                call_id: call,
+                            });
+                        }
                         // As the candidate's wire decoded it, its provider and
                         // model kept: the slot says which row answered.
                         return Ok(response);
@@ -992,21 +1097,31 @@ impl FailoverModel {
                     }
                 }
             };
-            if let Some(next) = self.candidates.get(index + 1) {
-                self.announce(candidate.model_name(), next.model_name(), &error, call);
+            let class = classify(&error, self.slot.filtered().as_deref());
+            self.slot.failed_as(Some(class));
+            let moves = pin.failed(step == 0, class);
+            if moves && let Some(&next) = order.get(step + 1) {
+                let next = self.candidates[next].model_name();
+                self.announce(candidate.model_name(), next, &error, class, call);
             }
             abandoned.push(Abandoned {
                 model_name: candidate.model_name().to_string(),
                 error,
+                class,
             });
+            if !moves {
+                stopped = true;
+                break;
+            }
         }
 
-        // A chain of one returns its candidate's error exactly as it stands,
-        // so the round reports what that one endpoint said. Only a real chain
-        // gets the aggregate.
+        // A call that ended on the candidate it was first sent to returns that
+        // candidate's error exactly as it stands, so the round reports what
+        // that one endpoint said -- a chain of one's included. Only a call that
+        // reached more than one gets the aggregate.
         match <[Abandoned; 1]>::try_from(abandoned) {
             Ok([only]) => Err(only.error),
-            Err(many) => Err(Exhausted::into_error(many)),
+            Err(many) => Err(Exhausted::into_error(many, stopped)),
         }
     }
 }
@@ -1024,6 +1139,7 @@ mod tests {
     use crate::agent::history::Role;
     use crate::agent::ledger::{Ledger, Refusal};
     use crate::agent::mock_http::transport_failure;
+    use crate::agent::selection::{Pin, Policy};
     use crate::harness::event::WindowSource;
 
     /// What a call to a test's candidate may carry: a window of no consequence,
@@ -2260,7 +2376,7 @@ mod tests {
             [Scale::RULE, reported],
             "the first call is held to the rule, and the second to what was reported"
         );
-        assert_eq!(model.head_budget().scale, reported);
+        assert_eq!(model.start_budget().scale, reported);
     }
 
     /// A provider that reported less than the estimate, or nothing, moves the
@@ -2340,7 +2456,7 @@ mod tests {
                 asked("anthropic", fallback),
             ]
         );
-        assert_eq!(model.head_budget().scale, head);
+        assert_eq!(model.start_budget().scale, head);
     }
 
     /// Streaming reaches no candidate at all: the agent loop never streams, and
@@ -2381,16 +2497,21 @@ mod tests {
         assert!(unfit_report(&too_large).is_some(), "{too_large:?}");
         assert!(too_large.retryable);
 
-        let exhausted = report(Exhausted::into_error(vec![
-            Abandoned {
-                model_name: "bedrock".into(),
-                error: http_status(401),
-            },
-            Abandoned {
-                model_name: "anthropic".into(),
-                error: http_status(503),
-            },
-        ]));
+        let exhausted = report(Exhausted::into_error(
+            vec![
+                Abandoned {
+                    model_name: "bedrock".into(),
+                    error: http_status(401),
+                    class: FailureClass::Authentication,
+                },
+                Abandoned {
+                    model_name: "anthropic".into(),
+                    error: http_status(503),
+                    class: FailureClass::Outage,
+                },
+            ],
+            false,
+        ));
         assert_eq!(exhausted.code.as_deref(), Some(CODE_EXHAUSTED));
         assert!(exhausted.retryable, "the 503 may lift");
         assert!(
@@ -2403,5 +2524,303 @@ mod tests {
         assert!(!terminal.retryable);
         assert!(unfit_report(&terminal).is_none());
         assert!(!budget_spent_report(&terminal));
+    }
+
+    /// A pin on a sticky alias `smart` over the members `names`, at most
+    /// `strikes` rate limits in a row before calls move.
+    fn sticky(strikes: u32, names: &[&str]) -> CallSlot {
+        CallSlot::default().pinned(Pin::over("smart", Policy::Sticky { strikes }, names))
+    }
+
+    /// A chain over `candidates` whose calls start where `slot`'s pin says.
+    fn pinned(candidates: Vec<Box<dyn Candidate>>, slot: &CallSlot) -> FailoverModel {
+        chain_over(candidates, Arc::new(Views::default()), slot.clone())
+    }
+
+    /// The member each call's reply came from.
+    async fn answering(chain: &FailoverModel, calls: usize) -> Vec<String> {
+        let mut models = Vec::new();
+        for _ in 0..calls {
+            let reply = chain.completion(request()).await.expect("answered");
+            models.push(reply.origin.model);
+        }
+        models
+    }
+
+    /// Each failure a chain meets has the class the retry loops' own
+    /// predicates give it, which is what a sticky alias decides on.
+    #[test]
+    fn each_failure_has_its_class() {
+        let too_large = ProviderError::request(TooLarge {
+            turn: Some(3),
+            round: 1,
+            estimate: 9_000,
+            budget: Box::new(budget("only", None)),
+        });
+        let cases = [
+            (http_status(429), None, FailureClass::RateLimited),
+            (http_status(401), None, FailureClass::Authentication),
+            (http_status(403), None, FailureClass::Authentication),
+            (http_status(503), None, FailureClass::Outage),
+            (http_status(529), None, FailureClass::Outage),
+            (http_status(408), None, FailureClass::Outage),
+            (transport_failure(), None, FailureClass::Outage),
+            (undecodable(), None, FailureClass::Outage),
+            (
+                ProviderError::Response("finish reason length: empty".into()),
+                None,
+                FailureClass::Outage,
+            ),
+            (
+                filtered(),
+                Some("content_filter"),
+                FailureClass::ContentPolicy,
+            ),
+            (filtered(), Some("refusal"), FailureClass::ContentPolicy),
+            (too_large, None, FailureClass::ContextWindow),
+            (
+                rejection("prompt is too long: 250000 tokens > 200000 maximum"),
+                None,
+                FailureClass::ContextWindow,
+            ),
+            (
+                rejection("messages: roles must alternate"),
+                None,
+                FailureClass::Other,
+            ),
+            (http_status(404), None, FailureClass::Other),
+        ];
+        for (error, finish_reason, class) in cases {
+            assert_eq!(classify(&error, finish_reason), class, "{error:?}");
+        }
+    }
+
+    /// A rate limit on the member a call starts at is a strike: the call ends
+    /// there until the strikes reach the alias's, and an answer from it
+    /// clears them. On a member the call moved to, it moves the call.
+    #[tokio::test]
+    async fn a_rate_limit_strikes_before_it_moves() {
+        let limited = || Scripted::failing("a", http_status(429));
+
+        // One strike moves.
+        let slot = sticky(1, &["a", "b"]);
+        let model = pinned(
+            vec![Box::new(limited()), Box::new(Scripted::ok("b"))],
+            &slot,
+        );
+        assert_eq!(answering(&model, 1).await, ["b"]);
+        assert_eq!(slot.pin().member().as_deref(), Some("b"));
+
+        // Two: the first ends the call on `a`, the second moves it.
+        let slot = sticky(2, &["a", "b"]);
+        let b = Scripted::ok("b");
+        let b_calls = Arc::clone(&b.calls);
+        let model = pinned(vec![Box::new(limited()), Box::new(b)], &slot);
+        let first = model.completion(request()).await.expect_err("a strike");
+        assert!(Exhausted::of(&first).is_none(), "the call ended on a alone");
+        assert_eq!(status_of(&first).map(|status| status.as_u16()), Some(429));
+        assert!(may_clear(&first), "the round is tried again");
+        assert_eq!(b_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(slot.class(), Some(FailureClass::RateLimited));
+        assert_eq!(slot.pin().member().as_deref(), Some("a"));
+        assert_eq!(answering(&model, 1).await, ["b"]);
+        assert_eq!(slot.pin().member().as_deref(), Some("b"));
+
+        // An answer between the two clears the first.
+        let slot = sticky(2, &["a", "b"]);
+        let a = Scripted::new(
+            "a",
+            vec![Err(http_status(429)), Ok("hi"), Err(http_status(429))],
+        );
+        let b = Scripted::ok("b");
+        let b_calls = Arc::clone(&b.calls);
+        let model = pinned(vec![Box::new(a), Box::new(b)], &slot);
+        model.completion(request()).await.expect_err("a strike");
+        assert_eq!(answering(&model, 1).await, ["a"]);
+        model
+            .completion(request())
+            .await
+            .expect_err("a first strike again");
+        assert_eq!(b_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(slot.pin().member().as_deref(), Some("a"));
+
+        // A member the call moved to is not struck: it moves the call on.
+        let slot = sticky(2, &["a", "b", "c"]);
+        let model = pinned(
+            vec![
+                Box::new(Scripted::failing("a", http_status(503))),
+                Box::new(Scripted::failing("b", http_status(429))),
+                Box::new(Scripted::ok("c")),
+            ],
+            &slot,
+        );
+        assert_eq!(answering(&model, 1).await, ["c"]);
+        assert_eq!(slot.pin().member().as_deref(), Some("c"));
+    }
+
+    /// A refused key, a reply refused for its content, and any other failure
+    /// end the call on the member, the pin where it was and no other member
+    /// sent anything; the slot says the class.
+    #[tokio::test]
+    async fn a_failure_that_does_not_move_ends_the_call_where_it_is() {
+        for (error, class) in [
+            (http_status(401), FailureClass::Authentication),
+            (http_status(404), FailureClass::Other),
+        ] {
+            let slot = sticky(1, &["a", "b"]);
+            let b = Scripted::ok("b");
+            let b_calls = Arc::clone(&b.calls);
+            let failed = pinned(
+                vec![Box::new(Scripted::failing("a", error)), Box::new(b)],
+                &slot,
+            )
+            .completion(request())
+            .await
+            .expect_err("ends on a");
+            assert!(Exhausted::of(&failed).is_none(), "{failed:?}");
+            assert_eq!(b_calls.load(Ordering::SeqCst), 0, "{class}");
+            assert_eq!(slot.class(), Some(class));
+            assert_eq!(slot.pin().member().as_deref(), Some("a"));
+        }
+        assert!(!may_clear(&http_status(401)), "a refused key is terminal");
+
+        // Refused for its content: sent once more without the results, as
+        // under `head`, and refused again it ends there.
+        let slot = sticky(1, &["a", "b"]);
+        let views = Arc::new(Views::answering(3));
+        let b = Scripted::ok("b");
+        let b_calls = Arc::clone(&b.calls);
+        chain_over(
+            vec![
+                Box::new(Scripted::failing("a", filtered()).filtering(&slot)),
+                Box::new(b),
+            ],
+            Arc::clone(&views) as Arc<dyn View>,
+            slot.clone(),
+        )
+        .completion(request())
+        .await
+        .expect_err("refused twice");
+        assert_eq!(views.models(), ["a", "a"]);
+        assert_eq!(b_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(slot.class(), Some(FailureClass::ContentPolicy));
+        assert!(slot.filtered().is_some(), "the round reads it refused");
+    }
+
+    /// A member whose window cannot hold the call is passed over -- a
+    /// `model.failover` naming no request -- and the next answers, each sent
+    /// its own ceiling; the pin stays, so the next call starts at it again,
+    /// and nothing says it moved.
+    #[tokio::test]
+    async fn a_pass_over_leaves_the_pin() {
+        let dir = tempfile::tempdir().expect("a log dir");
+        let events = crate::events::opened(dir.path()).await;
+        let slot = CallSlot::new(
+            Ledger::new(events.clone(), None, None),
+            events.clone(),
+            None,
+        )
+        .pinned(Pin::over(
+            "smart",
+            Policy::Sticky { strikes: 1 },
+            &["a", "b"],
+        ));
+        let views = Arc::new(Views::too_large_for(["a"]));
+        let b = Scripted::ok("b").with_max_tokens(222);
+        let seen = Arc::clone(&b.seen);
+        let model = chain_over(
+            vec![
+                Box::new(Scripted::ok("a").with_max_tokens(111)),
+                Box::new(b),
+            ],
+            Arc::clone(&views) as Arc<dyn View>,
+            slot.clone(),
+        );
+        assert_eq!(answering(&model, 2).await, ["b", "b"]);
+        assert_eq!(
+            views.models(),
+            ["a", "b", "a", "b"],
+            "each call starts at a"
+        );
+        assert_eq!(slot.pin().member().as_deref(), Some("a"));
+        let sent: Vec<_> = seen
+            .lock()
+            .expect("seen")
+            .iter()
+            .map(|r| r.max_tokens)
+            .collect();
+        assert_eq!(sent, [Some(222), Some(222)]);
+        events.close().await.expect("the log is finished");
+        let records = crate::events::recorded(dir.path());
+        let moves = crate::events::of_kind(&records, "model.failover");
+        assert_eq!(moves.len(), 2, "{moves:#?}");
+        assert!(
+            moves.iter().all(|moved| {
+                moved["attempt_id"].is_null() && moved["class"] == "context-window"
+            })
+        );
+        assert!(crate::events::of_kind(&records, "model.selection.moved").is_empty());
+    }
+
+    /// With every member failing, a call that starts at the pin goes on from
+    /// the head, so none is skipped, and ends naming each in the order tried,
+    /// the pin where it was. Once one recovers, it is where calls start.
+    #[tokio::test]
+    async fn exhaustion_goes_on_from_the_head_and_leaves_the_pin() {
+        let slot = CallSlot::default().pinned(
+            Pin::over("smart", Policy::Sticky { strikes: 1 }, &["a", "b", "c"]).starting_at("c"),
+        );
+        let model = pinned(
+            vec![
+                Box::new(Scripted::new(
+                    "a",
+                    vec![Err(http_status(503)), Ok("recovered")],
+                )),
+                Box::new(Scripted::failing("b", http_status(503))),
+                Box::new(Scripted::failing("c", http_status(503))),
+            ],
+            &slot,
+        );
+        let failed = model.completion(request()).await.expect_err("all down");
+        let text = exhaustion(failed);
+        let (c, a, b) = (
+            text.find("  c --").expect("c"),
+            text.find("  a --").expect("a"),
+            text.find("  b --").expect("b"),
+        );
+        assert!(c < a && a < b, "{text}");
+        assert!(text.starts_with("every model candidate failed;"), "{text}");
+        assert_eq!(slot.pin().member().as_deref(), Some("c"));
+
+        assert_eq!(answering(&model, 2).await, ["a", "a"]);
+        assert_eq!(slot.pin().member().as_deref(), Some("a"));
+    }
+
+    /// A call that moved and then ended on a member that does not move it is
+    /// tried again when an earlier member's failure may clear, and says where
+    /// it ended; the rest are not sent it.
+    #[tokio::test]
+    async fn a_call_that_ends_after_a_move_says_so_and_may_clear() {
+        let slot = sticky(1, &["a", "b", "c"]);
+        let c = Scripted::ok("c");
+        let c_calls = Arc::clone(&c.calls);
+        let failed = pinned(
+            vec![
+                Box::new(Scripted::failing("a", http_status(500))),
+                Box::new(Scripted::failing("b", http_status(401))),
+                Box::new(c),
+            ],
+            &slot,
+        )
+        .completion(request())
+        .await
+        .expect_err("ends on b");
+        assert!(may_clear(&failed), "a's outage may lift");
+        assert_eq!(c_calls.load(Ordering::SeqCst), 0);
+        let text = exhaustion(failed);
+        assert!(text.contains("ended at model b"), "{text}");
+        assert!(text.contains("authentication"), "{text}");
+        assert_eq!(slot.class(), Some(FailureClass::Authentication));
+        assert_eq!(slot.pin().member().as_deref(), Some("a"));
     }
 }

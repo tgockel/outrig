@@ -5,6 +5,10 @@
 //! hold of the lock: it lags any change by that one lock at most, never mixes two moments, and
 //! awaits nothing -- not the interpreter, not a kernel busy in code that never yields. No event is
 //! consulted, so a subscription that drops events, or none at all, changes nothing in it.
+//!
+//! One field is not of that moment: an agent's [`member`](AgentRow::member), which its own model
+//! calls move without that lock. Each is read from its agent as the roster is taken, so two rows'
+//! members need not have held at once, nor at [`seq`](Roster::seq).
 
 use super::stop::AgentState;
 
@@ -54,6 +58,12 @@ pub struct AgentRow {
     pub last_stop: Option<AgentState>,
     /// The `[models.<name>]` row it runs on, as named: an alias stays an alias.
     pub model: String,
+    /// For an agent on an alias, the member its next model call starts at: the alias's head,
+    /// or, on an alias whose `selection` is `sticky`, the member its calls stay on. `None` for
+    /// an agent on a model named directly. Read from the agent as the roster is taken, not under
+    /// the lock the rest of the row is: a call can move it at any time, and two rows' members
+    /// need not have held at the same moment.
+    pub member: Option<String>,
     /// The requests made of it that have not ended, or `None` for the primary agent, of which
     /// none is made.
     pub outstanding: Option<Outstanding>,

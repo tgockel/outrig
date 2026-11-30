@@ -30,9 +30,9 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
-use crate::config::RoleAlternation;
+use crate::config::{RoleAlternation, Selection};
 use crate::harness::channels::ChannelOperation;
-use crate::harness::stop::RoundStop;
+use crate::harness::stop::{FailureClass, RoundStop};
 
 /// How many events a subscription holds for its reader before it starts
 /// losing the oldest, unless its owner chose otherwise.
@@ -1173,11 +1173,50 @@ pub enum Payload {
         to: String,
         /// Why `from` was given up.
         error: String,
+        /// What kind of failure that was.
+        class: FailureClass,
         /// The model call that moved.
         call_id: CallId,
         /// The last request `from` was sent, or `None` when it was passed
         /// over without one.
         attempt_id: Option<AttemptId>,
+    },
+    /// The member of a sticky alias an agent's calls start at moved: a call
+    /// left the member it started at for a failure of class `class`, and
+    /// another member answered it, which the agent's calls start at from here.
+    #[non_exhaustive]
+    ModelSelectionMoved {
+        /// The `[models.<name>]` alias.
+        alias: String,
+        /// The member the agent's calls started at.
+        from: String,
+        /// The member they start at now: the one that answered.
+        to: String,
+        /// What kind of failure `from` met.
+        class: FailureClass,
+        /// The model call that moved.
+        call_id: CallId,
+    },
+    /// An agent attached to a conversation that saved which member of an
+    /// alias its calls started at, as an export writes it, and what was made
+    /// of it.
+    #[non_exhaustive]
+    ModelSelectionRestored {
+        /// The `[models.<name>]` alias the agent runs on now, or `None` for a
+        /// model named directly.
+        alias: Option<String>,
+        /// The member its calls start at, or `None` when the saved member was
+        /// not applied: its alias is not sticky, or it runs on no alias.
+        member: Option<String>,
+        /// The member the conversation saved.
+        requested: String,
+        /// The agent's models now, in order.
+        order: Vec<String>,
+        /// Whether no member is named `requested`, so calls start at the head.
+        fallback: bool,
+        /// The policy of the alias it runs on now, or `None` for a model
+        /// named directly.
+        policy: Option<Selection>,
     },
     /// `model` refused call `call_id` for what it carried, ending an empty
     /// reply with `finish_reason`, and the call is sent to it again with a
@@ -1870,6 +1909,8 @@ impl Payload {
             Payload::ModelAttempt(_) => "model.attempt",
             Payload::ModelRetry { .. } => "model.retry",
             Payload::ModelFailover { .. } => "model.failover",
+            Payload::ModelSelectionMoved { .. } => "model.selection.moved",
+            Payload::ModelSelectionRestored { .. } => "model.selection.restored",
             Payload::ModelWithheld { .. } => "model.withheld",
             Payload::ModelUsageReplaced { .. } => "model.usage.replaced",
             Payload::ModelUsageRefused { .. } => "model.usage.refused",

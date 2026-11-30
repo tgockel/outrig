@@ -1227,6 +1227,18 @@ where
     res.body(body).map_err(HttpError::Protocol)
 }
 
+/// The status a provider answered `err` with, whichever shape rig hands it on
+/// in: its own report of the response, or the HTTP client's.
+pub(crate) fn status_of(err: &ProviderError) -> Option<StatusCode> {
+    match err {
+        ProviderError::Http(http) => match &**http {
+            HttpError::InvalidStatusCodeWithDetails { status, .. } => Some(*status),
+            _ => None,
+        },
+        other => other.provider_response_status(),
+    }
+}
+
 /// The retry-worthy statuses: request timeouts, "too early", rate limits, and
 /// the server-side 5xx family. Everything else -- other 4xx especially -- is
 /// terminal, because replaying it would fail the same way.
@@ -1425,9 +1437,7 @@ pub(crate) fn is_recoverable(err: &ProviderError) -> bool {
     match err {
         ProviderError::Http(http) => is_transient(http),
         ProviderError::Response(_) | ProviderError::Truncated => true,
-        other => other
-            .provider_response_status()
-            .is_some_and(is_retryable_status),
+        other => status_of(other).is_some_and(is_retryable_status),
     }
 }
 

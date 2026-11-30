@@ -57,6 +57,7 @@ use crate::config::RoleAlternation;
 use crate::events;
 use crate::harness::ModelRequests;
 use crate::harness::event::{self, CallId, Omission, Payload, WindowSource};
+use crate::harness::history::ModelSelection;
 use crate::harness::history::{self as format, ImportError};
 use crate::python::host::{ContextChange, Interpreter};
 
@@ -1078,6 +1079,12 @@ impl Prepared {
     /// from, when it says.
     pub(crate) fn model_requests(&self) -> Option<&ModelRequests> {
         self.carried.continuation.model_requests.as_ref()
+    }
+
+    /// Which member of its alias its agent's calls started at, which the
+    /// agent it seeds starts at, when it says.
+    pub(crate) fn selection(&self) -> Option<&ModelSelection> {
+        self.carried.continuation.selection.as_ref()
     }
 }
 

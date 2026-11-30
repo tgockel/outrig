@@ -231,3 +231,118 @@ Each is a mock-driven test unless it says otherwise, over an alias `[a, b, c]` o
 - `crates/outrig/src/agent/failover.rs`, `retry.rs`, `build.rs`, `resolve.rs`, `budget.rs`,
   `ledger.rs`; `crates/outrig/src/config/mod.rs`, `validate.rs`; `crates/outrig/src/harness/
   event.rs`; `doc/reference/config.md`; `doc/concepts/llm-providers.md`.
+
+## Decisions
+
+- **`head` stays the default, and its reason stands.** `failover.rs` restarts every call at the
+  head because staying on member two "would silently downgrade the user's choice". Under
+  `sticky` the downgrade is neither silent -- each move is `model.selection.moved`, and
+  `Session::model()`, the roster's `member` and `model.selection.restored` name the member --
+  nor against the user's choice, since the alias row asked for it. Nobody who did not set the key
+  sees a change.
+- **The pin lives on the agent's `CallSlot`, as `RequestLimit` does** (`agent/selection.rs`,
+  `Pin`). The slot is the one object the chain, the registry's node, the export and a child's
+  launch already share per agent, so the pin is built from the resolved agent, handed to the slot
+  with `CallSlot::pinned`, and read by everything else through `slot.pin()`. No new handle is
+  threaded through `Node` or `Agent`. Its members are the chain's candidates, built from the same
+  `resolved.candidates`, so an index the pin holds is always the chain's.
+- **Restored before the build, announced by the attach.** `agent.started.model`,
+  `model.instructions`, the round opening's budget and `history.seed`'s judgment all use the
+  member calls start at (`FailoverModel::start_name`/`start_built`/`start_budget`, replacing the
+  head reads), so the pin is placed as it is made: `Pin::new(resolved, saved, parent)` restores
+  the saved member or else inherits the parent's, at both build sites. `Agent::attach` -- the one
+  place a conversation reaches an agent -- emits `model.selection.restored` after
+  `history.imported`, from `Pin::restored`, which only describes what `Pin::new` did.
+- **Fork 2: the rotation.** A call starts at the pin and goes on past the last member from the
+  head, `(start + k) % n`, so no member is skipped; under `head` that order is today's. An
+  exhaustion's rows are in the order tried, not the alias's.
+- **Fork 3: per agent, a child starting at its parent's member.** A child whose resolved alias has
+  the same name as its parent's, and that is attached to no conversation of its own, starts at
+  its parent's member, found by name (`Pin::new`); an imported selection wins over the parent's.
+  The parent's alias and member are copied (`selection::Launched`) under the registry lock as the
+  launch is admitted, beside its model and round, and that copy is what the child is placed
+  from: a background launch's child is made after awaits -- the window lookup, its kernel's
+  open -- during which a call of the parent's can move the parent's pin, and reading the live pin
+  there would make where the child starts depend on timing (review). The owner's node has no alias, so a root inherits nothing.
+- **Fork 4: no automatic return.** The rotation is the only way calls land on an earlier member.
+- **Fork 5: `Session::model()` names the member the next call starts at, live**, and keeps its
+  `&str` signature: the name is borrowed from the chain's candidates, only the index is read live.
+  `AgentRow::member` is `Some` for any agent on an alias -- the head under `head` -- and `None` on
+  a model named directly. It is the one roster field outside the roster's single moment: a pin
+  moves under its own lock as a call answers, not under the registry's, so each row's member is
+  read from its agent as the roster is taken, and the roster, `AgentRow::member` and
+  `Session::roster` say so (review). Making it coherent would put the registry's lock on every
+  move of every chain.
+- **Classification: `harness::FailureClass`, six classes, decided in `failover::classify`** from
+  the error, its status and the content-refusal finish reason the slot records. Precedence:
+  content policy (`slot.filtered()`), context window (`TooLarge`, or `rejected_for_size` once the
+  size resends are spent), `429` rate-limited, `401`/`403` authentication, then `outage` for what
+  `candidate_may_clear` says may clear, else `other`. It reuses the loops' predicates, so a class
+  means what was retried. The status is read by `retry::status_of`, which `is_recoverable` now
+  reads it through too: rig's `ProviderResponse` (where 0.45 keeps it) or the HTTP error shape. A spent token budget
+  is never classified: it ends the call first, as before. The chain records each member failure's
+  class on the slot (`CallSlot::failed_as`; cleared by an answer and at each call's start), and
+  the runner reads it into the stop read.
+- **What the tests drove into each class** (`each_failure_has_its_class`): `500`, `503`, `529`,
+  `408`, a refused connection, a body that is not JSON and an unusable `200` -> `outage`; `429`
+  -> `rate-limited`; `401`, `403` -> `authentication`; `content_filter` and `refusal` (Anthropic's
+  `stop_reason`) -> `content-policy`; a turn the window cannot hold and a `400` reading "prompt is
+  too long" -> `context-window`; a `400` about role alternation and a `404` -> `other`.
+- **Where a too-long `400` can be read**: wherever `rejected_for_size` recognizes it -- rig's
+  context-overflow reading (the `context_length_exceeded` code, a `413`, "prompt is too long",
+  "maximum context length"), LiteLLM's `ContextWindowExceededError`, and Anthropic's "input length
+  and `max_tokens` exceed context limit". Such a rejection is first resent smaller to the same
+  member, up to `SIZE_RESENDS`, as before; only past that is it `context-window`, which passes the
+  call over and leaves the pin. A `400` naming none of these is `other`, and under `sticky` ends
+  the call. The provider survey of `model-policy.md`'s open question is not done here.
+- **Strikes count only on the member a call started at.** A `429` past the budget there is a
+  strike; the call moves once the count reaches `strikes`, and otherwise ends on that member
+  (its error unwrapped, recoverable, so the round is tried again from the same pin). An answer
+  from that member, or a move, resets the count; an exhaustion and a non-moving failure leave it,
+  so after an exhaustion the next spent budget moves at once. A rate limit on a member the call
+  already moved to moves the call on. No backoff input is added.
+- **A call that stops after a move is retryable when any member it tried may clear** (the user's
+  call). It returns an `Exhausted` marked as stopped, each of its rows carrying its class, and
+  renders "the call ended at model b, whose failure (authentication) moves no call of a sticky
+  alias on; tried:", with `may_clear` unchanged ("any"). The loop derives why the call left the
+  member it started at from its first row rather than keeping it apart. A call that stops on the member it started at returns that
+  member's error unwrapped, so a `401` on the pin alone is terminal, as a lone model's is.
+- **A content refusal under `sticky`** still gets the chain's one resend without the turn's
+  results; refused again, it ends on the member instead of moving, and the round reads it as
+  `AgentError::Refused` from the slot as before.
+- **The stop read's text field is `error`, its class `class`** (the user's call). `AgentState::
+  Unavailable`/`Failed` had `class: String` holding the request's label; it is renamed `error`
+  -- the `model.attempt` field it copies -- and `class: Option<FailureClass>` added, `None` when
+  no model call failed (a spent budget, an error that was no model call's). Unreleased, so
+  nothing downstream breaks.
+- **The outage class is spelled `outage`** (the user's call), covering `5xx`, `408`, `425`,
+  transport failures, timeouts and a `200` with no usable reply.
+- **The `selection` field's schema, as written** -- `harness::history::ModelSelection`, typed as
+  `ModelRequests` is:
+  `{"alias": "<alias>", "member": "<member>", "order": ["<member>", ...], "policy": "sticky"}`,
+  plus any field this OutRig does not know, kept. Written at export only for an agent on a sticky
+  alias; otherwise the selection the agent was attached with, if any, passes through unchanged
+  (`Carried`), which is what "kept unapplied" means. An agent that writes its own drops unknown
+  fields of the one it was attached with.
+- **Restore by member name only.** The saved `alias` and `policy` are not compared: a renamed
+  alias whose members keep their names restores, and a saved `head` selection names the head
+  anyway. Under `head` or on a model named directly nothing is applied; `model.selection.restored`
+  gains `policy` (`sticky`, `head`, or `null`) beside the task's fields, with `member: null`, so
+  the event says why without the reader inferring it.
+- **The policy is the root alias row's.** A nested alias's own `selection` is not consulted, as
+  its own `retry-budget-secs` is not.
+- **The retry budget stays the head's provider's** under `sticky`, as documented; following the
+  pin remains `model-policy.md`'s open question.
+- **Config.** `selection`/`strikes` are validated on every path, beside the model-shape rule, with
+  three new `ConfigValidationError` variants. `outrig run` names only `selection = "sticky" on
+  [models.<alias>]`: an explicit `head` is what `run` does anyway.
+- **The close row** is tested by dropping the round while the moved call's request to `b` is in
+  flight (`dropped_round`, as a close or Ctrl-C drops it): `b`'s attempt records `cancelled`, and
+  with `0003-62` not landed, the pin is read off `Session::model()` and the roster, both `a`.
+- **Acceptance -> tests.** Server-error move and the `head` contrast, rate limit retried in place
+  then moved, `401` and refusal staying, close row: `agent/selection_tests.rs`; strikes `2` and
+  the clearing answer, pass-over, exhaustion and recovery, the mixed case: `failover.rs` unit
+  tests; restore by name (`[c, b, a]`, `[a, c]`, `head`, a concrete row, re-export) and child
+  inheritance: `selection_tests.rs`; cross-provider move: `attach_tests.rs`; one request of the
+  limit: `limit_tests.rs`; config: `tests/config_model_alias.rs`, `run_new_only_keys.rs` and
+  `Policy::of`'s unit test; the stop read's class: `stop_tests.rs`, `roster_tests.rs`.

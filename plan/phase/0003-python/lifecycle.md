@@ -468,6 +468,15 @@ session.
   shutting down, is refused, the session not running, as every other request then is. Nothing is
   left waiting.
 
+**A call moving between an alias's members** (`0003-59`)
+
+- *Moving from one member to the next at the close.* The round in flight is dropped as any round
+  is, and the request sent to the member the call moved to records itself `cancelled` as the
+  request drops (`Pending`'s drop). Where the agent's calls start -- a sticky alias's member --
+  is as it was before the call: only an answer moves it. Outcome: the round ends with the close.
+  Invoked: the provider may have received the request, and its answer is not read. Effects: none
+  in the session; nothing waits.
+
 A release closes one child's subtree the same way while the rest of the session runs on
 ("Releasing a child", below).
 

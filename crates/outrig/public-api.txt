@@ -199,11 +199,18 @@ pub outrig::config::ConfigValidationError::ModelAliasEmpty::model: alloc::string
 #[non_exhaustive] pub outrig::config::ConfigValidationError::ModelAliasTooDeep
 pub outrig::config::ConfigValidationError::ModelAliasTooDeep::max: usize
 pub outrig::config::ConfigValidationError::ModelAliasTooDeep::model: alloc::string::String
+#[non_exhaustive] pub outrig::config::ConfigValidationError::ModelSelectionOnProvider
+pub outrig::config::ConfigValidationError::ModelSelectionOnProvider::field: &'static str
+pub outrig::config::ConfigValidationError::ModelSelectionOnProvider::model: alloc::string::String
 #[non_exhaustive] pub outrig::config::ConfigValidationError::ModelSourceConflict
 pub outrig::config::ConfigValidationError::ModelSourceConflict::fields: alloc::vec::Vec<&'static str>
 pub outrig::config::ConfigValidationError::ModelSourceConflict::model: alloc::string::String
 #[non_exhaustive] pub outrig::config::ConfigValidationError::ModelSourceMissing
 pub outrig::config::ConfigValidationError::ModelSourceMissing::model: alloc::string::String
+#[non_exhaustive] pub outrig::config::ConfigValidationError::ModelStrikesWithoutSticky
+pub outrig::config::ConfigValidationError::ModelStrikesWithoutSticky::model: alloc::string::String
+#[non_exhaustive] pub outrig::config::ConfigValidationError::ModelStrikesZero
+pub outrig::config::ConfigValidationError::ModelStrikesZero::model: alloc::string::String
 pub outrig::config::ConfigValidationError::NetworkPolicyInvalid
 pub outrig::config::ConfigValidationError::NetworkPolicyInvalid::message: alloc::string::String
 pub outrig::config::ConfigValidationError::PluginBindingCollision
@@ -608,6 +615,9 @@ pub outrig::config::SecurityRuleViolation::UnmaskPathDuplicate::path: alloc::str
 pub outrig::config::SecurityRuleViolation::UnmaskPathListSeparator::path: alloc::string::String
 #[non_exhaustive] pub outrig::config::SecurityRuleViolation::UnmaskPathRelative
 pub outrig::config::SecurityRuleViolation::UnmaskPathRelative::path: alloc::string::String
+#[non_exhaustive] pub enum outrig::config::Selection
+pub outrig::config::Selection::Head
+pub outrig::config::Selection::Sticky
 #[non_exhaustive] pub enum outrig::config::SidecarOnFailure
 pub outrig::config::SidecarOnFailure::Abort
 pub outrig::config::SidecarOnFailure::Warn
@@ -796,6 +806,8 @@ pub outrig::config::Model::context_window: core::option::Option<u32>
 pub outrig::config::Model::identifier: core::option::Option<alloc::string::String>
 pub outrig::config::Model::max_tokens: core::option::Option<u32>
 pub outrig::config::Model::provider: core::option::Option<alloc::string::String>
+pub outrig::config::Model::selection: core::option::Option<outrig::config::Selection>
+pub outrig::config::Model::strikes: core::option::Option<u32>
 pub outrig::config::Model::style: core::option::Option<outrig::config::ApiStyle>
 impl outrig::config::Model
 pub fn outrig::config::Model::alias<I, S>(I) -> Self where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::Into<alloc::string::String>
@@ -1761,6 +1773,7 @@ pub outrig::harness::event::Payload::ModelCall(outrig::harness::event::ModelCall
 #[non_exhaustive] pub outrig::harness::event::Payload::ModelFailover
 pub outrig::harness::event::Payload::ModelFailover::attempt_id: core::option::Option<outrig::harness::event::AttemptId>
 pub outrig::harness::event::Payload::ModelFailover::call_id: outrig::harness::event::CallId
+pub outrig::harness::event::Payload::ModelFailover::class: outrig::harness::FailureClass
 pub outrig::harness::event::Payload::ModelFailover::error: alloc::string::String
 pub outrig::harness::event::Payload::ModelFailover::from: alloc::string::String
 pub outrig::harness::event::Payload::ModelFailover::to: alloc::string::String
@@ -1819,6 +1832,19 @@ pub outrig::harness::event::Payload::ModelRoundFailed::usage: core::option::Opti
 pub outrig::harness::event::Payload::ModelRoundUsage::attempts: alloc::vec::Vec<outrig::harness::event::AttemptId>
 pub outrig::harness::event::Payload::ModelRoundUsage::round: u32
 pub outrig::harness::event::Payload::ModelRoundUsage::usage: core::option::Option<outrig::harness::event::Usage>
+#[non_exhaustive] pub outrig::harness::event::Payload::ModelSelectionMoved
+pub outrig::harness::event::Payload::ModelSelectionMoved::alias: alloc::string::String
+pub outrig::harness::event::Payload::ModelSelectionMoved::call_id: outrig::harness::event::CallId
+pub outrig::harness::event::Payload::ModelSelectionMoved::class: outrig::harness::FailureClass
+pub outrig::harness::event::Payload::ModelSelectionMoved::from: alloc::string::String
+pub outrig::harness::event::Payload::ModelSelectionMoved::to: alloc::string::String
+#[non_exhaustive] pub outrig::harness::event::Payload::ModelSelectionRestored
+pub outrig::harness::event::Payload::ModelSelectionRestored::alias: core::option::Option<alloc::string::String>
+pub outrig::harness::event::Payload::ModelSelectionRestored::fallback: bool
+pub outrig::harness::event::Payload::ModelSelectionRestored::member: core::option::Option<alloc::string::String>
+pub outrig::harness::event::Payload::ModelSelectionRestored::order: alloc::vec::Vec<alloc::string::String>
+pub outrig::harness::event::Payload::ModelSelectionRestored::policy: core::option::Option<outrig::config::Selection>
+pub outrig::harness::event::Payload::ModelSelectionRestored::requested: alloc::string::String
 #[non_exhaustive] pub outrig::harness::event::Payload::ModelText
 pub outrig::harness::event::Payload::ModelText::text: alloc::string::String
 #[non_exhaustive] pub outrig::harness::event::Payload::ModelUsageRefused
@@ -2296,7 +2322,7 @@ pub outrig::harness::history::AgentRecord::parent: core::option::Option<alloc::s
 #[non_exhaustive] pub struct outrig::harness::history::Continuation
 pub outrig::harness::history::Continuation::model_requests: core::option::Option<outrig::harness::ModelRequests>
 pub outrig::harness::history::Continuation::other: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
-pub outrig::harness::history::Continuation::selection: core::option::Option<serde_json::value::Value>
+pub outrig::harness::history::Continuation::selection: core::option::Option<outrig::harness::history::ModelSelection>
 #[non_exhaustive] pub struct outrig::harness::history::Conversation
 pub outrig::harness::history::Conversation::agent: core::option::Option<outrig::harness::history::AgentRecord>
 pub outrig::harness::history::Conversation::calls: alloc::vec::Vec<serde_json::value::Value>
@@ -2317,6 +2343,12 @@ pub outrig::harness::history::Message::other: serde_json::map::Map<alloc::string
 pub outrig::harness::history::Message::parts: alloc::vec::Vec<outrig::harness::history::Part>
 pub outrig::harness::history::Message::role: outrig::harness::history::Role
 pub outrig::harness::history::Message::stop: core::option::Option<outrig::harness::history::Stop>
+#[non_exhaustive] pub struct outrig::harness::history::ModelSelection
+pub outrig::harness::history::ModelSelection::alias: alloc::string::String
+pub outrig::harness::history::ModelSelection::member: alloc::string::String
+pub outrig::harness::history::ModelSelection::order: alloc::vec::Vec<alloc::string::String>
+pub outrig::harness::history::ModelSelection::other: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+pub outrig::harness::history::ModelSelection::policy: outrig::config::Selection
 #[non_exhaustive] pub struct outrig::harness::history::Opaque
 pub outrig::harness::history::Opaque::data: serde_json::value::Value
 pub outrig::harness::history::Opaque::kind: alloc::string::String
@@ -2385,7 +2417,8 @@ pub outrig::harness::AgentKind::Work
 pub outrig::harness::AgentState::Cancelled
 #[non_exhaustive] pub outrig::harness::AgentState::Failed
 pub outrig::harness::AgentState::Failed::attempt: core::option::Option<outrig::harness::event::AttemptId>
-pub outrig::harness::AgentState::Failed::class: alloc::string::String
+pub outrig::harness::AgentState::Failed::class: core::option::Option<outrig::harness::FailureClass>
+pub outrig::harness::AgentState::Failed::error: alloc::string::String
 pub outrig::harness::AgentState::Failed::round: core::option::Option<u32>
 #[non_exhaustive] pub outrig::harness::AgentState::Idle
 pub outrig::harness::AgentState::Idle::round: u32
@@ -2403,7 +2436,8 @@ pub outrig::harness::AgentState::Running::round: u32
 pub outrig::harness::AgentState::Terminated
 #[non_exhaustive] pub outrig::harness::AgentState::Unavailable
 pub outrig::harness::AgentState::Unavailable::attempt: core::option::Option<outrig::harness::event::AttemptId>
-pub outrig::harness::AgentState::Unavailable::class: alloc::string::String
+pub outrig::harness::AgentState::Unavailable::class: core::option::Option<outrig::harness::FailureClass>
+pub outrig::harness::AgentState::Unavailable::error: alloc::string::String
 pub outrig::harness::AgentState::Unavailable::next_attempt: std::time::SystemTime
 pub outrig::harness::AgentState::Unavailable::round: u32
 pub outrig::harness::AgentState::Unavailable::since: std::time::SystemTime
@@ -2500,6 +2534,17 @@ impl outrig::harness::Facility
 pub fn outrig::harness::Facility::binding(impl core::convert::Into<alloc::string::String>) -> Self
 pub fn outrig::harness::Facility::channel(impl core::convert::Into<alloc::string::String>) -> Self
 pub fn outrig::harness::Facility::service(impl core::convert::Into<alloc::string::String>) -> Self
+#[non_exhaustive] pub enum outrig::harness::FailureClass
+pub outrig::harness::FailureClass::Authentication
+pub outrig::harness::FailureClass::ContentPolicy
+pub outrig::harness::FailureClass::ContextWindow
+pub outrig::harness::FailureClass::Other
+pub outrig::harness::FailureClass::Outage
+pub outrig::harness::FailureClass::RateLimited
+impl outrig::harness::FailureClass
+pub fn outrig::harness::FailureClass::as_str(self) -> &'static str
+impl core::fmt::Display for outrig::harness::FailureClass
+pub fn outrig::harness::FailureClass::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub enum outrig::harness::ItemKind
 pub outrig::harness::ItemKind::Message
 pub outrig::harness::ItemKind::Request
@@ -2734,6 +2779,7 @@ pub outrig::harness::AgentRow::depth: u32
 pub outrig::harness::AgentRow::id: alloc::string::String
 pub outrig::harness::AgentRow::kind: outrig::harness::AgentKind
 pub outrig::harness::AgentRow::last_stop: core::option::Option<outrig::harness::AgentState>
+pub outrig::harness::AgentRow::member: core::option::Option<alloc::string::String>
 pub outrig::harness::AgentRow::model: alloc::string::String
 pub outrig::harness::AgentRow::name: core::option::Option<alloc::string::String>
 pub outrig::harness::AgentRow::outstanding: core::option::Option<outrig::harness::Outstanding>

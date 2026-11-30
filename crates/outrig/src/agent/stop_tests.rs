@@ -17,7 +17,7 @@ use super::mock_http::{Responder, Style, failure, scripted, submit, text_reply};
 use super::root_tests::{REVIEWS, agent_of, not_ready, owned_watched, reviewer};
 use super::runner;
 use crate::harness::event::{AttemptId, Event, RequestEnd};
-use crate::harness::{AgentState, RequestHandle, RootError, RootHandle, Status};
+use crate::harness::{AgentState, FailureClass, RequestHandle, RootError, RootHandle, Status};
 use crate::python::testing::{py, within};
 
 /// A session with no primary agent, watched as `watch`, holding a `Reviewer` root whose rounds
@@ -197,6 +197,7 @@ async fn unavailable(watch: Watch) {
     let request = root.request("review", json!("a.py")).expect("sent");
     let first = within(root.next_stop(seq)).await;
     let AgentState::Unavailable {
+        error,
         class,
         since,
         next_attempt,
@@ -206,7 +207,8 @@ async fn unavailable(watch: Watch) {
     else {
         panic!("{watch:?}: {first:?}");
     };
-    assert_eq!(class, "HTTP 503 Service Unavailable");
+    assert_eq!(error, "HTTP 503 Service Unavailable");
+    assert_eq!(class, Some(FailureClass::Outage));
     assert_eq!(next_attempt.duration_since(since).ok(), Some(WAIT));
     assert!(open(&request).await, "{watch:?}: the request stays open");
     let second = within(root.next_stop(first.seq)).await;
@@ -238,7 +240,7 @@ async fn unavailable(watch: Watch) {
     let (_, events, _) = tree.end().await;
     if watch == Watch::Gathered {
         for attempt in [attempt, other] {
-            assert_eq!(agrees(&events, &subject, round, attempt)["error"], class);
+            assert_eq!(agrees(&events, &subject, round, attempt)["error"], error);
         }
     }
 }
@@ -349,6 +351,7 @@ async fn failed(watch: Watch) {
     let request = root.request("review", json!("a.py")).expect("sent");
     let stop = within(root.next_stop(seq)).await;
     let AgentState::Failed {
+        error,
         class,
         round,
         attempt,
@@ -356,7 +359,8 @@ async fn failed(watch: Watch) {
     else {
         panic!("{watch:?}: {stop:?}");
     };
-    assert_eq!(class, "HTTP 401 Unauthorized");
+    assert_eq!(error, "HTTP 401 Unauthorized");
+    assert_eq!(class, Some(FailureClass::Authentication));
     assert_eq!(round, Some(2));
     assert!(matches!(
         within(request.outcome()).await,
@@ -379,7 +383,7 @@ async fn failed(watch: Watch) {
     let subject = format!("agent/{}", agent_of(&root));
     let (_, events, _) = tree.end().await;
     if watch == Watch::Gathered {
-        assert_eq!(agrees(&events, &subject, 2, attempt)["error"], class);
+        assert_eq!(agrees(&events, &subject, 2, attempt)["error"], error);
     }
 }
 

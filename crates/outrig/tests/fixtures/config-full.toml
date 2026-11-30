@@ -73,9 +73,12 @@ identifier = "qwen3:4b"
 alias = "claude"
 
 # One name for a set of equivalents, in preference order. The first candidate
-# this build is credentialed for wins.
+# this build is credentialed for wins. Calls stay on the member that last
+# answered, moving after two calls in a row rate-limited past their budget.
 [models.any-fast]
-alias = ["fast", "local-fast"]
+alias     = ["fast", "local-fast"]
+selection = "sticky"
+strikes   = 2
 
 [agents.coding]
 image              = "coding"

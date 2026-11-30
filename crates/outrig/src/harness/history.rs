@@ -37,6 +37,7 @@ use serde_json::{Map, Value};
 
 use super::ModelRequests;
 use super::event::Usage;
+use crate::config::Selection;
 
 /// What a conversation's `format` field says.
 pub const FORMAT: &str = "outrig.conversation";
@@ -129,10 +130,33 @@ pub struct Continuation {
     /// it is attached to continues from.
     #[serde(default)]
     pub model_requests: Option<ModelRequests>,
-    /// Which member of an alias the agent's calls started at. Not yet written
-    /// or read: kept as it is.
+    /// Which member of an alias the agent's calls started at, for an agent on
+    /// an alias whose `selection` is `sticky`, which the agent it is attached
+    /// to starts at, found by name. `None` for any other agent, unless the
+    /// conversation it was attached from carried one, which is kept.
     #[serde(default)]
-    pub selection: Option<Value>,
+    pub selection: Option<ModelSelection>,
+    /// Fields this OutRig does not know, kept as they were.
+    #[serde(flatten)]
+    pub other: Map<String, Value>,
+}
+
+/// Which member of an alias an agent's model calls started at as its
+/// conversation was exported: the `selection` field of its continuation
+/// metadata. An agent attached to it on a sticky alias starts at the member of
+/// that name, wherever it stands in the alias's order then, or at the alias's
+/// head when the alias no longer has one so named.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ModelSelection {
+    /// The `[models.<name>]` alias the agent ran on.
+    pub alias: String,
+    /// The member its next call would have started at.
+    pub member: String,
+    /// The alias's members as the agent ran on them, in order.
+    pub order: Vec<String>,
+    /// How the alias chose among them.
+    pub policy: Selection,
     /// Fields this OutRig does not know, kept as they were.
     #[serde(flatten)]
     pub other: Map<String, Value>,

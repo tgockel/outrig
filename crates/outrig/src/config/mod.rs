@@ -1181,6 +1181,30 @@ pub enum RoleAlternation {
     Strict,
 }
 
+/// How an alias chooses the member each model call starts at:
+/// `[models.<name>].selection`, on an alias row only.
+///
+/// The members are a preference order. Under [`Head`](Self::Head) every call
+/// starts at the first, so one rate-limit window does not demote the preferred
+/// member for the rest of a session. Under [`Sticky`](Self::Sticky) an
+/// agent's calls stay on the member that last answered, and move only when it
+/// fails in a way another member may not: a rate limit that outlasted the
+/// retry budget [`strikes`](field@Model::strikes) calls in a row, a server
+/// error, a dropped connection. A key the member refuses, a reply it refused
+/// for its content, or any other failure ends the call there instead. Each
+/// move is an event, and the member is saved with an exported conversation and
+/// restored by name. `outrig run` reads the key without acting on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum Selection {
+    /// Every call starts at the alias's first member. The default.
+    #[default]
+    Head,
+    /// Each agent's calls start at the member that last answered.
+    Sticky,
+}
+
 /// Optional settings for an OpenAI-compatible provider.
 ///
 /// Non-exhaustive, so a future connection setting is an addition rather than a
@@ -1523,6 +1547,15 @@ pub struct Model {
     /// from [`identifier`](field@Self::identifier). `outrig run` ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
+    /// How an alias chooses the member each call starts at: see
+    /// [`Selection`]. Unset is [`Selection::Head`]. Only on an alias row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<Selection>,
+    /// Under [`Selection::Sticky`], how many calls in a row the member calls
+    /// start at may have its rate limit outlast the retry budget before calls
+    /// move to the next member; at least 1. Unset is 1. Only on a sticky alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strikes: Option<u32>,
 }
 
 impl Model {
@@ -1567,6 +1600,8 @@ impl Model {
             style: None,
             max_tokens: None,
             context_window: None,
+            selection: None,
+            strikes: None,
         }
     }
 
@@ -1582,6 +1617,20 @@ impl Model {
             (self.style.is_some(), "style"),
             (self.max_tokens.is_some(), "max-tokens"),
             (self.context_window.is_some(), "context-window"),
+        ]
+        .into_iter()
+        .filter(|(present, _)| *present)
+        .map(|(_, field)| field)
+        .collect()
+    }
+
+    /// Every alias-shape field this row sets besides `alias` itself, in
+    /// declaration order: how an alias chooses among its members, which means
+    /// nothing on a provider row.
+    pub(crate) fn alias_shape_fields(&self) -> Vec<&'static str> {
+        [
+            (self.selection.is_some(), "selection"),
+            (self.strikes.is_some(), "strikes"),
         ]
         .into_iter()
         .filter(|(present, _)| *present)

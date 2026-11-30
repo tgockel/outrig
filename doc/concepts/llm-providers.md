@@ -212,8 +212,10 @@ Two properties worth knowing:
   later candidate's provider is not consulted. A chain spanning providers that disagree has no
   single right answer, and the head of a preference order is the defensible one -- so a `0` there
   disables retries for every candidate, and reordering the alias can change which budget governs.
-* **Every model call starts again at the head of the list.** The order is a preference, so one
-  rate-limit window does not demote candidate one for the rest of the session.
+* **Every model call starts again at the head of the list**, unless the alias says otherwise.
+  The order is a preference, so one rate-limit window does not demote candidate one for the rest
+  of the session. An alias whose head keeps failing pays for it on every call, though, which is
+  what `selection = "sticky"` is for: see [Staying on a member](#staying-on-a-member).
 
 A move happens *between* model calls, never around a whole round, so tool calls the round already
 ran are not re-executed -- a round that fails on its fifth model call has already run the tool
@@ -237,6 +239,48 @@ is its own, so a smaller model is sent less. A candidate that refuses a call for
 without the results it was refused for (see [Transient failures](#transient-failures)), and only
 that failing too moves the call on. And when every candidate has failed, the **round** ends
 whatever the reasons, keeping any Python it ran, and the session goes on.
+
+#### Staying on a member
+
+An alias row may set `selection = "sticky"`, which `outrig run-new` honors and `outrig run`
+ignores, saying so at startup. Each agent's calls then start at the member that last answered
+one, rather than at the head:
+
+```toml
+[models.smart]
+alias     = ["opus-5-bedrock", "opus-5-anthropic", "opus-5-azure"]
+selection = "sticky"   # head, the default, or sticky
+strikes   = 1          # sticky only; the default
+```
+
+A call moves on only when a member fails in a way the next member may not share, and how it
+failed decides:
+
+* **An outage** -- a server error, a refused or dropped connection, a timeout, a `200` with no
+  reply that could be used -- moves the call once the member's retries are spent.
+* **A rate limit** is retried against the member first, honoring `Retry-After`, within the retry
+  budget. A budget spent so is a strike, and the call moves only on the `strikes`-th call in a
+  row; before that it ends on the member, and the round is tried again there. An answer clears
+  the strikes.
+* **A call too large for the member's window** is passed over to the next member that holds it,
+  as under `head`, and the agent's calls start where they did: the member did not fail.
+* **A refused key** (`401`, `403`), **a reply the provider ended for its content**, and **any other
+  failure** end the call on the member. Another member would not fix the content, and moving past
+  a broken key would hide it for as long as the session lasts. The round ends; when an earlier
+  member of the same call failed in a way that may lift, it is tried again, starting where the
+  agent's calls start.
+
+The member that answers a call that moved is where the agent's calls start from then on, and a
+`model.selection.moved` event says so. When every member after it fails, a call goes on from the
+head, so none is skipped; it never moves back toward the head any other way. The retry budget is
+still the head's provider's, wherever a call starts.
+
+Where calls start is each agent's own. A child launched on its parent's alias starts where its
+parent's calls start, and moves on its own after. An exported conversation saves the member by
+name in its continuation metadata, and an agent attached to it on a sticky alias starts there,
+wherever that member now stands in the order -- or at the head, with a `model.selection.restored`
+event saying it fell back, when no member has that name. An agent attached on an alias under
+`head`, or on a model named directly, keeps what was saved without applying it.
 
 ## `[agents.<name>]`
 

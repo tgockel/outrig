@@ -43,7 +43,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use super::budget::{Budget, Wire};
 use super::history::{Adjacent, Issuer};
 use super::request_limit::{Reached, RequestLimit};
+use super::selection::Pin;
 use crate::events::Events;
+use crate::harness::FailureClass;
 use crate::harness::event::{
     AgentRequestId, AttemptId, CallId, ModelAttempt, Payload, Usage, UsageRefusal,
 };
@@ -377,6 +379,8 @@ pub(crate) struct CallSlot {
     parent: Option<Arc<(CallSlot, Option<u32>)>>,
     /// The agent's count of model requests, against its limit.
     limit: RequestLimit,
+    /// Which member of its alias the agent's next call starts at.
+    pin: Pin,
 }
 
 #[derive(Default)]
@@ -422,6 +426,9 @@ struct InFlight {
     /// Whether a provider has answered the call, which counts it once against
     /// the agent's limit.
     counted: bool,
+    /// The class of the failure the call last met, whichever of its candidates
+    /// met it, or `None` once one answered.
+    class: Option<FailureClass>,
 }
 
 /// A candidate's refusal of a request whose conversation put one role after
@@ -490,6 +497,7 @@ impl CallSlot {
             events,
             parent: parent.map(Arc::new),
             limit: RequestLimit::default(),
+            pin: Pin::default(),
         }
     }
 
@@ -497,6 +505,17 @@ impl CallSlot {
     pub(crate) fn limited(mut self, limit: RequestLimit) -> Self {
         self.limit = limit;
         self
+    }
+
+    /// The slot, its agent's calls starting at the member `pin` says.
+    pub(crate) fn pinned(mut self, pin: Pin) -> Self {
+        self.pin = pin;
+        self
+    }
+
+    /// Which member of its alias the agent's next call starts at.
+    pub(crate) fn pin(&self) -> &Pin {
+        &self.pin
     }
 
     pub(crate) fn ledger(&self) -> &Ledger {
@@ -625,6 +644,7 @@ impl CallSlot {
             filtered: None,
             once: false,
             counted: false,
+            class: None,
         });
         call
     }
@@ -657,6 +677,19 @@ impl CallSlot {
     /// error, an unusable response -- or `None` when it was answered; `None` when it sent none.
     pub(crate) fn last_recorded(&self) -> Option<(AttemptId, Option<String>)> {
         self.state().call.as_ref()?.recorded.clone()
+    }
+
+    /// The call failed on its current candidate in a way of class `class`, or,
+    /// with `None`, a candidate answered it.
+    pub(crate) fn failed_as(&self, class: Option<FailureClass>) {
+        if let Some(call) = &mut self.state().call {
+            call.class = class;
+        }
+    }
+
+    /// The class of the failure the latest call last met, if it failed.
+    pub(crate) fn class(&self) -> Option<FailureClass> {
+        self.state().call.as_ref()?.class
     }
 
     /// The current candidate refused a request whose conversation put one role

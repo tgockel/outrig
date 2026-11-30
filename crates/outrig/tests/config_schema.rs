@@ -6,7 +6,7 @@ use std::path::Path;
 
 use outrig::config::{
     CapabilityProfile, Config, ConfigWarningKind, EnvValue, LlmProvider, McpServerSpec,
-    MountAccess, RepoInstructions,
+    MountAccess, RepoInstructions, Selection,
 };
 use outrig::error::OutrigError;
 
@@ -467,6 +467,9 @@ srv = { command = ["bin", "arg1"] }
             cfg.models["any-fast"].alias.as_deref(),
             Some(&["fast".to_string(), "local-fast".to_string()][..])
         );
+        assert_eq!(cfg.models["any-fast"].selection, Some(Selection::Sticky));
+        assert_eq!(cfg.models["any-fast"].strikes, Some(2));
+        assert_eq!(opus.selection, None, "unset is head");
         assert_eq!(cfg.model_candidates("opus").expect("walks"), vec!["claude"]);
 
         let coding = &cfg.agents["coding"];

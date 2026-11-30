@@ -371,7 +371,14 @@ async fn a_conversation_exported_and_attached_reads_as_it_did() {
     extended["turns"][2]["future"] = json!(2);
     extended["turns"][0]["messages"][1]["parts"][2]["future"] = json!("part");
     extended["turns"][0]["messages"][2]["parts"][0]["content"][0]["future"] = json!("content");
-    extended["continuation"]["selection"] = json!({"alias": "moving", "member": "gpt"});
+    // Saved by a session on a sticky alias, and kept unapplied by one on `head`.
+    extended["continuation"]["selection"] = json!({
+        "alias": "moving",
+        "member": "gpt",
+        "order": ["opus", "gpt"],
+        "policy": "sticky",
+        "future": "kept",
+    });
     let conversation = Conversation::from_json(extended.clone()).expect("a conversation");
 
     let (seen, events, requests) = attached(
@@ -700,4 +707,78 @@ async fn refused_start(builder: SessionBuilder, var: &str, dir: &std::path::Path
         }
         Err(refused) => refused,
     }
+}
+
+/// The mid-session move of the test above, on an alias whose `selection` is `sticky`: the call
+/// that leaves Anthropic's model for an outage is answered by the Chat Completions model, sent
+/// none of the thinking Anthropic signed -- its `model.call` says so -- and its visible and tool
+/// history whole. Every call after starts there, and an export taken after records both the
+/// omission and the member the agent's calls start at.
+#[tokio::test]
+async fn a_sticky_move_across_providers_leaves_out_what_the_next_cannot_take() {
+    let var = "OUTRIG_TEST_ATTACH_STICKY_MOVE";
+    let held = "[models.held]\nalias = [\"opus\", \"gpt\"]\nselection = \"sticky\"\n";
+    let (mut session, mut subscription, mut requests) = session(
+        var,
+        "held",
+        held,
+        vec![
+            Style::Messages
+                .submit("t1", "print('one')")
+                .with_reasoning("plan"),
+            Style::Messages.failure(503),
+            Style::ChatCompletions.text("moved"),
+            Style::ChatCompletions.text("stayed"),
+        ],
+        |builder| builder,
+    )
+    .await;
+    assert_eq!(round(&mut session, "go").await, "moved");
+    assert_eq!(session.model(), Some("gpt"));
+    assert_eq!(round(&mut session, "more").await, "stayed");
+    let written = serde_json::to_value(session.export_history("primary").expect("between rounds"))
+        .expect("encodes");
+    let events = so_far(&mut subscription);
+    shut_down(session).await;
+    let requests = mock_http::drain(&mut requests);
+
+    let paths: Vec<&str> = requests
+        .iter()
+        .map(|request| request.path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "/v1/messages",
+            "/v1/messages",
+            "/chat/completions",
+            "/chat/completions"
+        ],
+        "the call after the move starts at gpt"
+    );
+    let left_out = json!([{"turn": 0, "message": 1, "part": 0, "reason": "other-provider"}]);
+    let to_gpt: Vec<Value> = of_kind(&events, "model.call")
+        .into_iter()
+        .filter(|call| call["budget"]["model"] == "gpt")
+        .collect();
+    assert_eq!(to_gpt.len(), 2, "{to_gpt:#?}");
+    assert!(to_gpt.iter().all(|call| call["left_out"] == left_out));
+    assert!(!requests[2].body.to_string().contains("plan"));
+    assert_eq!(tool_result(&requests[2], "t1"), "one\n");
+    assert_eq!(
+        of_kind(&events, "model.selection.moved"),
+        [json!({"alias": "held", "from": "opus", "to": "gpt", "class": "outage", "call_id": 2})]
+    );
+    assert!(
+        written["calls"]
+            .as_array()
+            .expect("calls")
+            .iter()
+            .any(|call| call["budget"]["model"] == "gpt" && call["left_out"] == left_out),
+        "the export records the omission"
+    );
+    assert_eq!(
+        written["continuation"]["selection"],
+        json!({"alias": "held", "member": "gpt", "order": ["opus", "gpt"], "policy": "sticky"})
+    );
 }

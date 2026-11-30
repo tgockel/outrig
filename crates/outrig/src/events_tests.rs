@@ -1,4 +1,5 @@
-use crate::config::RoleAlternation;
+use crate::config::{RoleAlternation, Selection};
+use crate::harness::FailureClass;
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
@@ -1323,11 +1324,42 @@ fn each_event_has_exactly_its_data_fields() {
                 from: text("a"),
                 to: text("b"),
                 error: text("e"),
+                class: FailureClass::Outage,
                 call_id: call,
                 attempt_id: Some(attempt),
             },
             "model.failover",
-            &["from", "to", "error", "call_id", "attempt_id"],
+            &["from", "to", "error", "class", "call_id", "attempt_id"],
+        ),
+        (
+            Payload::ModelSelectionMoved {
+                alias: text("smart"),
+                from: text("a"),
+                to: text("b"),
+                class: FailureClass::RateLimited,
+                call_id: call,
+            },
+            "model.selection.moved",
+            &["alias", "from", "to", "class", "call_id"],
+        ),
+        (
+            Payload::ModelSelectionRestored {
+                alias: Some(text("smart")),
+                member: Some(text("b")),
+                requested: text("b"),
+                order: vec![text("a"), text("b")],
+                fallback: false,
+                policy: Some(Selection::Sticky),
+            },
+            "model.selection.restored",
+            &[
+                "alias",
+                "member",
+                "requested",
+                "order",
+                "fallback",
+                "policy",
+            ],
         ),
         (
             Payload::ModelWithheld {

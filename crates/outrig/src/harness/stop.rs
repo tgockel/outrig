@@ -43,7 +43,9 @@ pub enum AgentState {
     Unavailable {
         /// Why the call failed, as its last request's `model.attempt` event says it, such as
         /// `HTTP 503 Service Unavailable`; the round's error when no request was sent.
-        class: String,
+        error: String,
+        /// What kind of failure the call met last, or `None` when no model call failed.
+        class: Option<FailureClass>,
         /// When the first of this run of failed rounds failed.
         since: SystemTime,
         /// When the agent tries again.
@@ -79,8 +81,11 @@ pub enum AgentState {
     /// later, ends failed. Only a release or the session's end changes it.
     #[non_exhaustive]
     Failed {
-        /// Why: as [`AgentState::Unavailable`]'s `class` for a model call, or the error itself.
-        class: String,
+        /// Why: as [`AgentState::Unavailable`]'s `error` for a model call, or the error itself.
+        error: String,
+        /// What kind of failure the model call met last, or `None` when this is no model call's:
+        /// the interpreter, or the session's spent token budget.
+        class: Option<FailureClass>,
         /// The last round it opened, or `None` when it opened none.
         round: Option<u32>,
         /// The last request the failed call sent, when a model call failed.
@@ -254,6 +259,53 @@ impl fmt::Display for RoundStop {
             }
             Self::Released => f.write_str("the child was released"),
         }
+    }
+}
+
+/// What kind of failure ended a model's part in a call, as OutRig reads it from the status the
+/// provider answered with, the connection, and the reason the provider gave for ending a reply.
+/// An alias whose `selection` is `sticky` moves its calls to another member on some classes and
+/// not on others; an owner reads the class of an agent's failed call in its stop
+/// ([`AgentState::Unavailable`], [`AgentState::Failed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum FailureClass {
+    /// A `429`, once the retries its retry budget allowed were spent.
+    RateLimited,
+    /// A server error -- a `5xx`, `408` or `425` -- a refused or dropped connection, a timeout,
+    /// or a `200` that held no reply OutRig could use, once its retries were spent.
+    Outage,
+    /// A `401` or `403`: the provider refused the key.
+    Authentication,
+    /// A reply the provider ended for its content, `content_filter` or `refusal`, sent again
+    /// without the turn's results and refused again.
+    ContentPolicy,
+    /// A call the model's window could not hold, or that its provider rejected as over its
+    /// input limit after the call was sent again smaller.
+    ContextWindow,
+    /// Anything else: another `4xx`, a model that does not exist, a request that could not be
+    /// built.
+    Other,
+}
+
+impl FailureClass {
+    /// The class as events and configuration spell it, such as `rate-limited`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RateLimited => "rate-limited",
+            Self::Outage => "outage",
+            Self::Authentication => "authentication",
+            Self::ContentPolicy => "content-policy",
+            Self::ContextWindow => "context-window",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl fmt::Display for FailureClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 

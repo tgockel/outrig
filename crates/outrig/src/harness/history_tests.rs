@@ -73,7 +73,16 @@ fn a_field_this_outrig_does_not_know_is_kept_where_it_was() {
     value["turns"][0]["messages"][1]["future"] = json!("m");
     value["turns"][0]["messages"][1]["parts"][0]["future"] = json!([3]);
     value["turns"][0]["messages"][2]["parts"][0]["content"][0]["future"] = json!(4);
-    value["continuation"] = json!({"selection": {"alias": "a", "member": "b"}, "future": true});
+    value["continuation"] = json!({
+        "selection": {
+            "alias": "a",
+            "member": "b",
+            "order": ["a", "b"],
+            "policy": "sticky",
+            "future": 5,
+        },
+        "future": true,
+    });
     let conversation = read(value.clone()).expect("a conversation");
     let written = serde_json::to_value(&conversation).expect("encodes");
     for pointer in [
@@ -84,6 +93,7 @@ fn a_field_this_outrig_does_not_know_is_kept_where_it_was() {
         "/turns/0/messages/2/parts/0/content/0/future",
         "/continuation/future",
         "/continuation/selection",
+        "/continuation/selection/future",
     ] {
         assert_eq!(
             written.pointer(pointer),

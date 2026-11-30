@@ -832,7 +832,31 @@ def every_event() -> list[tuple[str, dict, str | None]]:
         ),
         (
             "model.failover",
-            {"from": "m", "to": "n", "error": "e", "call_id": 1, "attempt_id": None},
+            {
+                "from": "m",
+                "to": "n",
+                "error": "e",
+                "class": "outage",
+                "call_id": 1,
+                "attempt_id": None,
+            },
+            a,
+        ),
+        (
+            "model.selection.moved",
+            {"alias": "smart", "from": "m", "to": "n", "class": "outage", "call_id": 1},
+            a,
+        ),
+        (
+            "model.selection.restored",
+            {
+                "alias": "smart",
+                "member": "n",
+                "requested": "n",
+                "order": ["m", "n"],
+                "fallback": False,
+                "policy": "sticky",
+            },
             a,
         ),
         (

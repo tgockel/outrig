@@ -30,6 +30,7 @@ use super::history::History;
 use super::ledger::CallSlot;
 use super::resolve::{LlmResolveError, ResolvedAgent, ResolvedCandidate, ResolvedProvider};
 use super::retry::{self, Retries, RetryPolicy, RetryingHttpClient, RetryingModel};
+use super::selection::Policy;
 
 /// Default per-request HTTP timeout for remote providers when
 /// `request-timeout-secs` is unset. Generous enough not to truncate long
@@ -90,8 +91,7 @@ impl RigAgent {
 ///
 /// Each candidate's [`Budget`] is settled and checked here, since its reserve
 /// is the ceiling building settles: one whose window leaves a round too little
-/// room fails the build, whichever candidate it is. The chain holds them
-/// ([`FailoverModel::budgets`]).
+/// room fails the build, whichever candidate it is. The chain holds them.
 pub(crate) fn build_agent<T: Tool + 'static>(
     resolved: &ResolvedAgent,
     preamble: &str,
@@ -122,8 +122,12 @@ pub(crate) fn build_agent<T: Tool + 'static>(
         // it may move to are named before the first one, as `run`'s banner
         // names them.
         let rest: Vec<&str> = rest.iter().map(|c| c.model_name.as_str()).collect();
+        let stay = match resolved.selection {
+            Some(Policy::Sticky { .. }) => "; calls stay on the model that answers",
+            _ => "",
+        };
         tracing::info!(
-            "calls go to {}, and one that fails moves to {}, in that order",
+            "calls go to {}, and one that fails moves to {}, in that order{stay}",
             head.model_name,
             rest.join(", ")
         );

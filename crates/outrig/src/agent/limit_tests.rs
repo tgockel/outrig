@@ -1178,3 +1178,36 @@ async fn the_close_ends_agents_at_their_limit_as_any_other() {
         "nothing changed"
     );
 }
+
+/// On an alias whose `selection` is `sticky`, a call that moved from its head to its member is
+/// one request of the limit, as under `head`, and so is the next, which starts at the member.
+#[tokio::test]
+async fn a_call_a_sticky_alias_moved_counts_once() {
+    const VAR: &str = "OUTRIG_TEST_LIMIT_STICKY";
+    let mock = mock_http::routed(
+        vec![(
+            "",
+            scripted(vec![
+                failure(500),
+                text_reply("moved"),
+                text_reply("stayed"),
+            ]),
+        )],
+        None,
+    )
+    .await;
+    let mut cfg = chain_config(mock.0, VAR);
+    cfg.models.get_mut("chain").expect("the chain").selection =
+        Some(crate::config::Selection::Sticky);
+    let mut tree = tree_of(cfg, VAR, mock, Watch::Gathered, |builder| builder).await;
+    assert_eq!(round(&mut tree.session, "go").await, "moved");
+    let read = tree.session.model_requests("primary").expect("its count");
+    assert_eq!(read.spent, 1, "one call, two requests");
+    assert_eq!(round(&mut tree.session, "again").await, "stayed");
+    let read = tree.session.model_requests("primary").expect("its count");
+    assert_eq!(read.spent, 2);
+    let (_, events, _) = tree.end().await;
+    assert_eq!(kind(&events, "model.failover", None).len(), 1);
+    assert_eq!(kind(&events, "model.selection.moved", None).len(), 1);
+    assert_eq!(calls_answered(&events, "agent/primary"), (2, 0));
+}

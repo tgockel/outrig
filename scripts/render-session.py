@@ -1279,7 +1279,31 @@ class Builder:
 
     def on_model_failover(self, d: dict) -> None:
         summary = f"{text(d.get('from'))} -> {text(d.get('to'))}"
+        if d.get("class") is not None:
+            summary += f" ({text(d.get('class'))})"
         self.add(summary, parts=[Part("error", text(d.get("error")), True)])
+
+    def on_model_selection_moved(self, d: dict) -> None:
+        self.add(
+            f"{text(d.get('alias'))}: calls now start at {text(d.get('to'))}, not "
+            f"{text(d.get('from'))} ({text(d.get('class'))}, call {text(d.get('call_id'))})"
+        )
+
+    def on_model_selection_restored(self, d: dict) -> None:
+        member = d.get("member")
+        if member is None:
+            how = "kept, not applied"
+        elif d.get("fallback"):
+            how = f"no member has that name; calls start at {text(member)}"
+        else:
+            how = f"calls start at {text(member)}"
+        alias = d.get("alias")
+        on = f"{text(alias)}: " if alias is not None else ""
+        order = [text(name) for name in seq(d.get("order"))]
+        self.add(
+            f"{on}saved {text(d.get('requested'))}: {how}",
+            parts=[Part("order", ", ".join(order))] if order else [],
+        )
 
     def on_model_withheld(self, d: dict) -> None:
         self.add(

@@ -45,6 +45,7 @@ use super::orientation::{self, ChannelText, ChildBrief, Given, View};
 use super::request_limit::{Change, LimitConfig, RequestLimit, count_of};
 use super::resolve::{self, LlmResolveError};
 use super::round::Quiet;
+use super::selection::{Launched, Pin};
 use super::window::Windows;
 use super::{Agent, AgentError, runner};
 use crate::config::{Config, Limits, Secrets};
@@ -982,6 +983,7 @@ fn row(id: &str, node: &Node, outstanding: &HashMap<&str, Outstanding>) -> Optio
         state,
         last_stop,
         model: node.model.clone(),
+        member: node.slot.pin().member(),
         outstanding: held,
     })
 }
@@ -1167,7 +1169,7 @@ impl Inner {
         // Read before the state's lock: reading it takes the host's table lock, which the host
         // holds as it hands this registry a line, which takes the state's.
         let closing = self.lifecycle.closed();
-        let (id, model, depth, lineage) = {
+        let (id, model, depth, lineage, started) = {
             let mut state = self.state();
             if let Some(by) = state.closed.clone().or(closing) {
                 return Err(Refused::new(
@@ -1220,6 +1222,10 @@ impl Inner {
             // The round of the parent's it is launched in, whose tree what it
             // spends is added to.
             let lineage = (node.slot.clone(), node.slot.current_round());
+            // Where the parent's calls start now, which the child starts from
+            // on the same alias, however the parent's calls move while it is
+            // made.
+            let started = node.slot.pin().launched();
             let depth = node.depth + 1;
             state.launched += 1;
             state.seq += 1;
@@ -1254,7 +1260,7 @@ impl Inner {
             if let Some(node) = state.agents.get_mut(parent) {
                 node.children.push(id.clone());
             }
-            (id, model, depth, lineage)
+            (id, model, depth, lineage, started)
         };
         match self
             .make(
@@ -1264,6 +1270,7 @@ impl Inner {
                 &model,
                 depth,
                 lineage,
+                started.as_ref(),
                 parent,
                 line,
                 &model_requests,
@@ -1321,6 +1328,7 @@ impl Inner {
         model: &str,
         depth: u32,
         lineage: (CallSlot, Option<u32>),
+        launched: Option<&Launched>,
         parent: &str,
         line: &Value,
         model_requests: &RequestLimit,
@@ -1520,8 +1528,16 @@ impl Inner {
             &brief,
             &settings.channels.manifest_of(id),
         );
+        // Where its calls start: where the conversation it is attached to says,
+        // or, on its parent's alias, where its parent's started as it launched.
+        let pin = Pin::new(
+            &resolved,
+            prepared.as_ref().and_then(Prepared::selection),
+            launched,
+        );
         let slot = CallSlot::new(self.ledger.clone(), events, Some(lineage))
-            .limited(model_requests.clone());
+            .limited(model_requests.clone())
+            .pinned(pin);
         let weak = Arc::downgrade(self);
         let child = id.to_string();
         let quiet: Quiet =

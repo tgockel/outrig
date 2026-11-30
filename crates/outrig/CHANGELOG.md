@@ -19,6 +19,24 @@ without touching each other, from one ensured image. [The container facade besid
 
 ### Added
 
+- **An alias's calls can stay on the member that answered.** `selection = "sticky"` on a
+  `[models.<name>]` alias row (`config::Selection`, `Model::selection`; `head` stays the default)
+  starts each agent's model calls at the member that last answered one rather than at the head.
+  A call moves on only for a failure the next member may not share -- an outage, a call too large
+  for the member, or a rate limit that outlasted the retry budget on `strikes` calls in a row
+  (`Model::strikes`, default 1) -- and ends on the member for a refused key, a reply refused for
+  its content, or anything else; it goes on from the head past the last member, and the member
+  that answers is where the agent's calls start from then on. Each failure has a
+  `harness::FailureClass`: `model.failover` gains `class`, and the stop read's `Unavailable` and
+  `Failed` carry it as `class` beside the request's text, now `error`. Where calls start is each
+  agent's: a child launched on its parent's alias starts at its parent's member, `Session::model()`
+  and the roster's new `AgentRow::member` name it, and `model.selection.moved` records each move.
+  An export saves it as `Continuation::selection` (`history::ModelSelection`: `alias`, `member`,
+  `order`, `policy`), and an agent attached to it on a sticky alias starts at the member of that
+  name, or the head when none has it; `model.selection.restored` says which. `selection` or
+  `strikes` on a provider row, `strikes` on an alias that is not sticky, and `strikes = 0` fail
+  the load. `outrig run` ignores the key and says so.
+
 - `[plugins.<name>]` enables a built-in binding recipe, lowered with its config source into the
   ordinary binding approval and execution path. Unknown names and options fail at load; plugins
   cannot shadow hand-written or embedder bindings. `plugins::binding` and `plugins::names` expose
@@ -313,15 +331,17 @@ without touching each other, from one ensured image. [The container facade besid
   `[models.<name>]` row fails the load. `outrig run` ignores both and says so.
 - **The owner reads a root's stop.** `RootHandle::status()` returns a `Status`: an `AgentState`
   -- `Launching` until its first round opens, `Running { round }`, and at rest `Unavailable {
-  class, since, next_attempt, round, attempt }` while a model call that may clear is retried,
-  `Idle { round }`, `Refused { round, attempt }`, `Failed { class, round, attempt }`, `Released`,
+  error, class, since, next_attempt, round, attempt }` while a model call that may clear is
+  retried, `Idle { round }`, `Refused { round, attempt }`, `Failed { error, class, round, attempt
+  }`, `Released`,
   `Cancelled` (released before its first round, or never launched) or `Terminated` -- with
   `seq`, the change that made it so, and `last`, the facts of the latest round that ended with a
   reply. `changed(seq)` waits for the next change past `seq`, `next_stop(seq)` for the root to be
   at rest in a state it came to after `seq`, and `rounds()` gives up to sixteen rounds'
   `RoundFacts`: `round`, `reply`, `stopped`, `reasoning`, and `sends`, which stays empty until
   external channels land (`any_send()`). Rounds and attempts are the numbers `model.round.*` and
-  `model.attempt` carry, and `class` is the failed request's `model.attempt` error. The reads come
+  `model.attempt` carry; `error` is the failed request's `model.attempt` error, and `class` the
+  `FailureClass` of the failure the call met last. The reads come
   from the session's registry of its agents, which a child's runner moves under its lock, and
   never from events or the interpreter; no event is added. A child's round the provider refused
   for what it carried -- `content_filter` or `refusal`, refused again when sent without the
@@ -331,7 +351,8 @@ without touching each other, from one ensured image. [The container facade besid
 - **The owner reads the session's roster.** `Session::roster()` returns a `Roster`: `seq`, the
   session's count of changes to its agents' states at the read, and an `AgentRow` per agent in
   the tree's order -- `id`, `kind` (`Primary`, `Root { class }`, `Request { class }` or `Work`),
-  `name`, `parent` (`Parent::Owner` or `Parent::Agent(id)`), `depth`, `model` as named, and, for a
+  `name`, `parent` (`Parent::Owner` or `Parent::Agent(id)`), `depth`, `model` as named, `member`,
+  for an agent on an alias, the member its next model call starts at, and, for a
   child, `state` (a `RosterState`: the stop read's `AgentState`, `Releasing` between a release and
   its kernel's end, or `Wedged`), `last_stop`, the latest state at rest, and `outstanding` --
   `unread`, `queued` and `taken`, every request made of it that has not ended, a work child's

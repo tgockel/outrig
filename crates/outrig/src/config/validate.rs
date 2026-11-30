@@ -29,7 +29,7 @@ use super::{
     PRIMARY_VIEW_ADDED_CAPS, PRIMARY_VIEW_DEFAULT_CAPS, REQUEST_TIMEOUT_SECS_CEILING,
     REQUESTS_MAX_CEILING, RETRY_BUDGET_SECS_CEILING, SERVICE_RESULT_MAX_CEILING_BYTES,
     SERVICE_RESULT_MAX_FLOOR_BYTES, SUBAGENT_DEPTH_MAX_CEILING, SUBAGENT_WIDTH_MAX_CEILING,
-    TOOL_CALL_MAX_LIMIT, TOOL_RESULT_MAX_CEILING_BYTES, TOOL_RESULT_MAX_FLOOR_BYTES,
+    Selection, TOOL_CALL_MAX_LIMIT, TOOL_RESULT_MAX_CEILING_BYTES, TOOL_RESULT_MAX_FLOOR_BYTES,
     canonical_capability_name, is_env_key, lexical, normalize_capability_name,
 };
 
@@ -139,6 +139,18 @@ pub enum ConfigValidationError {
     #[error("model {model:?}: `alias` must name at least one model")]
     #[non_exhaustive]
     ModelAliasEmpty { model: String },
+
+    #[error("model {model:?}: `{field}` applies only to an `alias` row")]
+    #[non_exhaustive]
+    ModelSelectionOnProvider { model: String, field: &'static str },
+
+    #[error("model {model:?}: `strikes` applies only to `selection = \"sticky\"`")]
+    #[non_exhaustive]
+    ModelStrikesWithoutSticky { model: String },
+
+    #[error("model {model:?}: `strikes` must be at least 1; got 0")]
+    #[non_exhaustive]
+    ModelStrikesZero { model: String },
 
     #[error(
         "model {model:?} has alias target {target:?} which does not match any \
@@ -3091,6 +3103,17 @@ fn validate_model_source(model_name: &str, model: &Model) -> Result<(), ConfigVa
                 fields: conflicts,
             });
         }
+        let model_name = || model_name.to_string();
+        if model.strikes.is_some() && model.selection != Some(Selection::Sticky) {
+            return Err(ConfigValidationError::ModelStrikesWithoutSticky {
+                model: model_name(),
+            });
+        }
+        if model.strikes == Some(0) {
+            return Err(ConfigValidationError::ModelStrikesZero {
+                model: model_name(),
+            });
+        }
         // Emptiness, dangling targets, and cycles are graph properties rather
         // than per-row ones, so `Config::model_candidates` owns them.
         return Ok(());
@@ -3099,6 +3122,12 @@ fn validate_model_source(model_name: &str, model: &Model) -> Result<(), ConfigVa
     if model.provider.is_none() {
         return Err(ConfigValidationError::ModelSourceMissing {
             model: model_name.to_string(),
+        });
+    }
+    if let Some(&field) = model.alias_shape_fields().first() {
+        return Err(ConfigValidationError::ModelSelectionOnProvider {
+            model: model_name.to_string(),
+            field,
         });
     }
     Ok(())
