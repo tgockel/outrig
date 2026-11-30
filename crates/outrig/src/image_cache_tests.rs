@@ -1923,6 +1923,101 @@ async fn git_hard_link_topology_ignores_symlink_resolution_order() {
     assert_eq!(keys[0], keys[1], "raw inode numbers must not enter the key");
 }
 
+/// An ignored referent is absent from git's admitted paths, but COPY link/
+/// still preserves the hard links inside it.
+#[tokio::test]
+async fn git_symlink_referent_keys_hard_link_topology() {
+    let mut linked_keys = Vec::new();
+    for _ in 0..2 {
+        let ctx = make_ctx(&[
+            ("Dockerfile", "FROM scratch\nCOPY link/ /data/\n"),
+            (".gitignore", "ignored/\nignored-partner\n"),
+            ("ignored/a", "same"),
+            ("ignored/sub/b", "same"),
+            ("ignored/sub/c", "same"),
+        ]);
+        std::os::unix::fs::symlink("ignored", ctx.path().join("link")).unwrap();
+        // Reach the nested directory first, so cached content must not hide
+        // links crossing its boundary in the larger referent.
+        std::os::unix::fs::symlink("ignored/sub", ctx.path().join("a-link")).unwrap();
+        git_init(ctx.path());
+        assert_ignored(ctx.path(), "ignored/a");
+        let dockerfile = ctx.path().join("Dockerfile");
+        let args = BTreeMap::new();
+        let copies = key(&dockerfile, &args, ctx.path()).await;
+        let a = ctx.path().join("ignored/a");
+        let b = ctx.path().join("ignored/sub/b");
+        let c = ctx.path().join("ignored/sub/c");
+
+        // Neither an ignored partner outside the referent nor a partner
+        // outside the context changes the topology COPY link/ sees.
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::hard_link(&a, elsewhere.path().join("partner")).unwrap();
+        std::fs::hard_link(&a, ctx.path().join("ignored-partner")).unwrap();
+        assert_eq!(copies, key(&dockerfile, &args, ctx.path()).await);
+        std::fs::remove_file(ctx.path().join("ignored-partner")).unwrap();
+        assert_eq!(copies, key(&dockerfile, &args, ctx.path()).await);
+
+        std::fs::remove_file(&b).unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        let linked = key(&dockerfile, &args, ctx.path()).await;
+        assert_ne!(copies, linked, "a referent's topology must affect its key");
+        assert_eq!(linked, key(&dockerfile, &args, ctx.path()).await);
+        linked_keys.push(linked.clone());
+
+        std::fs::remove_file(&b).unwrap();
+        std::fs::write(&b, "same").unwrap();
+        assert_eq!(copies, key(&dockerfile, &args, ctx.path()).await);
+        std::fs::remove_file(&c).unwrap();
+        std::fs::hard_link(&a, &c).unwrap();
+        assert_ne!(linked, key(&dockerfile, &args, ctx.path()).await);
+    }
+    assert_eq!(
+        linked_keys[0], linked_keys[1],
+        "inodes must not enter the key"
+    );
+}
+
+/// A referent-local map must not consume or borrow the admitted context's
+/// first links, nor see a partner elsewhere under the ignored parent.
+#[tokio::test]
+async fn git_symlink_referent_ignores_hard_link_partners_outside_its_tree() {
+    for partner in ["admitted", "ignored/outside"] {
+        let ctx = make_ctx(&[
+            ("Dockerfile", "FROM scratch\nCOPY link/ /data/\n"),
+            (".gitignore", "ignored/\n"),
+            ("admitted", "same"),
+            ("ignored/outside", "same"),
+            ("ignored/sub/data", "same"),
+        ]);
+        std::os::unix::fs::symlink("ignored/sub", ctx.path().join("link")).unwrap();
+        git_init(ctx.path());
+        let dockerfile = ctx.path().join("Dockerfile");
+        let args = BTreeMap::new();
+        let before = key(&dockerfile, &args, ctx.path()).await;
+        let data = ctx.path().join("ignored/sub/data");
+        std::fs::remove_file(&data).unwrap();
+        std::fs::hard_link(ctx.path().join(partner), &data).unwrap();
+        assert_eq!(
+            before,
+            key(&dockerfile, &args, ctx.path()).await,
+            "{partner}"
+        );
+    }
+}
+
+#[test]
+fn referent_topology_keeps_the_content_walks_stamp() {
+    let ctx = make_ctx(&[("dir/data", "old")]);
+    let mut tree = TreeHasher::new(ctx.path());
+    tree.referent("dir".into()).unwrap();
+    let path = ctx.path().join("dir/data");
+    let content_stamp = tree.stamps.walked[&path];
+    std::fs::write(&path, "new payload").unwrap();
+    tree.referent_topology(Path::new("dir")).unwrap();
+    assert_eq!(tree.stamps.walked[&path], content_stamp);
+}
+
 /// A link to an ancestor leads back into what the walk is already hashing,
 /// and a walk of the whole context meets every referent in its own place
 /// anyway: it follows no link, so the deepest directory is hashed once, not

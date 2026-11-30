@@ -3280,6 +3280,10 @@ struct TreeHasher<'a> {
     /// Metadata and content digest of each entry hashed so far, by
     /// context-relative path. Never stores hard-link topology digests.
     done: HashMap<PathBuf, (Stamp, blake3::Hash)>,
+    /// Multiply linked regular files under each referent directory, in walk
+    /// order. Metadata-only summaries can be reused across overlapping
+    /// referents; topology digests cannot, since each needs its own first links.
+    referent_files: HashMap<PathBuf, LinkedFiles>,
     /// Directories and other referents being hashed now, by either route.
     active: HashSet<PathBuf>,
     /// First admitted path per multiply linked regular file. Shared across
@@ -3300,6 +3304,7 @@ impl<'a> TreeHasher<'a> {
         Self {
             ctx,
             done: HashMap::new(),
+            referent_files: HashMap::new(),
             active: HashSet::new(),
             hard_links: None,
             follow_links: true,
@@ -3470,12 +3475,70 @@ impl<'a> TreeHasher<'a> {
         hasher.update(b"\0");
         if self.follow_links
             && let Some(referent) = resolve_in_context(self.ctx, rel, &mut self.stamps)
-            && let Some((mode, digest)) = self.referent(referent)?
+            && let Some((mode, digest)) = self.referent(referent.clone())?
         {
             hasher.update(&mode.to_le_bytes());
             hasher.update(digest.as_bytes());
+            if let Some(topology) = self.referent_topology(&referent)? {
+                hasher.update(topology.as_bytes());
+            }
         }
         Ok(hasher.finalize())
+    }
+
+    /// Key hard links within a copied directory independently of both the
+    /// admitted context and other referents. A partner outside this directory
+    /// contributes nothing. Nested symlinks key their own referents in `link`.
+    fn referent_topology(&mut self, rel: &Path) -> Result<Option<blake3::Hash>> {
+        let mut links = HardLinks::new();
+        let mut hasher = blake3::Hasher::new_derive_key("outrig build context referent hard links");
+        let mut linked = false;
+        for (path, identity) in self.referent_files(rel)? {
+            if let Some(first) = earlier_link(&mut links, &path, identity) {
+                update_record(
+                    &mut hasher,
+                    path.as_os_str().as_bytes(),
+                    0,
+                    &hard_link_digest(&first),
+                );
+                linked = true;
+            }
+        }
+        Ok(linked.then(|| hasher.finalize()))
+    }
+
+    /// Collect only metadata: rereading file bytes would defeat `done`, and
+    /// reusing a subtree's topology digest would miss links across its boundary.
+    /// Cache summaries so overlapping ancestor referents stat each tree once.
+    fn referent_files(&mut self, rel: &Path) -> Result<LinkedFiles> {
+        if let Some(files) = self.referent_files.get(rel) {
+            return Ok(files.clone());
+        }
+        let path = self.ctx.join(rel);
+        let meta = std::fs::symlink_metadata(&path).path_ctx("stat", &path)?;
+        // Never replace the content walk's earlier stamp with a newer one.
+        self.stamps
+            .walked
+            .entry(path.clone())
+            .or_insert_with(|| Stamp::of(&meta));
+        let mut files = Vec::new();
+        if meta.is_file() && meta.nlink() > 1 {
+            files.push((rel.to_path_buf(), (meta.dev(), meta.ino())));
+        } else if meta.is_dir() {
+            let mut names = std::fs::read_dir(&path)
+                .and_then(|entries| {
+                    entries
+                        .map(|entry| entry.map(|entry| entry.file_name()))
+                        .collect::<std::io::Result<Vec<_>>>()
+                })
+                .path_ctx("read", &path)?;
+            names.sort_unstable();
+            for name in names {
+                files.extend(self.referent_files(&rel.join(name))?);
+            }
+        }
+        self.referent_files.insert(rel.to_path_buf(), files.clone());
+        Ok(files)
     }
 
     /// Mode and digest of `ctx/rel`, which a link resolved to. `None` when
@@ -3511,6 +3574,9 @@ impl<'a> TreeHasher<'a> {
 /// Inodes are used only to recognize a pair, never hashed: independent
 /// checkouts with the same topology must have the same key.
 type HardLinks = HashMap<(u64, u64), PathBuf>;
+
+/// Paths and identities of multiply linked regular files in a referent tree.
+type LinkedFiles = Vec<(PathBuf, (u64, u64))>;
 
 fn earlier_link(links: &mut HardLinks, rel: &Path, identity: (u64, u64)) -> Option<PathBuf> {
     match links.entry(identity) {

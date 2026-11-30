@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Git-listed symlinks to ignored directories now include the referent's hard-link topology in
+  build cache keys, preventing reuse of images built from independent file copies. Partners
+  outside the referent do not affect its topology, and keys remain stable across checkouts. (#956)
+
 - Session directories equal to a build context root now offer only relocation, since ignore
   rules cannot exclude the root even in a Git-owned context. (#1033)
 
