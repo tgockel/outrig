@@ -3154,6 +3154,73 @@ async fn discard_session_dir_removes_links_to_a_gone_directory() {
     assert!(!link_exists(&store, &sid));
 }
 
+/// #1029: every registration of a missing directory owns a distinct
+/// container, even when the newest (first) registration has stopped.
+#[tokio::test]
+async fn discard_session_dir_checks_all_dangling_containers_before_prompt() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (store, stopped, dir) = dangling_session(tmp.path());
+    let live = SessionId("20260430T141907-9b1c".into());
+    std::os::unix::fs::symlink(&dir, store.symlink_path(&live)).expect("second registration");
+
+    let (mut ew, stderr_r) = duplex(4096);
+    let stdin = tokio::io::BufReader::new(&b"y\n"[..]);
+    let args = args_for_dir(&dir, false);
+    let mut checked = Vec::new();
+    let err = discard::execute_with(&mut ew, stdin, &store, &args, |name| {
+        checked.push(name.clone());
+        async move { Ok(name == "outrig-20260430T141907-9b1c") }
+    })
+    .await
+    .expect_err("a live registration must prevent unlinking all registrations");
+    drop(ew);
+
+    assert!(err.to_string().contains(live.as_str()), "{err}");
+    assert_eq!(
+        checked,
+        [format!("outrig-{stopped}"), format!("outrig-{live}")]
+    );
+    assert!(
+        !drain(stderr_r).await.contains("Discard "),
+        "no prompt on refusal"
+    );
+    assert!(link_exists(&store, &stopped));
+    assert!(link_exists(&store, &live));
+}
+
+#[tokio::test]
+async fn discard_session_dir_rechecks_all_dangling_containers_after_prompt() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (store, stopped, dir) = dangling_session(tmp.path());
+    let live = SessionId("20260430T141907-9b1c".into());
+    std::os::unix::fs::symlink(&dir, store.symlink_path(&live)).expect("second registration");
+
+    let (mut ew, _stderr_r) = duplex(4096);
+    let stdin = tokio::io::BufReader::new(&b"y\n"[..]);
+    let args = args_for_dir(&dir, false);
+    let mut checked = Vec::new();
+    let err = discard::execute_with(&mut ew, stdin, &store, &args, |name| {
+        checked.push(name.clone());
+        let running = checked.len() == 4;
+        async move { Ok(running) }
+    })
+    .await
+    .expect_err("a registration started during confirmation must be preserved");
+
+    assert!(err.to_string().contains(live.as_str()), "{err}");
+    assert_eq!(
+        checked,
+        [
+            format!("outrig-{stopped}"),
+            format!("outrig-{live}"),
+            format!("outrig-{stopped}"),
+            format!("outrig-{live}"),
+        ]
+    );
+    assert!(link_exists(&store, &stopped));
+    assert!(link_exists(&store, &live));
+}
+
 /// #1012: the link retains `..` even though the missing argument is normalized.
 #[tokio::test]
 async fn discard_session_dir_removes_a_relative_link_to_a_gone_directory() {

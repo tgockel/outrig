@@ -161,14 +161,36 @@ where
         .into());
     }
 
-    if is_running(target.container_name.clone()).await? {
+    // A missing directory may have multiple registrations from different
+    // launches. Each names its own container; checking only the first would
+    // allow the other (possibly live) registrations to be unlinked.
+    if target.dangling.is_empty() {
+        refuse_running_container(&target.id, target.container_name.clone(), is_running).await?;
+    } else {
+        for link in &target.dangling {
+            refuse_running_container(&link.id(), link.container_name(), is_running).await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn refuse_running_container<F, Fut>(
+    id: &crate::session::SessionId,
+    container_name: String,
+    is_running: &mut F,
+) -> Result<()>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<bool>>,
+{
+    if is_running(container_name.clone()).await? {
         return Err(OutrigError::Configuration(format!(
             "session {} is still running (container {}); stop it before discarding",
-            target.id, target.container_name
+            id, container_name
         ))
         .into());
     }
-
     Ok(())
 }
 
@@ -210,7 +232,8 @@ struct Target {
     /// that were dangling when selected, so a directory recreated before
     /// the removal is never reached through them.
     dangling: Vec<DanglingLink>,
-    /// The container the discard would pull the record out from under.
+    /// The container for a single registration. For dangling links, each
+    /// link supplies its own container instead.
     container_name: String,
     /// Why the record could not be read, when it could not.
     unreadable: Option<String>,
@@ -250,7 +273,7 @@ fn resolve_target(args: &DiscardArgs, store: &SessionStore) -> Result<Target> {
                 container_name: first.container_name(),
                 dangling: links,
                 unreadable: None,
-            container_unverified: false,
+                container_unverified: false,
             });
         }
         // Given a symlink, the record is in the directory it names, so that is
