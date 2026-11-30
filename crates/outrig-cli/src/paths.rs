@@ -131,19 +131,27 @@ pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<()> {
 
 /// Publish a complete file only if the target is still absent. Unlike
 /// [`write_atomic`], this never replaces an existing directory entry, even
-/// one created after staging or a dangling symlink.
+/// one created after staging or a dangling symlink. Conflicts advise `--force`;
+/// use [`write_atomic_if_absent`] when the caller needs different advice.
 pub(crate) fn write_atomic_noclobber(path: &Path, contents: &str) -> Result<()> {
-    stage(path, contents, StageMode::CreateOnly)?.persist_noclobber(path).map_err(|err| {
-        if err.error.kind() == ErrorKind::AlreadyExists {
-            OutrigError::Configuration(format!(
-                "{} already exists; pass --force to overwrite.",
-                path.display()
-            ))
-        } else {
-            OutrigError::from(err)
-        }
-    })?;
+    if !write_atomic_if_absent(path, contents)? {
+        return Err(OutrigError::Configuration(format!(
+            "{} already exists; pass --force to overwrite.",
+            path.display()
+        )));
+    }
     Ok(())
+}
+
+/// Atomically publish a complete file, returning `false` when an existing
+/// directory entry was kept. Leaves conflict advice to the caller: not every
+/// create-only phase supports `--force`.
+pub(crate) fn write_atomic_if_absent(path: &Path, contents: &str) -> Result<bool> {
+    match stage(path, contents, StageMode::CreateOnly)?.persist_noclobber(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.error.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(OutrigError::from(err)),
+    }
 }
 
 /// Exclusively create a file, returning `true` if written or `false` if an

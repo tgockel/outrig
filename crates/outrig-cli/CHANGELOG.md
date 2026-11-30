@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `init` and the `image add` bootstrap now preserve a repo config created during their
+  prompts and report the conflict without suggesting `--force`, which never rewrites a
+  repo config. (#1085)
+
 - `init` create-only writes now report the already-exists conflict when a file appears at
   the destination, even if its metadata cannot be adopted. (#962)
 

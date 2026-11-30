@@ -937,3 +937,45 @@ fn the_binary_refuses_a_name_before_bootstrapping() {
     assert!(!stderr.contains("Configure outrig"), "{stderr}");
     assert!(entries(tmp.path()).is_empty(), "{:?}", entries(tmp.path()));
 }
+
+/// The image-add bootstrap shares init's create-only repo-config contract.
+#[tokio::test]
+async fn bootstrap_keeps_a_repo_config_created_during_prompts() {
+    use outrig_cli::init::prompt::TerminalPrompt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, duplex};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    std::fs::create_dir(&cwd).unwrap();
+    let global = tmp.path().join("global.toml");
+    std::fs::write(&global, GLOBAL).unwrap();
+    let target = cwd.join(".agents/outrig/config.toml");
+    let (mut stdin_w, stdin_r) = duplex(4096);
+    let (stderr_w, mut stderr_r) = duplex(4096);
+    let mut prompt = TerminalPrompt::new(BufReader::new(stdin_r), stderr_w);
+    let mut hf = common::StubHfTreeFetcher::with_files(Vec::<&str>::new());
+    let competing_writer = async {
+        stderr_r.read_u8().await.unwrap();
+        seed_repo(&cwd, "# created during bootstrap prompts\n");
+        // Configure now, then the repo phase's default answers.
+        stdin_w
+            .write_all(b"y\n\n\n\n\n\n\n\n\n\n\n\n")
+            .await
+            .unwrap();
+    };
+    let (result, ()) = timeout(TEST_TIMEOUT, async {
+        tokio::join!(
+            resolve_or_bootstrap(&cwd, Some(&global), None, &mut prompt, &mut hf),
+            competing_writer
+        )
+    })
+    .await
+    .expect("bootstrap must not hang");
+    let err = result.expect_err("bootstrap must not replace the competing repo config");
+    let msg = err.to_string();
+    assert!(msg.contains(&target.display().to_string()), "{msg}");
+    assert!(msg.contains("already exists"), "{msg}");
+    assert!(!msg.contains("--force"), "{msg}");
+    assert_eq!(read_config(&cwd), "# created during bootstrap prompts\n");
+    assert_eq!(entries(target.parent().unwrap()), ["config.toml"]);
+}

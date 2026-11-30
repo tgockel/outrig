@@ -18,7 +18,7 @@ use crate::image_setup::add as image_add;
 use crate::init::prompt::{Field, PromptSource};
 use crate::paths::{
     find_repo_root_from, load_global_or_empty, repo_config_path, report_config_warnings,
-    resolve_global_config, write_atomic,
+    resolve_global_config, write_atomic_if_absent,
 };
 use outrig::config::{Agent, Config, ImageConfig, LlmProvider, Model, Workspace, merge};
 
@@ -134,7 +134,7 @@ fn in_git_repo(dir: &Path) -> bool {
 
 /// Walks the three repo-config sections (image / model / agent),
 /// builds a [`Config`], serializes to TOML, and writes atomically via
-/// [`write_atomic`] once [`check_loads`] finds the next load would take
+/// [`write_atomic_if_absent`] once [`check_loads`] finds the next load would take
 /// it; when that finds otherwise, nothing is written. Section headers
 /// signal each transition so the prompts don't bleed together. A given
 /// `image_name` is not asked for. Neither is written here: the `image add`
@@ -204,7 +204,13 @@ async fn write_repo_config(
             merged_with.display()
         ))
     })?;
-    write_atomic(&cfg_path, &toml_text)?;
+    if !write_atomic_if_absent(&cfg_path, &toml_text)? {
+        return Err(OutrigError::Configuration(format!(
+            "{} already exists; leaving the repo config unchanged.",
+            cfg_path.display()
+        ))
+        .into());
+    }
     eprintln!();
     eprintln!("[outrig] wrote {}", cfg_path.display());
     Ok(image_name)
