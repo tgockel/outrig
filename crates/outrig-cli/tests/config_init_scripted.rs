@@ -180,7 +180,14 @@ async fn config_created_during_prompts(force: bool) {
         assert_eq!(text, "# created during prompts\n");
     }
     assert_eq!(
-        std::fs::read_dir(tmp.path()).unwrap().count(),
+        std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter(
+                |e| e.as_ref().unwrap().file_name() != ".global.toml.outrig.lock"
+                    && e.as_ref().unwrap().file_name() != ".config.toml.outrig.lock"
+                    && e.as_ref().unwrap().file_name() != ".gitignore"
+            )
+            .count(),
         1,
         "no staged temp file should be left behind"
     );
@@ -970,4 +977,195 @@ async fn a_model_literally_named_dash_can_still_be_the_default() {
         text.contains("default-model = \"-\""),
         "typing `-` must select the model actually named `-`, not omit it:\n{text}"
     );
+}
+
+/// Exercise the actual override resolver without changing the test process cwd.
+/// A directory flock (obtainable by a read-only local user) must not block us.
+#[tokio::test]
+async fn bare_filename_global_override_works_in_subprocess() {
+    use nix::fcntl::{Flock, FlockArg};
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    for command in [vec!["config", "init"], vec!["init"]] {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("repo");
+        std::fs::create_dir(&cwd).unwrap();
+        let _lock =
+            Flock::lock(std::fs::File::open(&cwd).unwrap(), FlockArg::LockExclusive).unwrap();
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_outrig"))
+            .args(["--global-config", "global.toml"])
+            .args(&command)
+            .current_dir(&cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&[b'\n'; 26])
+            .await
+            .unwrap();
+        let output = timeout(TEST_TIMEOUT, child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = std::fs::read_to_string(cwd.join("global.toml")).unwrap();
+        Config::load_from_str(&text)
+            .unwrap()
+            .validate(None)
+            .unwrap();
+        if command == ["init"] {
+            Config::load(&cwd, Some(&cwd.join("global.toml"))).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn contended_config_lock_fails_promptly_without_publication() {
+    use nix::fcntl::{Flock, FlockArg};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let lock_path = tmp.path().join(".global.toml.outrig.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .unwrap();
+    let _lock = Flock::lock(file, FlockArg::LockExclusive).unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_outrig"))
+        .args(["--global-config", "global.toml", "config", "init"])
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&[b'\n'; 11])
+        .await
+        .unwrap();
+    let output = timeout(TEST_TIMEOUT, child.wait_with_output())
+        .await
+        .expect("contention must not hang the write phase")
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("write already in progress") && stderr.contains("retry"),
+        "{stderr}"
+    );
+    assert!(!tmp.path().join("global.toml").exists());
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+}
+
+/// Use a real casefold directory, provisioning tmpfs in a private user/mount
+/// namespace when possible. OUTRIG_CASEFOLD_TEST_ROOT requires a supplied
+/// filesystem (such as casefold-enabled ext4) instead of allowing a skip.
+#[tokio::test]
+async fn equivalent_config_spellings_work_in_a_real_casefold_directory() {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+
+    let configured = std::env::var_os("OUTRIG_CASEFOLD_TEST_ROOT");
+    let tmp = match configured.as_ref() {
+        Some(root) => tempfile::tempdir_in(root).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
+    let casefold = Command::new("chattr").arg("+F").arg(tmp.path()).output();
+    let probe = tmp.path().join("CasefoldProbe");
+    std::fs::write(&probe, "probe").unwrap();
+    let equivalent = std::fs::read_to_string(tmp.path().join("casefoldprobe"))
+        .ok()
+        .as_deref()
+        == Some("probe");
+    if !equivalent {
+        assert!(
+            configured.is_none(),
+            "OUTRIG_CASEFOLD_TEST_ROOT must support casefold: {casefold:?}"
+        );
+        // This fallback leaves the caller's mount namespace untouched. A
+        // marker distinguishes unsupported provisioning from a failing test.
+        let child = Command::new("unshare").args(["-Urnm", "--", "sh", "-c", r#"
+            mount -t tmpfs -o casefold tmpfs "$1" || exit 77
+            mkdir "$1/probe" && chattr +F "$1/probe" || exit 77
+            printf 'outrig-casefold-ready\n'
+            export OUTRIG_CASEFOLD_TEST_ROOT="$1"
+            exec "$2" --exact equivalent_config_spellings_work_in_a_real_casefold_directory --nocapture
+        "#, "casefold-fixture"]).arg(tmp.path()).arg(std::env::current_exe().unwrap()).output();
+        match child {
+            Ok(output) if output.stdout.starts_with(b"outrig-casefold-ready\n") => {
+                assert!(
+                    output.status.success(),
+                    "{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                eprintln!(
+                    "casefold regression exercised on real tmpfs in a private mount namespace"
+                );
+            }
+            unavailable => eprintln!(
+                "skipping real casefold regression: {casefold:?}; tmpfs fixture: {unavailable:?}"
+            ),
+        }
+        return;
+    }
+    let upper = tmp.path().join("Global.toml");
+    let lower = tmp.path().join("global.toml");
+    let script = b"\n\n\n\n\n\n\n\n\n\n\n";
+    let (mut prompt, _stderr) = scripted_prompt(script).await;
+    let mut hf = StubHfTreeFetcher::with_files(Vec::<&str>::new());
+    timeout(TEST_TIMEOUT, run_with(false, &upper, &mut prompt, &mut hf))
+        .await
+        .unwrap()
+        .unwrap();
+    let lock_path = tmp.path().join(".Global.toml.outrig.lock");
+    let original_ino = std::fs::metadata(&lock_path).unwrap().ino();
+    assert!(
+        !std::fs::read(&lock_path).unwrap().is_empty(),
+        "use a naturally generated lock record"
+    );
+    let (mut prompt, _stderr) = scripted_prompt(script).await;
+    timeout(TEST_TIMEOUT, run_with(true, &lower, &mut prompt, &mut hf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        std::fs::metadata(tmp.path().join(".global.toml.outrig.lock"))
+            .unwrap()
+            .ino(),
+        original_ino
+    );
+    Config::load_from_str(&std::fs::read_to_string(&lower).unwrap())
+        .unwrap()
+        .validate(None)
+        .unwrap();
+    let unrelated = tmp.path().join("unrelated-lock-link");
+    std::fs::hard_link(&lock_path, &unrelated).unwrap();
+    let (mut prompt, _stderr) = scripted_prompt(script).await;
+    timeout(TEST_TIMEOUT, run_with(true, &lower, &mut prompt, &mut hf))
+        .await
+        .unwrap()
+        .expect_err("case-equivalent spellings must not bypass multi-link validation");
+    assert!(lock_path.exists() && unrelated.exists());
+    assert_eq!(std::fs::metadata(&lock_path).unwrap().ino(), original_ino);
 }

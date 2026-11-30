@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `image add` now aborts without publishing either file if the repo config changed during
+  its prompts, even with `--force`. Config writers coordinate comparison and publication
+  with a private per-config sibling lock; contention reports a retry error instead of blocking.
+  Bare config filenames, filesystem-equivalent spellings, and write/search-only directories
+  are supported. External editors
+  are checked but do not honor the lock. Locks support exclusive hard-link publication where
+  no-replace rename flags are unavailable, recover verified orphan staging aliases after a
+  publisher exits, and preserve correct read-only ignore files. Generated repo ignore rules
+  keep locks out of commits.
+  (#1087)
+
 - `image add` without `--force` now preserves a Dockerfile created during its prompts
   and reports the conflict without changing the repo config. (#1086)
 

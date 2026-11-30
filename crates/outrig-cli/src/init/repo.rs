@@ -17,8 +17,8 @@ use crate::hf::HfTreeFetcher;
 use crate::image_setup::add as image_add;
 use crate::init::prompt::{Field, PromptSource};
 use crate::paths::{
-    find_repo_root_from, load_global_or_empty, repo_config_path, report_config_warnings,
-    resolve_global_config, write_atomic_if_absent,
+    find_repo_root_from, ignore_repo_config_locks, load_global_or_empty, lock_config_write,
+    repo_config_path, report_config_warnings, resolve_global_config, write_atomic_if_absent,
 };
 use outrig::config::{Agent, Config, ImageConfig, LlmProvider, Model, Workspace, merge};
 
@@ -205,6 +205,8 @@ async fn write_repo_config(
             merged_with.display()
         ))
     })?;
+    ignore_repo_config_locks(repo_root)?;
+    let lock = lock_config_write(&cfg_path)?;
     if !write_atomic_if_absent(&cfg_path, &toml_text)? {
         return Err(OutrigError::Configuration(format!(
             "{} already exists; leaving the repo config unchanged.",
@@ -212,6 +214,7 @@ async fn write_repo_config(
         ))
         .into());
     }
+    drop(lock);
     eprintln!();
     eprintln!("[outrig] wrote {}", cfg_path.display());
     Ok(image_name)

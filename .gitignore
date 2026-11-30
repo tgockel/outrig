@@ -2,3 +2,6 @@
 /.cargo
 /.claude/settings.local.json
 /.claude/worktrees/
+
+# Persistent private coordination files created by config writers.
+.*.outrig.lock

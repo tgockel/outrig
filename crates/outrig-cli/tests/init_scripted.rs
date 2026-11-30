@@ -651,9 +651,153 @@ async fn repo_config_created_during_prompts_is_kept_even_with_force() {
             "stop before image setup"
         );
         assert_eq!(
-            std::fs::read_dir(target.parent().unwrap()).unwrap().count(),
+            std::fs::read_dir(target.parent().unwrap())
+                .unwrap()
+                .filter(
+                    |e| e.as_ref().unwrap().file_name() != ".global.toml.outrig.lock"
+                        && e.as_ref().unwrap().file_name() != ".config.toml.outrig.lock"
+                        && e.as_ref().unwrap().file_name() != ".gitignore"
+                )
+                .count(),
             1,
             "no staged temp file should be left behind"
         );
     }
+}
+
+#[tokio::test]
+async fn generated_lock_is_not_committed_and_a_clone_can_add_an_image() {
+    use std::process::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let global = tmp.path().join("global.toml");
+    let (mut prompt, _stderr) = scripted_prompt(ALL_DEFAULTS).await;
+    let mut hf = StubHfTreeFetcher::with_files(Vec::<&str>::new());
+    timeout(
+        TEST_TIMEOUT,
+        run_with(false, Some(&global), &repo, &mut prompt, &mut hf),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let git = |cwd: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", ".agents/"]);
+    let files = git(&repo, &["ls-files"]);
+    assert!(files.contains(".agents/outrig/.gitignore"), "{files}");
+    assert!(!files.contains(".outrig.lock"), "{files}");
+    assert!(
+        repo.join(".agents/outrig/.config.toml.outrig.lock")
+            .is_file()
+    );
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "config",
+        ],
+    );
+    let clone = tmp.path().join("clone");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            repo.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !clone
+            .join(".agents/outrig/.config.toml.outrig.lock")
+            .exists()
+    );
+    let (mut prompt, _stderr) = scripted_prompt(b"\n\n\n").await;
+    timeout(
+        TEST_TIMEOUT,
+        outrig_cli::image_setup::add::run_with(
+            &clone,
+            Some("another".to_string()),
+            false,
+            &mut prompt,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        clone
+            .join(".agents/outrig/images/another/Dockerfile")
+            .is_file()
+    );
+    assert!(
+        git(
+            &clone,
+            &["check-ignore", ".agents/outrig/.config.toml.outrig.lock"]
+        )
+        .contains(".config.toml.outrig.lock")
+    );
+}
+
+#[tokio::test]
+async fn read_only_correct_ignore_allows_init_and_image_add() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let parent = repo.join(".agents/outrig");
+    std::fs::create_dir_all(&parent).unwrap();
+    let ignore = parent.join(".gitignore");
+    let original = b"# hand-maintained\n.*.outrig.lock\ncache/\n";
+    std::fs::write(&ignore, original).unwrap();
+    std::fs::set_permissions(&ignore, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let global = tmp.path().join("global.toml");
+    let (mut prompt, _stderr) = scripted_prompt(ALL_DEFAULTS).await;
+    let mut hf = StubHfTreeFetcher::with_files(Vec::<&str>::new());
+    timeout(
+        TEST_TIMEOUT,
+        run_with(false, Some(&global), &repo, &mut prompt, &mut hf),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (mut prompt, _stderr) = scripted_prompt(b"\n\n\n").await;
+    timeout(
+        TEST_TIMEOUT,
+        outrig_cli::image_setup::add::run_with(
+            &repo,
+            Some("another".to_string()),
+            false,
+            &mut prompt,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(std::fs::read(&ignore).unwrap(), original);
+    assert_eq!(
+        std::fs::metadata(ignore).unwrap().permissions().mode() & 0o7777,
+        0o444
+    );
+    Config::load(&repo, Some(&global)).unwrap();
 }

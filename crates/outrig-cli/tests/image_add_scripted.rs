@@ -41,12 +41,13 @@ fn coding_dockerfile(root: &Path) -> PathBuf {
     root.join(".agents/outrig/images/coding/Dockerfile")
 }
 
-/// The names in `dir`, sorted.
+/// The user-file names in `dir`, sorted, excluding the persistent config lock.
 fn entries(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
+    names.retain(|name| name != ".config.toml.outrig.lock" && name != ".gitignore");
     names.sort();
     names
 }
@@ -1197,5 +1198,73 @@ async fn dockerfile_created_during_prompts_is_only_replaced_with_force() {
             entries(&tmp.path().join(".agents/outrig")),
             ["config.toml", "images"]
         );
+    }
+}
+
+/// #1087: neither --force nor a new image name permits publishing an old
+/// config over edits made while the wizard is asking for answers.
+#[tokio::test]
+async fn config_changed_during_prompts_keeps_both_files() {
+    use outrig_cli::init::prompt::TerminalPrompt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, duplex};
+
+    for force in [false, true] {
+        for edit in [
+            Some("# concurrent edit\n"),
+            Some("[images.coding]\nimage-name = \"alpine\"\n"),
+            None,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            seed_repo(tmp.path(), STANDARD_SEED);
+            let target = coding_dockerfile(tmp.path());
+            if force {
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                std::fs::write(&target, "# existing Dockerfile\n").unwrap();
+            }
+            let config = tmp.path().join(".agents/outrig/config.toml");
+            let (mut stdin_w, stdin_r) = duplex(4096);
+            let (stderr_w, mut stderr_r) = duplex(4096);
+            let mut prompt = TerminalPrompt::new(BufReader::new(stdin_r), stderr_w);
+            let competing_writer = async {
+                stderr_r.read_u8().await.unwrap();
+                match edit {
+                    Some(text) => std::fs::write(&config, text).unwrap(),
+                    None => std::fs::remove_file(&config).unwrap(),
+                }
+                stdin_w.write_all(b"\n\n\n").await.unwrap();
+            };
+            let (result, ()) = timeout(TEST_TIMEOUT, async {
+                tokio::join!(
+                    run_with(tmp.path(), Some("coding".to_string()), force, &mut prompt),
+                    competing_writer
+                )
+            })
+            .await
+            .expect("image add must not hang");
+
+            let msg = result
+                .expect_err("must not publish over a changed config")
+                .to_string();
+            assert!(msg.contains(&config.display().to_string()), "{msg}");
+            assert!(msg.contains("changed") && msg.contains("retry"), "{msg}");
+            assert!(!msg.contains("--force"), "{msg}");
+            assert_eq!(std::fs::read_to_string(&config).ok().as_deref(), edit);
+            if force {
+                assert_eq!(
+                    std::fs::read_to_string(&target).unwrap(),
+                    "# existing Dockerfile\n"
+                );
+                assert_eq!(entries(target.parent().unwrap()), ["Dockerfile"]);
+            } else {
+                assert!(!target.exists());
+                assert!(entries(target.parent().unwrap()).is_empty());
+            }
+            let expected = if edit.is_some() {
+                vec!["config.toml", "images"]
+            } else {
+                vec!["images"]
+            };
+            assert_eq!(entries(config.parent().unwrap()), expected);
+        }
     }
 }

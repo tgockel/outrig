@@ -152,9 +152,12 @@ The generated MCP table starts with `fs`. The run transcript below also uses she
 so the example config includes a manual `shell` entry. Replace `shell-mcp-command` with the
 shell MCP server you install in the image.
 
-Commit the agent config so it travels with the repo:
+Commit the agent config so it travels with the repo. First ensure the private config locks are
+ignored; `outrig init` generates this rule, and manual setups need it too:
 
 ```sh
+$ grep -qxF '.*.outrig.lock' .agents/outrig/.gitignore 2>/dev/null || \
+    printf '\n.*.outrig.lock\n' >> .agents/outrig/.gitignore
 $ git add .agents/ && git commit -m "add outrig config"
 ```
 

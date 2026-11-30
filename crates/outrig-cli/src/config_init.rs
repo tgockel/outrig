@@ -17,7 +17,7 @@ use serde::Serialize;
 use crate::error::{OutrigError, Result};
 use crate::hf::{self, HfTreeFetcher};
 use crate::init::prompt::{self, Field, PromptSource};
-use crate::paths::{global_config_path, write_atomic, write_atomic_noclobber};
+use crate::paths::{global_config_path, lock_config_write, write_atomic, write_atomic_noclobber};
 use outrig::config::{AnthropicOptions, ApiKeyRef, Config, LlmProvider, Model, OpenAiOptions};
 
 /// Public entry: resolve the path, pick a `PromptSource` via
@@ -65,6 +65,8 @@ pub async fn run_with(
     // fails this -- each answer a load would refuse is asked for again where it
     // was given -- so it keeps the module doc true rather than catching a typo.
     Config::load_from_str(&toml_text)?.validate(None)?;
+    // Also coordinate when --global-config explicitly names a repo config.
+    let _lock = lock_config_write(path)?;
     if force {
         write_atomic(path, &toml_text)?;
     } else {

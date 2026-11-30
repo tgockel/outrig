@@ -183,10 +183,364 @@ pub(crate) fn write_if_absent(path: &Path, contents: &str) -> Result<bool> {
 /// create-only conflict) leaves earlier files written and later ones untouched;
 /// the error names any files already published.
 pub(crate) fn write_atomic_all(files: &[(&Path, &str, WriteMode)]) -> Result<()> {
+    write_atomic_all_inner(files, None)
+}
+
+/// Stage every file, then verify the source config before publishing any of
+/// them. The private sibling lock serializes comparison and publication with
+/// other repo-config writers, including create-only init. External editors do
+/// not honor this advisory lock; the comparison detects edits before it, not
+/// edits racing with publication itself. `None` distinguishes an absent source
+/// from an empty file.
+pub(crate) fn write_atomic_all_if_unchanged(
+    files: &[(&Path, &str, WriteMode)],
+    config: &Path,
+    source: Option<&str>,
+) -> Result<()> {
+    write_atomic_all_inner(files, Some((config, source)))
+}
+
+/// Serialize config publication with a persistent private sibling lock file.
+/// Never unlink it: another writer may already have opened the same inode.
+/// Opening the file requires only write/search access to the parent directory,
+/// unlike flocking a directory descriptor. Never hold this across an await.
+pub(crate) fn lock_config_write(path: &Path) -> Result<nix::fcntl::Flock<File>> {
+    let parent = path.parent().ok_or_else(|| {
+        OutrigError::Configuration(format!("path has no parent: {}", path.display()))
+    })?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    fs::create_dir_all(parent).path_ctx("create directory", parent)?;
+    let lock_path = config_lock_path(path)?;
+    let lock = open_config_lock(&lock_path, parent)?;
+    validate_config_lock(&lock, &lock_path)?;
+    Ok(lock)
+}
+
+/// Native path components avoid collisions between non-UTF-8 config names.
+fn config_lock_path(path: &Path) -> Result<PathBuf> {
+    let name = path.file_name().ok_or_else(|| {
+        OutrigError::Configuration(format!("config path has no filename: {}", path.display()))
+    })?;
+    let mut lock = std::ffi::OsString::from(".");
+    lock.push(name);
+    lock.push(".outrig.lock");
+    Ok(path.with_file_name(lock))
+}
+
+fn flock_config(file: File, lock_path: &Path) -> Result<nix::fcntl::Flock<File>> {
+    use nix::fcntl::{Flock, FlockArg};
+    match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+        Ok(lock) => Ok(lock),
+        Err((_, nix::errno::Errno::EWOULDBLOCK)) => Err(OutrigError::Configuration(format!(
+            "config write already in progress at {}; retry when the other writer finishes",
+            lock_path.display()
+        ))),
+        Err((_, err)) => Err(std::io::Error::from(err)).path_ctx("lock config", lock_path),
+    }
+}
+
+/// Initialize and lock the inode before publishing it. Existing entries are
+/// never chmodded, truncated, or removed (only a verified staging alias is
+/// removed). NONBLOCK also prevents FIFO opens
+/// from waiting; NOFOLLOW refuses substituted symlinks.
+fn open_config_lock(lock_path: &Path, parent: &Path) -> Result<nix::fcntl::Flock<File>> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    loop {
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags((libc::O_NOFOLLOW | libc::O_NONBLOCK) as _)
+            .open(lock_path)
+        {
+            Ok(file) => return flock_config(file, lock_path),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err).path_ctx("open config lock", lock_path),
+        }
+        let candidate = stage_config_lock(parent, lock_path)?;
+        let lock = flock_config(candidate.as_file().try_clone()?, lock_path)?;
+        match publish_config_lock(candidate.path(), lock_path, |from, to| {
+            use nix::fcntl::{AT_FDCWD, RenameFlags, renameat2};
+            renameat2(AT_FDCWD, from, AT_FDCWD, to, RenameFlags::RENAME_NOREPLACE)
+        }) {
+            Ok(()) => {
+                let lock = handoff_config_lock(candidate, lock, lock_path)?;
+                validate_config_lock(&lock, lock_path)?;
+                return Ok(lock);
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err).path_ctx("publish config lock", lock_path),
+        }
+    }
+}
+
+/// Disarm unlink-on-drop as soon as publication succeeds. All descriptors
+/// opened through the temporary dentry must close before alias cleanup, even
+/// when reopening the final name or acquiring its flock fails.
+fn handoff_config_lock(
+    candidate: NamedTempFile,
+    staging_lock: nix::fcntl::Flock<File>,
+    lock_path: &Path,
+) -> Result<nix::fcntl::Flock<File>> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let (source, alias) = candidate.into_parts();
+    alias.keep().map_err(|err| err.error)?;
+    drop(source);
+    let final_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(lock_path)
+        .path_ctx("open published config lock", lock_path)?;
+    drop(staging_lock);
+    // A competitor can acquire the final lock during handoff. It can recover
+    // our recorded alias; never unlink it here without holding the final lock.
+    flock_config(final_file, lock_path)
+}
+
+fn stage_config_lock(parent: &Path, target: &Path) -> Result<NamedTempFile> {
+    let mut candidate = tempfile::Builder::new()
+        .prefix(".outrig-config-lock-")
+        .suffix(".outrig.lock")
+        .tempfile_in(parent)
+        .path_ctx("stage config lock in", parent)?;
+    candidate
+        .as_file()
+        .set_permissions(Permissions::from_mode(0o600))
+        .path_ctx("chmod config lock", candidate.path())?;
+    write_config_lock_record(&mut candidate, target)?;
+    Ok(candidate)
+}
+
+const CONFIG_LOCK_MAGIC: &[u8] = b"outrig-config-lock-v1\n";
+
+fn write_config_lock_record(candidate: &mut NamedTempFile, target: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let alias = candidate
+        .path()
+        .file_name()
+        .expect("temp file has a name")
+        .as_bytes();
+    let mut record = CONFIG_LOCK_MAGIC.to_vec();
+    record.extend_from_slice(&(alias.len() as u32).to_le_bytes());
+    record.extend_from_slice(alias);
+    record.extend_from_slice(target.file_name().expect("lock has a name").as_bytes());
+    candidate.write_all(&record)?;
+    candidate.as_file().sync_all()?;
+    Ok(())
+}
+
+/// The record identifies the *only* extra link we may remove. No directory
+/// enumeration is needed, including for a write/search-only config directory.
+/// Empty single-link files from earlier versions remain valid, but unknown
+/// contents and unrelated hard links are refused.
+fn validate_config_lock(file: &File, path: &Path) -> Result<()> {
+    use std::io::{Read as _, Seek as _};
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    let invalid = || {
+        OutrigError::Configuration(format!(
+            "config lock {} must be owned by this user with mode 0600 and be singly linked \
+         (or have only its verified staging alias); invalid lock records are not modified",
+            path.display()
+        ))
+    };
+    let meta = file.metadata().path_ctx("stat config lock", path)?;
+    if !meta.is_file()
+        || meta.uid() != nix::unistd::geteuid().as_raw()
+        || meta.mode() & 0o7777 != 0o600
+        || meta.len() > 2048
+    {
+        return Err(invalid());
+    }
+    let mut reader = file;
+    reader.rewind()?;
+    let mut record = Vec::new();
+    reader.take(2049).read_to_end(&mut record)?;
+    let alias = if record.is_empty() {
+        None
+    } else {
+        let rest = record.strip_prefix(CONFIG_LOCK_MAGIC).ok_or_else(invalid)?;
+        let length = rest.get(..4).ok_or_else(invalid)?;
+        let length = u32::from_le_bytes(length.try_into().expect("four bytes")) as usize;
+        if length == 0 || length > 255 {
+            return Err(invalid());
+        }
+        let name = rest.get(4..4 + length).ok_or_else(invalid)?;
+        let target = rest.get(4 + length..).ok_or_else(invalid)?;
+        let target_name = PathBuf::from(std::ffi::OsString::from_vec(target.to_vec()));
+        if !matches!(
+            target_name.components().collect::<Vec<_>>().as_slice(),
+            [std::path::Component::Normal(_)]
+        ) {
+            return Err(invalid());
+        }
+        if target != path.file_name().expect("lock has a name").as_bytes() {
+            // Casefolding (and other filesystem name equivalence) must be
+            // proven by lookup, not guessed by Unicode or ASCII conversion.
+            // Only a single-linked lock may use this compatibility path:
+            // multi-link recovery still requires the exact recorded target.
+            if meta.nlink() != 1 {
+                return Err(invalid());
+            }
+            let recorded =
+                fs::symlink_metadata(path.with_file_name(&target_name)).map_err(|_| invalid())?;
+            if !recorded.is_file()
+                || recorded.dev() != meta.dev()
+                || recorded.ino() != meta.ino()
+                || recorded.nlink() != 1
+            {
+                return Err(invalid());
+            }
+        }
+        if name == path.file_name().expect("lock has a name").as_bytes()
+            || name == target
+            || !name.starts_with(b".outrig-config-lock-")
+            || !name.ends_with(b".outrig.lock")
+        {
+            return Err(invalid());
+        }
+        let name = PathBuf::from(std::ffi::OsString::from_vec(name.to_vec()));
+        if !matches!(
+            name.components().collect::<Vec<_>>().as_slice(),
+            [std::path::Component::Normal(_)]
+        ) {
+            return Err(invalid());
+        }
+        Some(path.with_file_name(name))
+    };
+    if meta.nlink() == 1 {
+        return Ok(());
+    }
+    if meta.nlink() != 2 {
+        return Err(invalid());
+    }
+    let alias = alias.ok_or_else(invalid)?;
+    let staged = fs::symlink_metadata(&alias).map_err(|_| invalid())?;
+    if !staged.is_file()
+        || staged.dev() != meta.dev()
+        || staged.ino() != meta.ino()
+        || staged.uid() != meta.uid()
+        || staged.mode() != meta.mode()
+        || staged.nlink() != 2
+        || staged.len() != meta.len()
+    {
+        return Err(invalid());
+    }
+    // Never open the alias: an open alias dentry would trigger NFS sillyrename.
+    fs::remove_file(&alias).path_ctx("remove recovered config lock alias", &alias)?;
+    if file.metadata()?.nlink() != 1 {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// NFS and 9p can reject RENAME_NOREPLACE while supporting exclusive hard-link
+/// publication. Both paths preserve an existing destination. The caller must
+/// hand off to a descriptor opened through the final name before removing the
+/// source. The lock record permits recovery if a publisher dies mid-handoff.
+fn publish_config_lock(
+    source: &Path,
+    target: &Path,
+    rename: impl FnOnce(&Path, &Path) -> std::result::Result<(), nix::errno::Errno>,
+) -> std::io::Result<()> {
+    match rename(source, target) {
+        Ok(()) => Ok(()),
+        Err(
+            nix::errno::Errno::EINVAL | nix::errno::Errno::ENOSYS | nix::errno::Errno::EOPNOTSUPP,
+        ) => fs::hard_link(source, target),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Put the portable lock ignore rule in the generated repo config directory
+/// before creating a lock there. Append rather than replacing user rules; an
+/// existing symlink or non-regular file is refused, not followed or modified.
+pub(crate) fn ignore_repo_config_locks(root: &Path) -> Result<()> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let parent = repo_config_path(root)
+        .parent()
+        .expect("repo config has a parent")
+        .to_owned();
+    fs::create_dir_all(&parent).path_ctx("create directory", &parent)?;
+    let path = parent.join(".gitignore");
+    // A correct read-only ignore file needs no append descriptor at all.
+    let existing = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path);
+    match existing {
+        Ok(mut file) => {
+            if !file.metadata()?.is_file() {
+                return Err(OutrigError::Configuration(format!(
+                    "{} must be a regular ignore file",
+                    path.display()
+                )));
+            }
+            let mut contents = Vec::new();
+            file.read_to_end(&mut contents).path_ctx("read", &path)?;
+            if contents
+                .split(|&byte| byte == b'\n')
+                .any(|line| line == b".*.outrig.lock")
+            {
+                return Ok(());
+            }
+        }
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::NotFound | ErrorKind::PermissionDenied
+            ) => {}
+        Err(err) => return Err(err).path_ctx("read lock ignore rules", &path),
+    }
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .path_ctx("open lock ignore rules for append", &path)?;
+    if !file.metadata()?.is_file() {
+        return Err(OutrigError::Configuration(format!(
+            "{} must be a regular ignore file",
+            path.display()
+        )));
+    }
+    file.write_all(b"\n# Private config write locks must not be committed.\n.*.outrig.lock\n")
+        .path_ctx("append lock ignore rule", &path)?;
+    file.sync_all().path_ctx("sync", &path)?;
+    Ok(())
+}
+
+fn write_atomic_all_inner(
+    files: &[(&Path, &str, WriteMode)],
+    check: Option<(&Path, Option<&str>)>,
+) -> Result<()> {
     let staged = files
         .iter()
         .map(|&(path, contents, mode)| stage(path, contents, mode).map(|tmp| (tmp, path, mode)))
         .collect::<Result<Vec<_>>>()?;
+    let _lock = if let Some((config, source)) = check {
+        let lock = lock_config_write(config)?;
+        let current = match fs::read(config) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(err).path_ctx("read", config),
+        };
+        if current.as_deref() != source.map(str::as_bytes) {
+            return Err(OutrigError::Configuration(format!(
+                "{} changed while image add was prompting; retry to use the updated config.",
+                config.display()
+            )));
+        }
+        Some(lock)
+    } else {
+        None
+    };
     let mut published = Vec::new();
     for (tmp, path, mode) in staged {
         let result = match mode {
@@ -1357,6 +1711,472 @@ mod tests {
         assert!(msg.contains("already written") && msg.contains("--force"), "{msg}");
         assert_eq!(fs::read_to_string(&first).unwrap(), "generated");
         assert_eq!(fs::read_to_string(&second).unwrap(), "existing");
+    }
+
+    #[test]
+    fn guarded_publication_distinguishes_absent_and_empty_sources() {
+        for initial in [None, Some("")] {
+            let dir = tempdir().unwrap();
+            let config = dir.path().join("config.toml");
+            let dockerfile = dir.path().join("Dockerfile");
+            if let Some(text) = initial {
+                fs::write(&config, text).unwrap();
+            }
+            // Identical content is safe, including an absent source.
+            write_atomic_all_if_unchanged(
+                &[
+                    (&dockerfile, "FROM scratch", WriteMode::CreateOnly),
+                    (&config, "new config", WriteMode::Replace),
+                ],
+                &config,
+                initial,
+            )
+            .unwrap();
+            assert_eq!(fs::read_to_string(&config).unwrap(), "new config");
+            assert_eq!(fs::read_to_string(&dockerfile).unwrap(), "FROM scratch");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+        }
+
+        for (source, current) in [
+            (None, Some(b"".as_slice())),
+            (Some(""), None),
+            (Some(""), Some(b"\xff".as_slice())),
+        ] {
+            let dir = tempdir().unwrap();
+            let config = dir.path().join("config.toml");
+            let dockerfile = dir.path().join("Dockerfile");
+            if let Some(bytes) = current {
+                fs::write(&config, bytes).unwrap();
+            }
+            let err = write_atomic_all_if_unchanged(
+                &[
+                    (&dockerfile, "generated", WriteMode::CreateOnly),
+                    (&config, "new config", WriteMode::Replace),
+                ],
+                &config,
+                source,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("changed"));
+            assert_eq!(fs::read(&config).ok().as_deref(), current);
+            assert!(!dockerfile.exists());
+            assert_eq!(
+                fs::read_dir(dir.path()).unwrap().count(),
+                1 + usize::from(current.is_some())
+            );
+        }
+    }
+
+    #[test]
+    fn guarded_concurrent_writers_publish_only_one_snapshot() {
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        fs::write(&config, "original").unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = ["first", "second"]
+                .into_iter()
+                .map(|name| {
+                    let config = &config;
+                    let barrier = &barrier;
+                    let root = dir.path();
+                    scope.spawn(move || {
+                        let dockerfile = root.join(name);
+                        barrier.wait();
+                        let result = write_atomic_all_if_unchanged(
+                            &[
+                                (&dockerfile, name, WriteMode::CreateOnly),
+                                (config, name, WriteMode::Replace),
+                            ],
+                            config,
+                            Some("original"),
+                        );
+                        (name, result)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            results.iter().filter(|(_, result)| result.is_ok()).count(),
+            1
+        );
+        for (name, result) in results {
+            match result {
+                Ok(()) => {
+                    assert_eq!(fs::read_to_string(&config).unwrap(), name);
+                    assert_eq!(fs::read_to_string(dir.path().join(name)).unwrap(), name);
+                }
+                Err(err) => {
+                    assert!(
+                        err.to_string().contains("changed")
+                            || err.to_string().contains("write already in progress")
+                    );
+                    assert!(!dir.path().join(name).exists());
+                }
+            }
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn config_lock_survives_config_replacement_and_releases_on_drop() {
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        fs::write(&config, "original").unwrap();
+        let lock = lock_config_write(&config).unwrap();
+        write_atomic(&config, "replacement").unwrap();
+        let err = lock_config_write(&config).unwrap_err();
+        assert!(err.to_string().contains("write already in progress"));
+        drop(lock);
+        let _lock = lock_config_write(&config).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn config_lock_fallback_closes_staging_descriptors_before_cleanup() {
+        use nix::errno::Errno;
+        for unsupported in [Errno::EINVAL, Errno::ENOSYS, Errno::EOPNOTSUPP] {
+            let dir = tempdir().unwrap();
+            let config = dir.path().join("config.toml");
+            let path = config_lock_path(&config).unwrap();
+            let candidate = stage_config_lock(dir.path(), &path).unwrap();
+            let alias = candidate.path().to_owned();
+            let lock = flock_config(candidate.as_file().try_clone().unwrap(), &path).unwrap();
+            publish_config_lock(candidate.path(), &path, |_, _| Err(unsupported)).unwrap();
+            let ino = fs::metadata(&path).unwrap().ino();
+            assert_eq!(fs::metadata(&path).unwrap().nlink(), 2);
+            assert!(
+                lock_config_write(&config)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("write already in progress")
+            );
+            let lock = handoff_config_lock(candidate, lock, &path).unwrap();
+            // NFS sillyrename is dentry-specific: no fd may still refer to
+            // the staging dentry when the recovery routine unlinks it.
+            for fd in fs::read_dir("/proc/self/fd").unwrap() {
+                if let Ok(opened) = fs::read_link(fd.unwrap().path()) {
+                    assert_ne!(opened, alias, "staging descriptor survived handoff");
+                }
+            }
+            validate_config_lock(&lock, &path).unwrap();
+            assert!(!alias.exists());
+            assert_eq!(fs::metadata(&path).unwrap().ino(), ino);
+            assert_eq!(fs::metadata(&path).unwrap().nlink(), 1);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn config_lock_recovers_a_publisher_exit_without_replacing_the_lock() {
+        if let Some(root) = std::env::var_os("OUTRIG_CRASHED_CONFIG_LOCK_TEST") {
+            let root = PathBuf::from(root);
+            let path = config_lock_path(&root.join("config.toml")).unwrap();
+            let candidate = stage_config_lock(&root, &path).unwrap();
+            let lock = flock_config(candidate.as_file().try_clone().unwrap(), &path).unwrap();
+            publish_config_lock(candidate.path(), &path, |_, _| {
+                Err(nix::errno::Errno::EINVAL)
+            })
+            .unwrap();
+            if std::env::var_os("OUTRIG_CONFIG_LOCK_AFTER_HANDOFF").is_some() {
+                let _final_lock = handoff_config_lock(candidate, lock, &path).unwrap();
+                // No destructors: simulate a publisher killed before cleanup.
+                std::process::exit(0);
+            }
+            std::process::exit(0);
+        }
+        for after_handoff in [false, true] {
+            let dir = tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "paths::tests::config_lock_recovers_a_publisher_exit_without_replacing_the_lock"])
+                .env("OUTRIG_CRASHED_CONFIG_LOCK_TEST", dir.path());
+            if after_handoff {
+                child.env("OUTRIG_CONFIG_LOCK_AFTER_HANDOFF", "1");
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let config = dir.path().join("config.toml");
+            let path = config_lock_path(&config).unwrap();
+            let meta = fs::metadata(&path).unwrap();
+            assert_eq!(meta.nlink(), 2);
+            let lock = lock_config_write(&config).unwrap();
+            assert_eq!(lock.metadata().unwrap().ino(), meta.ino());
+            assert_eq!(lock.metadata().unwrap().nlink(), 1);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+            drop(lock);
+            write_atomic_all_if_unchanged(
+                &[(&config, "usable", WriteMode::Replace)],
+                &config,
+                None,
+            )
+            .unwrap();
+            assert_eq!(fs::read_to_string(config).unwrap(), "usable");
+        }
+    }
+
+    #[test]
+    fn config_lock_recovery_rejects_unrelated_aliases() {
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let path = config_lock_path(&config).unwrap();
+        let candidate = stage_config_lock(dir.path(), &path).unwrap();
+        let alias = candidate.path().to_owned();
+        let lock = flock_config(candidate.as_file().try_clone().unwrap(), &path).unwrap();
+        publish_config_lock(candidate.path(), &path, |_, _| {
+            Err(nix::errno::Errno::EINVAL)
+        })
+        .unwrap();
+        let lock = handoff_config_lock(candidate, lock, &path).unwrap();
+        let unrelated = dir.path().join("unrelated");
+        fs::hard_link(&path, &unrelated).unwrap();
+        assert!(validate_config_lock(&lock, &path).is_err());
+        assert!(
+            alias.exists(),
+            "do not remove aliases when there are unrelated extra links"
+        );
+        fs::remove_file(&alias).unwrap();
+        fs::write(&alias, "unrelated data").unwrap();
+        assert!(validate_config_lock(&lock, &path).is_err());
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "unrelated data");
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn lock_record_target_equivalence_requires_a_single_regular_inode() {
+        let dir = tempdir().unwrap();
+        let original = dir.path().join("Global.toml");
+        let alternate = dir.path().join("global.toml");
+        let source = config_lock_path(&original).unwrap();
+        let target = config_lock_path(&alternate).unwrap();
+        let lock = lock_config_write(&original).unwrap();
+        drop(lock);
+        if target.exists() {
+            eprintln!("skipping case-sensitive rejection checks on a casefold directory");
+            return;
+        }
+        // On a case-sensitive filesystem a copied record is not proof that
+        // two names are equivalent, even with identical private permissions.
+        fs::copy(&source, &target).unwrap();
+        assert!(lock_config_write(&alternate).is_err());
+        fs::remove_file(&target).unwrap();
+        fs::hard_link(&source, &target).unwrap();
+        assert!(lock_config_write(&alternate).is_err());
+        fs::remove_file(&target).unwrap();
+        fs::rename(&source, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &source).unwrap();
+        // Following a symlink here would incorrectly accept the record.
+        assert!(lock_config_write(&alternate).is_err());
+        assert!(source.is_symlink());
+        assert!(target.is_file());
+    }
+
+    #[test]
+    fn config_lock_recovery_never_unlinks_the_final_name() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("outrig-config-lock-self");
+        let path = config_lock_path(&config).unwrap();
+        let name = path.file_name().unwrap().as_bytes();
+        let mut record = CONFIG_LOCK_MAGIC.to_vec();
+        record.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        record.extend_from_slice(name);
+        record.extend_from_slice(name);
+        fs::write(&path, &record).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        fs::hard_link(&path, dir.path().join("unrelated")).unwrap();
+        assert!(lock_config_write(&config).is_err());
+        assert_eq!(fs::read(&path).unwrap(), record);
+    }
+
+    #[test]
+    fn config_lock_fallback_never_replaces_a_winner_or_masks_other_errors() {
+        use nix::errno::Errno;
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let path = config_lock_path(&config).unwrap();
+        let candidate = NamedTempFile::new_in(dir.path()).unwrap();
+        let err =
+            publish_config_lock(candidate.path(), &path, |_, _| Err(Errno::EACCES)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert!(!path.exists());
+        let winner = lock_config_write(&config).unwrap();
+        let ino = fs::metadata(&path).unwrap().ino();
+        let err =
+            publish_config_lock(candidate.path(), &path, |_, _| Err(Errno::EINVAL)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), ino);
+        drop(winner);
+        // An unrelated permanent hard link is still rejected, not mistaken
+        // for a publisher's temporary two-link interval.
+        fs::hard_link(&path, dir.path().join("unrelated")).unwrap();
+        assert!(
+            lock_config_write(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("singly linked")
+        );
+    }
+
+    #[test]
+    fn independent_configs_in_the_same_parent_have_independent_locks() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempdir().unwrap();
+        let first = dir.path().join("a.toml");
+        let second = dir.path().join("b.toml");
+        let _first = lock_config_write(&first).unwrap();
+        let _second = lock_config_write(&second).unwrap();
+        assert!(
+            lock_config_write(&first)
+                .unwrap_err()
+                .to_string()
+                .contains("write already in progress")
+        );
+        let invalid = dir.path().join(std::ffi::OsStr::from_bytes(b"\xff.toml"));
+        let replacement = dir.path().join("\u{fffd}.toml");
+        assert_ne!(
+            config_lock_path(&invalid).unwrap(),
+            config_lock_path(&replacement).unwrap()
+        );
+    }
+
+    #[test]
+    fn generated_lock_ignore_preserves_existing_rules_and_is_idempotent() {
+        let dir = tempdir().unwrap();
+        let parent = repo_config_path(dir.path()).parent().unwrap().to_owned();
+        fs::create_dir_all(&parent).unwrap();
+        let ignore = parent.join(".gitignore");
+        fs::write(&ignore, "# user rule\ncache/").unwrap();
+        ignore_repo_config_locks(dir.path()).unwrap();
+        let once = fs::read(&ignore).unwrap();
+        assert!(once.starts_with(b"# user rule\ncache/\n"));
+        ignore_repo_config_locks(dir.path()).unwrap();
+        assert_eq!(fs::read(ignore).unwrap(), once);
+    }
+
+    #[test]
+    fn correct_read_only_lock_ignore_needs_no_write_access() {
+        let dir = tempdir().unwrap();
+        let parent = repo_config_path(dir.path()).parent().unwrap().to_owned();
+        fs::create_dir_all(&parent).unwrap();
+        let path = parent.join(".gitignore");
+        let original = b"# existing rules\n.*.outrig.lock\ncache/\n";
+        fs::write(&path, original).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o444)).unwrap();
+        ignore_repo_config_locks(dir.path()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o444);
+        let target = parent.join("other");
+        fs::write(&target, "not an ignore file").unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(ignore_repo_config_locks(dir.path()).is_err());
+        assert_eq!(fs::read_to_string(target).unwrap(), "not an ignore file");
+    }
+
+    #[test]
+    fn config_lock_supports_write_search_only_directory() {
+        use std::os::unix::process::CommandExt;
+        if let Some(root) = std::env::var_os("OUTRIG_WRITE_ONLY_CONFIG_TEST") {
+            assert!(
+                !nix::unistd::geteuid().is_root(),
+                "permission test must not run as root"
+            );
+            let root = PathBuf::from(root);
+            fs::set_permissions(&root, Permissions::from_mode(0o300)).unwrap();
+            assert!(
+                fs::read_dir(&root).is_err(),
+                "read access must actually be denied"
+            );
+            let config = root.join("config.toml");
+            let dockerfile = root.join("Dockerfile");
+            {
+                let _lock = lock_config_write(&config).unwrap();
+                assert!(write_atomic_if_absent(&config, "initial").unwrap());
+            }
+            write_atomic_all_if_unchanged(
+                &[
+                    (&dockerfile, "FROM scratch", WriteMode::CreateOnly),
+                    (&config, "updated", WriteMode::Replace),
+                ],
+                &config,
+                Some("initial"),
+            )
+            .unwrap();
+            fs::set_permissions(&root, Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(fs::read_to_string(config).unwrap(), "updated");
+            assert_eq!(fs::read_to_string(dockerfile).unwrap(), "FROM scratch");
+            return;
+        }
+        let tmp = tempdir().unwrap();
+        fs::set_permissions(tmp.path(), Permissions::from_mode(0o755)).unwrap();
+        let root = tmp.path().join("config");
+        fs::create_dir(&root).unwrap();
+        let executable = tmp.path().join("permission-test");
+        fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        fs::set_permissions(&executable, Permissions::from_mode(0o755)).unwrap();
+        let mut cmd = std::process::Command::new(executable);
+        cmd.current_dir(tmp.path());
+        cmd.args([
+            "--exact",
+            "paths::tests::config_lock_supports_write_search_only_directory",
+        ])
+        .env("OUTRIG_WRITE_ONLY_CONFIG_TEST", &root);
+        if nix::unistd::geteuid().is_root() {
+            nix::unistd::chown(&root, Some(65534.into()), Some(65534.into())).unwrap();
+            cmd.uid(65534).gid(65534);
+        }
+        // With root, a different account already owns a private lock in this
+        // parent. Its independent config must not prevent the child's write.
+        let _other_user_lock = if nix::unistd::geteuid().is_root() {
+            Some(lock_config_write(&root.join("other.toml")).unwrap())
+        } else {
+            None
+        };
+        let output = cmd.output().unwrap();
+        fs::set_permissions(&root, Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn config_lock_ignores_directory_flock_and_rejects_unsafe_siblings() {
+        use nix::fcntl::{Flock, FlockArg};
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let _directory_lock =
+            Flock::lock(File::open(dir.path()).unwrap(), FlockArg::LockExclusive).unwrap();
+        let lock = lock_config_write(&config).unwrap();
+        let path = dir.path().join(".config.toml.outrig.lock");
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+        assert_eq!(meta.uid(), nix::unistd::geteuid().as_raw());
+        drop(lock);
+        fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            lock_config_write(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("mode 0600")
+        );
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o644);
+        fs::remove_file(&path).unwrap();
+        let target = dir.path().join("unrelated");
+        fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(lock_config_write(&config).is_err());
+        assert_eq!(fs::read_to_string(target).unwrap(), "keep");
     }
 
     #[test]
