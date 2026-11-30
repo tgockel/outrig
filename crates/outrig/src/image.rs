@@ -721,6 +721,7 @@ async fn refuse_session_path_in_build_context(
             dir: session_path.to_path_buf(),
             context,
             git_context,
+            context_root: session_path_logical == context_canon,
             whole_tree: ignored,
         }
     } else {

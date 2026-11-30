@@ -219,7 +219,7 @@ pub enum OutrigError {
         } else {
             "nothing excludes it there"
         },
-        remedy = if !*git_context {
+        remedy = if !*git_context || *context_root {
             ""
         } else if *whole_tree {
             ", or retain a non-ignored input in the affected context tree so ignore rules apply"
@@ -233,8 +233,10 @@ pub enum OutrigError {
         image: String,
         dir: PathBuf,
         context: PathBuf,
-        /// The build context has an owning Git repository, so ignore rules can apply.
+        /// The build context has an owning Git repository; ignore rules can apply below its root.
         git_context: bool,
+        /// The session directory is the build context root, which cannot be ignored.
+        context_root: bool,
         /// An ignore match was overridden by whole-tree hashing.
         whole_tree: bool,
     },

@@ -1092,6 +1092,7 @@ pub outrig::error::OutrigError::Process::program: &'static str
 pub outrig::error::OutrigError::Process::stderr_tail: alloc::string::String
 #[non_exhaustive] pub outrig::error::OutrigError::SessionDirInBuildContext
 pub outrig::error::OutrigError::SessionDirInBuildContext::context: std::path::PathBuf
+pub outrig::error::OutrigError::SessionDirInBuildContext::context_root: bool
 pub outrig::error::OutrigError::SessionDirInBuildContext::dir: std::path::PathBuf
 pub outrig::error::OutrigError::SessionDirInBuildContext::git_context: bool
 pub outrig::error::OutrigError::SessionDirInBuildContext::image: alloc::string::String

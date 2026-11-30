@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Session directories equal to a build context root now offer only relocation, since ignore
+  rules cannot exclude the root even in a Git-owned context. (#1033)
+
 - Session paths excluded by missing skip-worktree `.gitignore` files are admitted inside
   build contexts, matching the context hasher while preserving literal-path handling and
   file-shaped registry-entry checks. Tracked entries that expose directory creation or

@@ -104,11 +104,15 @@ under -- lies inside an `[images.<name>]` build's context and nothing excludes i
 refuses the run before anything is hashed or built, naming the directory. Left unchecked, the
 session's own writes (`session.json`, `logs/`, and under `-v` a live transcript) would land in
 what the image's cache key hashes, so every build of it would finish only to be discarded and
-retried. Point `--session-dir` or `--session-root` outside the build context, or exclude it with
-a `.gitignore` rule, to fix it. An ignore rule is not enough if an unignored symlink in the
-context reaches the session path: the cache key follows the link and includes its target even
-when that target is ignored. In that case the refusal names both the session path and the
-symlink. Move the session path outside the context, or remove or ignore the symlink as well.
+retried. Point `--session-dir` or `--session-root` outside the build context to fix it. If the
+context belongs to a Git repository and the session path is *below* the context root, a
+`.gitignore` rule can also exclude it, provided a non-ignored input remains in the affected
+context tree; otherwise the tree is hashed whole and the path is still included. Ignore rules
+cannot exclude the context root itself or any path in a non-Git context, so relocation is the
+only remedy in those cases. An ignore rule is not enough if an unignored symlink in the context
+reaches the session path: the cache key follows the link and includes its target even when that
+target is ignored. In that case the refusal names both the session path and the symlink. Move
+the session path outside the context, or remove or ignore the symlink as well.
 
 ## `outrig ls`
 

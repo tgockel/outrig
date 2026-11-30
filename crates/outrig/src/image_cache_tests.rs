@@ -2434,7 +2434,7 @@ async fn refuse_session_dir_refuses_inside_a_non_git_context() {
     assert!(
         matches!(
             &err,
-            OutrigError::SessionDirInBuildContext { image, dir: d, context, git_context: false, whole_tree: false }
+            OutrigError::SessionDirInBuildContext { image, dir: d, context, git_context: false, context_root: false, whole_tree: false }
                 if image == "tool" && d == &dir && context == &ctx_canon
         ),
         "got {err}"
@@ -2525,6 +2525,40 @@ async fn refuse_session_dir_refuses_the_context_root_itself() {
     refuse_session_dir_in_build_context("tool", &cfg, Path::new("/"), &ctx_canon, &ctx_canon)
         .await
         .expect_err("the context root itself cannot be excluded from its own build");
+}
+
+/// #1033: the context root is never subject to ignore rules, even when its
+/// repository is an ancestor and the Dockerfile sits outside an empty context.
+#[tokio::test]
+async fn session_dir_at_git_owned_context_root_only_offers_relocation() {
+    let repo = make_ctx(&[
+        ("Dockerfile", "FROM alpine\n"),
+        (".gitignore", "/context/\n"),
+    ]);
+    git_init(repo.path());
+    let context = repo.path().join("context");
+    std::fs::create_dir(&context).unwrap();
+    let root = std::fs::canonicalize(&context).unwrap();
+    let cfg = ImageConfig::from_dockerfile(repo.path().join("Dockerfile"), &context);
+
+    let err = refuse_session_dir_in_build_context("tool", &cfg, Path::new("/"), &root, &root)
+        .await
+        .expect_err("the context root cannot be excluded by Git ignore rules");
+    assert!(matches!(
+        &err,
+        OutrigError::SessionDirInBuildContext {
+            git_context: true,
+            context_root: true,
+            whole_tree: false,
+            ..
+        }
+    ));
+    let message = err.to_string();
+    assert_eq!(
+        message.split_once("help: ").unwrap().1,
+        "pass --session-dir or --session-root outside the build context",
+        "{message}",
+    );
 }
 
 /// #909: in a git context, a `.gitignore` rule that excludes the directory
