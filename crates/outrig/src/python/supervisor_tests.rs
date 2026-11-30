@@ -674,6 +674,7 @@ mod e2e {
         let dir = install(
             root.path(),
             Install {
+                native: None,
                 python: python(),
                 requires: &["pure==1.0".to_string()],
                 env: &pip_env(wheel_links()),
@@ -741,6 +742,7 @@ mod e2e {
             .block_on(install(
                 root.path(),
                 Install {
+                    native: None,
                     python: python(),
                     requires: &["GitPython==3.2.0".to_string()],
                     env: &[],
@@ -800,4 +802,37 @@ mod e2e {
         );
         assert_eq!(out, format!("{head} {}\n", tree.display()));
     }
+}
+
+#[test]
+fn binding_paths_precede_site_packages_but_not_the_standard_library() {
+    let code = format!(
+        r#"
+ns = {{"__name__": "test_bootstrap"}}
+exec({program:?}, ns)
+import sys, site
+site.getsitepackages = lambda: ["native-site"]
+sys.path[:] = ["stdlib", "native-site", "pth-added"]
+ns["_import_paths"](["outrig", "rpyc", "first", "second"])
+print(sys.path)
+sys.path[:] = ["stdlib"]
+ns["_import_paths"](["outrig", "rpyc", "first", "second"])
+print(sys.path)
+"#,
+        program = supervisor::PROGRAM
+    );
+    let out = Command::new(python())
+        .args(["-I", "-c", &code])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "['stdlib', 'outrig', 'rpyc', 'first', 'second', 'native-site', 'pth-added']\n\
+         ['stdlib', 'outrig', 'rpyc', 'first', 'second']\n"
+    );
 }

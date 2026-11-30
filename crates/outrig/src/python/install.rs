@@ -1,7 +1,7 @@
-//! A binding's packages, and application code's: its `requires`, installed once, pure Python
-//! only, into a cache keyed by the requirement set.
+//! Requirement sets installed once: pure wheels for the static interpreter, or native wheels
+//! for factory bindings running on the operator's Python.
 //!
-//! The payload's own pip installs the set into `bindings/<hash>/` under the cache root, which the
+//! By default, the payload's own pip installs the set into `bindings/<hash>/` under the cache root, which the
 //! binding process imports from and the container later mounts read-only
 //! (`hosted-objects.md`). Only pure Python can load on either side -- the payload is a static
 //! build with no way to load an extension module -- and this pip offers only the bare
@@ -21,7 +21,10 @@
 //! a network may require; the key stays the requirement set, so changing the configured index
 //! reinstalls nothing, and removing the cache directory does.
 //!
-//! Nothing in production installs a requirement set yet; `0003-20` does.
+//! With `[host] python`, bindings use that checked interpreter and its pip. Compiled wheels
+//! are allowed, source builds still disabled, and the cache also includes the interpreter's
+//! version and platform identity. These installs are host-only, including pure sets: none is
+//! mounted into the container. Application requirements still use the static, pure-only policy.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::ffi::OsString;
@@ -83,7 +86,9 @@ pub(crate) fn bindings_dir() -> Result<PathBuf> {
 
 /// One requirement set to install.
 pub(crate) struct Install<'a> {
-    /// The payload's `python3`, whose pip installs.
+    /// A checked native interpreter's version/platform identity; None enforces pure wheels.
+    pub(crate) native: Option<&'a str>,
+    /// The selected interpreter, whose pip installs.
     pub(crate) python: &'a Path,
     /// Requirement specifiers, as a `[bindings.<name>]` entry's `requires` lists them.
     pub(crate) requires: &'a [String],
@@ -97,7 +102,12 @@ pub(crate) struct Install<'a> {
 /// it finds. A failure names the requirement and the reason, and leaves no directory in `root`.
 pub(crate) async fn install(root: &Path, install: Install<'_>) -> Result<PathBuf> {
     let set = requirement_set(install.requires)?;
-    let dir = root.join(hash(&set));
+    let native = install.native.map(str::to_owned);
+    let key = match native.as_deref() {
+        Some(identity) => hash(&["native-v1".into(), identity.into(), set.join("\n")]),
+        None => hash(&set),
+    };
+    let dir = root.join(key);
     if dir.is_dir() {
         return Ok(dir);
     }
@@ -109,7 +119,17 @@ pub(crate) async fn install(root: &Path, install: Install<'_>) -> Result<PathBuf
     // dropped it.
     supervise::blocking(move |dropped| {
         payload::locked_once(&target, || {
-            install_into(&root, &target, &python, &set, &env, dropped)
+            install_into(
+                &root,
+                &target,
+                Install {
+                    python: &python,
+                    requires: &set,
+                    env: &env,
+                    native: native.as_deref(),
+                },
+                dropped,
+            )
         })
     })
     .await
@@ -207,11 +227,10 @@ fn hash(set: &[String]) -> String {
 fn install_into(
     root: &Path,
     target: &Path,
-    python: &Path,
-    set: &[String],
-    env: &[(OsString, OsString)],
+    install: Install<'_>,
     dropped: &dyn Fn() -> bool,
 ) -> Result<()> {
+    let set = install.requires;
     let stage = tempfile::Builder::new()
         .prefix(".install-")
         .tempdir_in(root)
@@ -222,10 +241,12 @@ fn install_into(
             .suffix(".json")
             .tempfile_in(root)
             .path_ctx("create a file in", root)?;
-        run_pip(python, stage.path(), report.path(), set, env, dropped)?;
+        run_pip(&install, stage.path(), report.path(), dropped)?;
         let dists = dists(stage.path())?;
         check_reported(&dists, report.path(), set)?;
-        check_pure(stage.path(), &dists, set)?;
+        if install.native.is_none() {
+            check_pure(stage.path(), &dists, set)?;
+        }
     }
     match std::fs::rename(stage.path(), target) {
         Ok(()) => Ok(()),
@@ -235,13 +256,23 @@ fn install_into(
 }
 
 fn run_pip(
-    python: &Path,
+    install: &Install<'_>,
     stage: &Path,
     report: &Path,
-    set: &[String],
-    env: &[(OsString, OsString)],
     dropped: &dyn Fn() -> bool,
 ) -> Result<()> {
+    let Install {
+        python,
+        requires: set,
+        env,
+        native,
+    } = install;
+    let native = native.is_some();
+    let program = if native {
+        PIP.replace("only pure-Python wheels", "only wheels")
+    } else {
+        PIP.into()
+    };
     // Its output goes to a file rather than pipes, so nothing has to read it while pip runs and
     // this is free to watch for the install being dropped.
     let mut output = tempfile::tempfile()?;
@@ -249,7 +280,7 @@ fn run_pip(
         .args([
             "-I",
             "-c",
-            PIP,
+            &program,
             "install",
             "--only-binary=:all:",
             "--target",
@@ -263,7 +294,7 @@ fn run_pip(
             "--progress-bar",
             "off",
         ])
-        .args(set)
+        .args(*set)
         // Settings in the user's pip configuration that would refuse an install into a cache
         // directory, or send it elsewhere -- or nowhere -- with a clean exit and an empty
         // stage, are each overridden; the rest of the configuration stands.
@@ -302,8 +333,13 @@ fn run_pip(
         .find_map(|line| line.strip_prefix("ERROR: No matching distribution found for "))
         .map(|req| format!("no wheel satisfies {}, and ", req.trim()))
         .unwrap_or_default();
+    let rule = if native {
+        "only wheels are installed; nothing is built on the host"
+    } else {
+        RULE
+    };
     Err(OutrigError::Configuration(format!(
-        "cannot install {}: {unmet}{RULE}; pip ran with --only-binary=:all:, so a requirement \
+        "cannot install {}: {unmet}{rule}; pip ran with --only-binary=:all:, so a requirement \
          that ships only a source distribution cannot be hosted until a wheel of it exists. pip \
          said:\n{}",
         render(set),
@@ -518,6 +554,7 @@ mod tests {
             .block_on(install(
                 root,
                 Install {
+                    native: None,
                     python: python(),
                     requires: &requires,
                     env,
@@ -739,6 +776,7 @@ mod tests {
                 install(
                     &root,
                     Install {
+                        native: None,
                         python: python(),
                         requires: &["pure==1.0".to_string()],
                         env: &env,
@@ -749,8 +787,18 @@ mod tests {
         };
         // The first session's install, done while the waiter holds for the lock.
         let real = pip_env(wheel_links());
-        install_into(root.path(), &dir, python(), &set, &real, &|| false)
-            .expect("the first install");
+        install_into(
+            root.path(),
+            &dir,
+            Install {
+                python: python(),
+                requires: &set,
+                env: &real,
+                native: None,
+            },
+            &|| false,
+        )
+        .expect("the first install");
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(!waiter.is_finished(), "the waiter waited for the lock");
         drop(held);
@@ -791,6 +839,7 @@ mod tests {
         let mut running = Tracked::new(install(
             root.path(),
             Install {
+                native: None,
                 python: &fake,
                 requires: &requires,
                 env: &[],
@@ -824,6 +873,102 @@ mod tests {
             "the stage is left: {:?}",
             entries(root.path())
         );
+    }
+
+    #[tokio::test]
+    async fn native_installs_allow_compiled_wheels_and_separate_cache_identities() {
+        let root = tempfile::tempdir().unwrap();
+        let (python, links) = tokio::task::spawn_blocking(|| (python(), wheel_links()))
+            .await
+            .unwrap();
+        let env = pip_env(links);
+        let requires = ["needs_compiled==1.0".to_string()];
+        let get = |identity| {
+            install(
+                root.path(),
+                Install {
+                    python,
+                    native: Some(identity),
+                    requires: &requires,
+                    env: &env,
+                },
+            )
+        };
+        let first = get("CPython 3.13 platform A").await.unwrap();
+        assert_eq!(get("CPython 3.13 platform A").await.unwrap(), first);
+        assert!(first.join("compiled.py").exists());
+        let other_version = get("CPython 3.13.1 platform A").await.unwrap();
+        let other_platform = get("CPython 3.13 platform B").await.unwrap();
+        assert_ne!(first, other_version);
+        assert_ne!(first, other_platform);
+        assert!(
+            install(
+                root.path(),
+                Install {
+                    python,
+                    native: None,
+                    requires: &requires,
+                    env: &env,
+                }
+            )
+            .await
+            .is_err(),
+            "a native cache must not bypass the static rule"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_installs_still_refuse_source_builds() {
+        let root = tempfile::tempdir().unwrap();
+        let (python, links) = tokio::task::spawn_blocking(|| (python(), wheel_links()))
+            .await
+            .unwrap();
+        let env = pip_env(links);
+        let said = install(
+            root.path(),
+            Install {
+                python,
+                native: Some("native"),
+                requires: &["needs_url".into()],
+                env: &env,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(said.contains("nothing is built on the host"), "{said}");
+        assert!(!said.contains("only pure-Python wheels"), "{said}");
+        assert!(entries(root.path()).is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires OUTRIG_TEST_HOST_PYTHON with pip installed"]
+    async fn operator_pip_refuses_a_transitive_source_archive_before_its_backend_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let python = std::env::var_os("OUTRIG_TEST_HOST_PYTHON").expect("a native Python");
+        let links = tokio::task::spawn_blocking(wheel_links).await.unwrap();
+        let mut env = pip_env(links);
+        let canary = root.path().join("backend-ran");
+        env.push(("OUTRIG_CANARY".into(), canary.clone().into_os_string()));
+        let error = install(
+            root.path(),
+            Install {
+                python: Path::new(&python),
+                native: Some("operator"),
+                requires: &["needs_url".into()],
+                env: &env,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("is a source distribution")
+                && error.contains("nothing is built on the host"),
+            "{error}"
+        );
+        assert!(!canary.exists(), "source code ran: {error}");
+        assert!(entries(root.path()).is_empty());
     }
 
     #[test]
@@ -932,6 +1077,7 @@ mod tests {
                 .block_on(install(
                     root.path(),
                     Install {
+                        native: None,
                         python: Path::new("/nonexistent/python3"),
                         requires: &requires,
                         env: &[],

@@ -166,7 +166,7 @@ beside the harness for an application that runs both.
   carry their own rule.
 - Host objects the agent uses as ordinary Python, with the library's own calling convention: a
   call blocks the agent's loop while the host works, and `asyncio.to_thread` keeps it turning. An
-  operator declares a binding -- a factory from a pure-Python package, run on the host in the
+  operator declares a binding -- a factory from a package, pure Python by default, run in the
   session's bindings process -- or a host program injects an object it already holds, and agent
   code gets the object under a name: a GitPython `Repo` as `repo`, say. When a session has
   bindings, host directories
@@ -388,12 +388,13 @@ added.
   in the sandbox that holds a credential from its config; what the container runtime passes in on
   its own is outside that -- podman forwards the host's proxy variables, and a proxy URL can carry
   a password -- and so is what an operator's image, workspace, or mounts hold.
-- Compiled hosted libraries and non-Linux hosts. A binding runs the embedded static CPython on
-  the host, which loads pure-Python packages only and is built for Linux.
+- Non-Linux hosts. The default embedded interpreter and the engine's supervision are Linux-only.
+  Compiled hosted libraries are supported with global `[host] python` (#935), using host-only,
+  interpreter-keyed wheel installs; the agent's interpreter stays static.
 - ~~MCP servers presented as Python objects (`mcp-wrappers.md`).~~ Taken up on 2026-10-28: a Rust
   service is presented to agent Python by `0003-44` (`services.md`), and MCP services by
   `0003-54` through `0003-57` (`mcp-presenter.md`). `mcp-wrappers.md` records the route that was
-  deferred and why the Python MCP SDK cannot run here, which still holds.
+  deferred and why the Python MCP SDK cannot run in the static container interpreter.
 - Restarting a dead interpreter in place. An interpreter that dies ends the session. The
   continuation added on 2026-10-28 is a new session from a save, with the reset notice and no
   replay of executed code (`0003-58` through `0003-65`, `continuation.md`), never a restart in the

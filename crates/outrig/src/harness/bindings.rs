@@ -5,8 +5,9 @@
 //! One process on the host holds every binding of a session, which `python::supervisor` starts
 //! and stops. Its order -- the global config's, then the repository's, then the owner's, by name
 //! within each -- is the order the agent is told of them in, the order their factories are
-//! called in, and the order their package directories go on `sys.path`, the process's and the
-//! interpreter's alike, which decides which version of a package two bindings share both import.
+//! called in, and the order their package directories go on `sys.path`, which decides which
+//! version of a shared package wins. Native installs stay on the host; default pure installs
+//! also go on the container interpreter's path.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -173,10 +174,15 @@ pub(crate) async fn approve(declared: Vec<Declared>, setup: &Setup<'_>) -> Vec<D
     kept
 }
 
-/// Install each binding's requirement set, each distinct set once and all at once, and say where
-/// each one's packages are, in `declared`'s order.
-pub(crate) async fn install(declared: &[Declared], setup: &Setup<'_>) -> Result<Vec<PathBuf>> {
-    let python = payload::host_python().await?;
+/// The packages in declaration order and the checked interpreter that installed them.
+pub(crate) struct Installed {
+    python: crate::python::host_python::Python,
+    packages: Vec<PathBuf>,
+}
+
+/// Select and check the interpreter once, then install distinct requirement sets concurrently.
+pub(crate) async fn install(declared: &[Declared], setup: &Setup<'_>) -> Result<Installed> {
+    let python = crate::python::host_python::select(setup.config.host.python(), setup.cwd).await?;
     let root = &setup.places.packages_root;
     tokio::fs::create_dir_all(root)
         .await
@@ -185,7 +191,8 @@ pub(crate) async fn install(declared: &[Declared], setup: &Setup<'_>) -> Result<
         install::install(
             root,
             Install {
-                python: &python,
+                native: python.native.as_deref(),
+                python: &python.path,
                 requires: &binding.spec.binding.requires,
                 env: &setup.places.pip_env,
             },
@@ -199,7 +206,8 @@ pub(crate) async fn install(declared: &[Declared], setup: &Setup<'_>) -> Result<
         })
     });
     // Two bindings with one set wait on its lock, and the second finds the first's install.
-    futures_util::future::try_join_all(installs).await
+    let packages = futures_util::future::try_join_all(installs).await?;
+    Ok(Installed { python, packages })
 }
 
 /// What the process holding `declared` is told of it: its factory, called with every `{ path }`
@@ -234,12 +242,13 @@ fn inherited_env(config: &Config) -> Option<Vec<(OsString, OsString)>> {
 /// what it raised, and nothing of the process is left running.
 pub(crate) async fn start(
     declared: Vec<Declared>,
-    packages: Vec<PathBuf>,
+    installed: Installed,
     setup: &Setup<'_>,
 ) -> Result<Bindings> {
     if declared.is_empty() {
         return Ok(Bindings::default());
     }
+    let Installed { python, packages } = installed;
     let factories = declared
         .iter()
         .map(|declared| lower(declared, setup.repo_root))
@@ -251,14 +260,15 @@ pub(crate) async fn start(
             .map(|(declared, dir)| (!declared.spec.binding.requires.is_empty()).then_some(dir))
             .collect(),
         declared,
+        host_only: python.native.is_some(),
         ..Bindings::default()
     };
-    let (python, rpyc_dir) = (payload::host_python().await?, payload::rpyc_dir().await?);
+    let rpyc_dir = payload::rpyc_dir().await?;
     let inherited = inherited_env(setup.config);
     let process = supervisor::start(Spec {
-        python: &python,
+        python: &python.path,
         rpyc_dir: &rpyc_dir,
-        paths: bindings.package_dirs(),
+        paths: bindings.host_package_dirs(),
         bindings: factories,
         cwd: Some(setup.cwd),
         env: setup.env.or(inherited.as_deref()),
@@ -279,6 +289,8 @@ const FINISH_WAIT: Duration = Duration::from_secs(5);
 #[derive(Debug, Default)]
 pub(crate) struct Bindings {
     declared: Vec<Declared>,
+    /// Native installs are host-only, even when their wheels happen to be pure.
+    host_only: bool,
     /// Each binding's package directory on the host, or `None` when it requires nothing.
     packages: Vec<Option<PathBuf>>,
     /// The vendored RPyC's directory on the host, which the interpreter imports too.
@@ -314,7 +326,18 @@ impl Bindings {
             .iter()
             .map(|declared| Brief {
                 name: declared.name.clone(),
-                description: declared.spec.binding.description.clone(),
+                description: if self.host_only {
+                    format!(
+                        "{}\nThis binding uses the operator's host Python. Its packages are not \
+                        mounted in the container, even if pure Python. Use help() on proxies; \
+                        do not rely on importing its classes for isinstance or except. Catch \
+                        unavailable library exceptions with rpyc.core.vinegar.GenericException \
+                        (or Exception); built-in exceptions retain their built-in types.",
+                        declared.spec.binding.description
+                    )
+                } else {
+                    declared.spec.binding.description.clone()
+                },
                 type_name: self
                     .process
                     .as_ref()
@@ -325,9 +348,17 @@ impl Bindings {
             .collect()
     }
 
-    /// Each distinct package directory on the host, in the bindings' order: the order they go
-    /// on `sys.path`, the bindings process's and the interpreter's alike.
+    /// Package directories safe to mount and import in the static container interpreter.
+    /// Native installs are never exported, including sets consisting only of pure wheels.
     pub(crate) fn package_dirs(&self) -> Vec<&Path> {
+        if self.host_only {
+            Vec::new()
+        } else {
+            self.host_package_dirs()
+        }
+    }
+
+    fn host_package_dirs(&self) -> Vec<&Path> {
         let mut dirs: Vec<&Path> = Vec::new();
         for dir in self.packages.iter().filter_map(Option::as_deref) {
             if !dirs.contains(&dir) {

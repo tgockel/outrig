@@ -118,9 +118,7 @@ pub(crate) async fn launch(spec: Spec<'_>) -> Result<Launched> {
     )?;
     let python = match spec.python {
         Some(path) => {
-            // Resolve before `current_dir`, and preserve the venv's symlink rather than its
-            // target: Python locates pyvenv.cfg relative to the executable it was given.
-            std::path::absolute(spec.cwd.map_or_else(|| path.into(), |cwd| cwd.join(path)))?
+            super::host_python::resolve(path, spec.cwd.unwrap_or_else(|| Path::new(".")))?
         }
         None => payload::host_python().await?,
     };

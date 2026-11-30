@@ -8209,3 +8209,16 @@ fn host_python_is_not_silently_dropped_from_a_global_file_or_allowed_in_a_repo_f
         .to_string();
     assert!(error.contains("[host].python"), "{error}");
 }
+
+#[test]
+fn a_global_host_python_name_is_kept_for_path_search_at_launch() {
+    let root = tempfile::tempdir().unwrap();
+    let global = root.path().join("config.toml");
+    std::fs::write(&global, "[host]\npython = 'python3'\n").unwrap();
+    let cfg = Config::load_global(&global).unwrap();
+    assert_eq!(cfg.host.python(), Some(std::path::Path::new("python3")));
+    assert_eq!(
+        merge(cfg, Config::default()).host.python(),
+        Some(std::path::Path::new("python3"))
+    );
+}

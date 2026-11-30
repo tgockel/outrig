@@ -897,9 +897,10 @@ fn exceptions_arrive_typed_where_their_module_imports() {
         &with_root(&format!(
             r#"
             import sys
+            from rpyc.core.vinegar import GenericException
             try:
                 root.raise_fixture()
-            except Exception as e:
+            except GenericException as e:
                 print("generic:", type(e).__name__, type(e).__module__, e.args, e.status,
                       "File" in str(e), "Traceback (most recent" in str(e))
             sys.path.append({fixture:?})

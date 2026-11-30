@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `[host] python` and `run-new --python` accept bare names such as `python3`, searched on the
+  host's `PATH`. Slash-bearing values retain their explicit-path rules and venv symlinks;
+  bindings reuse one resolved executable for their version probe, pip and factory process.
+
+- Factory bindings in `run-new` use global `[host] python`, allowing libraries with compiled
+  dependencies. Requirements remain wheels-only and their installs stay on the host, even for
+  pure sets. `--python` still overrides only the host program, not its sessions' bindings; the
+  static default is unchanged (#935).
+
 - `run-new --python <path>` and global `[host] python` select a host program's interpreter,
   including a virtual environment with compiled libraries. CPython >=3.12,<3.14 is checked before
   the script runs. The default static payload, agent interpreter and factory bindings are

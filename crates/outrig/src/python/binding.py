@@ -190,6 +190,15 @@ def _read(handle, stream):
                 _diag(f"ignored a line: {e}")
 
 
+def _import_paths(paths):
+    """Insert engine and requirement paths before site-packages, but after the standard library."""
+    import site
+
+    sites = site.getsitepackages()
+    at = next((i for i, path in enumerate(sys.path) if path in sites), len(sys.path))
+    sys.path[at:at] = paths
+
+
 def main():
     if len(sys.argv) != 3:
         _diag(f"usage: python3 -I -c <program> <package-dir> <rpyc-dir>; got {sys.argv[1:]!r}")
@@ -209,17 +218,16 @@ def main():
     # place, a death since then is delivered now. Before the factories, which may start programs.
     signal.signal(DEATH_SIGNAL, lambda *_: _die("the owner is gone"))
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {DEATH_SIGNAL})
-    # After the standard library, so no directory can replace a module this program imports.
-    sys.path += [package, rpyc_dir]
+    stream = os.fdopen(_PROTO_IN, "rb")
+    paths, bindings = _arguments(stream.readline())
+    # Keep the standard library first, then OutRig and its vendored RPyC, then requirement
+    # sets in session order. A native Python's preinstalled packages are fallbacks, not a way
+    # to override a binding's pinned requirements or the engine's transport implementation.
+    _import_paths([package, rpyc_dir, *paths])
     import rpyc
     from outrig import _serve
 
     server = _serve.Server(_serve.connection_class(rpyc), _write, _diag)
-    stream = os.fdopen(_PROTO_IN, "rb")
-    paths, bindings = _arguments(stream.readline())
-    # In the session's order, which decides between two bindings that hold different versions of
-    # one package, as the container's `sys.path` does.
-    sys.path.extend(paths)
     types = {}
     for name, factory, args, kwargs, serialize in bindings:
         module, _, attr = factory.partition(":")

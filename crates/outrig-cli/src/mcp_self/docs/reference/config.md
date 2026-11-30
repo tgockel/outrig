@@ -514,7 +514,7 @@ it yet.
 
 ## `[host]`
 
-How `outrig run-new <script.py>` treats the Python program it runs on the host:
+Host-side Python settings for `run-new` programs and factory bindings:
 
 ```toml
 [host]
@@ -530,15 +530,28 @@ python = "/home/me/.venvs/outrig/bin/python"
   signal; at most `3600`. `outrig run-new --grace <secs>` overrides it for one invocation. See
   [Host programs](https://tgockel.github.io/outrig/usage/host-programs.html#signals-and-the-grace).
 
-- `python`: the host program's executable path, global configuration only; a repository cannot
-  select a host executable. `run-new --python <path>` overrides it. Relative config paths resolve
-  against the global file's directory; a leading `~` expands. Without it, the static payload is
-  unchanged. Requires **CPython >=3.12,<3.14**, checked before importing OutRig or running the
-  script. The selected Python runs with `-I`: its virtual environment's site-packages are
-  available, including compiled modules, but `PYTHONPATH` and the user site are not. The operator
-  maintains its version and dependencies; OutRig installs nothing for the script. The agent's
-  container interpreter and factory bindings are unchanged. See
-  [Choosing Python](https://tgockel.github.io/outrig/usage/host-programs.html#choosing-python).
+- `python`: the executable name or path for host programs **and factory bindings**, global
+  configuration
+  only; a repository cannot select a host executable. `run-new --python <path>` overrides it for
+  the host program alone, not its sessions' bindings. A bare name such as `python3` searches the
+  host's `PATH` at launch. Values containing `/` are explicit paths: relative config paths resolve
+  against the global file's directory, and a leading `~/` expands. Resolution preserves symlinks
+  and bindings reuse the chosen executable for their probe, pip and factory process, regardless
+  of the factory environment's `PATH`. Requires **CPython >=3.12,<3.14**, checked before
+  binding requirements are installed or factories run, using the host program's version policy.
+  With no setting, the static payload and pure-Python-only binding installs are unchanged.
+  The selected Python runs with `-I`: its virtual environment's site-packages are available,
+  including compiled modules, but `PYTHONPATH` and the user site are not. The operator maintains
+  its version and pip. OutRig installs nothing for the host program; binding `requires` install
+  with that Python's pip, wheels only, into a cache keyed by requirements and interpreter version,
+  platform, machine, ABI and libc. Source builds remain disabled. Engine packages and requirement
+  sets precede the environment's site-packages, after the standard library.
+  These installs are **host-only**, even for pure sets: none is mounted in the container, and the
+  agent is told how to use proxies and catch unavailable library exceptions. The agent's static
+  interpreter is unchanged. See [Hosted Objects -> Choosing the bindings' Python](
+  https://tgockel.github.io/outrig/concepts/hosted-objects.html#choosing-the-bindings-python) and
+  [Host programs -> Choosing Python](
+  https://tgockel.github.io/outrig/usage/host-programs.html#choosing-python).
 
 ### What a host program's session reads
 
@@ -568,7 +581,7 @@ These apply:
   service, as for `outrig run-new` (see
   [MCP Servers](../concepts/mcp-servers.md#in-a-session-mcp-services)), beside those the program
   declares with `outrig.Session(mcp=...)`.
-- `[host]`: the program's own grace.
+- `[host]`: the program's own grace and the Python its sessions' factory bindings use.
 
 These do not:
 
@@ -1210,7 +1223,9 @@ serialize   = true
 - `requires` (array of strings, optional, default: `[]`): requirement specifiers -- a name,
   extras, a version specifier, markers, never a path, a URL or a pip option -- installed with
   the embedded Python's pip into `~/.cache/outrig/bindings/<hash>/`, once per set. Only
-  pure-Python wheels install.
+  pure-Python wheels install by default. With `[host] python`, its pip installs compiled wheels
+  too, keyed additionally by interpreter version and platform, and none of the set is mounted
+  in the container.
 - `factory` (string, required): the callable that builds the object, as `module:callable`.
 - `args` (array, optional, default: `[]`) and `kwargs` (table, optional, default: `{}`): literal
   values passed to the factory. A table holding `path` -- `{ path = "..." }`, and nothing else
@@ -1800,6 +1815,8 @@ effective policy even if it carries one.
 A relative path is resolved against the directory of the config file that declared it, not
 against whichever repo is current. Provenance is recorded per entry before the merge, so a
 concatenated `workspace.mounts` list can hold entries with different base directories.
+A bare `[host] python` executable name is not a relative path: it searches the host's `PATH` at
+launch; use a slash, such as `./python3`, for an explicit relative path.
 
 | Declared in                  | Relative paths resolve against         |
 |------------------------------|----------------------------------------|

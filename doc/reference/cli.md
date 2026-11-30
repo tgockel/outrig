@@ -778,8 +778,10 @@ outrig [--config <path>] [--global-config <path>] [--session-root <path>] [--ver
 | `--grace <secs>` | `[host] grace-secs` | How long the program has to end after a first signal. |
 
 `--python <path>` overrides global `[host] python` for the host program's interpreter. The value
-is an executable path (relative to the invocation's working directory), not a shell command or a
-`PATH` lookup. Requires CPython >=3.12,<3.14, checked before the script runs. The default remains
+is a bare name such as `python3` searched on the host's `PATH`, or an explicit path containing
+`/` (relative to the invocation's working directory). It is not a shell command. Resolution
+preserves virtual-environment symlinks. Requires CPython >=3.12,<3.14, checked before the script
+runs. The default remains
 the static payload. A selected virtual environment provides its site-packages, including compiled
 modules; the operator maintains that environment. `-I` still excludes `PYTHONPATH` and the user
 site. This flag is refused without a script and changes neither agent Python nor factory

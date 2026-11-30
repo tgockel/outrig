@@ -19,6 +19,16 @@ without touching each other, from one ensured image. [The container facade besid
 
 ### Added
 
+- `[host] python` and `run-new --python` accept bare names such as `python3`, searched on the
+  host's `PATH`. Slash-bearing values retain their explicit-path rules and venv symlinks;
+  bindings reuse one resolved executable for their version probe, pip and factory process.
+
+- Factory bindings honor global `[host] python`, with the host program's CPython 3.12/3.13
+  version check. Its pip installs wheels including compiled dependencies into interpreter-keyed
+  caches. All such installs remain host-only, even pure sets; binding descriptions explain how
+  to catch unavailable library exceptions as `rpyc.core.vinegar.GenericException`. The static
+  interpreter and pure-only default are unchanged (#935).
+
 - `run-new --python <path>` and global `[host] python` select a host program's interpreter,
   including a virtual environment with compiled libraries. CPython >=3.12,<3.14 is checked before
   the script runs. The default static payload, agent interpreter and factory bindings are

@@ -114,7 +114,7 @@ pub struct RunNewArgs {
     #[arg(long = "session-dir", value_name = "PATH")]
     pub session_dir: Option<PathBuf>,
 
-    /// With a script: the host Python executable (for example .venv/bin/python).
+    /// With a script: the host Python name on PATH or path (for example python3 or .venv/bin/python).
     /// Overrides global `[host] python`; the static payload is the default.
     /// Requires CPython >=3.12,<3.14. The agent's interpreter is unchanged.
     #[arg(long, value_name = "PATH", requires = "program")]

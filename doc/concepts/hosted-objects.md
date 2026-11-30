@@ -17,7 +17,7 @@ A binding's object comes from one of two places:
 
 - **A factory binding** is declared in the configuration, as a
   [`[bindings.<name>]`](../reference/config.md#bindingsname) table, or by a Rust program that
-  embeds OutRig, with `SessionBuilder::bind`. It names the pure-Python packages its library needs
+  embeds OutRig, with `SessionBuilder::bind`. It names the packages its library needs
   and a `module:callable` factory with literal arguments. OutRig installs the packages, starts one
   process on the host that holds every factory binding of the session -- before the agent's
   interpreter starts -- calls each factory there, and stops that process, with every program it
@@ -85,15 +85,74 @@ Results, from the host: values of the by-value types come back as values, and ev
 lists and dicts included, as another proxy, so iterating a returned list is a request per item. A
 proxy is not the object: `type()` and identity differ, `repr`, `str`, `hash` and `dir` each ask the
 host, and `isinstance` holds against the library's classes only where the container can import
-them -- a binding's packages are mounted read-only under `/outrig/bindings/` for that.
+them -- by default, a binding's pure-Python packages are mounted read-only under
+`/outrig/bindings/` for that.
 
 Refused on the host whatever the code sends: a private or dunder name outside a short safe list
 (`__iter__`, `__len__`, `__getitem__`, the operators, and a few more), which arrives as an
 `AttributeError`; a frame or traceback; pickled data; `format` on a `str`; and a target the
 binding never handed out. A binding's object cannot be a child agent's input or a message on a
 channel either: those carry data. An exception the host raises crosses as its type, its arguments
-and its public attributes, so `except git.GitCommandError` catches it; the host's traceback is in
+and its public attributes, so `except git.GitCommandError` catches it when `git` imports locally;
+the host's traceback is in
 the session's events, not in what the agent reads.
+
+## Choosing the bindings' Python
+
+By default the bindings process runs OutRig's static CPython, and `requires` accepts only
+pure-Python wheels. To bind a library with compiled dependencies, such as PyGithub or an SDK
+using pydantic v2, select a virtual environment's Python in your **global** configuration:
+
+```toml
+[host]
+python = "/home/me/.venvs/bindings/bin/python"
+
+[bindings.github]
+description = "GitHub client on the host"
+requires = ["PyGithub==2.10.0"]
+factory = "github:Github"
+```
+
+A bare name such as `python = "python3"` searches the host's `PATH`; a value containing `/` is
+an explicit path. OutRig resolves the executable once, preserving symlinks, and reuses it for the
+probe, pip and factories even if the binding's environment has a different `PATH`.
+
+Use CPython >=3.12,<3.14 with pip installed. OutRig checks its version at session start and uses
+it with `-I` to install wheels and hold the bindings. The virtual environment's site-packages are
+available too. Source distributions are still refused: nothing is built on the host. The cache
+is separate from the static payload's, keyed by requirements and interpreter version, platform,
+machine, ABI and libc; changing the index or upgrading an unpinned package requires removing its
+cache
+entry. This setting selects both host programs and factory bindings, but not the agent's
+interpreter.
+`run-new --python` overrides it for the host program alone. The bindings' requirement directories
+come before the selected environment's site-packages, after OutRig's package and its vendored
+RPyC, with the standard library first.
+
+**None of this Python's requirement directories is mounted in the container**, even if a set is
+pure Python. Resolving markers on another interpreter and importing host-built packages in static
+CPython are not a compatibility guarantee. All factory bindings in the session follow this rule,
+and their descriptions tell the agent. Proxies still support calls, attributes, iteration and
+`help()`. Do not rely on importing their library classes for `isinstance` or `except`.
+
+Built-in exceptions still arrive as their built-in types. If the container cannot import the
+host exception's class, it arrives as a subclass of **`rpyc.core.vinegar.GenericException`**,
+carrying the host's exception name, arguments and public attributes. Agent code can catch it
+without importing the host library:
+
+```python
+from rpyc.core.vinegar import GenericException
+
+try:
+    github.get_repo("owner/missing-repository").full_name
+except GenericException as error:
+    print(type(error).__module__, type(error).__name__, error.args)
+```
+
+`except Exception` catches both unavailable library exceptions and ordinary built-in exceptions.
+If the library was independently installed and imports in the container, its exception class can
+be caught there as usual; this does not make its version match the host's. The host traceback is
+recorded in the session's events, not disclosed in the exception delivered to agent code.
 
 ## The same paths on both sides
 

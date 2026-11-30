@@ -25,6 +25,245 @@ use crate::error::OutrigError;
 use crate::python::host::Outcome;
 use crate::python::testing::{Flag, group_gone, pip_env, wait_group_gone, wheel_links, within};
 
+/// The native policy can run a compatible interpreter, without exporting even pure sets.
+#[tokio::test]
+async fn operator_python_keeps_requirement_directories_host_only() {
+    let bed = Bed::new();
+    bed.write(FIXTURE, "");
+    let mut cfg = bed.load();
+    cfg.host
+        .set_python(crate::python::payload::host_python().await.unwrap());
+    let session = start(bed.builder(cfg)).await;
+    assert!(session.bindings().package_dirs().is_empty());
+    assert!(
+        session.bindings().briefs()[0]
+            .description
+            .contains("GenericException")
+    );
+    let out = output(
+        &session,
+        r#"
+from rpyc.core.vinegar import GenericException
+import importlib.util
+assert importlib.util.find_spec("outrig_fixture") is None
+try:
+    fx.raise_fixture()
+except GenericException as error:
+    print(error.args, error.status)
+"#,
+    )
+    .await;
+    assert_eq!(out, "('fixture failed',) 3\n");
+    stop(session).await;
+}
+
+/// Opt-in acceptance with a real dynamic CPython 3.12 or 3.13 venv and PyPI access.
+/// Run with OUTRIG_TEST_HOST_PYTHON=/absolute/venv/bin/python cargo test -p outrig
+/// pygithub_runs_on_operator_python -- --ignored
+#[tokio::test]
+#[ignore = "requires OUTRIG_TEST_HOST_PYTHON and PyPI access"]
+async fn pygithub_runs_on_operator_python() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for (status, body) in [
+            ("200 OK", r#"{"id":1,"full_name":"owner/repo"}"#),
+            (
+                "404 Not Found",
+                r#"{"message":"fixture missing repository"}"#,
+            ),
+        ] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut part = [0; 1024];
+                let n = stream.read(&mut part).await.unwrap();
+                assert!(n > 0 && request.len() + n <= 8192, "a bounded HTTP request");
+                request.extend_from_slice(&part[..n]);
+            }
+            stream.write_all(format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+            ).as_bytes()).await.unwrap();
+        }
+    });
+    let bed = Bed::new();
+    bed.write(
+        &format!(
+            r#"
+[bindings.github]
+description = "GitHub client"
+requires = ["PyGithub==2.10.0"]
+factory = "github:Github"
+kwargs = {{ base_url = {base_url:?} }}
+"#
+        ),
+        "",
+    );
+    let mut cfg = bed.load();
+    cfg.host.set_python(
+        std::env::var_os("OUTRIG_TEST_HOST_PYTHON").expect("a CPython 3.12 or 3.13 venv"),
+    );
+    // The API fixture is local even when the operator uses an HTTP proxy for PyPI.
+    let env = std::env::vars_os()
+        .filter(|(key, _)| key != "NO_PROXY" && key != "no_proxy" && key != VAR)
+        .chain([
+            ("NO_PROXY".into(), "127.0.0.1,localhost".into()),
+            ("no_proxy".into(), "127.0.0.1,localhost".into()),
+        ]);
+    let builder = SessionBuilder::new(cfg, Some("coding"), None)
+        .secrets(|var: &str| (var == VAR).then(|| "sk-test".to_string()))
+        .repo_root(&bed.repo)
+        .bindings_env(env)
+        .binding_places(&bed.packages, Vec::new(), &bed.approvals);
+    let session = start(builder).await;
+    assert!(session.bindings().package_dirs().is_empty());
+    // Local HTTP success and failure exercise PyGithub without a token or GitHub calls.
+    let out = output(
+        &session,
+        r#"
+from rpyc.core.vinegar import GenericException
+import importlib.util
+assert importlib.util.find_spec("github") is None
+print(github.get_repo("owner/repo", lazy=False).full_name)
+try:
+    github.get_repo("owner/missing", lazy=False)
+except GenericException as error:
+    print("library error caught", error.status)
+"#,
+    )
+    .await;
+    assert_eq!(out, "owner/repo\nlibrary error caught 404\n");
+    within(server).await.unwrap();
+    stop(session).await;
+}
+
+/// A real unsupported interpreter must fail before pip or a factory runs.
+#[tokio::test]
+#[ignore = "requires OUTRIG_TEST_UNSUPPORTED_HOST_PYTHON outside the supported range"]
+async fn unsupported_operator_python_fails_before_installing_or_starting_bindings() {
+    let python =
+        std::env::var_os("OUTRIG_TEST_UNSUPPORTED_HOST_PYTHON").expect("an unsupported Python");
+    let version = std::process::Command::new(&python)
+        .args([
+            "-I",
+            "-c",
+            "import sys; print('.'.join(str(n) for n in sys.version_info[:3]))",
+        ])
+        .output()
+        .unwrap();
+    assert!(version.status.success());
+    let version = String::from_utf8(version.stdout).unwrap();
+    let bed = Bed::new();
+    bed.write(&bed.recorder("never", 1, "must not start"), "");
+    let mut cfg = bed.load();
+    cfg.host.set_python(python);
+    let error = failed(bed.builder(cfg).start_on_host().await);
+    assert!(
+        error.contains(version.trim()) && error.contains("requires CPython >=3.12,<3.14"),
+        "{error}"
+    );
+    assert!(!bed.record("never").exists());
+    assert_eq!(std::fs::read_dir(&bed.packages).unwrap().count(), 0);
+}
+
+/// Run with an isolated PATH without mutating the parallel test runner's environment.
+#[test]
+fn host_python_names_and_relative_paths_use_the_launch_directory() {
+    let bin = tempfile::tempdir().unwrap();
+    let python = crate::python::testing::python();
+    let selected = bin.path().join("python3");
+    std::os::unix::fs::symlink(python, &selected).unwrap();
+    let venv_bin = bin.path().join(".venv/bin");
+    std::fs::create_dir_all(&venv_bin).unwrap();
+    std::os::unix::fs::symlink(python, venv_bin.join("python")).unwrap();
+    let path = std::env::join_paths(std::iter::once(PathBuf::from(".")).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "harness::bindings_tests::path_python_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .current_dir(bin.path())
+        .env("PATH", path)
+        .env("OUTRIG_TEST_PATH_PYTHON", &selected)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+#[ignore = "isolated-PATH helper, invoked by host_python_names_and_relative_paths_use_the_launch_directory"]
+async fn path_python_helper() {
+    let selected = std::env::var_os("OUTRIG_TEST_PATH_PYTHON").expect("the isolated-PATH parent");
+    let bed = Bed::new();
+    let script = bed.repo.join("which.py");
+    let out = bed.repo.join("which.out");
+    std::fs::write(&script, "import sys; print(sys.executable)").unwrap();
+    let stdout = std::fs::File::create(&out).unwrap();
+    let mut program = crate::harness::HostProgram::new(Config::default(), &script)
+        .python("python3")
+        .testing(crate::owner::tests::Testing {
+            adjust: Some(Box::new(move |cmd| {
+                cmd.stdout(stdout);
+            })),
+            ..Default::default()
+        })
+        .start()
+        .await
+        .unwrap();
+    assert_eq!(within(program.wait()).await.unwrap().code(), 0);
+    assert_eq!(
+        std::fs::read_to_string(out).unwrap().trim(),
+        selected.to_str().unwrap()
+    );
+
+    bed.write(&format!("{FIXTURE}\n[host]\npython = 'python3'\n"), "");
+    let cfg = bed.load();
+    assert_eq!(cfg.host.python(), Some(Path::new("python3")));
+    let launch = std::env::current_dir().unwrap();
+    assert_ne!(launch, bed.repo);
+    for relative in [false, true] {
+        let mut cfg = cfg.clone();
+        let expected = if relative {
+            // A Rust caller sets this after loading configuration. The session directory has
+            // no .venv: only the invocation directory's interpreter is a valid choice.
+            cfg.host.set_python(".venv/bin/python");
+            launch.join(".venv/bin/python")
+        } else {
+            launch.join("python3")
+        };
+        let chosen = crate::python::host_python::select(cfg.host.python(), &bed.repo)
+            .await
+            .unwrap();
+        assert_eq!(chosen.path, expected);
+        // A different daemon PATH must not change the interpreter chosen for probe/pip.
+        let session = start(bed.builder(cfg).bindings_env([("PATH", "/missing")])).await;
+        let value = output(
+            &session,
+            r#"
+from rpyc.core.vinegar import GenericException
+try:
+    fx.raise_fixture()
+except GenericException as error:
+    print(error.status)
+"#,
+        )
+        .await;
+        assert_eq!(value, "3\n");
+        stop(session).await;
+    }
+}
+
 const VAR: &str = "OUTRIG_TEST_BINDINGS_KEY";
 
 /// A repository and a global config beside it, with a provider, a model and a `coding` agent,

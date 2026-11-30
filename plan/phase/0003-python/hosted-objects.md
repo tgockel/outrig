@@ -39,7 +39,7 @@ does not have.
          v                      v
   +-------------------------+  +----------------------------+
   | bindings process        |  | host program (optional)    |   (1) the interpreter protocol,
-  |   payload CPython, -I   |  | `outrig run-new script.py` |       RPyC frames as `rpc` lines
+  |   chosen  CPython, -I   |  | `outrig run-new script.py` |       RPyC frames as `rpc` lines
   |   a thread per          |  |   serves its own objects   |   (2) the process's stdin and
   |   Connection, up to 4   |  |   with the same module,    |       stdout
   |   per kernel and        |  |   a thread per Connection  |   (3) the owner connection
@@ -102,8 +102,8 @@ session runs without it, saying so.
 ## Where it runs
 
 One process on the host -- the literal host, not a container -- holds every factory binding of a
-session, using the same embedded static CPython the container's interpreter uses; a live object
-stays in the host program that injected it ("Live objects"). It is a supervised child of
+session, using the embedded static CPython by default or the operator's `[host] python`;
+a live object stays in the host program that injected it ("Live objects"). It is a supervised child of
 the Rust owner: started before the interpreter, in a process group of its own, with a parent-death
 signal on which it kills that group, so the owner's death ends it and every program its libraries
 started. At shutdown the owner kills the group itself. `lifecycle.md` describes the close sequence,
@@ -138,7 +138,7 @@ be dropped periodically", which the process ended with its session is.
 
 Two consequences follow from running the payload on the host:
 
-- **Hosted libraries must be pure Python.** The payload is a static build with no mechanism to load
+- **By default hosted libraries must be pure Python.** The payload is a static build with no mechanism to load
   an extension module (`discovery.md`), on the host as in the container.
 - **Linux hosts only.** The payload is a Linux executable and the parent-death signal is a Linux
   facility. #295 records it.
@@ -186,7 +186,21 @@ agent Python as a service (`services.md`, `0003-44`).
 
 ## Packages
 
-`requires` is installed with the payload's own pip into a host cache keyed by the requirement set,
+A bare `[host] python` name is resolved on the owner's `PATH` once at session start. Values
+containing `/` are explicit paths, and symlinks are preserved. The resolved path is reused by the
+probe, pip and factories, independent of the bindings' custom environment.
+
+With global `[host] python`, factory bindings use that checked CPython (currently >=3.12,<3.14)
+and its pip instead. Compiled wheels are allowed, source builds remain disabled, and the cache
+includes the interpreter's version, platform, machine, ABI and libc. None of these installs is
+mounted in the container, including pure sets: marker resolution and native modules belong to the host
+interpreter. The agent is told this per binding. Unavailable library exceptions can be caught as
+`rpyc.core.vinegar.GenericException` (or `Exception`); built-ins retain their types. The setting is
+operator-only and also selects the host program, but does not change the container interpreter.
+The default below is unchanged (#935).
+
+Without that setting, `requires` is installed with the payload's own pip into a host cache keyed
+by the requirement set,
 `~/.cache/outrig/bindings/<hash>/`: once per set, under a lock, and renamed into place when it is
 complete (`0003-18`). Two rules limit what the install does on the host:
 

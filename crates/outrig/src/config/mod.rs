@@ -845,7 +845,9 @@ impl Config {
         if let Some(path) = &mut self.session_root {
             *path = resolve_against(base, path);
         }
-        if let Some(path) = &mut self.host.python {
+        if let Some(path) = &mut self.host.python
+            && path.as_os_str().as_encoded_bytes().contains(&b'/')
+        {
             *path = resolve_against(base, path);
         }
     }
@@ -2494,7 +2496,7 @@ impl EventsConfig {
     }
 }
 
-/// The `[host]` block: the interpreter and signal grace of `outrig run-new <script.py>`.
+/// The `[host]` block: the host-side interpreter and a host program's signal grace.
 /// `python` is operator-only: a repository cannot choose a host executable.
 ///
 /// `grace-secs` is how long the program has to end on its own after the first `SIGINT` or
@@ -2517,14 +2519,17 @@ pub struct HostConfig {
 }
 
 impl HostConfig {
-    /// The operator's Python for host programs, or the static payload when unset.
-    /// A loaded global file resolves a relative path against its own directory.
+    /// The operator's Python for host programs and factory bindings, or the static payload
+    /// when unset. Bindings install native wheels into host-only, interpreter-keyed caches.
+    /// A bare name is searched on the host's PATH at launch. A loaded global file resolves
+    /// slash-bearing relative paths against its own directory.
     pub fn python(&self) -> Option<&Path> {
         self.python.as_deref()
     }
 
-    /// Choose a host program's interpreter. A relative path set in code resolves
-    /// against the launch working directory; its symlink is not canonicalized.
+    /// Choose the interpreter for host programs and factory bindings. A bare name searches the
+    /// host's PATH. A slash-bearing relative path resolves against the launch working directory;
+    /// its symlink is not canonicalized.
     pub fn set_python(&mut self, python: impl Into<PathBuf>) {
         self.python = Some(python.into());
     }

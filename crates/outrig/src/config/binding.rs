@@ -37,7 +37,8 @@ pub struct Binding {
     /// Shown to the model beside the name.
     pub description: String,
     /// Requirement specifiers -- a name, extras, a version specifier, markers, never a path or a
-    /// URL -- installed as pure-Python wheels into a cache keyed by the set.
+    /// URL -- installed as wheels into a cache keyed by the set. Defaults to pure Python;
+    /// `[host] python` allows native wheels in an interpreter-keyed, host-only cache.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<String>,
     /// The callable that builds the object, as `module:callable`.

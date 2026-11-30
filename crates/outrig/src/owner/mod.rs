@@ -146,8 +146,9 @@ impl HostProgram {
     }
 
     /// Run on this Python instead of `[host] python` or the static payload. The
-    /// executable is a path, not a shell command; relative paths resolve against the
-    /// launch working directory. Use a virtual environment to provide compiled libraries.
+    /// executable is a name searched on the host's PATH or a path, not a shell command.
+    /// Slash-bearing relative paths resolve against the launch working directory.
+    /// Use a virtual environment to provide compiled libraries.
     /// CPython >=3.12,<3.14 is supported and checked before the script runs.
     pub fn python(mut self, python: impl Into<PathBuf>) -> Self {
         self.python = Some(python.into());

@@ -80,7 +80,7 @@ use super::host::{STDERR_LINE_MAX, STDERR_TAIL_LINES, next_line};
 use crate::error::{OutrigError, Result};
 use crate::supervise::{Debt, Owed, owe};
 
-/// The binding program as the payload's `-c` argument: `build.rs` stages its source compressed
+/// The binding program as the selected Python's `-c` argument: `build.rs` stages its source compressed
 /// behind a one-line bootstrap that runs it.
 pub(crate) const PROGRAM: &str = include_str!(concat!(env!("OUT_DIR"), "/binding.bootstrap"));
 /// The grace a session's shutdown gives the bindings' group between `SIGTERM` and `SIGKILL`: the
@@ -116,7 +116,7 @@ const DEATH_SIGNAL: Signal = Signal::SIGHUP;
 
 /// How to start the process that holds a session's bindings.
 pub(crate) struct Spec<'a> {
-    /// The payload's `python3`.
+    /// The checked, selected interpreter.
     pub(crate) python: &'a Path,
     /// The vendored RPyC's directory.
     pub(crate) rpyc_dir: &'a Path,

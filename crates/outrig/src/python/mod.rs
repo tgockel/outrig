@@ -15,6 +15,7 @@
 //! binary, and any other owner, reaches that.
 
 pub(crate) mod host;
+pub(crate) mod host_python;
 pub(crate) mod hosted;
 pub(crate) mod install;
 pub(crate) mod payload;

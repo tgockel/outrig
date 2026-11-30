@@ -228,6 +228,7 @@ pub(crate) async fn prepare(spec: ApplicationSpec, places: &Places) -> Result<Pr
     } else {
         let python = payload::host_python().await?;
         let install = Install {
+            native: None,
             python: &python,
             requires: &requires,
             env: &places.pip_env,

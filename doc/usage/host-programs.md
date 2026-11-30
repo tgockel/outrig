@@ -72,10 +72,19 @@ python = "/home/me/.venvs/outrig/bin/python"
 ```
 
 `--python` overrides `[host] python`; with neither, OutRig uses its static payload exactly as
-before. A relative flag path is relative to the invocation's working directory. A relative config
-path is relative to the global file's directory, and a leading `~` expands to your home. A
-repository may not declare this key: it would select a program to run with your host authority.
-The value is an executable path, not a shell command or a search of `PATH`.
+before. A bare name such as `python3` searches the host's `PATH` at launch:
+
+```sh
+outrig run-new --python python3 server.py
+```
+
+The same name works as `[host] python = "python3"`. A value containing `/` is an explicit path:
+relative flag paths resolve against the invocation's working directory, and relative config paths
+against the global file's directory; a leading `~/` expands to your home in config. Use `./python3`
+to select a file in that directory rather than searching `PATH`. Empty and relative `PATH` entries
+use the launch working directory; an unset `PATH` uses `/bin:/usr/bin`. The executable is resolved
+once, without canonicalizing symlinks, and is not a shell command. A repository may not declare
+this key: it would select a program to run with your host authority.
 
 Supported interpreters are **CPython >=3.12,<3.14**. Before importing OutRig or running the script,
 the bootstrap checks the version; an unsupported interpreter exits naming its version and the
@@ -85,9 +94,13 @@ OutRig does not install the script's requirements. It invokes the chosen executa
 available. OutRig preserves the executable's symlink, so Python still recognizes its environment.
 The program imports whatever that Python has installed, with that code's host authority.
 
-This choice changes **only the host program**. The agent's interpreter remains the static 3.13
-payload in the container; a live object injected by a 3.12 program still serves the 3.13 agent.
-Factory bindings and their pure-Python-only requirement installs are unchanged (tracked in #935).
+`--python` changes **only the host program**. Global `[host] python` also selects the Python
+holding each session's
+[factory bindings](../concepts/hosted-objects.md#choosing-the-bindings-python),
+which install their own requirements into host-only caches; the flag does not override that
+selection. Without the setting, factory bindings keep the static, pure-Python-only default.
+The agent's interpreter remains the static 3.13 payload in the container; a live object injected
+by a 3.12 program still serves the 3.13 agent.
 
 ## Sessions
 
