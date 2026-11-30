@@ -846,3 +846,121 @@ fn the_view_falls_back_to_the_rows_name_and_no_workspace() {
         })
     );
 }
+
+/// The configured executable path is used as given, and an explicit override wins. The
+/// payload stands in for a selected compatible Python, so this test needs no system install.
+#[tokio::test]
+async fn configured_python_and_explicit_override_select_the_host_interpreter() {
+    let case = Case::new();
+    case.write(
+        "which.py",
+        "import json, sys; print(json.dumps(sys.executable))",
+    );
+    let chosen = case.path().join("chosen-python");
+    let payload = super::payload::host_python().await.unwrap();
+    std::os::unix::fs::symlink(&payload, &chosen).unwrap();
+    let mut config = Config::default();
+    config.host.set_python("./chosen-python");
+    let program = case.start_with("which.py", &[], config, None, |_| {}).await;
+    let ran = case.finish(program).await;
+    assert_eq!(ran.status.code(), Some(0), "{}", ran.stderr);
+    assert_eq!(json_line(&ran), chosen.to_str().unwrap());
+
+    let out = case.path().join("override");
+    let file = std::fs::File::create(&out).unwrap();
+    let mut config = Config::default();
+    config.host.set_python("/does/not/exist");
+    let testing = Testing {
+        cwd: Some(case.path().into()),
+        adjust: Some(Box::new(move |cmd| {
+            cmd.stdout(file);
+        })),
+        ..Testing::default()
+    };
+    let mut program = HostProgram::new(config, "which.py")
+        .python(&chosen)
+        .testing(testing)
+        .start()
+        .await
+        .unwrap();
+    assert_eq!(within(program.wait()).await.unwrap().code(), 0);
+    assert_eq!(
+        std::fs::read_to_string(out).unwrap().trim(),
+        format!("{:?}", chosen.to_str().unwrap())
+    );
+}
+
+#[test]
+fn host_version_check_rejects_older_newer_and_non_cpython_before_any_package_import() {
+    let check = program::PROGRAM;
+    for (implementation, version) in [
+        ("cpython", "(3, 11, 9)"),
+        ("cpython", "(3, 14, 0)"),
+        ("pypy", "(3, 12, 0)"),
+    ] {
+        let out = std::process::Command::new(python()).args(["-I", "-c", &format!(
+            "import sys, types; sys.version_info = {version}; sys.implementation = types.SimpleNamespace(name={implementation:?}); exec({check:?}); print('script ran')"
+        )]).output().unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains(">=3.12,<3.14") && error.contains(implementation),
+            "{error}"
+        );
+        let dotted = version.trim_matches(['(', ')']).replace(", ", ".");
+        assert!(error.contains(&dotted), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn unsupported_python_fails_start_before_the_script_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let case = Case::new();
+    case.write("never.py", "open('script-ran', 'w').close()");
+    // Keep the real interpreter's imports and implementation intact, but make the bootstrap
+    // see an unsupported version. Run exactly the -I -c argument the launcher gave it.
+    let wrapper = case.path().join("old-python");
+    let payload = super::payload::host_python().await.unwrap();
+    std::fs::write(&wrapper, format!(
+        "#!/bin/sh\nbootstrap=$3\nshift 3\nexec {:?} -I -c 'import sys; program=sys.argv.pop(1); sys.version_info=(3,11,9); exec(program)' \"$bootstrap\" \"$@\"\n", payload
+    )).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let stderr = case.path().join("unsupported-stderr");
+    // A parallel test's unsupervised fork can inherit the wrapper's writable descriptor
+    // before std::fs::write closes it. Retry only that transient exec failure, not a failure
+    // of the version guard. Each attempt consumes its program and stderr adjustment.
+    let mut attempts = 0;
+    let result = loop {
+        let file = std::fs::File::create(&stderr).unwrap();
+        let testing = Testing {
+            cwd: Some(case.path().into()),
+            adjust: Some(Box::new(move |cmd| {
+                cmd.stderr(file);
+            })),
+            ..Testing::default()
+        };
+        let result = HostProgram::new(Config::default(), "never.py")
+            .python(&wrapper)
+            .testing(testing)
+            .start()
+            .await;
+        match result {
+            Err(crate::error::OutrigError::Io(error))
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy =>
+            {
+                attempts += 1;
+                assert!(attempts < 100, "interpreter wrapper stayed busy: {error}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            other => break other,
+        }
+    };
+    assert!(result.is_err());
+    assert!(!case.path().join("script-ran").exists());
+    let error = std::fs::read_to_string(stderr).unwrap();
+    assert!(
+        error.contains("3.11.9") && error.contains(">=3.12,<3.14"),
+        "{error}"
+    );
+}

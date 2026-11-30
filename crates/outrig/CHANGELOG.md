@@ -19,6 +19,11 @@ without touching each other, from one ensured image. [The container facade besid
 
 ### Added
 
+- `run-new --python <path>` and global `[host] python` select a host program's interpreter,
+  including a virtual environment with compiled libraries. CPython >=3.12,<3.14 is checked before
+  the script runs. The default static payload, agent interpreter and factory bindings are
+  unchanged (#862).
+
 - **An agent's conversation outlives its session.** `harness::history::Conversation` is one
   agent's conversation in a versioned form of OutRig's own, serialized as JSON with no type of the
   provider library in it: its turns under their ids, each message a role and its parts -- text,

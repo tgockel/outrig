@@ -69,12 +69,14 @@ enum Cmd {
     /// inside the session's container. Names it binds stay bound from one
     /// message to the next. No MCP server and no sidecar is started.
     ///
-    /// With a script, it runs the script on the host under the Python OutRig carries, as
+    /// With a script, it runs the script on the host under `--python`, global `[host] python`, or the
+    /// Python OutRig carries by default, as
     /// `python3 <script> [args...]` would run it, with `import outrig` available. That starts no
     /// container and calls no model until the program enters a session with `outrig.Session`.
     /// The program chooses its own session's inputs, so `--agent`, `--model`, `--image` and
     /// `--session-dir` are refused before the script, while `--config`, `--global-config`,
-    /// `--session-root` and `-v` apply as for every command, and `--grace` to the program alone.
+    /// `--session-root` and `-v` apply as for every command, and `--python` and `--grace`
+    /// to the program alone.
     /// Everything after the script is the program's own.
     ///
     /// `outrig run` is unchanged by this command, and `outrig run-legacy` is
@@ -339,6 +341,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 global_config.as_deref(),
                 cli.session_root.as_deref(),
                 args.grace,
+                args.python.as_deref(),
                 &args.program,
             ))
         }
@@ -759,6 +762,20 @@ mod tests {
         for verb in ["run", "run-legacy"] {
             let err = Cli::try_parse_from(["outrig", verb, "--grace", "7"]).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::UnknownArgument, "{verb}: {err}");
+        }
+    }
+
+    #[test]
+    fn python_belongs_to_the_script_form_and_trailing_flags_belong_to_the_script() {
+        let cli = Cli::try_parse_from(["outrig", "run-new", "--python", ".venv/bin/python", "w.py", "--python", "script-value"]).unwrap();
+        let Cmd::RunNew(args) = cli.cmd else { panic!("not run-new") };
+        assert_eq!(args.python.as_deref(), Some(std::path::Path::new(".venv/bin/python")));
+        assert_eq!(args.program, ["w.py", "--python", "script-value"].map(std::ffi::OsString::from));
+        let error = Cli::try_parse_from(["outrig", "run-new", "--python", "python"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        for verb in ["run", "run-legacy"] {
+            let error = Cli::try_parse_from(["outrig", verb, "--python", "python"]).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument);
         }
     }
 

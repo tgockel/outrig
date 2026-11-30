@@ -1,4 +1,4 @@
-//! A Python program on the host, as `outrig run-new <script.py>` runs it: the payload's interpreter
+//! A Python program on the host, as `outrig run-new <script.py>` runs it: the selected interpreter
 //! running the operator's script as `__main__`, a supervised child of the engine with a private
 //! connection to it.
 //!
@@ -38,11 +38,13 @@ use super::payload;
 use super::supervisor::{Supervised, Supervision, spawn_supervised, supervise};
 use crate::error::{OutrigError, Result};
 
-/// The bootstrap as the payload's `-c` argument, staged by `build.rs` as `binding.py` is.
+/// The bootstrap as the selected interpreter's `-c` argument, staged by `build.rs` as `binding.py` is.
 pub(crate) const PROGRAM: &str = include_str!(concat!(env!("OUT_DIR"), "/program.bootstrap"));
 
 /// How to start a host program.
 pub(crate) struct Spec<'a> {
+    /// The operator's interpreter, or the static payload when unset.
+    pub(crate) python: Option<&'a Path>,
     /// The script, as the operator gave it: what the program sees as `sys.argv[0]` and
     /// `__file__`.
     pub(crate) script: &'a Path,
@@ -114,7 +116,14 @@ pub(crate) async fn launch(spec: Spec<'_>) -> Result<Launched> {
             .cwd
             .map_or_else(|| spec.script.into(), |cwd| cwd.join(spec.script)),
     )?;
-    let python = payload::host_python().await?;
+    let python = match spec.python {
+        Some(path) => {
+            // Resolve before `current_dir`, and preserve the venv's symlink rather than its
+            // target: Python locates pyvenv.cfg relative to the executable it was given.
+            std::path::absolute(spec.cwd.map_or_else(|| path.into(), |cwd| cwd.join(path)))?
+        }
+        None => payload::host_python().await?,
+    };
     let package = payload::package_dir().await?;
     #[cfg(test)]
     let package = spec.package.clone().unwrap_or(package);

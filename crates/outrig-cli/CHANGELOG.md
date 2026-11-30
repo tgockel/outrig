@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `run-new --python <path>` and global `[host] python` select a host program's interpreter,
+  including a virtual environment with compiled libraries. CPython >=3.12,<3.14 is checked before
+  the script runs. The default static payload, agent interpreter and factory bindings are
+  unchanged (#862).
+
 - `run-new` shows the full asker chain when a child's question is escalated to the owner,
   in both screen and line modes (#1070).
 

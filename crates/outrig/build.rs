@@ -420,9 +420,15 @@ fn programs(out_dir: &Path) {
     for (name, path) in PROGRAMS {
         println!("cargo:rerun-if-changed={path}");
         let source = std::fs::read(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+        let check = if *name == "program" {
+            println!("cargo:rerun-if-changed=src/python/host_version.py");
+            include_str!("src/python/host_version.py")
+        } else {
+            ""
+        };
         let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&source, 9);
         let bootstrap = format!(
-            "import base64,zlib;exec(compile(zlib.decompress(base64.b64decode(\"{}\")),\
+            "{check}\nimport base64,zlib;exec(compile(zlib.decompress(base64.b64decode(\"{}\")),\
              \"<{name}>\",\"exec\"))",
             base64(&compressed)
         );

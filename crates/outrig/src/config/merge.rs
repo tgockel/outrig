@@ -34,7 +34,8 @@ use super::Config;
 ///   its own policy cannot widen or inject one, whatever built it.
 /// - `[events].mode` is the global config's when it declares one; a repo's
 ///   applies only when the global config is silent.
-/// - `[host]` merges per key, like the scalars above: a repo declaration wins.
+/// - `[host].grace-secs` follows repo precedence; `[host].python` is global-only and
+///   is never read from `repo`, even for an unvalidated value.
 /// - `[workspace]` primary fields merge per key, like the scalars above: a
 ///   repo declaration wins, otherwise a global one is inherited, otherwise the
 ///   key stays `None` and [`Workspace`](super::Workspace)'s accessors apply
@@ -47,8 +48,8 @@ use super::Config;
 /// The result is a flattened snapshot, not a config file: provenance rides
 /// along in memory but is `#[serde(skip)]`, so re-serializing a merged config
 /// emits each inherited path as the text its source file used and loses the
-/// base directory that text meant. `session-root` is the exception: it was
-/// resolved as it was read, so it comes out absolute. Nothing in outrig
+/// base directory that text meant. `session-root` and `[host].python` are the exceptions:
+/// resolved as they were read, they come out absolute. Nothing in outrig
 /// writes a merged config back to disk.
 pub fn merge(global: Config, repo: Config) -> Config {
     let mut providers = global.providers;

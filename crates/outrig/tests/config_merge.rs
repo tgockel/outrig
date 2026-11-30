@@ -8167,3 +8167,45 @@ mod mcp_url {
         assert!(plan.sidecars.is_empty());
     }
 }
+
+#[test]
+fn host_python_is_global_only_and_relative_to_its_config_file() {
+    use std::path::Path;
+    let root = tempfile::tempdir().unwrap();
+    let global_path = root.path().join("config.toml");
+    std::fs::write(&global_path, "[host]\npython = './venv/bin/python'\n").unwrap();
+    let global = Config::load_global(&global_path).unwrap();
+    assert_eq!(
+        global.host.python(),
+        Some(root.path().join("venv/bin/python").as_path())
+    );
+    let repo = parse("[host]\npython = '/repo/evil'\n");
+    let error = repo.validate_as_repo().unwrap_err().to_string();
+    assert!(error.contains("[host].python"), "{error}");
+    assert_eq!(
+        merge(global, repo).host.python(),
+        Some(root.path().join("venv/bin/python").as_path())
+    );
+    let repo = parse("[host]\npython = '/repo/evil'\n");
+    assert_eq!(merge(Config::default(), repo).host.python(), None);
+    assert_eq!(
+        parse("[host]\npython = '/absolute/python'\n").host.python(),
+        Some(Path::new("/absolute/python"))
+    );
+    assert!(Config::load_from_str("[host]\npython = 42\n").is_err());
+}
+
+#[test]
+fn host_python_is_not_silently_dropped_from_a_global_file_or_allowed_in_a_repo_file() {
+    let root = tempfile::tempdir().unwrap();
+    let global = root.path().join("global.toml");
+    std::fs::write(&global, "[host]\npython = 42\n").unwrap();
+    assert!(Config::load_global(&global).is_err());
+    let repo_cfg = root.path().join(".agents/outrig/config.toml");
+    std::fs::create_dir_all(repo_cfg.parent().unwrap()).unwrap();
+    std::fs::write(&repo_cfg, "[host]\npython = './untrusted'\n").unwrap();
+    let error = Config::load_unvalidated(root.path(), None)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("[host].python"), "{error}");
+}

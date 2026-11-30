@@ -770,12 +770,20 @@ model until the program enters a session with `outrig.Session`.
 
 ```
 outrig [--config <path>] [--global-config <path>] [--session-root <path>] [--verbose]
-       run-new [--grace <secs>] <script.py> [args...]
+       run-new [--python <path>] [--grace <secs>] <script.py> [args...]
 ```
 
 | Flag             | Default             | Description                                           |
 |------------------|---------------------|-------------------------------------------------------|
 | `--grace <secs>` | `[host] grace-secs` | How long the program has to end after a first signal. |
+
+`--python <path>` overrides global `[host] python` for the host program's interpreter. The value
+is an executable path (relative to the invocation's working directory), not a shell command or a
+`PATH` lookup. Requires CPython >=3.12,<3.14, checked before the script runs. The default remains
+the static payload. A selected virtual environment provides its site-packages, including compiled
+modules; the operator maintains that environment. `-I` still excludes `PYTHONPATH` and the user
+site. This flag is refused without a script and changes neither agent Python nor factory
+bindings. See [Choosing Python](../usage/host-programs.md#choosing-python).
 
 - The global flags apply before the script, wherever they are written there. The session flags
   above -- `--agent`, `--model`, `--image` and `--session-dir` -- are refused before it, naming

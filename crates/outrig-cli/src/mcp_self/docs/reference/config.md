@@ -137,7 +137,8 @@ A `[network]` table that declares no `mode` declares nothing, so it inherits. Ne
 keys (`default`, `allow`, and `deny`) are global-only because they describe the machine's
 egress policy, not a project preference; a repo config that sets one is rejected at load.
 `[events].mode` can live in either file too, but when the global config sets it, that value
-stands. `[host].grace-secs` can live in either file, and the repo value wins, as for the
+stands. `[host].python` is global-only: it selects a host executable.
+`[host].grace-secs` can live in either file, and the repo value wins, as for the
 top-level keys.
 `[repo].env-allow` is global-only too: it says which host variables a repo config's `${VAR}`
 references, and an image label's, may name, so a repo file cannot answer for itself. A repo
@@ -518,6 +519,8 @@ How `outrig run-new <script.py>` treats the Python program it runs on the host:
 ```toml
 [host]
 grace-secs = 5
+# Global configuration only, optional:
+python = "/home/me/.venvs/outrig/bin/python"
 ```
 
 - `grace-secs`: how many seconds the program has to end on its own after the first `SIGINT` or
@@ -526,6 +529,16 @@ grace-secs = 5
   a session the program asked to shut down does not count. `0` stops the group at the first
   signal; at most `3600`. `outrig run-new --grace <secs>` overrides it for one invocation. See
   [Host programs](https://tgockel.github.io/outrig/usage/host-programs.html#signals-and-the-grace).
+
+- `python`: the host program's executable path, global configuration only; a repository cannot
+  select a host executable. `run-new --python <path>` overrides it. Relative config paths resolve
+  against the global file's directory; a leading `~` expands. Without it, the static payload is
+  unchanged. Requires **CPython >=3.12,<3.14**, checked before importing OutRig or running the
+  script. The selected Python runs with `-I`: its virtual environment's site-packages are
+  available, including compiled modules, but `PYTHONPATH` and the user site are not. The operator
+  maintains its version and dependencies; OutRig installs nothing for the script. The agent's
+  container interpreter and factory bindings are unchanged. See
+  [Choosing Python](https://tgockel.github.io/outrig/usage/host-programs.html#choosing-python).
 
 ### What a host program's session reads
 

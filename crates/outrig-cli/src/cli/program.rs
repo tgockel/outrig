@@ -39,6 +39,7 @@ pub async fn execute(
     global_cfg_path: Option<&Path>,
     session_root: Option<&Path>,
     grace: Option<u64>,
+    python: Option<&Path>,
     program: &[OsString],
 ) -> Result<i32> {
     let (script, args) = program
@@ -69,6 +70,9 @@ pub async fn execute(
     let mut host = HostProgram::new(cfg, script).repo_root(&repo.root).args(args);
     for (name, source) in super::skills::sources(&repo.root) {
         host = host.skill_source(name, source);
+    }
+    if let Some(python) = python {
+        host = host.python(python);
     }
     if let Some(secs) = grace {
         host = host.grace(Duration::from_secs(secs));

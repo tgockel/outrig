@@ -1239,6 +1239,11 @@ pub(super) fn validate_with_options(
 /// style the key goes only to that provider's `base-url`. Checked in schema
 /// order. See [`Config::validate_as_repo`](super::Config::validate_as_repo).
 pub(super) fn validate_as_repo(cfg: &Config) -> Result<(), ConfigValidationError> {
+    if cfg.host.python().is_some() {
+        return Err(ConfigValidationError::RepoGlobalOnlyKey {
+            key: "[host].python",
+        });
+    }
     if cfg.session_root.is_some() {
         return Err(ConfigValidationError::RepoGlobalOnlyKey {
             key: "session-root",

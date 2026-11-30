@@ -77,7 +77,7 @@ use crate::error::OutrigError;
 use crate::harness::{ShutdownReport, SkillSource, Stopped, Verdict, chosen_repo_root};
 use crate::python::program::{Launched, Spec, cannot_run, launch};
 
-/// A trusted Python program to run on the host, under the Python OutRig carries, as
+/// A trusted Python program to run on the host, under `[host] python` or the static payload, as
 /// `outrig run-new <script.py> [args...]` runs one.
 ///
 /// The program is the owner's code, not a sandbox: it runs with this process's authority, its
@@ -93,6 +93,7 @@ use crate::python::program::{Launched, Spec, cannot_run, launch};
 pub struct HostProgram {
     config: Config,
     script: PathBuf,
+    python: Option<PathBuf>,
     args: Vec<OsString>,
     repo_root: Option<PathBuf>,
     grace: Option<Duration>,
@@ -106,6 +107,7 @@ impl std::fmt::Debug for HostProgram {
         f.debug_struct("HostProgram")
             .field("config", &self.config)
             .field("script", &self.script)
+            .field("python", &self.python)
             .field("args", &self.args)
             .field("repo_root", &self.repo_root)
             .field("grace", &self.grace)
@@ -133,6 +135,7 @@ impl HostProgram {
         Self {
             config,
             script: script.into(),
+            python: None,
             args: Vec::new(),
             repo_root: None,
             grace: None,
@@ -140,6 +143,15 @@ impl HostProgram {
             #[cfg(test)]
             testing: tests::Testing::default(),
         }
+    }
+
+    /// Run on this Python instead of `[host] python` or the static payload. The
+    /// executable is a path, not a shell command; relative paths resolve against the
+    /// launch working directory. Use a virtual environment to provide compiled libraries.
+    /// CPython >=3.12,<3.14 is supported and checked before the script runs.
+    pub fn python(mut self, python: impl Into<PathBuf>) -> Self {
+        self.python = Some(python.into());
+        self
     }
 
     /// The program's arguments, after its script in its `sys.argv`.
@@ -204,6 +216,7 @@ impl HostProgram {
             mut writes,
             held,
         } = launch(Spec {
+            python: self.python.as_deref().or(self.config.host.python()),
             script: &self.script,
             args: &self.args,
             #[cfg(not(test))]

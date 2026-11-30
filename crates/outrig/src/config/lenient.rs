@@ -631,6 +631,7 @@ fn names_an_entry(path: &[Seg]) -> bool {
 /// `serialize`d, runs something other than what the file says.
 fn is_strict(path: &[Seg]) -> bool {
     match path {
+        [Seg::Key(top), Seg::Key(key), ..] if top == "host" && key == "python" => true,
         [Seg::Key(top), ..] if top == "network" || top == "bindings" => true,
         [Seg::Key(top), _, Seg::Key(table), ..] => {
             (top == "images" || top == "sidecars") && table == "security"

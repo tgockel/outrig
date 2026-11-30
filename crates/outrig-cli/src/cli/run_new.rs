@@ -114,6 +114,12 @@ pub struct RunNewArgs {
     #[arg(long = "session-dir", value_name = "PATH")]
     pub session_dir: Option<PathBuf>,
 
+    /// With a script: the host Python executable (for example .venv/bin/python).
+    /// Overrides global `[host] python`; the static payload is the default.
+    /// Requires CPython >=3.12,<3.14. The agent's interpreter is unchanged.
+    #[arg(long, value_name = "PATH", requires = "program")]
+    pub python: Option<PathBuf>,
+
     /// With a script: how many seconds the program has to end on its own after the first SIGINT
     /// or SIGTERM forwarded to it, before its process group is stopped -- SIGTERM, five seconds,
     /// SIGKILL. Time spent shutting down a session the program asked to shut down does not count.
@@ -913,7 +919,7 @@ mod tests {
         let mut ids: Vec<String> = RunNewArgs::command()
             .get_arguments()
             .map(|arg| arg.get_id().to_string())
-            .filter(|id| !["help", "grace", "program"].contains(&id.as_str()))
+            .filter(|id| !["help", "grace", "python", "program"].contains(&id.as_str()))
             .collect();
         ids.sort();
         let mut listed = SESSION_FLAGS.map(str::to_string).to_vec();

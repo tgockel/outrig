@@ -2347,3 +2347,80 @@ fn without_sessions(value: Value) -> Value {
         other => other,
     }
 }
+
+/// Run with a CPython 3.12 or 3.13 venv holding fastapi and httpx. The agent stays on
+/// the payload's 3.13, while a native pydantic-core validates an HTTP request on the host.
+#[tokio::test]
+#[ignore = "requires OUTRIG_TEST_HOST_PYTHON, with fastapi and httpx installed"]
+async fn native_python_serves_fastapi_and_drives_an_agent_with_a_live_object() {
+    let python = std::env::var_os("OUTRIG_TEST_HOST_PYTHON").expect("a venv Python path");
+    let bed = Bed::new();
+    let var = "OUTRIG_TEST_NATIVE_HOST_PYTHON";
+    let (addr, requests, gauge) = mock_http::routed(
+        vec![(
+            "ROLE reader",
+            ready_then(serving(&py(r#"
+            import sys
+            d = await runtime.channels['explain'].receive()
+            await d.reply(f"agent-3.{sys.version_info.minor}:" + notes.read() + ":" + d.body)
+        "#))),
+        )],
+        None,
+    )
+    .await;
+    let mut config = configured(&bed, addr, var, "");
+    config.host.set_python(python);
+    bed.write(
+        "native.py",
+        &format!(
+            r#"
+import asyncio, json, sys, outrig
+import httpx, pydantic_core
+from fastapi import FastAPI
+from pydantic import BaseModel
+{READER}
+class Message(BaseModel):
+    text: str
+class Notes:
+    def read(self):
+        return f"host-3.{{sys.version_info.minor}}"
+async def main():
+    app = FastAPI()
+    async with outrig.Session() as session:
+        session.inject("notes", Notes())
+        async with ProjectReader() as agent:
+            @app.post("/ask")
+            async def ask(message: Message):
+                return {{"answer": await agent.explain(message.text)}}
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                         base_url="http://test") as client:
+                response = await client.post("/ask", json={{"text": "hello"}})
+                assert response.status_code == 200, response.text
+                print(json.dumps([sys.version_info.minor, response.json()]), flush=True)
+asyncio.run(main())
+"#
+        ),
+    );
+    let sessions = Sessions {
+        secrets: Some(Arc::new(keyed(var))),
+        ..bed.sessions()
+    };
+    let program = bed.start("native.py", config, sessions, |p| p).await;
+    let (ran, _, requests) = Owned {
+        bed,
+        program,
+        requests,
+        gauge,
+    }
+    .finish()
+    .await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    let rows = ran.json();
+    let minor = rows[0][0].as_u64().unwrap();
+    assert!(minor == 12 || minor == 13);
+    assert_eq!(
+        rows[0][1],
+        json!({"answer": format!("agent-3.13:host-3.{minor}:hello")})
+    );
+    assert!(!of_agent(&requests, "ROLE reader").is_empty());
+}

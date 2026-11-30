@@ -827,3 +827,26 @@ async fn a_repeated_mount_fails_entry_before_the_runtime_is_asked() {
     );
     assert_eq!(case.runtime_calls(), "");
 }
+
+#[tokio::test]
+async fn python_flag_overrides_global_and_relative_paths_keep_the_selected_executable() {
+    let case = Case::new();
+    case.write("which.py", "import sys; print(sys.executable)");
+    let default = case.run(&["run-new", "which.py"]).await;
+    assert!(default.status.success(), "{}", text(&default.stderr));
+    let payload = text(&default.stdout).trim().to_string();
+    let global_python = case.global.path().join("global-python");
+    std::os::unix::fs::symlink(&payload, &global_python).unwrap();
+    case.write_global("[host]\npython = './global-python'\n");
+    let configured = case.run(&["run-new", "which.py"]).await;
+    assert!(configured.status.success(), "{}", text(&configured.stderr));
+    assert_eq!(Path::new(text(&configured.stdout).trim()), global_python);
+    let flag_python = case.path().join("flag-python");
+    std::os::unix::fs::symlink(&payload, &flag_python).unwrap();
+    let overridden = case
+        .run(&["run-new", "--python", "./flag-python", "which.py"])
+        .await;
+    assert!(overridden.status.success(), "{}", text(&overridden.stderr));
+    assert_eq!(Path::new(text(&overridden.stdout).trim()), flag_python);
+    assert!(case.runtime_calls().is_empty());
+}

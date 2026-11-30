@@ -17,8 +17,8 @@ $ outrig run-new worker.py ./workspace "Fix the tests"
 ```
 
 runs `worker.py` on the host as `python3 worker.py ./workspace "Fix the tests"` would, under the
-Python OutRig carries rather than any on your system. Starting it starts no container and calls
-no model; a [session](#sessions) the program enters does.
+Python OutRig carries by default, or [a Python you select](#choosing-python). Starting it starts
+no container and calls no model; a [session](#sessions) the program enters does.
 
 - **What it sees.** `sys.argv` is the script as you gave it and every argument after it,
   unchanged -- `--help` and OutRig's own flag names included -- and `__name__` is `"__main__"`,
@@ -26,8 +26,8 @@ no model; a [session](#sessions) the program enters does.
   OutRig reads none of what it prints.
 - **What it imports.** The standard library, OutRig's own `outrig` package, and modules beside
   the script. The interpreter runs isolated: neither the working directory, `PYTHONPATH`, nor
-  your user site is on `sys.path`. Like the agent's Python, it is a static build, so a package
-  with compiled parts does not load.
+  your user site is on `sys.path`. The default is static, so compiled modules do not load;
+  a selected virtual environment's site-packages are available, including compiled modules.
 - **The configuration.** Loaded and validated once, from the directory you ran `outrig` in --
   with `--config` and the global file as for every command -- before the program starts, and
   never again: not from the script's directory. `outrig.config()` is a read-only view of it: each
@@ -36,8 +36,9 @@ no model; a [session](#sessions) the program enters does.
   provider's style and base URL, `default-model`, the resolved `[workspace] host-path`, each
   `[[workspace.mounts]]` entry, and `[events] mode`. No API key and no `${VAR}` value is in it.
 - **Flags.** `--config`, `--global-config`, `--session-root` and `-v` go before the script, and
-  so does `--grace`, which is the program's alone (see [Signals and the
-  grace](#signals-and-the-grace)). The interactive session's flags -- `--agent`, `--model` and
+  so do `--python` and `--grace`, which belong to the program alone (see
+  [Choosing Python](#choosing-python) and [Signals and the grace](#signals-and-the-grace)).
+  The interactive session's flags -- `--agent`, `--model` and
   the rest -- are refused there, since the program chooses its own session's inputs; written after
   the script, they are the program's arguments.
 - **The terminal.** The program does not read the terminal: because its process group is not the
@@ -50,6 +51,43 @@ no model; a [session](#sessions) the program enters does.
   program's was: something may still be running (see [What OutRig stops for the
   program](#what-outrig-stops-for-the-program)). A script that cannot be opened as a file, or a
   configuration that does not load, is an `error:` line and status `1`, with nothing started.
+
+## Choosing Python
+
+Use your own Python when a host program needs a library with compiled parts, such as FastAPI
+with pydantic v2, or matplotlib. Create a virtual environment, install your dependencies in it,
+and pass its executable before the script:
+
+```sh
+python3.12 -m venv .venv
+.venv/bin/python -m pip install fastapi uvicorn
+outrig run-new --python .venv/bin/python server.py
+```
+
+Or select one in your **global** configuration:
+
+```toml
+[host]
+python = "/home/me/.venvs/outrig/bin/python"
+```
+
+`--python` overrides `[host] python`; with neither, OutRig uses its static payload exactly as
+before. A relative flag path is relative to the invocation's working directory. A relative config
+path is relative to the global file's directory, and a leading `~` expands to your home. A
+repository may not declare this key: it would select a program to run with your host authority.
+The value is an executable path, not a shell command or a search of `PATH`.
+
+Supported interpreters are **CPython >=3.12,<3.14**. Before importing OutRig or running the script,
+the bootstrap checks the version; an unsupported interpreter exits naming its version and the
+range. The operator keeps the interpreter within that range and maintains its dependencies.
+OutRig does not install the script's requirements. It invokes the chosen executable with `-I`:
+`PYTHONPATH` and the user site remain excluded, but a virtual environment's site-packages remain
+available. OutRig preserves the executable's symlink, so Python still recognizes its environment.
+The program imports whatever that Python has installed, with that code's host authority.
+
+This choice changes **only the host program**. The agent's interpreter remains the static 3.13
+payload in the container; a live object injected by a 3.12 program still serves the 3.13 agent.
+Factory bindings and their pure-Python-only requirement installs are unchanged (tracked in #935).
 
 ## Sessions
 

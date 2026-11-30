@@ -838,17 +838,14 @@ impl Config {
         keys.chain(refs).collect()
     }
 
-    /// Resolve `session-root` against `base`, the global file's directory, now
-    /// rather than stamping it like the paths above. It is global-only, so that
-    /// is the one base it can have, and no provenance is left to record.
-    /// Resolving keeps the promise a loaded config has always made about this
-    /// pub field -- that it is absolute -- which a value carried as written
-    /// beside a private source would quietly break for every caller reading the
-    /// field directly. So it is the exception to "stored as written". A repo
-    /// side needs no such step: [`validate_as_repo`](Self::validate_as_repo)
-    /// refuses it.
+    /// Resolve the global-only paths at load time, rather than recording provenance beside
+    /// each: their one base is the global file's directory. Keep symlinks and `..` intact.
+    /// The repo side needs no such step: `validate_as_repo` refuses these keys there.
     fn resolve_global_roots(&mut self, base: &Path) {
         if let Some(path) = &mut self.session_root {
+            *path = resolve_against(base, path);
+        }
+        if let Some(path) = &mut self.host.python {
             *path = resolve_against(base, path);
         }
     }
@@ -2497,7 +2494,8 @@ impl EventsConfig {
     }
 }
 
-/// The `[host]` block: how a program `outrig run-new <script.py>` runs on the host is treated.
+/// The `[host]` block: the interpreter and signal grace of `outrig run-new <script.py>`.
+/// `python` is operator-only: a repository cannot choose a host executable.
 ///
 /// `grace-secs` is how long the program has to end on its own after the first `SIGINT` or
 /// `SIGTERM` forwarded to it. Past it, or at a second signal, the engine stops the program's
@@ -2506,17 +2504,31 @@ impl EventsConfig {
 /// does not count: the grace bounds the program's own response, not the shutdown. `0` stops the
 /// group at the first signal. A repo's value replaces the global one, as the top-level keys do.
 ///
-/// The field is private and `None` when the config did not declare it; read the effective value
-/// with [`grace_secs`](Self::grace_secs).
+/// Fields remember whether a value was declared. Read them with [`python`](Self::python)
+/// and [`grace_secs`](Self::grace_secs), which supplies the default grace.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 #[non_exhaustive]
 pub struct HostConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
+    python: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     grace_secs: Option<u64>,
 }
 
 impl HostConfig {
+    /// The operator's Python for host programs, or the static payload when unset.
+    /// A loaded global file resolves a relative path against its own directory.
+    pub fn python(&self) -> Option<&Path> {
+        self.python.as_deref()
+    }
+
+    /// Choose a host program's interpreter. A relative path set in code resolves
+    /// against the launch working directory; its symlink is not canonicalized.
+    pub fn set_python(&mut self, python: impl Into<PathBuf>) {
+        self.python = Some(python.into());
+    }
+
     /// The declared `grace-secs`, or [`DEFAULT_HOST_GRACE_SECS`].
     pub fn grace_secs(&self) -> u64 {
         self.grace_secs.unwrap_or(DEFAULT_HOST_GRACE_SECS)
@@ -2532,9 +2544,11 @@ impl HostConfig {
         self.grace_secs
     }
 
-    /// A repo's declaration wins, as the top-level keys' do; otherwise the global one stands.
+    /// Grace follows repo precedence; the interpreter is always the operator's choice.
     fn inherit_from_global(&mut self, global: &Self) {
         self.grace_secs = self.grace_secs.or(global.grace_secs);
+        // A repository must never select an executable that runs on the host.
+        self.python = global.python.clone();
     }
 
     fn is_default(&self) -> bool {

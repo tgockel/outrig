@@ -753,7 +753,9 @@ pub fn outrig::config::EventsConfig::set_mode(&mut self, outrig::config::EventsM
 #[non_exhaustive] pub struct outrig::config::HostConfig
 impl outrig::config::HostConfig
 pub fn outrig::config::HostConfig::grace_secs(&self) -> u64
+pub fn outrig::config::HostConfig::python(&self) -> core::option::Option<&std::path::Path>
 pub fn outrig::config::HostConfig::set_grace_secs(&mut self, u64)
+pub fn outrig::config::HostConfig::set_python(&mut self, impl core::convert::Into<std::path::PathBuf>)
 #[non_exhaustive] pub struct outrig::config::ImageConfig
 impl outrig::config::ImageConfig
 pub fn outrig::config::ImageConfig::base_dir<'a>(&'a self, &'a std::path::Path) -> &'a std::path::Path
@@ -2886,6 +2888,7 @@ impl outrig::harness::HostProgram
 pub fn outrig::harness::HostProgram::args<I, S>(self, I) -> Self where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::Into<std::ffi::os_str::OsString>
 pub fn outrig::harness::HostProgram::grace(self, core::time::Duration) -> Self
 pub fn outrig::harness::HostProgram::new(outrig::config::Config, impl core::convert::Into<std::path::PathBuf>) -> Self
+pub fn outrig::harness::HostProgram::python(self, impl core::convert::Into<std::path::PathBuf>) -> Self
 pub fn outrig::harness::HostProgram::repo_root(self, impl core::convert::Into<std::path::PathBuf>) -> Self
 pub fn outrig::harness::HostProgram::skill_source(self, impl core::convert::Into<alloc::string::String>, impl outrig::harness::SkillSource + 'static) -> Self
 pub async fn outrig::harness::HostProgram::start(self) -> core::result::Result<outrig::harness::RunningProgram, outrig::error::OutrigError>

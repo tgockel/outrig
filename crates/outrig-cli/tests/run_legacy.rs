@@ -230,6 +230,9 @@ async fn run_new_help_names_both_its_forms_and_run_names_the_retarget() {
         help.contains("acts by writing Python, or run a Python program on the host (preview)")
             && help.contains("No MCP server and no sidecar is started")
             && help.contains("With a script, it runs the script on the host")
+            && help.contains("--python <PATH>")
+            && help.contains("CPython >=3.12,<3.14")
+            && help.contains("global `[host] python`")
             && help.contains("`outrig run` is unchanged by this command")
             && help.contains("`outrig run-legacy` is another name for it"),
         "{help}"
