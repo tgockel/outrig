@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `image init` without `--force` now preserves a `Dockerfile` or `image.toml` created
+  after its initial conflict check, reporting the conflict instead of replacing the entry. (#966)
+
 - Path-based `discard` now recognizes relative session registrations whose target directory
   is already missing, while preserving the original link target for removal revalidation. (#1012)
 

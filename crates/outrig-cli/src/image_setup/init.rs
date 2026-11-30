@@ -15,7 +15,7 @@ use std::path::Path;
 
 use crate::error::{OutrigError, Result};
 use crate::image_setup::render::{self, BaseImage, McpServer};
-use crate::paths::{write_atomic, write_if_absent};
+use crate::paths::{write_atomic, write_atomic_noclobber, write_if_absent};
 use outrig::config::check_build_image_name;
 use outrig::error::IoPathExt as _;
 
@@ -25,7 +25,9 @@ use outrig::error::IoPathExt as _;
 ///
 /// Refuses to clobber `Dockerfile` or `image.toml` unless `force` is set;
 /// the existence probe runs before any write so a re-run reports the conflict
-/// without leaving a half-written project. An existing README is always preserved.
+/// without leaving a half-written project. A competing creation after the probe
+/// is also preserved; if it races with the second write, the Dockerfile may
+/// already have been written. An existing README is always preserved.
 pub fn run(cwd: &Path, dir: Option<&Path>, force: bool) -> Result<()> {
     let target_dir = dir.map_or_else(|| cwd.to_path_buf(), |d| cwd.join(d));
     let name = derive_name(&target_dir)?;
@@ -50,8 +52,8 @@ pub fn run(cwd: &Path, dir: Option<&Path>, force: bool) -> Result<()> {
         }
     }
 
-    write_and_report(&dockerfile_path, &render_dockerfile(), cwd)?;
-    write_and_report(&image_toml_path, &render_image_toml(&name), cwd)?;
+    write_and_report(&dockerfile_path, &render_dockerfile(), cwd, force)?;
+    write_and_report(&image_toml_path, &render_image_toml(&name), cwd, force)?;
     // Keep the probe for the common "already present" case. Exclusive creation
     // also preserves a README created after the probe, even with --force, and
     // works on shared filesystems without no-replace rename or hard links.
@@ -170,8 +172,12 @@ fn render_readme(name: &str) -> String {
     )
 }
 
-fn write_and_report(path: &Path, contents: &str, cwd: &Path) -> Result<()> {
-    write_atomic(path, contents)?;
+fn write_and_report(path: &Path, contents: &str, cwd: &Path, force: bool) -> Result<()> {
+    if force {
+        write_atomic(path, contents)?;
+    } else {
+        write_atomic_noclobber(path, contents)?;
+    }
     eprintln!("[outrig] wrote {}", display_rel(path, cwd));
     Ok(())
 }
@@ -331,6 +337,33 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("--force"), "{msg}");
         assert!(msg.contains("Dockerfile"), "{msg}");
+    }
+
+    /// Simulate a competing writer after the initial absence check, without
+    /// relying on thread scheduling to hit the small publication window.
+    #[test]
+    fn nonforce_publish_preserves_entry_created_after_probe() {
+        for filename in ["Dockerfile", "image.toml"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join(filename);
+            assert!(!entry_exists(&path).unwrap());
+            std::fs::write(&path, "created by another process").unwrap();
+
+            let err = write_and_report(&path, "generated", tmp.path(), false).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains(filename), "{msg}");
+            assert!(msg.contains("already exists; pass --force to overwrite"), "{msg}");
+            assert_eq!(read(&path), "created by another process");
+        }
+    }
+
+    #[test]
+    fn force_publish_replaces_existing_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("Dockerfile");
+        std::fs::write(&path, "old").unwrap();
+        write_and_report(&path, "new", tmp.path(), true).unwrap();
+        assert_eq!(read(&path), "new");
     }
 
     #[test]

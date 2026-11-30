@@ -209,6 +209,11 @@ outrig image init [<dir>]
 | `<dir>`         | current dir | Project directory; its name becomes the image ref.  |
 | `--force`       | off         | Overwrite `Dockerfile` and `image.toml` if present. |
 
+Without `--force`, an entry created by another process during scaffolding is preserved and
+reported as a conflict. If it appears at `image.toml` after the Dockerfile is written, the
+Dockerfile remains. For a non-force retry, remove that generated Dockerfile and move aside the
+competing `image.toml`; alternatively, use `--force` to replace both build inputs.
+
 See [Usage -> outrig image](../usage/image.md#outrig-image-init).
 
 ### `outrig image build`
