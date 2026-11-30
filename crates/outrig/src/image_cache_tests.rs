@@ -1582,6 +1582,260 @@ async fn git_walk_hashes_nested_ancestor_referents_once() {
     assert_ne!(before, key(&dockerfile, &args, ctx.path()).await);
 }
 
+/// Get follows links in intermediate components before applying a parent
+/// traversal, even though buildah cleans the COPY source's own target first.
+#[tokio::test]
+async fn intermediate_link_parent_keys_and_stamps_the_physical_referent() {
+    let ctx = make_ctx(&[
+        ("Dockerfile", "FROM scratch\nCOPY cfg /cfg\n"),
+        (".gitignore", "/hidden/\n"),
+        ("hidden/logical/f", "lexical"),
+        ("hidden/actual/logical/f", "physical"),
+        ("hidden/actual/sub/.keep", ""),
+    ]);
+    std::os::unix::fs::symlink("actual/sub", ctx.path().join("hidden/dir")).unwrap();
+    std::os::unix::fs::symlink("dir/../logical", ctx.path().join("hidden/current")).unwrap();
+    std::os::unix::fs::symlink("hidden/current/f", ctx.path().join("cfg")).unwrap();
+    git_init(ctx.path());
+
+    let mut stamps = super::Stamps::default();
+    assert_eq!(
+        super::resolve_in_context(ctx.path(), Path::new("cfg"), &mut stamps),
+        Some("hidden/actual/logical/f".into())
+    );
+    for rel in [
+        "hidden/current",
+        "hidden/dir",
+        "hidden/actual/sub",
+        "hidden/actual/logical/f",
+    ] {
+        assert!(
+            stamps.walked.contains_key(&ctx.path().join(rel)),
+            "missing stamp: {rel}"
+        );
+    }
+    assert!(
+        !stamps
+            .walked
+            .contains_key(&ctx.path().join("hidden/logical/f"))
+    );
+
+    let dockerfile = ctx.path().join("Dockerfile");
+    let args = BTreeMap::new();
+    let before = key(&dockerfile, &args, ctx.path()).await;
+    std::fs::write(ctx.path().join("hidden/logical/f"), "changed lexical").unwrap();
+    assert_eq!(before, key(&dockerfile, &args, ctx.path()).await);
+    std::fs::write(
+        ctx.path().join("hidden/actual/logical/f"),
+        "changed physical",
+    )
+    .unwrap();
+    assert_ne!(before, key(&dockerfile, &args, ctx.path()).await);
+
+    // Even if the bytes return to their old value, the physical referent's
+    // stamp must reject an image built while it held different bytes.
+    let cfg = build_cfg(ctx.path());
+    let no_args = BTreeMap::new();
+    let tag = compute_tag_for("coding", &cfg, Path::new(""))
+        .await
+        .unwrap();
+    let stamped = key_before_build("coding", &cfg, Path::new(""), &no_args, &tag)
+        .await
+        .unwrap();
+    std::thread::sleep(TIMESTAMP_TICK);
+    std::fs::write(ctx.path().join("hidden/actual/logical/f"), "other physical").unwrap();
+    std::fs::write(
+        ctx.path().join("hidden/actual/logical/f"),
+        "changed physical",
+    )
+    .unwrap();
+    assert_eq!(
+        tag,
+        compute_tag_for("coding", &cfg, Path::new(""))
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        ensure_key_still_holds("coding", &cfg, Path::new(""), &no_args, &tag, &stamped).await,
+        Err(OutrigError::BuildContextChanged { .. })
+    ));
+}
+
+/// Buildah cleans the target of each terminal link in a chain, not just the
+/// first. In contrast, a link with more path components to walk is physical.
+#[tokio::test]
+async fn chained_terminal_links_clean_their_targets_before_traversal() {
+    let ctx = make_ctx(&[
+        ("Dockerfile", "FROM scratch\nCOPY cfg /cfg\n"),
+        (".gitignore", "/hidden/\n"),
+        ("hidden/logical/f", "copied"),
+        ("hidden/actual/logical/f", "not copied"),
+        ("hidden/actual/sub/.keep", ""),
+    ]);
+    std::os::unix::fs::symlink("actual/sub", ctx.path().join("hidden/dir")).unwrap();
+    std::os::unix::fs::symlink("dir/../logical/f", ctx.path().join("hidden/current")).unwrap();
+    std::os::unix::fs::symlink("hidden/current", ctx.path().join("cfg")).unwrap();
+    git_init(ctx.path());
+
+    let mut stamps = super::Stamps::default();
+    assert_eq!(
+        super::resolve_in_context(ctx.path(), Path::new("cfg"), &mut stamps),
+        Some("hidden/logical/f".into())
+    );
+    assert!(
+        stamps
+            .walked
+            .contains_key(&ctx.path().join("hidden/logical/f"))
+    );
+    assert!(!stamps.walked.contains_key(&ctx.path().join("hidden/dir")));
+    assert!(
+        !stamps
+            .walked
+            .contains_key(&ctx.path().join("hidden/actual/logical/f"))
+    );
+
+    let dockerfile = ctx.path().join("Dockerfile");
+    let args = BTreeMap::new();
+    let before = key(&dockerfile, &args, ctx.path()).await;
+    std::fs::write(ctx.path().join("hidden/actual/logical/f"), "changed other").unwrap();
+    assert_eq!(before, key(&dockerfile, &args, ctx.path()).await);
+    std::fs::write(ctx.path().join("hidden/logical/f"), "changed copied").unwrap();
+    assert_ne!(before, key(&dockerfile, &args, ctx.path()).await);
+}
+
+/// A terminal link reached through an intermediate link still resolves its
+/// relative target against the path written in the COPY source, not the
+/// physical directory where that terminal link was found.
+#[tokio::test]
+async fn terminal_link_after_intermediate_parent_uses_textual_parent() {
+    let ctx = make_ctx(&[
+        ("Dockerfile", "FROM scratch\nCOPY cfg /cfg\n"),
+        (".gitignore", "/hidden/\n"),
+        ("hidden/x", "copied"),
+        ("hidden/actual/x", "not copied"),
+        ("hidden/actual/sub/.keep", ""),
+    ]);
+    for path in ["hidden/logical", "hidden/actual/logical"] {
+        std::fs::create_dir_all(ctx.path().join(path)).unwrap();
+        std::os::unix::fs::symlink("../x", ctx.path().join(path).join("selected")).unwrap();
+    }
+    std::os::unix::fs::symlink("actual/sub", ctx.path().join("hidden/dir")).unwrap();
+    std::os::unix::fs::symlink("dir/../logical", ctx.path().join("hidden/current")).unwrap();
+    std::os::unix::fs::symlink("hidden/current/selected", ctx.path().join("cfg")).unwrap();
+    git_init(ctx.path());
+
+    let mut stamps = super::Stamps::default();
+    assert_eq!(
+        super::resolve_in_context(ctx.path(), Path::new("cfg"), &mut stamps),
+        Some("hidden/x".into())
+    );
+    for rel in ["hidden/dir", "hidden/actual/logical/selected", "hidden/x"] {
+        assert!(
+            stamps.walked.contains_key(&ctx.path().join(rel)),
+            "missing {rel}"
+        );
+    }
+    assert!(
+        !stamps
+            .walked
+            .contains_key(&ctx.path().join("hidden/actual/x"))
+    );
+
+    let dockerfile = ctx.path().join("Dockerfile");
+    let args = BTreeMap::new();
+    let before = key(&dockerfile, &args, ctx.path()).await;
+    std::fs::write(ctx.path().join("hidden/actual/x"), "changed other").unwrap();
+    assert_eq!(before, key(&dockerfile, &args, ctx.path()).await);
+    std::fs::write(ctx.path().join("hidden/x"), "changed copied").unwrap();
+    assert_ne!(before, key(&dockerfile, &args, ctx.path()).await);
+
+    let cfg = build_cfg(ctx.path());
+    let no_args = BTreeMap::new();
+    let tag = compute_tag_for("coding", &cfg, Path::new(""))
+        .await
+        .unwrap();
+    let stamped = key_before_build("coding", &cfg, Path::new(""), &no_args, &tag)
+        .await
+        .unwrap();
+    std::thread::sleep(TIMESTAMP_TICK);
+    std::fs::write(ctx.path().join("hidden/x"), "temporary").unwrap();
+    std::fs::write(ctx.path().join("hidden/x"), "changed copied").unwrap();
+    assert_eq!(
+        tag,
+        compute_tag_for("coding", &cfg, Path::new(""))
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        ensure_key_still_holds("coding", &cfg, Path::new(""), &no_args, &tag, &stamped).await,
+        Err(OutrigError::BuildContextChanged { .. })
+    ));
+}
+
+/// Each terminal target causes another Get lookup. Rewalking a directory
+/// alias chain in each lookup must not exhaust a single global link budget.
+#[tokio::test]
+async fn terminal_restarts_recharge_intermediate_link_budget() {
+    let ctx = make_ctx(&[
+        ("Dockerfile", "FROM scratch\nCOPY cfg /cfg\n"),
+        (".gitignore", "/hidden/\n"),
+        ("hidden/dir/f", "copied"),
+    ]);
+    for i in 0..7 {
+        let target = if i == 6 {
+            "dir".to_string()
+        } else {
+            format!("p{}", i + 1)
+        };
+        std::os::unix::fs::symlink(target, ctx.path().join(format!("hidden/p{i}"))).unwrap();
+    }
+    for i in 0..10 {
+        let target = if i == 9 {
+            "f".to_string()
+        } else {
+            format!("t{}", i + 1)
+        };
+        std::os::unix::fs::symlink(target, ctx.path().join(format!("hidden/dir/t{i}"))).unwrap();
+    }
+    std::os::unix::fs::symlink("hidden/p0/t0", ctx.path().join("cfg")).unwrap();
+    git_init(ctx.path());
+
+    let mut stamps = super::Stamps::default();
+    assert_eq!(
+        super::resolve_in_context(ctx.path(), Path::new("cfg"), &mut stamps),
+        Some("hidden/dir/f".into())
+    );
+    assert!(stamps.walked.contains_key(&ctx.path().join("hidden/dir/f")));
+
+    let dockerfile = ctx.path().join("Dockerfile");
+    let args = BTreeMap::new();
+    let before = key(&dockerfile, &args, ctx.path()).await;
+    std::fs::write(ctx.path().join("hidden/dir/f"), "changed copied").unwrap();
+    assert_ne!(before, key(&dockerfile, &args, ctx.path()).await);
+
+    let cfg = build_cfg(ctx.path());
+    let no_args = BTreeMap::new();
+    let tag = compute_tag_for("coding", &cfg, Path::new(""))
+        .await
+        .unwrap();
+    let stamped = key_before_build("coding", &cfg, Path::new(""), &no_args, &tag)
+        .await
+        .unwrap();
+    std::thread::sleep(TIMESTAMP_TICK);
+    std::fs::write(ctx.path().join("hidden/dir/f"), "temporary").unwrap();
+    std::fs::write(ctx.path().join("hidden/dir/f"), "changed copied").unwrap();
+    assert_eq!(
+        tag,
+        compute_tag_for("coding", &cfg, Path::new(""))
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        ensure_key_still_holds("coding", &cfg, Path::new(""), &no_args, &tag, &stamped).await,
+        Err(OutrigError::BuildContextChanged { .. })
+    ));
+}
+
 /// A link can read a listed file before its own turn in git's name order.
 /// Its earlier digest must not be paired with the rewritten file's stamp.
 #[test]

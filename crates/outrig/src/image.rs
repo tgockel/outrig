@@ -3606,33 +3606,46 @@ fn hash_file(path: &Path) -> Result<blake3::Hash> {
 }
 
 /// Resolve the symlink at `ctx/rel` to a path relative to `ctx`, as buildah
-/// resolves a `COPY` source: with `ctx` as `/`, so an absolute target or a
-/// `..` past the top stays inside. A target -- a relative one joined to the
-/// link's directory first -- is cleaned before any of it is resolved, so
-/// `alias/..` cancels even where `alias` is itself a link, and a component
-/// that is not there is kept as written. `None` past buildah's limit on links
-/// followed -- a loop. Each link and real directory traversed is recorded
-/// in `stamps`, wherever it is: one under an ignored directory is no part of
-/// the key, yet swapping it out and back can change what a `COPY` through it
-/// copies. Stamping those directories also refuses entries added or removed
-/// directly in them, but does not stamp unrelated descendants.
+/// resolves a `COPY` source. Terminal link targets are cleaned lexically
+/// (with `ctx` as `/`); links encountered in intermediate components are
+/// followed before applying `..`, like kernel path traversal. Keep the
+/// textual path too: a terminal link's relative target is joined to its
+/// textual parent, not the physical parent reached through intermediate links.
+/// Each traversed link and real directory is recorded in `stamps`, even under
+/// ignored directories. `None` past a per-lookup link limit or a terminal
+/// link cycle limit.
 fn resolve_in_context(ctx: &Path, rel: &Path, stamps: &mut Stamps) -> Option<PathBuf> {
     // buildah's maxLoopsFollowed.
     const MAX_LINKS: usize = 64;
-    // Cleaned paths hold only names, so the walk below never meets `..`.
-    let names = |path: &Path| -> Vec<OsString> {
-        clean_lexically(path)
-            .components()
-            .rev()
-            .map(|c| c.as_os_str().to_owned())
-            .collect()
+    // Still to walk, next component last. Intermediate link targets keep
+    // their parents until they have been physically resolved.
+    let push = |pending: &mut Vec<OsString>, path: &Path| {
+        pending.extend(path.components().rev().map(|c| c.as_os_str().to_owned()));
     };
 
-    // Still to walk, next name last.
-    let mut pending = names(rel);
+    let mut pending = Vec::new();
+    let mut textual = clean_lexically(rel);
+    push(&mut pending, &textual);
     let mut resolved = PathBuf::new();
-    let mut links = 0;
+    let mut first_source = true;
+    // Each Get lookup starts a fresh intermediate-link budget. Terminal
+    // dereferences can restart that lookup, but need their own cycle bound.
+    let mut lookup_links = 0;
+    let mut terminal_links = 0;
     while let Some(name) = pending.pop() {
+        match Path::new(&name).components().next() {
+            Some(Component::CurDir) | None => continue,
+            Some(Component::ParentDir) => {
+                resolved.pop();
+                continue;
+            }
+            // An absolute link target starts again at the context root.
+            Some(Component::RootDir) => {
+                resolved.clear();
+                continue;
+            }
+            _ => {}
+        }
         let next = resolved.join(&name);
         let path = ctx.join(&next);
         let Ok(target) = std::fs::read_link(&path) else {
@@ -3645,13 +3658,43 @@ fn resolve_in_context(ctx: &Path, rel: &Path, stamps: &mut Stamps) -> Option<Pat
         if let Ok(meta) = std::fs::symlink_metadata(&path) {
             stamps.record(&path, &meta);
         }
-        links += 1;
-        if links > MAX_LINKS {
+        lookup_links += 1;
+        if lookup_links > MAX_LINKS {
             return None;
         }
-        // Joining an absolute target replaces `resolved` outright.
-        pending.extend(names(&resolved.join(target)));
-        resolved = PathBuf::new();
+        if first_source {
+            first_source = false;
+            terminal_links += 1;
+            if terminal_links > MAX_LINKS {
+                return None;
+            }
+            lookup_links = 0;
+            // The first source link is cleaned even when more names follow.
+            // Retain its written route to the final component separately from
+            // the physical route used to find intermediate links.
+            let target = clean_lexically(&resolved.join(target));
+            textual = target.clone();
+            for suffix in pending.iter().rev() {
+                textual.push(suffix);
+            }
+            push(&mut pending, &target);
+            resolved.clear();
+        } else if pending.is_empty() {
+            terminal_links += 1;
+            if terminal_links > MAX_LINKS {
+                return None;
+            }
+            lookup_links = 0;
+            // Get cleans terminal targets relative to the *textual* parent,
+            // even if an earlier intermediate link changed the physical one.
+            textual = clean_lexically(&textual.parent().unwrap_or(Path::new("")).join(target));
+            push(&mut pending, &textual);
+            resolved.clear();
+        } else {
+            // An intermediate link is followed before the next component;
+            // its physical parent changes, but the written route does not.
+            push(&mut pending, &target);
+        }
     }
     Some(resolved)
 }

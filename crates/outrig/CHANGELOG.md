@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   build cache keys, preventing reuse of images built from independent file copies. Partners
   outside the referent do not affect its topology, and keys remain stable across checkouts. (#956)
 
+- Intermediate symlinks in copied context paths now resolve before `..` is applied,
+  while terminal link targets are still cleaned against their textual parents. The cache key
+  and build stamps cover the file `COPY` actually reads under ignored directories, including
+  paths with repeated terminal-link lookups. (#1031)
+
 - Session directories equal to a build context root now offer only relocation, since ignore
   rules cannot exclude the root even in a Git-owned context. (#1033)
 
