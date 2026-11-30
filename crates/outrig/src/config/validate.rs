@@ -788,6 +788,12 @@ pub enum ConfigValidationError {
     )]
     SidecarNameCollision { image: String, name: String },
 
+    #[error("unknown plugin {name:?}; available plugins: {available}")]
+    UnknownPlugin { name: String, available: String },
+
+    #[error("[plugins.{name}] and [bindings.{name}] declare the same binding name")]
+    PluginBindingCollision { name: String },
+
     #[error(
         "binding {name:?}: a binding's name must be a Python identifier -- ASCII letters, digits \
          and `_`, not starting with a digit -- and not a keyword{}",
@@ -2166,7 +2172,7 @@ pub(super) fn validate_workspace_mounts(
 /// Where the workspace appears in the container: its container path, or with
 /// a binding its host path (`validate_bindings`), when that can be known.
 fn workspace_container_path(cfg: &Config, repo_root: Option<&Path>) -> Option<PathBuf> {
-    match cfg.bindings.is_empty() {
+    match cfg.bindings.is_empty() && cfg.plugins.is_empty() {
         true => Some(cfg.workspace.container_path().to_path_buf()),
         false => cfg.workspace.known_host_path(repo_root),
     }
@@ -2565,7 +2571,8 @@ fn check_mount_list(
 /// Every `[bindings.<name>]` entry, and -- when there is one -- that every
 /// mounted directory can appear in the container at its host path.
 fn validate_bindings(cfg: &Config, repo_root: Option<&Path>) -> Result<(), ConfigValidationError> {
-    for (name, binding) in &cfg.bindings {
+    let plugins = super::plugin_bindings(cfg)?;
+    for (name, binding) in cfg.bindings.iter().chain(&plugins) {
         validate_binding(name, binding)?;
     }
     check_binding_paths(cfg, repo_root, true)
@@ -2579,7 +2586,7 @@ fn check_binding_paths(
     repo_root: Option<&Path>,
     workspace: bool,
 ) -> Result<(), ConfigValidationError> {
-    if cfg.bindings.is_empty() {
+    if cfg.bindings.is_empty() && cfg.plugins.is_empty() {
         return Ok(());
     }
     let same = |key: String, container: &Path, host: Option<PathBuf>, declared_in| match host {

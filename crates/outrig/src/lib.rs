@@ -4,7 +4,7 @@
 //!
 //! The facade above, [`Outrig`], and [`harness`], the agent session built on
 //! it, are one supported tier. `config`, `container`, `error`, `image`,
-//! `mcp_proxy`, and `network` are the other: a caller that wants the pieces
+//! `mcp_proxy`, `network`, and `plugins` are the other: a caller that wants the pieces
 //! rather than a whole managed container drives them directly, and downstream
 //! crates do. Both tiers are a SemVer commitment -- `harness` from the 0.3.0
 //! release, before which it may still change -- and every other module is
@@ -51,6 +51,7 @@ pub mod network;
 mod nsfork;
 mod outrig_;
 mod owner;
+pub mod plugins;
 mod process;
 mod python;
 mod repo;

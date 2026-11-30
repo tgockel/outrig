@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `[plugins.<name>]` enables an OutRig-supplied binding recipe in `run-new`, with the same
+  repository approval and host-path rules as hand-written bindings. Unknown names and options
+  fail at load. This release adds the registry without shipping a user-visible plugin (#934).
+
 - `[host] python` and `run-new --python` accept bare names such as `python3`, searched on the
   host's `PATH`. Slash-bearing values retain their explicit-path rules and venv symlinks;
   bindings reuse one resolved executable for their version probe, pip and factory process.

@@ -19,6 +19,11 @@ without touching each other, from one ensured image. [The container facade besid
 
 ### Added
 
+- `[plugins.<name>]` enables a built-in binding recipe, lowered with its config source into the
+  ordinary binding approval and execution path. Unknown names and options fail at load; plugins
+  cannot shadow hand-written or embedder bindings. `plugins::binding` and `plugins::names` expose
+  the registry to embedders. No user-visible plugins ship yet (#934).
+
 - `[host] python` and `run-new --python` accept bare names such as `python3`, searched on the
   host's `PATH`. Slash-bearing values retain their explicit-path rules and venv symlinks;
   bindings reuse one resolved executable for their version probe, pip and factory process.

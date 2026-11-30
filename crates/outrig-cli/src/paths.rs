@@ -774,7 +774,7 @@ fn pin_repo_declared_mounts_with(
         };
         Err(repo_declared_refusal(what, &host, source, &reason))
     };
-    let bound = starts_bindings && !cfg.bindings.is_empty();
+    let bound = starts_bindings && (!cfg.bindings.is_empty() || !cfg.plugins.is_empty());
     let workspace = &mut cfg.workspace;
     if let Some(host) = check(
         "workspace host-path",
@@ -1854,6 +1854,27 @@ mod tests {
                 assert_eq!(mount.declared_container_path(), Some(link.as_path()));
             }
         }
+    }
+
+    /// A plugin-only session has the same workspace pinning rules as a binding session.
+    #[test]
+    fn a_plugin_pins_the_workspace_at_its_declared_host_path() {
+        let tmp = tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let workspace = root.join("workspace");
+        let link = root.join("link");
+        fs::create_dir_all(&workspace).unwrap();
+        std::os::unix::fs::symlink(&workspace, &link).unwrap();
+        let repo = root.join("repo");
+        let file = repo_config_path(&repo);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, format!("[workspace]\nhost-path = {:?}\n", link.to_str().unwrap())).unwrap();
+        let mut cfg = Config::load_unvalidated(&repo, None).unwrap();
+        // No real plugins ship yet. Pinning only needs the switch, not its recipe.
+        cfg.plugins.insert("fixture".into(), outrig::config::Plugin::default());
+        pin_repo_declared_mounts_with(&mut cfg, &repo, None, None, true).unwrap();
+        assert_eq!(cfg.workspace.resolved_host_path(&repo), workspace);
+        assert_eq!(cfg.workspace.declared_container_path(), Some(link.as_path()));
     }
 
     /// A host program's launch mounts nothing the configuration names, but is

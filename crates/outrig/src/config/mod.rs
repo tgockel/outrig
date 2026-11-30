@@ -6,6 +6,7 @@ mod env_ref;
 mod env_value;
 mod lenient;
 mod merge;
+mod plugin;
 mod validate;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,6 +28,8 @@ pub use env_value::{EnvTemplate, EnvValue, EnvValueError, ResolvedEnvValue};
 pub(crate) use env_value::{allow_names, reference_names};
 pub use lenient::{ConfigWarning, ConfigWarningKind};
 pub use merge::merge;
+pub use plugin::Plugin;
+pub(crate) use plugin::lower as plugin_bindings;
 pub use validate::{
     BuildImageNameError, ConfigValidationError, MountRuleViolation, SecurityRuleViolation,
     check_build_image_name,
@@ -514,6 +517,14 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bindings: BTreeMap<String, Binding>,
 
+    /// Built-in binding recipes enabled by name. See [`crate::plugins`].
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "plugin::deserialize"
+    )]
+    pub plugins: BTreeMap<String, Plugin>,
+
     /// What the load set aside instead of failing on. See
     /// [`warnings`](Self::warnings).
     #[serde(skip)]
@@ -783,7 +794,7 @@ impl Config {
     /// before the merge: `extend` and the mount concatenation move whole
     /// entries, and nothing afterwards can tell the two files apart.
     ///
-    /// Only images, mounts, bindings, and `[workspace].host-path` are stamped
+    /// Only images, mounts, bindings, plugins, and `[workspace].host-path` are stamped
     /// -- the last of those only when the file declared it, since the built-in
     /// `.` belongs to no file. Providers, models, and agents have no path
     /// fields, so a base directory would buy them nothing. A binding's paths
@@ -796,6 +807,9 @@ impl Config {
         }
         for binding in self.bindings.values_mut() {
             binding.set_config_source(src.clone());
+        }
+        for plugin in self.plugins.values_mut() {
+            plugin.source = Some(src.clone());
         }
         self.workspace.set_config_source(src.clone());
         // Every mount, wherever it lives -- one expression, so a future

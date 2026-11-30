@@ -1280,6 +1280,33 @@ their factories are called in, and the order their packages go on the import pat
 container and of the bindings' process alike: where two bindings' packages hold different
 versions of one package, both sides import the first binding's.
 
+## `[plugins.<name>]`
+
+An empty table enables a binding whose recipe OutRig ships. This release ships no user-visible
+plugins yet. Unknown plugin names fail at load, with the available names listed; unknown options
+also fail, even in the global config. Omitting `[plugins]` enables nothing.
+
+A plugin lowers to an ordinary [`[bindings.<name>]`](#bindingsname) declaration: its description,
+pinned requirements, factory and arguments come from OutRig's registry. Its object is available
+under that name and listed in `runtime.bindings`, just like a hand-written binding. Factories live
+in OutRig's Python package; they need no local-path requirement.
+
+Global and repository entries merge by name, with the repository's whole table replacing the
+global one, including its source. A repository-enabled plugin needs approval of the **complete
+lowered recipe** before its packages are installed or its factory runs. An unchanged recipe is
+asked about once per repository; a release that changes the recipe asks again. A global entry
+needs no approval. A plugin and a `[bindings.<name>]` entry of the same name are refused, as is a
+collision with an embedder's `SessionBuilder::bind`.
+
+Bindings and enabled plugins are ordered together by name within each source: global first,
+repository next, then bindings given in code. They follow the same host-Python and mount rules.
+Embedders can obtain a recipe with `outrig::plugins::binding(name)` and pass it to
+`SessionBuilder::bind`; `outrig::plugins::names()` lists this build's plugins.
+
+A plugin is not an extra sandbox. See
+[Hosted Objects](https://tgockel.github.io/outrig/concepts/hosted-objects.html#plugins-are-bindings)
+for what enabling one grants.
+
 ## `[images.<name>]`
 
 You declare one or more image-configs. The selected one becomes the agent's environment.
@@ -2029,8 +2056,8 @@ refused, after the warning that says why. Some things are never set aside:
 
 - anything in `[network]`, `[images.<name>.security]`, or `[sidecars.<sc>.security]`, where
   leaving a key out could give a container more access than the file asks for;
-- anything in `[bindings]`, where leaving a key or value out would have the host build an object
-  other than the one the file declares;
+- anything in `[bindings]` or `[plugins]`, where leaving a key or value out would have the host
+  build an object other than the one the file declares;
 - a TOML syntax error, which leaves nothing to read;
 - a table header with an unquoted `.` in a name, such as `[models.opus-4.7]`, which is refused
   with a hint to quote it: `[models."opus-4.7"]`.

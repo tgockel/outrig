@@ -30,6 +30,24 @@ Nothing is bound by default. A Rust program that embeds OutRig can also serve ob
 Rust, with `SessionBuilder::serve`; those are not bindings, and have no process and no proxy:
 see [Python Runtime -> Services](python-runtime.md#services).
 
+## Plugins are bindings
+
+A plugin is a binding OutRig knows how to build, enabled by an empty
+[`[plugins.<name>]`](../reference/config.md#pluginsname) table instead of a hand-written recipe.
+This release ships no user-visible plugins yet. OutRig supplies the description, pinned packages
+and factory from its own registry, and then treats the result as an ordinary binding.
+
+Enabling one grants what that binding grants: its factory runs on the host as you, and the agent
+can use the object it returns with your authority. It is not restricted by the container's network
+policy. Choose a plugin for the authority its object exposes, just as you would choose a library
+and factory for a binding.
+
+A repository's switch needs your approval of the full recipe before anything starts. Approval is
+remembered for that recipe in that repository, not merely for the plugin's name: a release that
+changes the recipe asks again. A global switch, or an embedder supplying the recipe through
+`SessionBuilder::bind`, needs no approval. Plugins share bindings' names, process, ordering and
+mount rules, and appear in `runtime.bindings` with their recipe's description.
+
 ## Where agent code finds one
 
 In every kernel, a binding is the global of its name, where that name is free: a variable the

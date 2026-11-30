@@ -206,6 +206,8 @@ pub outrig::config::ConfigValidationError::ModelSourceConflict::model: alloc::st
 pub outrig::config::ConfigValidationError::ModelSourceMissing::model: alloc::string::String
 pub outrig::config::ConfigValidationError::NetworkPolicyInvalid
 pub outrig::config::ConfigValidationError::NetworkPolicyInvalid::message: alloc::string::String
+pub outrig::config::ConfigValidationError::PluginBindingCollision
+pub outrig::config::ConfigValidationError::PluginBindingCollision::name: alloc::string::String
 #[non_exhaustive] pub outrig::config::ConfigValidationError::RemoteModelMissingIdentifier
 pub outrig::config::ConfigValidationError::RemoteModelMissingIdentifier::model: alloc::string::String
 pub outrig::config::ConfigValidationError::RemoteModelMissingIdentifier::style: &'static str
@@ -330,6 +332,9 @@ pub outrig::config::ConfigValidationError::UnknownModelAliasTarget::target: allo
 pub outrig::config::ConfigValidationError::UnknownModelProvider
 pub outrig::config::ConfigValidationError::UnknownModelProvider::model: alloc::string::String
 pub outrig::config::ConfigValidationError::UnknownModelProvider::provider: alloc::string::String
+pub outrig::config::ConfigValidationError::UnknownPlugin
+pub outrig::config::ConfigValidationError::UnknownPlugin::available: alloc::string::String
+pub outrig::config::ConfigValidationError::UnknownPlugin::name: alloc::string::String
 pub outrig::config::ConfigValidationError::UnmaskAllNotAlone
 pub outrig::config::ConfigValidationError::UnmaskAllNotAlone::image: alloc::string::String
 pub outrig::config::ConfigValidationError::UnmaskAllNotCanonical
@@ -689,6 +694,7 @@ pub outrig::config::Config::model_request_limit: core::option::Option<u32>
 pub outrig::config::Config::model_request_warnings: core::option::Option<alloc::vec::Vec<u32>>
 pub outrig::config::Config::models: alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::Model>
 pub outrig::config::Config::network: outrig::config::NetworkConfig
+pub outrig::config::Config::plugins: alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::Plugin>
 pub outrig::config::Config::providers: alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::LlmProvider>
 pub outrig::config::Config::repo: outrig::config::RepoPolicy
 pub outrig::config::Config::requests_max: core::option::Option<u32>
@@ -842,6 +848,9 @@ pub fn outrig::config::NetworkPolicyBuilder::build(self) -> outrig::error::Resul
 pub fn outrig::config::NetworkPolicyBuilder::default_action(self, outrig::config::NetworkAction) -> Self
 pub fn outrig::config::NetworkPolicyBuilder::deny_host(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn outrig::config::NetworkPolicyBuilder::deny_host_port(self, impl core::convert::Into<alloc::string::String>, u16) -> Self
+#[non_exhaustive] pub struct outrig::config::Plugin
+impl outrig::config::Plugin
+pub fn outrig::config::Plugin::config_source(&self) -> core::option::Option<&outrig::config::ConfigSource>
 #[non_exhaustive] pub struct outrig::config::RepoPolicy
 impl outrig::config::RepoPolicy
 pub fn outrig::config::RepoPolicy::env_allow(&self) -> &[alloc::string::String]
@@ -3425,6 +3434,9 @@ pub async fn outrig::network::NetworkInterceptor::start(&outrig::container::Cont
 pub async fn outrig::network::NetworkInterceptor::start_with_policy(&outrig::container::Container, &std::path::Path, &str, outrig::config::NetworkPolicy) -> outrig::error::Result<Self>
 impl core::ops::drop::Drop for outrig::network::NetworkInterceptor
 pub fn outrig::network::NetworkInterceptor::drop(&mut self)
+pub mod outrig::plugins
+pub fn outrig::plugins::binding(&str) -> core::option::Option<outrig::config::Binding>
+pub fn outrig::plugins::names() -> &'static [&'static str]
 #[non_exhaustive] pub enum outrig::CapabilityProfile
 pub outrig::CapabilityProfile::Default
 pub outrig::CapabilityProfile::DropAll

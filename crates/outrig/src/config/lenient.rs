@@ -8,7 +8,7 @@
 //! Some mistakes are never skipped: a TOML syntax error, a dotted name that
 //! wants quoting (that gets its hint), anything under `[network]` or an
 //! `images.<n>.security` / `sidecars.<n>.security` table, where a skipped
-//! entry would loosen the sandbox, anything under `[bindings]`, where it
+//! entry would loosen the sandbox, anything under `[bindings]` or `[plugins]`, where it
 //! would have the host build an object other than the one the file declares,
 //! and a model-request limit on a `[models.<name>]` row, where a skipped one
 //! would leave the agents it was meant for unlimited.
@@ -626,13 +626,13 @@ fn names_an_entry(path: &[Seg]) -> bool {
 }
 
 /// `[network]` and the `security` tables decide what a container may reach
-/// and do, so nothing in them is skipped. Neither is anything in `[bindings]`:
+/// and do, so nothing in them is skipped. Neither is anything in `[bindings]` or `[plugins]`:
 /// a binding is code the host runs, and one short an argument, or no longer
 /// `serialize`d, runs something other than what the file says.
 fn is_strict(path: &[Seg]) -> bool {
     match path {
         [Seg::Key(top), Seg::Key(key), ..] if top == "host" && key == "python" => true,
-        [Seg::Key(top), ..] if top == "network" || top == "bindings" => true,
+        [Seg::Key(top), ..] if top == "network" || top == "bindings" || top == "plugins" => true,
         [Seg::Key(top), _, Seg::Key(table), ..] => {
             (top == "images" || top == "sidecars") && table == "security"
         }

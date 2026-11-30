@@ -84,6 +84,15 @@ const PACKAGE: &[(&str, &str)] = &[
     ("outrig/_services.py", include_str!("outrig/_services.py")),
     ("outrig/schema.py", include_str!("outrig/schema.py")),
     ("outrig/skills.py", include_str!("outrig/skills.py")),
+    (
+        "outrig/plugins/__init__.py",
+        include_str!("outrig/plugins/__init__.py"),
+    ),
+    #[cfg(test)]
+    (
+        "outrig/plugins/fixture.py",
+        include_str!("outrig/plugins/fixture.py"),
+    ),
 ];
 
 /// The pinned archive, as `build.rs` verified it; empty when that build could

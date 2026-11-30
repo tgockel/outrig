@@ -1432,3 +1432,131 @@ mod e2e {
         assert_eq!(kill(child, None), Err(Errno::ESRCH));
     }
 }
+
+#[tokio::test]
+async fn a_plugin_is_an_ordinary_approved_binding_with_a_complete_recipe() {
+    let bed = Bed::new();
+    // A repo switch replaces the global switch, including its approval provenance.
+    bed.write("[plugins.fixture]", "[plugins.fixture]");
+    let cfg = bed.load();
+    let source = cfg.plugins["fixture"]
+        .config_source()
+        .unwrap()
+        .config_path();
+    assert_eq!(source, bed.repo.join(".agents/outrig/config.toml"));
+    let (never, asked) = counting(Approval::Refuse);
+    let session = start(bed.builder(cfg.clone()).approver(never)).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert_eq!(listed(&session).await, "[]\n");
+    assert!(
+        session.bindings().pid().is_none(),
+        "refused: no factory process starts"
+    );
+    stop(session).await;
+
+    let (approve, asked) = counting(Approval::Approve);
+    let approve = Arc::new(approve);
+    for _ in 0..2 {
+        let approve = Arc::clone(&approve);
+        let source = source.clone();
+        let session = start(
+            bed.builder(cfg.clone())
+                .approver(move |request: &ApprovalRequest| {
+                    assert_eq!(request.declared_in.as_ref(), Some(&source));
+                    assert!(request.declaration.contains("[bindings.fixture]"));
+                    assert!(request.declaration.contains("outrig.plugins.fixture:make"));
+                    assert!(
+                        request
+                            .declaration
+                            .contains("OutRig's test-only plugin object")
+                    );
+                    approve(request)
+                }),
+        )
+        .await;
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "unchanged recipe asks once"
+        );
+        assert_eq!(
+            output(
+                &session,
+                "print(fixture.echo('hello')); print(runtime.bindings['fixture'].description)"
+            )
+            .await,
+            "hello\nOutRig's test-only plugin object\n"
+        );
+        stop(session).await;
+    }
+
+    // Simulate a new release changing the registry recipe, not the config switch.
+    // The ordinary approval store must distinguish the complete lowered declaration.
+    let mut recipe = crate::config::plugin_bindings(&cfg)
+        .unwrap()
+        .remove("fixture")
+        .unwrap();
+    recipe.description.push_str(" (new release)");
+    let request = super::approval::request("fixture", &recipe, &bed.repo);
+    let approver: Arc<dyn super::Approver> = approve;
+    super::approval::ask(
+        &request,
+        Some(&super::approval::Store::at(&bed.approvals)),
+        Some(&approver),
+    )
+    .await
+    .unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), 2, "new recipe asks again");
+
+    // A global switch keeps operator authority, and the public recipe works through bind.
+    bed.write("[plugins.fixture]", "");
+    let session = start(bed.builder(bed.load())).await;
+    assert_eq!(listed(&session).await, "['fixture']\n");
+    stop(session).await;
+    bed.write("", "");
+    let session = start(
+        bed.builder(bed.load())
+            .bind("fixture", crate::plugins::binding("fixture").unwrap()),
+    )
+    .await;
+    assert_eq!(
+        output(&session, "print(fixture.echo('embedder'))").await,
+        "embedder\n"
+    );
+    stop(session).await;
+}
+
+#[test]
+fn a_global_unknown_plugin_is_not_silently_dropped() {
+    let bed = Bed::new();
+    for text in ["[plugins.nope]", "[plugins.fixture]\noption = true"] {
+        bed.write(text, "");
+        let error = Config::load(&bed.repo, Some(&bed.global))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(if text.contains("nope") {
+                "nope"
+            } else {
+                "option"
+            }),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn plugins_take_their_sources_place_among_bindings() {
+    let bed = Bed::new();
+    bed.write(
+        "[bindings.zzz]\ndescription = 'operator'\nfactory = 'outrig.plugins.fixture:make'",
+        "[plugins.fixture]\n[bindings.aaa]\ndescription = 'repo'\nfactory = 'outrig.plugins.fixture:make'",
+    );
+    let session = start(
+        bed.builder(bed.load())
+            .approver(|_: &ApprovalRequest| Approval::Approve),
+    )
+    .await;
+    assert_eq!(listed(&session).await, "['zzz', 'aaa', 'fixture']\n");
+    stop(session).await;
+}

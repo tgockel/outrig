@@ -61,8 +61,9 @@ pub(crate) struct Declared {
 /// already declares, is refused rather than either shadowing the other. A repository entry that
 /// replaced a global one of the same name is the repository's, and is no collision.
 pub(crate) fn gather(config: &Config, given: &[(String, BindingSpec)]) -> Result<Vec<Declared>> {
-    let (repo, operator): (Vec<_>, Vec<_>) = config
-        .bindings
+    let mut bindings = config.bindings.clone();
+    bindings.extend(crate::config::plugin_bindings(config)?);
+    let (repo, operator): (Vec<_>, Vec<_>) = bindings
         .iter()
         .partition(|(_, binding)| binding.repo_declared());
     let mut declared: Vec<Declared> = operator
@@ -79,9 +80,7 @@ pub(crate) fn gather(config: &Config, given: &[(String, BindingSpec)]) -> Result
         if let Some(taken) = declared.iter().find(|d| &d.name == name) {
             let by = match taken.spec.binding.declared_in() {
                 Some(file) => format!("declared in {}", file.display()),
-                None if config.bindings.contains_key(name) => {
-                    "declared in the configuration".into()
-                }
+                None if bindings.contains_key(name) => "declared in the configuration".into(),
                 None => "given through `bind` already".into(),
             };
             return Err(OutrigError::Configuration(format!(
@@ -500,4 +499,46 @@ impl Bindings {
 /// Where a package directory on the host appears in the container.
 pub(crate) fn container_path(dir: &Path) -> PathBuf {
     Path::new(BINDINGS_MOUNT).join(dir.file_name().expect("an install directory has a name"))
+}
+
+#[cfg(test)]
+mod plugin_tests {
+    use super::*;
+
+    #[test]
+    fn plugins_and_bindings_share_name_order_and_collision_checks() {
+        let mut config = Config::load_from_str("[plugins.fixture]").unwrap();
+        config
+            .bindings
+            .insert("aaa".into(), Binding::new("m:f", "first"));
+        config
+            .bindings
+            .insert("zzz".into(), Binding::new("m:f", "last"));
+        let gathered = gather(&config, &[]).unwrap();
+        assert_eq!(
+            gathered.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            ["aaa", "fixture", "zzz"]
+        );
+        let error = gather(
+            &config,
+            &[(
+                "fixture".into(),
+                crate::plugins::binding("fixture").unwrap().into(),
+            )],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("fixture") && error.contains("`bind`"),
+            "{error}"
+        );
+        config
+            .bindings
+            .insert("fixture".into(), Binding::new("m:f", "duplicate"));
+        let error = gather(&config, &[]).unwrap_err().to_string();
+        assert!(
+            error.contains("[plugins.fixture]") && error.contains("[bindings.fixture]"),
+            "{error}"
+        );
+    }
 }
