@@ -74,8 +74,8 @@ SECTIONS_MAX = 32 * 1024
 # What only the interpreter has, bound as it loads the package: `_call(declaration, arguments)`
 # makes a typed call from the calling kernel and returns its handle, and `_submitted_source(code)`
 # is the source of the submission that compiled `code`, or `None` for code none did; on the host
-# both stay `None`. `_launch(agent, inputs, model, session, facilities, model_requests)` attaches
-# an agent class
+# both stay `None`. `_launch(agent, inputs, model, session, facilities, model_requests, history)`
+# attaches an agent class
 # instance once its construction has finished, launching its child, and returns what the runtime
 # keeps of the instance: the interpreter's from the calling kernel, or, bound by `outrig._host`, a
 # program's on the host. `_resolve(kind, name)` is what the calling execution's kernel holds for a
@@ -1098,8 +1098,8 @@ class Agent(metaclass=_Attaching):
     `session`, the current `outrig.Session` when not given, on `model` or `default-model`. Its types
     reach the child as data, and each reply is decoded here, into this program's own. The instance
     stays here, so its child has no `self`, and one collected unreleased is released then. Construct
-    it, and leave its `async with`, inside the session's, whose exit releases it. In an agent's
-    kernel `session=` is refused; on the host, `facilities=` is, with `NotImplementedError`.
+    it, and leave its `async with`, inside the session's, whose exit releases it. `session=` and
+    `history=`, what `Session.export_history` returned, are the host's; `facilities=`, a kernel's.
     """
 
     # What the runtime keeps of the instance, once it is attached; and the request channels its
@@ -1113,7 +1113,7 @@ class Agent(metaclass=_Attaching):
         _declare_class(cls)
 
     def __init__(self, *, model=None, model_requests=None, session=None, facilities=None,
-                 **inputs):
+                 history=None, **inputs):
         """See `help(outrig.Agent)`."""
         name = f"{type(self).__module__}.{type(self).__qualname__}"
         # A root its session's owner constructs is given work by its channels and its task; a
@@ -1127,6 +1127,9 @@ class Agent(metaclass=_Attaching):
         if facilities is not None and type(facilities) is not dict:
             raise TypeError(f"facilities is a dict of names to facilities, not "
                             f"{schema._type_qualname(type(facilities))}")
+        if history is not None and type(history) is not dict:
+            raise TypeError(f"history is a conversation Session.export_history returned, a dict, "
+                            f"not {schema._type_qualname(type(history))}")
         limited = model_requests_line(model_requests, f"{type(self).__qualname__}()")
         if _launch is None:
             raise RuntimeError(f"an instance of {name} runs in an agent's kernel, where OutRig "
@@ -1135,7 +1138,7 @@ class Agent(metaclass=_Attaching):
         # The agent's own mapping, a copy, from here on; and what the metaclass attaches the
         # instance with, once its construction has finished.
         self._outrig_facilities = None if facilities is None else dict(facilities)
-        self._outrig_given = (inputs, model, session, self._outrig_facilities, limited)
+        self._outrig_given = (inputs, model, session, self._outrig_facilities, limited, history)
 
     @property
     def facilities(self):

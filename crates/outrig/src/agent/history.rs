@@ -46,13 +46,18 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rig::completion::Message;
-use rig::completion::message::{AssistantContent, ToolCall, ToolResultContent, UserContent};
+use rig::completion::message::{
+    AssistantContent, AssistantMessage, ToolCall, ToolResultContent, UserContent,
+};
 use serde_json::{Value, json};
 
-use super::budget::{self, Budget, Scale, Wire};
+use super::budget::{self, Budget, Scale, Target, Wire, Writer};
+use super::conversation;
 use crate::config::RoleAlternation;
 use crate::events;
-use crate::harness::event::{self, CallId, Payload, WindowSource};
+use crate::harness::ModelRequests;
+use crate::harness::event::{self, CallId, Omission, Payload, WindowSource};
+use crate::harness::history::{self as format, ImportError};
 use crate::python::host::{ContextChange, Interpreter};
 
 /// Which earlier rounds a model call is sent, besides the turns the agent
@@ -200,12 +205,32 @@ pub(crate) struct Manifest {
 }
 
 /// One part of a carried turn a call was not sent: in turn `turn`, the
-/// `part`-th part of its `message`-th message, each counted from 0.
+/// `part`-th part of its `message`-th message, each counted from 0, and why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LeftOut {
     pub(crate) turn: usize,
     pub(crate) message: usize,
     pub(crate) part: usize,
+    pub(crate) reason: Omission,
+}
+
+/// Which model wrote a turn's reply: its `[models.<name>]` row, that row's
+/// `[providers.<name>]` row and protocol, the identifier its request named,
+/// and the model call -- the reply's provenance in an export, and, with the
+/// reply's own `origin`, what decides which of it a later call is sent
+/// ([`Target::judge`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Issuer {
+    pub(crate) model: String,
+    pub(crate) provider: String,
+    pub(crate) wire: Wire,
+    pub(crate) identifier: String,
+    pub(crate) call: Option<CallId>,
+    /// For a reply an attached conversation brought, the session that wrote
+    /// it, when the conversation says.
+    pub(crate) session: Option<String>,
+    /// Whether an attached conversation brought it, rather than this session.
+    pub(crate) imported: bool,
 }
 
 /// How a call is sent each turn's replies: in its provider's protocol, and,
@@ -218,25 +243,50 @@ pub(crate) struct LeftOut {
 /// for every later one, and a block produced since stays valid.
 #[derive(Clone, Copy)]
 struct Sending<'a> {
-    wire: Wire,
-    /// The `[models.<name>]` row the call goes to.
-    model: &'a str,
+    /// The model the call goes to.
+    target: Target<'a>,
     turns: &'a [Turn],
     stale: &'a BTreeSet<usize>,
 }
 
 impl Sending<'_> {
-    /// Whether a call sends `part` of a reply in turn `turn`.
-    fn takes(self, turn: usize, part: &AssistantContent) -> bool {
-        let foreign = self.turns[turn].issuer.as_deref() != Some(self.model);
-        self.wire.takes(part, self.stale.contains(&turn), foreign)
+    /// Whether a call sends `part` of `reply`, in turn `turn`, and why not: by
+    /// the model the call goes to, and the store's record of the turn -- which
+    /// row wrote it, whether an attached conversation brought it, whether its
+    /// thinking is stale, and a part rig could not hold, kept in its place.
+    fn judge(
+        self,
+        turn: usize,
+        reply: &AssistantMessage,
+        part: &AssistantContent,
+    ) -> Result<(), Omission> {
+        match part {
+            AssistantContent::Opaque(opaque) if conversation::is_kept(opaque) => {
+                return Err(Omission::UnknownKind);
+            }
+            AssistantContent::Reasoning(_) | AssistantContent::Opaque(_) => {}
+            _ => return Ok(()),
+        }
+        let issuer = self.turns[turn].issuer.as_ref();
+        // rig's own record of the model, which is what it compares.
+        let writer = reply.origin.as_ref().map(|origin| Writer {
+            wire: Wire::of_api(&origin.api),
+            vendor: &origin.provider,
+            model: issuer.map_or("", |issuer| issuer.model.as_str()),
+            identifier: &origin.model,
+            imported: issuer.is_some_and(|issuer| issuer.imported),
+        });
+        self.target.judge(part, writer, self.stale.contains(&turn))
     }
 
     /// Whether a call sends any of `message`, of turn `turn`: a reply none of
     /// whose parts it takes is left out whole, and anything else goes.
     fn keeps(self, turn: usize, message: &Message) -> bool {
         match message {
-            Message::Assistant(reply) => reply.content.iter().any(|part| self.takes(turn, part)),
+            Message::Assistant(reply) => reply
+                .content
+                .iter()
+                .any(|part| self.judge(turn, reply, part).is_ok()),
             _ => true,
         }
     }
@@ -257,36 +307,36 @@ fn fit(
             sent.push(original.clone());
             continue;
         };
-        if !sending.keeps(turn, original) {
-            // A reply of nothing the call takes made no tool call, so leaving
-            // it out whole leaves no result unanswered.
-            left_out.extend(reply.content.iter().enumerate().map(|(part, _)| LeftOut {
-                turn,
-                message,
-                part,
-            }));
-            continue;
-        }
-        if reply.content.iter().all(|part| sending.takes(turn, part)) {
+        // A reply of no parts, which an attached conversation can hold, is
+        // left out below as one of nothing the call takes is.
+        if !reply.content.is_empty()
+            && reply
+                .content
+                .iter()
+                .all(|part| sending.judge(turn, reply, part).is_ok())
+        {
             sent.push(original.clone());
             continue;
         }
         let mut kept = Vec::new();
         for (part, content) in reply.content.iter().enumerate() {
-            if sending.takes(turn, content) {
-                kept.push(content.clone());
-            } else {
-                left_out.push(LeftOut {
+            match sending.judge(turn, reply, content) {
+                Ok(()) => kept.push(content.clone()),
+                Err(reason) => left_out.push(LeftOut {
                     turn,
                     message,
                     part,
-                });
+                    reason,
+                }),
             }
         }
-        // Kept has a part, since the call keeps the reply. The reply's origin
-        // and stop go with it: they are what lets its provider replay what is
-        // kept as its own.
-        sent.push(Message::Assistant(reply.clone().with_content(kept)));
+        // A reply of nothing the call takes made no tool call, so leaving it
+        // out whole leaves no result unanswered. Otherwise the reply's origin
+        // and stop go with what is kept: they are what lets its provider
+        // replay it as its own.
+        if !kept.is_empty() {
+            sent.push(Message::Assistant(reply.clone().with_content(kept)));
+        }
     }
     sent
 }
@@ -342,18 +392,17 @@ fn without_results(mut messages: Vec<Message>, notice: &str) -> Vec<Message> {
     messages
 }
 
-/// Turn `turn`'s `messages` as the call `left_out` describes was sent them:
-/// each part it names left out, and a message all of whose parts it names
-/// left out with them. What [`fit`] decided, rebuilt from the record alone.
+/// Turn `turn`'s `messages` as the call `left_out` describes was sent them --
+/// each a part's place: its turn, its message, and itself -- each part it
+/// names left out, and a message all of whose parts it names left out with
+/// them. What [`fit`] decided, rebuilt from the record alone.
 #[cfg(test)]
-pub(crate) fn as_sent(turn: usize, messages: &[Message], left_out: &[LeftOut]) -> Vec<Message> {
-    let named = |message: usize, part: usize| {
-        left_out.contains(&LeftOut {
-            turn,
-            message,
-            part,
-        })
-    };
+pub(crate) fn as_sent(
+    turn: usize,
+    messages: &[Message],
+    left_out: &[(usize, usize, usize)],
+) -> Vec<Message> {
+    let named = |message: usize, part: usize| left_out.contains(&(turn, message, part));
     messages
         .iter()
         .enumerate()
@@ -403,7 +452,10 @@ impl Manifest {
             carried: chosen(&self.carried),
             evicted: chosen(&self.evicted),
             withheld: chosen(&self.withheld),
-            opening: self.opening.as_ref().map(rig_json),
+            opening: self
+                .opening
+                .as_ref()
+                .map(|opening| Box::new(conversation::message_out(opening, None, None))),
             adjacent: self
                 .adjacent
                 .iter()
@@ -423,10 +475,12 @@ impl Manifest {
                          turn,
                          message,
                          part,
+                         reason,
                      }| event::LeftOut {
                         turn: turn as u64,
                         message: message as u64,
                         part: part as u64,
+                        reason,
                     },
                 )
                 .collect(),
@@ -456,12 +510,6 @@ impl Why {
     }
 }
 
-/// `message` as rig encodes it, which is how an event carries a message: no
-/// rig type crosses the public surface, and the form can change with rig.
-pub(crate) fn rig_json(message: &Message) -> serde_json::Value {
-    serde_json::to_value(message).expect("rig's messages encode as JSON")
-}
-
 /// A call that was not made, because what it answers would not fit on its own.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TooLarge {
@@ -470,7 +518,8 @@ pub(crate) struct TooLarge {
     pub(crate) round: u32,
     /// Its estimated tokens.
     pub(crate) estimate: u64,
-    pub(crate) budget: Budget,
+    /// Boxed: a call's error is made rarely, and its `Ok` is what is returned every time.
+    pub(crate) budget: Box<Budget>,
 }
 
 impl fmt::Display for TooLarge {
@@ -482,7 +531,7 @@ impl fmt::Display for TooLarge {
             reserve,
             overhead,
             ..
-        } = &self.budget;
+        } = &*self.budget;
         match self.turn {
             Some(turn) => write!(
                 f,
@@ -641,12 +690,12 @@ impl History {
         self.commit_by(None, messages, incomplete);
     }
 
-    /// [`History::commit`], for a reply the `[models.<name>]` row `issuer`
-    /// wrote, which is what lets a call to a Responses provider send its
-    /// reasoning back only to the row that wrote it.
+    /// [`History::commit`], for a reply `issuer` wrote, which is what lets a
+    /// call to a Responses provider send its reasoning back only to the row
+    /// that wrote it, and an export say who wrote it.
     pub(crate) fn commit_by(
         &self,
-        issuer: Option<String>,
+        issuer: Option<Issuer>,
         messages: Vec<Message>,
         incomplete: bool,
     ) {
@@ -668,18 +717,18 @@ impl History {
     fn commit_in(
         &self,
         store: &mut Store,
-        issuer: Option<String>,
+        issuer: Option<Issuer>,
         messages: Vec<Message>,
         incomplete: bool,
     ) {
-        let (id, turn) = store.commit_by(issuer, messages);
+        let (id, turn) = store.commit_by(issuer, messages, incomplete);
         self.interpreter
             .events()
             .emit_with(|| Payload::TurnCommitted {
                 turn: id as u64,
                 round: turn.round,
                 incomplete,
-                messages: turn.messages.iter().map(rig_json).collect(),
+                messages: turn.out_as(id, None).messages,
             });
         self.interpreter
             .push_turn(id as u64, mirror(turn.round, &turn.messages, incomplete));
@@ -747,7 +796,10 @@ impl History {
                 finish_reason: finish_reason.clone(),
             });
         }
-        events.emit_with(|| Payload::ModelCall(manifest.event(call)));
+        // Kept for an export, which says what each call was sent.
+        let record = manifest.event(call);
+        self.store().made.push(record.clone());
+        events.emit(Payload::ModelCall(record));
         tracing::debug!(
             call = manifest.call,
             round = manifest.round,
@@ -759,6 +811,169 @@ impl History {
             "assembled a model call's view"
         );
         Ok((sent, manifest))
+    }
+
+    /// `conversation`, checked and in the store's form, to seed a store with
+    /// before its agent's first round. `Err` names what is wrong and where.
+    pub(crate) fn prepare(conversation: &format::Conversation) -> Result<Prepared, ImportError> {
+        conversation.check()?;
+        let turns = conversation
+            .turns
+            .iter()
+            .map(|turn| {
+                let messages = turn
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .map(|(m, message)| {
+                        conversation::message_in(message).map_err(|(field, why)| {
+                            ImportError::Turn {
+                                turn: turn.id,
+                                field: format!(
+                                    "messages[{m}]{}{field}",
+                                    if field.is_empty() { "" } else { "." }
+                                ),
+                                why,
+                            }
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let issuer = turn
+                    .messages
+                    .iter()
+                    .find(|message| message.role == format::Role::Assistant)
+                    .and_then(conversation::issuer_in);
+                let mut held = Turn {
+                    round: turn.round,
+                    tokens: budget::tokens(&messages),
+                    messages,
+                    incomplete: turn.incomplete,
+                    issuer,
+                    beside: None,
+                };
+                // What the store's form does not give back as it came is kept
+                // as it came.
+                if held.out_as(turn.id as usize, None) != *turn {
+                    held.beside = Some(turn.clone());
+                }
+                Ok(held)
+            })
+            .collect::<Result<Vec<_>, ImportError>>()?;
+        Ok(Prepared {
+            turns,
+            promoted: conversation
+                .promoted
+                .iter()
+                .map(|&id| id as usize)
+                .collect(),
+            carried: Carried {
+                calls: conversation.calls.clone(),
+                usage: conversation.usage.clone(),
+                continuation: conversation.continuation.clone(),
+                other: conversation.other.clone(),
+            },
+            from: event::ImportedFrom {
+                session: conversation.session.clone(),
+                agent: conversation.agent.as_ref().map(|agent| agent.id.clone()),
+            },
+        })
+    }
+
+    /// Seed this store, which holds nothing yet, with `prepared`, before its
+    /// agent's first round: its turns under their ids, mirrored into the
+    /// interpreter, its promotions, and its calls' records. Round numbering
+    /// goes on from its last round. What of it a call to `head`, the agent's
+    /// first model, cannot be sent is counted by why in `history.imported`.
+    /// No source runs, and its turns are not recorded as `turn.committed`.
+    pub(crate) fn seed(&self, prepared: Prepared, head: &Budget) {
+        let Prepared {
+            turns,
+            promoted,
+            carried,
+            from,
+        } = prepared;
+        // What a first call to `head` would leave out of each turn, as it would.
+        let stale = BTreeSet::new();
+        let sending = Sending {
+            target: head.target(),
+            turns: &turns,
+            stale: &stale,
+        };
+        let mut left_out = Vec::new();
+        for (id, turn) in turns.iter().enumerate() {
+            fit(sending, id, &turn.messages, &mut left_out);
+        }
+        let mut omitted: Vec<event::OmittedCount> = Vec::new();
+        for LeftOut { reason, .. } in left_out {
+            match omitted.iter_mut().find(|count| count.reason == reason) {
+                Some(count) => count.count += 1,
+                None => omitted.push(event::OmittedCount { reason, count: 1 }),
+            }
+        }
+        let mut store = self.store();
+        debug_assert!(store.turns.is_empty(), "a store is seeded before any turn");
+        for (id, turn) in turns.iter().enumerate() {
+            self.interpreter.push_turn(
+                id as u64,
+                mirror(turn.round, &turn.messages, turn.incomplete),
+            );
+        }
+        let ids: Vec<u64> = promoted.iter().map(|&id| id as u64).collect();
+        self.interpreter.set_promoted(&ids);
+        store.start = turns.len();
+        store.turns = turns;
+        store.promoted = promoted;
+        store.calls = carried.calls.len() as u64;
+        store.carried = carried;
+        let count = store.turns.len() as u64;
+        drop(store);
+        self.events().emit(Payload::HistoryImported {
+            version: format::VERSION,
+            from,
+            turns: count,
+            promoted: ids,
+            omitted,
+        });
+    }
+
+    /// This store's conversation, a reply this session's agent wrote naming
+    /// `session` as where it was written, read and put in the form of OutRig's
+    /// own under the store's lock, which an export takes while its agent runs
+    /// nothing. What an attached conversation brought and this session does
+    /// not use is carried on: its own calls' records ahead of this session's,
+    /// its usage, its continuation metadata and the fields this OutRig does
+    /// not know. Its agent's record, where the event log stood, and what this
+    /// session spent are the session's to fill in.
+    pub(crate) fn export(&self, session: &str) -> format::Conversation {
+        let store = self.store();
+        let Carried {
+            calls,
+            usage,
+            continuation,
+            other,
+        } = &store.carried;
+        let made = store
+            .made
+            .iter()
+            .map(|call| serde_json::to_value(call).expect("a manifest encodes as JSON"));
+        format::Conversation {
+            format: format::FORMAT.to_string(),
+            version: format::VERSION,
+            session: Some(session.to_string()),
+            sequence: None,
+            agent: None,
+            turns: store
+                .turns
+                .iter()
+                .enumerate()
+                .map(|(id, turn)| turn.out_as(id, Some(session)))
+                .collect(),
+            promoted: store.promoted.iter().map(|&id| id as u64).collect(),
+            calls: calls.iter().cloned().chain(made).collect(),
+            usage: usage.clone(),
+            continuation: continuation.clone(),
+            other: other.clone(),
+        }
     }
 
     /// Send every later call the notice `refused` names in place of each of
@@ -825,6 +1040,45 @@ struct Store {
     /// model it was for, and whether or not it was answered, which only
     /// makes more stale.
     last: Vec<usize>,
+    /// Each of this session's model calls' manifest as its `model.call` event
+    /// records it, oldest first, for an export.
+    made: Vec<event::ModelCall>,
+    /// What an attached conversation brought that the store does not use,
+    /// which an export carries on.
+    carried: Carried,
+}
+
+/// What an attached conversation brought besides its turns and promotions,
+/// which this session does not use and an export carries on as it came.
+#[derive(Default)]
+struct Carried {
+    /// Its calls' records, ahead of this session's.
+    calls: Vec<Value>,
+    /// What its agent's model requests used before.
+    usage: Option<format::UsageTotals>,
+    /// Its continuation metadata, which the export's own count of model
+    /// requests replaces.
+    continuation: format::Continuation,
+    /// Its own fields this OutRig does not know.
+    other: serde_json::Map<String, Value>,
+}
+
+/// A conversation, checked and in the store's form, ready to seed an agent's
+/// store before its first round: see [`History::seed`].
+pub(crate) struct Prepared {
+    turns: Vec<Turn>,
+    promoted: BTreeSet<usize>,
+    carried: Carried,
+    /// Where it came from, as `history.imported` says.
+    from: event::ImportedFrom,
+}
+
+impl Prepared {
+    /// Its agent's count of model requests, which the agent it seeds goes on
+    /// from, when it says.
+    pub(crate) fn model_requests(&self) -> Option<&ModelRequests> {
+        self.carried.continuation.model_requests.as_ref()
+    }
 }
 
 /// A turn whose results every call is sent a notice in place of.
@@ -835,14 +1089,42 @@ struct Withheld {
     tokens: u64,
 }
 
+#[derive(Clone)]
 struct Turn {
     round: u32,
     messages: Vec<Message>,
+    /// Whether its round ended while its calls ran.
+    incomplete: bool,
     /// Its estimated tokens, counted once, as it commits.
     tokens: u64,
-    /// The `[models.<name>]` row whose call wrote its reply, when that is
-    /// known.
-    issuer: Option<String>,
+    /// The model whose call wrote its reply, when that is known.
+    issuer: Option<Issuer>,
+    /// For a turn an attached conversation brought whose form the store's
+    /// messages do not hold all of -- a field or a part this OutRig does not
+    /// know, content it does not send -- that form, which an export gives back
+    /// as it came.
+    beside: Option<format::Turn>,
+}
+
+impl Turn {
+    /// This turn, numbered `id`, in the form of OutRig's own, a reply of this
+    /// session's written in `session` when that is given.
+    fn out_as(&self, id: usize, session: Option<&str>) -> format::Turn {
+        if let Some(beside) = &self.beside {
+            return beside.clone();
+        }
+        format::Turn {
+            id: id as u64,
+            round: self.round,
+            incomplete: self.incomplete,
+            messages: self
+                .messages
+                .iter()
+                .map(|message| conversation::message_out(message, self.issuer.as_ref(), session))
+                .collect(),
+            other: serde_json::Map::new(),
+        }
+    }
 }
 
 struct Opening {
@@ -923,11 +1205,17 @@ impl Store {
     /// commits none leaves no gap.
     #[cfg(test)]
     fn commit(&mut self, messages: Vec<Message>) -> (usize, &Turn) {
-        self.commit_by(None, messages)
+        self.commit_by(None, messages, false)
     }
 
-    /// [`Store::commit`], for a reply the `[models.<name>]` row `issuer` wrote.
-    fn commit_by(&mut self, issuer: Option<String>, mut messages: Vec<Message>) -> (usize, &Turn) {
+    /// [`Store::commit`], for a reply `issuer` wrote, in a turn its round ended
+    /// while its calls ran when `incomplete`.
+    fn commit_by(
+        &mut self,
+        issuer: Option<Issuer>,
+        mut messages: Vec<Message>,
+        incomplete: bool,
+    ) -> (usize, &Turn) {
         let mut round = self.last_round();
         if let Some(opening) = self.opening.take() {
             messages.insert(0, opening.message);
@@ -938,7 +1226,9 @@ impl Store {
             round,
             tokens: budget::tokens(&messages),
             messages,
+            incomplete,
             issuer,
+            beside: None,
         });
         (id, &self.turns[id])
     }
@@ -1072,7 +1362,7 @@ impl Store {
                 turn: prompt.turn(),
                 round,
                 estimate,
-                budget: budget.clone(),
+                budget: Box::new(budget.clone()),
             })?;
         if cut.is_some() {
             self.cut_out = evicted.iter().map(|&(id, _)| id).collect();
@@ -1091,8 +1381,7 @@ impl Store {
         // counts each turn whole, a refused one with its notices, so what is
         // left out only makes it more conservative.
         let sending = Sending {
-            wire: budget.wire,
-            model: &budget.model,
+            target: budget.target(),
             turns: &self.turns,
             stale: &stale,
         };
@@ -1151,11 +1440,16 @@ impl Store {
     /// names as its notice, then the opening.
     #[cfg(test)]
     fn reconstruct(&self, manifest: &Manifest) -> Vec<Message> {
+        let left_out: Vec<(usize, usize, usize)> = manifest
+            .left_out
+            .iter()
+            .map(|left| (left.turn, left.message, left.part))
+            .collect();
         manifest
             .carried
             .iter()
             .flat_map(|&(id, _)| {
-                let sent = as_sent(id, &self.turns[id].messages, &manifest.left_out);
+                let sent = as_sent(id, &self.turns[id].messages, &left_out);
                 match manifest.refused.iter().find(|(turn, _)| *turn == id) {
                     Some((_, notice)) => without_results(sent, notice),
                     None => sent,
@@ -1205,8 +1499,7 @@ impl Store {
                 RoleAlternation::Relaxed => (selection.carried.clone(), Vec::new()),
                 RoleAlternation::Strict => {
                     let sending = Sending {
-                        wire: budget.wire,
-                        model: &budget.model,
+                        target: budget.target(),
                         turns: &self.turns,
                         stale: &stale,
                     };
@@ -1362,8 +1655,7 @@ impl Store {
     /// thinking alone, changes nothing.
     fn spoil(&self, carried: &[(usize, Why)], budget: &Budget, stale: &mut BTreeSet<usize>) {
         let sending = Sending {
-            wire: budget.wire,
-            model: &budget.model,
+            target: budget.target(),
             turns: &self.turns,
             stale,
         };

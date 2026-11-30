@@ -1814,6 +1814,12 @@ impl Interpreter {
             .map(|slot| slot.id)
     }
 
+    /// The execution holding this handle's kernel's slot, whether or not
+    /// anyone waits for its outcome.
+    pub(crate) fn holding(&self) -> Option<ExecId> {
+        lock(&self.table).slot_of(&self.agent).map(|slot| slot.id)
+    }
+
     /// Keep `late` to be reported with a later result, as a reply that arrived
     /// with nobody waiting for it is.
     pub(crate) fn keep_late(&self, late: Late) {
@@ -1842,6 +1848,22 @@ impl Interpreter {
             fields["agent"] = json!(&*self.agent);
             fields["id"] = json!(id);
             let _ = self.send(fields);
+        }
+    }
+
+    /// Set the turns the agent's `runtime.context.promoted` holds to `turns`,
+    /// for a conversation attached before its first round: the interpreter
+    /// takes them as its own, and reports nothing back. Sent after the turns
+    /// themselves, which it names. Nothing answers.
+    pub(crate) fn set_promoted(&self, turns: &[u64]) {
+        let table = lock(&self.table);
+        if table.open().is_ok() {
+            let _ = self.send(json!({
+                "t": "promoted",
+                "agent": &*self.agent,
+                "id": 0,
+                "turns": turns,
+            }));
         }
     }
 

@@ -3686,6 +3686,12 @@ class Context:
             else:
                 self._promoted -= ids
 
+    def _held(self, ids):
+        """Hold `ids` as promoted, as the host says they were: a conversation attached before the
+        agent's first round. Nothing is written back, since the host already holds them."""
+        with self._lock:
+            self._promoted = set(ids)
+
     def _ids(self, turns):
         """The ids `turns` name, each of a turn that has finished, or raise."""
         ids = set()
@@ -6822,10 +6828,15 @@ class _Adopted(_Attached):
         }
 
 
-def _attach(agent, inputs, model, session, facilities, model_requests):
+def _attach(agent, inputs, model, session, facilities, model_requests, history):
     """Attach `agent`, an agent class instance whose construction has finished: adopted by its
     own kernel when it is the root its session's owner asked for, and launched as the calling
     kernel's child otherwise. What `outrig.Agent`'s metaclass calls."""
+    if history is not None:
+        raise TypeError(
+            f"{type(agent).__qualname__}(history=...) attaches a conversation, which only the "
+            "session's owner does, to a root it constructs; an agent's kernel attaches none"
+        )
     attached = _Adopted if _agents._SITE.get() == "root" else _Instance
     return attached(agent, inputs, model, session, facilities, model_requests)
 
@@ -9059,6 +9070,15 @@ def _turn(kernel, turn_id, message):
     kernel.history._add(turn)
 
 
+def _promoted(kernel, _, message):
+    """Hold the turns an attached conversation had promoted, which the host set before the agent's
+    first round, as `runtime.context.promoted`. Not answered."""
+    turns = message.get("turns")
+    if not isinstance(turns, list) or not all(type(turn) is int for turn in turns):
+        raise ValueError(f"the promoted turns for {kernel.agent!r} are not turn ids")
+    kernel.runtime._context._held(turns)
+
+
 def _inventory(kernel, request_id, message):
     """List what the agent holds, on its loop, from past the name `after` when that is given."""
     after = message.get("after")
@@ -9393,6 +9413,7 @@ _ROUTES = {
     "file": _file,
     "received": _received,
     "turn": _turn,
+    "promoted": _promoted,
     "inv": _inventory,
     "tasks": _tasks,
     "rpc": _rpc,

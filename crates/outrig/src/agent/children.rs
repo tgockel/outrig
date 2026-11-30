@@ -39,7 +39,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
 use super::channel::{Announcer, Injected};
-use super::history::Window;
+use super::history::{History, Prepared, Window};
 use super::ledger::{CallSlot, Ledger};
 use super::orientation::{self, ChannelText, ChildBrief, Given, View};
 use super::request_limit::{Change, LimitConfig, RequestLimit, count_of};
@@ -56,6 +56,7 @@ use crate::harness::event::{
     FacilityKind, InputBrief, InstanceRelease, InvocationEnd, InvocationId, ParamsBy, Payload,
     RequestEnd, ServiceKind, Subject, Usage,
 };
+use crate::harness::history::{AgentRecord, Conversation, ImportError};
 use crate::harness::lifecycle::Lifecycle;
 use crate::harness::roster::{AgentKind, AgentRow, Outstanding, Parent, Roster, RosterState};
 use crate::harness::services::ServiceBrief;
@@ -194,12 +195,30 @@ struct Node {
     /// unless the launch names another.
     model: String,
     slot: CallSlot,
+    /// Its conversation, once it is built: what its owner exports.
+    history: Option<History>,
     /// The children it launched, in order.
     children: Vec<String>,
     child: Option<ChildNode>,
     /// The skill invocations its launch was made inside, innermost first:
     /// what it and every agent below it spend is each one's.
     invocations: Vec<InvocationId>,
+}
+
+/// What [`Children::exportable`] reads of an agent: its conversation, its
+/// spend, and the record of it an export carries.
+pub(crate) struct Exportable {
+    pub(crate) history: History,
+    pub(crate) slot: CallSlot,
+    pub(crate) record: AgentRecord,
+}
+
+/// Why an agent's conversation is not exported now.
+pub(crate) enum NotExportable {
+    /// The session holds no such agent, or released it.
+    NoAgent(String),
+    /// A round or an execution of its runs.
+    Busy(String),
 }
 
 struct ChildNode {
@@ -481,9 +500,17 @@ impl Children {
         self.0.injected.push(brief);
     }
 
-    /// `agent` is a root of the tree, at `depth`, running on `model` as named
-    /// and spending through `slot`: the primary agent, at 1.
-    pub(crate) fn root(&self, agent: &str, depth: u32, model: &str, slot: CallSlot) {
+    /// `agent` is a root of the tree, at `depth`, running on `model` as named,
+    /// spending through `slot` and holding its conversation in `history`: the
+    /// primary agent, at 1.
+    pub(crate) fn root(
+        &self,
+        agent: &str,
+        depth: u32,
+        model: &str,
+        slot: CallSlot,
+        history: Option<History>,
+    ) {
         lock(&self.0.state).agents.insert(
             agent.to_string(),
             Node {
@@ -491,6 +518,7 @@ impl Children {
                 depth,
                 model: model.to_string(),
                 slot,
+                history,
                 children: Vec::new(),
                 child: None,
                 invocations: Vec::new(),
@@ -507,7 +535,13 @@ impl Children {
         let (lines, told) = mpsc::unbounded_channel();
         *lock(&self.0.owner) = Some(lines);
         let model = self.0.settings.config.default_model.clone();
-        self.root(OWNER, 0, &model.unwrap_or_default(), CallSlot::default());
+        self.root(
+            OWNER,
+            0,
+            &model.unwrap_or_default(),
+            CallSlot::default(),
+            None,
+        );
         // The interpreter's exit ends what the program still waits on, however admission closed:
         // after an earlier close, nothing else would.
         let (inner, gone) = (Arc::clone(&self.0), self.0.interpreter.gone());
@@ -516,6 +550,64 @@ impl Children {
             inner.to_owner(json!({"t": "agent.closed", "terminated": true}));
         });
         told
+    }
+
+    /// Agent `agent`'s conversation, its spend and its record, for its owner to
+    /// export, once nothing of it runs: no round of its is open, and no
+    /// execution of its holds its kernel. `Err` says which, or that the
+    /// session holds no such agent.
+    pub(crate) fn exportable(&self, agent: &str) -> Result<Exportable, NotExportable> {
+        let absent = || NotExportable::NoAgent(format!("the session holds no agent {agent:?}"));
+        let exportable = {
+            let state = self.0.state();
+            let node = state
+                .agents
+                .get(agent)
+                .filter(|_| agent != OWNER)
+                .ok_or_else(absent)?;
+            let child = node.child.as_ref();
+            match child.map(|child| (child.life, child.round)) {
+                Some((Life::Released | Life::Wedged, _)) => {
+                    return Err(NotExportable::NoAgent(format!(
+                        "agent {agent:?} was released"
+                    )));
+                }
+                Some((Life::Launching, _)) => {
+                    return Err(NotExportable::Busy(format!(
+                        "agent {agent:?} is still launching"
+                    )));
+                }
+                Some((_, Some(round))) => {
+                    return Err(NotExportable::Busy(format!(
+                        "agent {agent:?} is in round {round}; export it between its rounds"
+                    )));
+                }
+                _ => {}
+            }
+            Exportable {
+                history: node.history.clone().ok_or_else(absent)?,
+                slot: node.slot.clone(),
+                record: AgentRecord {
+                    id: agent.to_string(),
+                    // As the roster names it: a launch that gave none, none.
+                    name: child
+                        .map(|child| child.name.clone())
+                        .filter(|name| !name.is_empty()),
+                    class: child.and_then(|child| child.class.clone()),
+                    parent: node.parent.clone(),
+                    depth: node.depth,
+                    model: node.model.clone(),
+                    other: serde_json::Map::new(),
+                },
+            }
+        };
+        // Not under the state's lock: the host takes its table's before it.
+        if let Some(execution) = self.0.interpreter.for_agent(agent).holding() {
+            return Err(NotExportable::Busy(format!(
+                "agent {agent:?}'s execution {execution} holds its interpreter"
+            )));
+        }
+        Ok(exportable)
     }
 
     /// The count of `agent`'s model requests, its limit and its thresholds:
@@ -1031,6 +1123,33 @@ impl Inner {
             LimitConfig::of_launch(&line["model_requests"], &limits.model_requests)
                 .map(|config| RequestLimit::new(&config))
                 .map_err(|why| Refused::new("other", why))?;
+        // A conversation its owner attaches, checked before anything is made. Its count of model
+        // requests goes on from the conversation's, unless the launch names a limit of its own.
+        let prepared = match &line["history"] {
+            Value::Null => None,
+            _ if parent != OWNER => {
+                return Err(Refused::new(
+                    "other",
+                    "only the session's owner attaches a conversation to an agent it launches",
+                ));
+            }
+            history => {
+                let attached = |why: ImportError| {
+                    Refused::new(
+                        "other",
+                        format!("the conversation could not be attached: {why}"),
+                    )
+                };
+                let conversation = Conversation::from_json(history.clone()).map_err(attached)?;
+                let prepared = History::prepare(&conversation).map_err(attached)?;
+                if let (Value::Null, Some(saved)) =
+                    (&line["model_requests"], prepared.model_requests())
+                {
+                    model_requests.restore(saved);
+                }
+                Some(prepared)
+            }
+        };
         let kind = match line["kind"].as_str() {
             Some("request") => ChildKind::Request,
             _ => ChildKind::Work,
@@ -1113,6 +1232,7 @@ impl Inner {
                     depth,
                     model: model.clone(),
                     slot: CallSlot::default().limited(model_requests.clone()),
+                    history: None,
                     children: Vec::new(),
                     child: Some(ChildNode {
                         kind,
@@ -1147,6 +1267,7 @@ impl Inner {
                 parent,
                 line,
                 &model_requests,
+                prepared,
             )
             .await
         {
@@ -1203,6 +1324,7 @@ impl Inner {
         parent: &str,
         line: &Value,
         model_requests: &RequestLimit,
+        prepared: Option<Prepared>,
     ) -> Result<(Option<u64>, Option<Value>), Refused> {
         let settings = &self.settings;
         let construct = line
@@ -1420,6 +1542,9 @@ impl Inner {
                 return Err(Refused::new("other", e.to_string()));
             }
         };
+        if let Some(attached) = prepared {
+            agent.attach(attached);
+        }
         let refused = {
             let mut state = self.state();
             let state = &mut *state;
@@ -1427,6 +1552,7 @@ impl Inner {
                 return Err(Refused::new("other", "the child was ended as it launched"));
             };
             node.slot = slot;
+            node.history = Some(agent.history.clone());
             let Some(child) = node.child.as_mut() else {
                 return Err(Refused::new("other", "the child was ended as it launched"));
             };
@@ -2827,6 +2953,7 @@ mod tests {
                 depth,
                 model: "fast".to_string(),
                 slot: CallSlot::default(),
+                history: None,
                 children: Vec::new(),
                 child,
                 invocations: Vec::new(),

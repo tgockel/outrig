@@ -159,17 +159,17 @@ category says what it may hold.
   - `round`: its round.
   - `incomplete`: `true` for a turn the round ended while its calls ran, whose missing results
     are OutRig's note saying so.
-  - `messages`: the turn's messages, in [rig](https://docs.rs/rig-core)'s own JSON form, which can
-    change when OutRig upgrades rig. As of rig 0.45 every content item is tagged by `type`
-    (`text`, `toolcall`, `toolresult`, `reasoning`, ...), a tool call's id and a result's `call`
-    are objects (`{"provider": ..}` or `{"local": ..}`), and a model's turn carries the `origin`
-    that wrote it and the `stop` it ended on. The first turn of a round begins with the round's
-    opening.
+  - `messages`: the turn's messages, in OutRig's own form, the one an exported conversation holds
+    (see [Conversations](#conversations)): each a `role` -- `user`, `assistant` or `system` --
+    and its `parts`, each tagged by `type`. The first turn of a round begins with the round's
+    opening. A log written before OutRig 0.3 holds rig's own JSON here instead, each message's
+    items in `content`.
 - `model.text` -- what a model said in a reply, as the call returns: its text parts joined. A reply
   with no text, only tool calls or reasoning, records none.
   - `text`: the text.
 - `model.call` -- a model call, as it is made: its manifest.
-  - `call`: the session's manifests counted from 0.
+  - `call`: the agent's manifests counted from 0, those of a conversation attached to it
+    included, so an agent whose conversation was attached goes on from its count.
   - `call_id`: the model call it was assembled for, from 1, which names the call in every model
     event: a call that goes to more than one model is assembled for each under the same `call_id`.
   - `round`: its round.
@@ -194,17 +194,33 @@ category says what it may hold.
   - `evicted`: the turns chosen but left out for size, the same way.
   - `withheld`: the turns chosen, and fitting, but left out so that the user's and the model's
     turns alternate, the same way. Empty unless `role_alternation` is `strict`.
-  - `opening`: the round's opening message, on a round's first call, before any turn holds it;
-    otherwise `null`.
+  - `opening`: the round's opening message, in the form `turn.committed`'s `messages` are, on a
+    round's first call, before any turn holds it; otherwise `null`.
   - `adjacent`: where one role follows itself in what was sent, each as `{turn, role}`; `turn` is
     `null` where the repeat is the round's opening. For a `"strict"` provider, only where the
     turn the call answers opens on the model's reply and nothing before it ends on the user's
     side, which no withholding could clear.
-  - `left_out`: the parts of carried turns the call's provider cannot take, which it was not
-    sent, each as `{turn, message, part}`, counted from 0 within the turn's `messages` and the
-    message's `content`. Today that is reasoning left out of a call to an Anthropic model: one
-    without a signature, such as an OpenAI-compatible model's `reasoning_content`, and the
-    thinking of a turn an earlier call changed what came before, which the API would refuse.
+  - `left_out`: the parts of carried turns the call's model cannot take, which it was not sent,
+    each as `{turn, message, part, reason}`, counted from 0 within the turn's `messages` and the
+    message's `parts`. A model is sent the reasoning, and a provider's own items, of the model
+    that wrote them alone -- to any other, its provider library would send reasoning as the
+    model's own words -- and then only in the form its wire reads. `reason` is one of:
+    - `other-provider`, written by a model called in another provider style;
+    - `other-model`, written by another model of the same style;
+    - `other-vendor`, written by the same model through another provider, as the provider
+      library names it: Anthropic's API asked to drop stale thinking, and the same API called
+      without asking once an endpoint refused that, are two;
+    - `unsigned`, reasoning no signature, or ciphertext, of the model's provider vouches for;
+    - `stale`, Anthropic thinking a change to what came before it made stale, which its API
+      refuses;
+    - `other-row`, Responses reasoning another `[models.<name>]` row wrote, whose ciphertext is
+      bound to that row's account;
+    - `other-session`, Responses reasoning an attached conversation brought from an earlier
+      session, whose account this one cannot verify;
+    - `not-replayed`, a provider's item it does not take back;
+    - `unknown-kind`, a part of an attached conversation this OutRig does not know, or content
+      it does not send;
+    - `unknown-origin`, reasoning whose writer is not known.
   - `refused`: the carried turns whose results a provider refused a call for, each as `{turn,
     notice}`: every tool result of the turn was sent as `notice`, which says why and where the
     results are, in place of what it holds. See `model.withheld`.
@@ -415,6 +431,16 @@ three times for one call before the rejection ends it.
 - `model.limit.reset` -- the session's owner reset the subject's count, or raised its limit:
   `spent_before`, `limit_before`, `spent_after`, `limit_after`, a limit `null` for none. Its
   model is told once, as a warning is. Only the owner can: no agent's code lifts a limit.
+- `history.exported` -- the session's owner exported the subject's conversation
+  ([Conversations](#conversations)): `turns`, how many it holds; and `sequence`, the id of the
+  latest event published before it, which the conversation names as where it was taken.
+- `history.imported` -- a conversation the owner attached to the subject seeded its store,
+  before its first round: `version`, the conversation's format version; `from`, the `session`
+  and the `agent` it was exported from, as it says, each `null` when it does not; `turns`, how
+  many it holds; `promoted`, the ids of those it holds promoted; and `omitted`, its parts the
+  subject's first model cannot be sent, counted by reason as `{reason, count}`, the reasons
+  `model.call`'s `left_out` gives. Its turns are not recorded again as `turn.committed`, since
+  this session did not commit them, and no source of them runs.
 - `round.started` -- `round`. A round is numbered as its first turn commits, so a round that
   fails or is interrupted before committing one leaves its number to the next. Each agent counts
   its own.
@@ -996,6 +1022,56 @@ so adding a round's total to its `calls` counts each attempt twice; a round's me
 `attempts`. A round's `total` holds its descendants' attempts beside its own, so adding the totals
 of a round and of its child's round counts the child's attempts twice; summing `usage` over every
 agent's rounds counts each once.
+
+## Conversations
+
+An agent's conversation in OutRig's own form: what `turn.committed` and `model.call` carry of
+it, and what `Session::export_history` -- `await session.export_history(agent)` in a host
+program -- returns and an owner attaches to an agent of a later session
+(`SessionBuilder::history`, `ConstructSpec::history`, or `outrig.Agent(..., history=...)`). No
+type of the provider library OutRig is built on appears in it, so upgrading that library changes
+none of it. Within one version a reader keeps every field it does not know, at any depth, and
+writes it back unchanged, so a later OutRig adds fields without a new version.
+
+A conversation is an object:
+
+- `format`: `outrig.conversation`; `version`: `1`. Attaching a conversation of another format or
+  version is refused, naming it, before anything starts.
+- `session`: the session that exported it; `sequence`: the id of the latest event it had
+  published then.
+- `agent`: the agent it was, recorded and never restored: `id`, `name`, `class`, `parent` --
+  another agent's id, or `owner` -- `depth`, and `model`.
+- `turns`: every turn, oldest first, each `{id, round, incomplete, messages}`, as
+  `turn.committed` records it; turn `n` is the `n`th.
+- `promoted`: the ids of the turns the agent promoted.
+- `calls`: what each of its model calls was sent, as `model.call` records it.
+- `usage`: what its model requests used, over every session it ran in: `attempts`, and `usage`,
+  as `model.round.completed`'s is.
+- `continuation`: what a later session restores besides the turns: `model_requests`, the
+  agent's count of model requests as the owner reads it -- `spent`, `limit`, `warnings`,
+  `warned` -- which the agent it is attached to goes on from, unless the owner gives that agent
+  a limit of its own; and `selection`, `null`, kept as it is when a conversation holds one.
+
+A message is `{role, parts}`; a model's reply also has `origin` -- `provider`, the style its model
+was called with (`messages`, `chat-completions` or `responses`); `identifier`, `model`,
+`provider_row`, `call_id` and `session`, which model, rows and call wrote it; and what its
+provider needs to take it back as its own: `api`, `vendor`, `response_model`, `response_id`,
+`context` -- and `stop`, how it ended, where that was recorded. Each part is tagged by `type`:
+
+- `text`: `text`, and for a model's, `item`, its provider's own.
+- `tool_call`: `id`, with `issued` when OutRig's provider library issued it; `name`;
+  `arguments`; `invalid_arguments`, the model's text when it sent no JSON object; `item`.
+- `tool_result`: `call`, the id it answers, with `issued`; `name`; `error`, when the call failed
+  or never ran; and `content`, each `{type: text, text}` or `{type: json, value}`.
+- `opaque`: what a provider gave that only it reads: `provider`, the style of the model that
+  made it; `kind` -- `signed-reasoning`, `redacted-reasoning`, `reasoning` (unsigned, such as
+  `reasoning_content`), `encrypted-reasoning`, or `provider-item` -- `text`, the reasoning
+  where the provider showed it; `data`, the provider's own item; `replay`, for a
+  `provider-item`, whether its provider takes it back; and `provenance`, which model, rows,
+  call and session made it. An agent a conversation is attached to is sent one only by the model
+  that wrote it, as `model.call`'s `left_out` says; a part of a kind this OutRig does not know is
+  kept and never sent.
+- `unsupported`: content OutRig never writes to a conversation, named by `what` and not carried.
 
 ## Durability and loss
 

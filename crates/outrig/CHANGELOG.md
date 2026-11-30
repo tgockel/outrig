@@ -19,6 +19,22 @@ without touching each other, from one ensured image. [The container facade besid
 
 ### Added
 
+- **An agent's conversation outlives its session.** `harness::history::Conversation` is one
+  agent's conversation in a versioned form of OutRig's own, serialized as JSON with no type of the
+  provider library in it: its turns under their ids, each message a role and its parts -- text,
+  tool calls and results, and opaque parts typed by the provider style and kind that made them
+  (signed, redacted, unsigned and encrypted reasoning, a provider's own items) with their
+  provenance -- its promotions, what each of its model calls was sent, its usage, and its
+  count of model requests. `Session::export_history(agent)` returns it once nothing of the agent
+  runs, refused with the new `SessionError::Busy` naming the round or the execution that does.
+  `SessionBuilder::history` attaches one to the primary and `ConstructSpec::history` to a root,
+  checked before anything starts (`SessionError::History`, `history::ImportError`, naming the
+  version, or the turn and field): the agent holds its turns before its first round, mirrored into
+  `runtime.history` and `runtime.context.promoted`, its rounds numbered on and its count of model
+  requests going on from the conversation's, and nothing of it runs again. A host program does
+  the same with `await outrig.Session.export_history(agent)` and `outrig.Agent(...,
+  history=...)`. New events: `history.exported` and `history.imported`, which counts what the
+  agent's first model cannot be sent.
 - Child questions route to `runtime.questions` on the parent, with explicit answers, declines,
   escalation to the owner, forwarding to question-answering children, cancellation across hops,
   attribution chains, and session-report hop rendering (#1070).
@@ -1119,6 +1135,19 @@ without touching each other, from one ensured image. [The container facade besid
 
 ### Changed
 
+- **Breaking (events): `turn.committed` and `model.call`'s `opening` carry OutRig's own form of a
+  message** (`harness::history::Message`), in place of rig's JSON, which changed with each rig
+  release: `{role, parts}`, each part tagged by `type`, a reply naming its `origin`. The session
+  renderer reads both, so a log written before still renders.
+- **A model is sent the reasoning of the model that wrote it, and no other's.** rig sends another
+  model's reasoning as plain text in the model's own turn, so a Chat Completions model no longer
+  takes every provider's reasoning, and a move between two models of one style, such as two
+  Anthropic models of an alias, no longer sends one's thinking to the other. Nor does thinking
+  written before an Anthropic endpoint refused `drop_block` go to the calls after, which rig
+  makes through a provider of another name. Each part a call leaves out is named in
+  `model.call`'s `left_out` with a `reason` (`event::Omission`).
+- **A host program's lines may be 256 MiB**, where they were 1 MiB, so a conversation of
+  thousands of turns can be attached in one.
 - **A service's result past the bound ends `returned`.** The service did the work, so
   `service.call.ended` records `outcome: returned` with the reason `result_too_large`, where it
   recorded `refused`, and agent code's `outrig.ServiceError` says the same; `refused` now always

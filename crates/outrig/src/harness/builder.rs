@@ -11,6 +11,7 @@ use super::approval::{self, Approver};
 use super::bindings::{self, BindingSpec, Bindings, Declared, Places, Setup};
 use super::channels::{self, ChannelBackend, ChannelDefinition, Channels};
 use super::event::{DEFAULT_CAPACITY, Subscription};
+use super::history::{Conversation, ImportError};
 use super::lifecycle::Lifecycle;
 use super::mcp::{
     self, HostPlan, Labels as ConfiguredLabels, McpPolicy, McpServiceSpec, McpServices, Plan,
@@ -129,6 +130,8 @@ pub struct SessionBuilder {
     application: Option<ApplicationSpec>,
     /// The root given through [`SessionBuilder::construct`].
     construct: Option<ConstructSpec>,
+    /// The conversation given through [`SessionBuilder::history`].
+    history: Option<Conversation>,
     /// How long each module the application imports at start may take, in
     /// place of [`READY_TIMEOUT`].
     #[cfg(test)]
@@ -200,6 +203,7 @@ impl SessionBuilder {
             skill_sources: Vec::new(),
             application: None,
             construct: None,
+            history: None,
             #[cfg(test)]
             import_bound: None,
             #[cfg(test)]
@@ -502,6 +506,28 @@ impl SessionBuilder {
         self
     }
 
+    /// Attach `conversation`, which a session exported
+    /// ([`Session::export_history`]), to the session's primary agent: its store
+    /// holds the conversation's turns under their ids before its first round,
+    /// mirrored into `runtime.history`, with its promotions, and its rounds are
+    /// numbered on from the conversation's last. Its count of model requests
+    /// goes on from the conversation's. No source runs. What its model cannot be
+    /// sent of the conversation is left out of every call, and each call's
+    /// `model.call` says so.
+    ///
+    /// A session with no primary agent attaches a conversation to the root its
+    /// owner constructs instead, through [`ConstructSpec::history`]. Either is
+    /// checked before anything starts: a conversation of another format or
+    /// version, one with a turn the agent cannot hold, or one given to a
+    /// session with no primary agent fails the start with
+    /// [`SessionError::History`], naming what is wrong and where.
+    ///
+    /// A later call replaces an earlier one.
+    pub fn history(mut self, conversation: Conversation) -> Self {
+        self.history = Some(conversation);
+        self
+    }
+
     /// A subscription to the session's events, from its first, holding up to
     /// [`DEFAULT_CAPACITY`] of them for its reader.
     pub fn subscribe(&mut self) -> Subscription {
@@ -540,7 +566,27 @@ impl SessionBuilder {
         skills::check_sources(&self.skill_sources)
             .map_err(|e| start_error(OutrigError::Configuration(e)))?;
         application::check(self.application.as_ref()).map_err(start_error)?;
-        self.check_root()
+        self.check_root()?;
+        self.attached().map(|_| ())
+    }
+
+    /// The conversation given to attach to the primary agent, checked and in
+    /// its store's form, and the one the root's spec carries, checked.
+    fn attached(&self) -> Result<Option<agent::Prepared>, SessionError> {
+        if let Some(history) = self
+            .construct
+            .as_ref()
+            .and_then(|spec| spec.history.as_ref())
+        {
+            agent::History::prepare(history)?;
+        }
+        let Some(history) = &self.history else {
+            return Ok(None);
+        };
+        if !self.primary {
+            return Err(ImportError::NoPrimary.into());
+        }
+        Ok(Some(agent::History::prepare(history)?))
     }
 
     /// The MCP services given through [`SessionBuilder::mcp`], against the
@@ -770,6 +816,7 @@ impl SessionBuilder {
             .map_err(|e| start_error(OutrigError::Configuration(e)))?;
         application::check(self.application.as_ref()).map_err(start_error)?;
         self.check_root()?;
+        let attached = self.attached()?;
         let repo_root = chosen_repo_root(self.repo_root.as_deref()).map_err(start_error)?;
         let mut spec = match self.container.take() {
             Some(spec) => spec,
@@ -945,6 +992,7 @@ impl SessionBuilder {
             application,
             wait,
             resolved.as_mut(),
+            attached,
             self.construct.take(),
             workspace.as_deref(),
             &catalog,
@@ -1154,6 +1202,7 @@ impl SessionBuilder {
         self.check_mcp(&declared)?;
         application::check(self.application.as_ref()).map_err(start_error)?;
         self.check_root()?;
+        let attached = self.attached()?;
         let repo_root = chosen_repo_root(self.repo_root.as_deref()).map_err(start_error)?;
         let id = self.host_id.take().unwrap_or_else(|| "test".to_string());
         let log_dir = self.host_log.clone().unwrap_or_default();
@@ -1239,6 +1288,7 @@ impl SessionBuilder {
             application,
             wait,
             resolved.as_mut(),
+            attached,
             self.construct.take(),
             workspace.as_deref(),
             &catalog,
@@ -1372,11 +1422,13 @@ async fn default_container(
 /// code that does not import, a channel that cannot be declared, a primary
 /// that cannot be built, or a root not constructed, stops what the start
 /// launched.
+#[allow(clippy::too_many_arguments)]
 async fn assemble(
     mut session: Session,
     application: Option<Prepared>,
     wait: std::time::Duration,
     resolved: Option<&mut ResolvedAgent>,
+    attached: Option<agent::Prepared>,
     construct: Option<ConstructSpec>,
     workspace: Option<&Path>,
     catalog: &Arc<Catalog>,
@@ -1394,7 +1446,9 @@ async fn assemble(
         return Err(start_error(OutrigError::Configuration(e)));
     }
     if let Some(resolved) = resolved
-        && let Err(e) = session.build_primary(resolved, workspace, catalog).await
+        && let Err(e) = session
+            .build_primary(resolved, workspace, catalog, attached)
+            .await
     {
         session.abandon().await;
         return Err(SessionError::Start(Failure(e)));

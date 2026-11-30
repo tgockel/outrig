@@ -281,6 +281,35 @@ for row in session.roster().agents {
 # }
 ```
 
+An agent's conversation outlives its session in a form of OutRig's own, `harness::history`'s
+`Conversation`, which serializes as JSON with no type of the provider library in it.
+`Session::export_history(agent)` returns one agent's -- every turn under its id, its promotions,
+what each of its calls was sent and its count of model requests -- once nothing of it runs, and is
+refused naming what does. The owner keeps the ones it wants and attaches each where it creates
+the agent that goes on from it: `SessionBuilder::history` for a primary agent,
+`ConstructSpec::history` for a root. Its turns are that agent's before its first round, nothing of
+them runs again, and each call is sent what its own model wrote of them, and every model's text,
+calls and results:
+
+```rust,no_run
+# async fn example(
+#     session: &outrig::harness::Session,
+#     root: &outrig::harness::RootHandle,
+#     later: &outrig::harness::Session,
+# ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+use outrig::harness::ConstructSpec;
+use outrig::harness::history::Conversation;
+
+let saved = serde_json::to_string(&session.export_history(root.agent().expect("launched"))?)?;
+// ... in a later session, with the same application:
+let conversation: Conversation = Conversation::from_json(serde_json::from_str(&saved)?)?;
+let spec = ConstructSpec::new("review.agents:Reviewer", "fast").history(conversation);
+let resumed = later.construct(spec).await?;
+resumed.ready().await?;
+# Ok(())
+# }
+```
+
 The application supplies what the root is told of its task and OutRig composes the instructions:
 the class's docstring, then the `outrig.Section(title, text)`s its optional
 `__outrig_instructions__(self)` returns, which Python calls once as the constructor call finishes

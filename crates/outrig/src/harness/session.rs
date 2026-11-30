@@ -11,6 +11,7 @@ use super::bindings::{Bindings, Brief};
 use super::builder::{self, SessionBuilder};
 use super::channels::{Channel, Channels};
 use super::event::{AgentInstanceId, Payload, SessionState};
+use super::history::{Conversation, UsageTotals};
 use super::lifecycle::Lifecycle;
 use super::mcp::McpServices;
 use super::registry::ChannelSnapshot;
@@ -24,12 +25,12 @@ use super::skills::{Catalog, SkillBrief};
 use super::stop::{ModelRequests, RoundStop};
 use super::{Closed, ClosedBy, Failure, SessionError, UserChannel};
 use crate::Outrig;
-use crate::agent::children::{self, Children, NotChanged};
+use crate::agent::children::{self, Children, Exportable, NotChanged, NotExportable};
 use crate::agent::ledger::{CallSlot, Ledger};
 use crate::agent::orientation::Holdings;
 use crate::agent::request_limit::{Change, RequestLimit};
 use crate::agent::window::Windows;
-use crate::agent::{Agent, AgentError, ResolvedAgent};
+use crate::agent::{Agent, AgentError, Prepared as Attached, ResolvedAgent};
 use crate::config::{Config, Secrets};
 use crate::python::host::{Interpreter, InterpreterError, PRIMARY, Waits, bindings_message};
 use crate::python::hosted::Relay;
@@ -191,17 +192,23 @@ impl Session {
     /// build the agent `resolved` names over it, in a container whose
     /// workspace is `workspace`, told of the session's skills, `catalog`, and
     /// sent directives naming them: its spend recorded in the session's
-    /// ledger, and its rounds moving the session's state.
+    /// ledger, its rounds moving the session's state, and its conversation
+    /// seeded with `attached` when the owner attached one.
     pub(crate) async fn build_primary(
         &mut self,
         resolved: &mut ResolvedAgent,
         workspace: Option<&Path>,
         catalog: &Arc<Catalog>,
+        attached: Option<Attached>,
     ) -> Result<(), AgentError> {
         self.interpreter.open(PRIMARY).await?;
         // After the kernel is open, so a start that fails before it asks
         // nothing; the session goes on whatever the provider says.
         self.children.windows().fill(&mut resolved.candidates).await;
+        let limit = RequestLimit::new(self.children.limit_config());
+        if let Some(saved) = attached.as_ref().and_then(Attached::model_requests) {
+            limit.restore(saved);
+        }
         let mut agent = Agent::build(
             resolved,
             self.interpreter.clone(),
@@ -215,12 +222,20 @@ impl Session {
                 channels: &self.channels.manifest_of(PRIMARY),
             },
             CallSlot::new(self.ledger.clone(), self.interpreter.events().clone(), None)
-                .limited(RequestLimit::new(self.children.limit_config())),
+                .limited(limit),
             Arc::clone(&self.lifecycle),
         )
         .await?;
-        self.children
-            .root(PRIMARY, 1, &resolved.model, agent.slot().clone());
+        if let Some(attached) = attached {
+            agent.attach(attached);
+        }
+        self.children.root(
+            PRIMARY,
+            1,
+            &resolved.model,
+            agent.slot().clone(),
+            Some(agent.history.clone()),
+        );
         agent.watch_requests(self.children.registry());
         self.agent = Some(agent);
         Ok(())
@@ -518,6 +533,64 @@ impl Session {
     /// interpreter died first, `terminated`; the report, read last, is the last word.
     pub fn roster(&self) -> Roster {
         self.children.roster()
+    }
+
+    /// Agent `agent`'s conversation -- the primary agent's, `primary`, or any
+    /// child's, by the id its events and [`Session::roster`] name -- in the
+    /// form of OutRig's own ([`history`](super::history)), for the owner to keep
+    /// and attach to an agent of a later session: every turn under its id, the
+    /// turns it promoted, what each of its model calls was sent, what its
+    /// model requests used, and its count of them.
+    ///
+    /// Taken where nothing of the agent runs: refused with
+    /// [`SessionError::Busy`], naming what runs, while a round of its is open
+    /// or an execution of its holds its interpreter. Another agent may run.
+    /// Each turn is read as the agent's store holds it, under the lock it
+    /// commits under, never from `runtime.history`, which holds less, nor from
+    /// events. [`SessionError::NoAgent`] for an id the session does not hold,
+    /// or released.
+    pub fn export_history(&self, agent: &str) -> Result<Conversation, SessionError> {
+        let Exportable {
+            history,
+            slot,
+            record,
+        } = self
+            .children
+            .exportable(agent)
+            .map_err(|refused| match refused {
+                NotExportable::NoAgent(why) => SessionError::NoAgent(why),
+                NotExportable::Busy(why) => SessionError::Busy(why),
+            })?;
+        let sequence = self.interpreter.events().tally().last;
+        let mut conversation = history.export(&self.id);
+        let attempts = slot.attempts();
+        let earlier = conversation.usage.take();
+        let earlier = earlier.as_ref();
+        let used = [
+            self.ledger.total(&attempts),
+            earlier.and_then(|earlier| earlier.usage),
+        ];
+        conversation.usage = Some(UsageTotals {
+            attempts: attempts.len() as u64 + earlier.map_or(0, |earlier| earlier.attempts),
+            usage: used
+                .iter()
+                .any(Option::is_some)
+                .then(|| used.into_iter().flatten().sum()),
+            other: earlier
+                .map(|earlier| earlier.other.clone())
+                .unwrap_or_default(),
+        });
+        conversation.sequence = Some(sequence);
+        conversation.agent = Some(record);
+        conversation.continuation.model_requests = Some(slot.limit().read());
+        self.interpreter
+            .events()
+            .for_agent(agent)
+            .emit(Payload::HistoryExported {
+                turns: conversation.turns.len() as u64,
+                sequence,
+            });
+        Ok(conversation)
     }
 
     /// The count of agent `agent`'s model requests, its limit and its warning

@@ -34,7 +34,7 @@ use super::AgentError;
 use super::budget::Budget;
 use super::build::RigAgent;
 use super::failover;
-use super::history::{self, History};
+use super::history::{self, History, Issuer};
 use super::ledger::{CallSlot, Refusal};
 use super::retry::{BudgetSpent, prompt_failure_text};
 use super::tool::Interrupts;
@@ -394,9 +394,9 @@ struct Journal {
     ran: bool,
     /// The latest model call. Taken when what it ran is kept.
     latest: Latest,
-    /// The `[models.<name>]` row that wrote each reply of the round, as it
-    /// arrived, whether or not rig went on to accept it as a turn.
-    issuers: Vec<Option<String>>,
+    /// The model that wrote each reply of the round, as it arrived, whether or
+    /// not rig went on to accept it as a turn.
+    issuers: Vec<Option<Issuer>>,
     /// How many of the round's turns [`Journal::commit`] has committed.
     turns: usize,
     /// Each of the round's model calls rig accepted: its place, the model that
@@ -427,7 +427,7 @@ struct Latest {
 /// sent it to, the call and attempt the ledger named, and the provider and
 /// model the reply itself names.
 struct Answer {
-    model: Option<String>,
+    model: Option<Issuer>,
     ids: Option<(CallId, AttemptId)>,
     origin: Origin,
 }
@@ -737,7 +737,7 @@ impl AgentHook for RoundHook {
                 .results
                 .push((call.clone(), result.output().render()));
         } else if let Some(response) = event.completion() {
-            let model = self.slot.answered_model();
+            let model = self.slot.answered();
             let mut journal = self.journal();
             journal.issuers.push(model.clone());
             journal.latest.answer = Some(Answer {
@@ -777,7 +777,7 @@ impl AgentHook for RoundHook {
         {
             journal.calls.push(CallUsage {
                 index: event.turn.saturating_sub(1) as u64,
-                model: model.unwrap_or(origin.model),
+                model: model.map_or(origin.model, |model| model.model),
                 call_id: call,
                 attempt_id: attempt,
                 usage: self.slot.ledger().usage_of(attempt),

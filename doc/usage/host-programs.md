@@ -217,6 +217,13 @@ asyncio.run(main())
   session.raise_model_request_limit(agent, n)` raises its limit, and it goes on from what it
   kept. What warrants either is your program's to decide, as the session's owner; no agent's code
   can lift a limit.
+- **Keeping its conversation.** `await session.export_history(agent)` returns the agent's
+  conversation as a dict, once nothing of it runs -- every turn under its id, its promotions, what
+  each of its calls was sent and its count of model requests -- in a form of OutRig's own (see
+  [Conversations](../reference/events.md#conversations)). Keep it as JSON; constructing an agent
+  with `history=` it in a later session attaches it: the agent goes on from that conversation,
+  and nothing of it runs again. Each model call is sent what its own model wrote of it, and every
+  model's text, calls and results.
 
 The session's events record such an agent under a subject of its own, `agent/c1` and on, its
 parent `owner`, the program (see [the event log](../reference/events.md)). The calls an agent's

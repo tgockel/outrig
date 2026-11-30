@@ -136,6 +136,15 @@ impl CannedResponse {
         self
     }
 
+    /// The same Anthropic reply, with a thinking block Anthropic withheld the
+    /// text of before the rest: `redacted_thinking`, sealed as `data`.
+    pub(super) fn with_redacted(mut self, data: &str) -> Self {
+        if let Some(content) = self.body["content"].as_array_mut() {
+            content.insert(0, json!({ "type": "redacted_thinking", "data": data }));
+        }
+        self
+    }
+
     /// The same response, carrying the header `name: value` -- a
     /// `Retry-After`, say.
     pub(super) fn header(mut self, name: &'static str, value: impl ToString) -> Self {

@@ -1365,6 +1365,17 @@ pub outrig::harness::event::ItemOutcome::Uncertain
 pub outrig::harness::event::McpDispatchState::MayHaveDispatched
 pub outrig::harness::event::McpDispatchState::NotDispatched
 pub outrig::harness::event::McpDispatchState::ResponseReceived
+#[non_exhaustive] pub enum outrig::harness::event::Omission
+pub outrig::harness::event::Omission::NotReplayed
+pub outrig::harness::event::Omission::OtherModel
+pub outrig::harness::event::Omission::OtherProvider
+pub outrig::harness::event::Omission::OtherRow
+pub outrig::harness::event::Omission::OtherSession
+pub outrig::harness::event::Omission::OtherVendor
+pub outrig::harness::event::Omission::Stale
+pub outrig::harness::event::Omission::UnknownKind
+pub outrig::harness::event::Omission::UnknownOrigin
+pub outrig::harness::event::Omission::Unsigned
 #[non_exhaustive] pub enum outrig::harness::event::Operation
 pub outrig::harness::event::Operation::Buffiter
 pub outrig::harness::event::Operation::Call
@@ -1614,6 +1625,15 @@ pub outrig::harness::event::Payload::ExecWaitStarted::on: alloc::vec::Vec<outrig
 pub outrig::harness::event::Payload::ExecWaitStarted::return_when: outrig::harness::event::ReturnWhen
 pub outrig::harness::event::Payload::ExecWaitStarted::timeout: core::option::Option<core::time::Duration>
 pub outrig::harness::event::Payload::ExecWaitStarted::wait: u64
+#[non_exhaustive] pub outrig::harness::event::Payload::HistoryExported
+pub outrig::harness::event::Payload::HistoryExported::sequence: u64
+pub outrig::harness::event::Payload::HistoryExported::turns: u64
+#[non_exhaustive] pub outrig::harness::event::Payload::HistoryImported
+pub outrig::harness::event::Payload::HistoryImported::from: outrig::harness::event::ImportedFrom
+pub outrig::harness::event::Payload::HistoryImported::omitted: alloc::vec::Vec<outrig::harness::event::OmittedCount>
+pub outrig::harness::event::Payload::HistoryImported::promoted: alloc::vec::Vec<u64>
+pub outrig::harness::event::Payload::HistoryImported::turns: u64
+pub outrig::harness::event::Payload::HistoryImported::version: u64
 #[non_exhaustive] pub outrig::harness::event::Payload::HostedCallback
 pub outrig::harness::event::Payload::HostedCallback::agent: alloc::string::String
 pub outrig::harness::event::Payload::HostedCallback::binding: alloc::string::String
@@ -1935,7 +1955,7 @@ pub outrig::harness::event::Payload::ToolResultTruncated::max: u64
 pub outrig::harness::event::Payload::ToolResultTruncated::size: u64
 #[non_exhaustive] pub outrig::harness::event::Payload::TurnCommitted
 pub outrig::harness::event::Payload::TurnCommitted::incomplete: bool
-pub outrig::harness::event::Payload::TurnCommitted::messages: alloc::vec::Vec<serde_json::value::Value>
+pub outrig::harness::event::Payload::TurnCommitted::messages: alloc::vec::Vec<outrig::harness::history::Message>
 pub outrig::harness::event::Payload::TurnCommitted::round: u32
 pub outrig::harness::event::Payload::TurnCommitted::turn: u64
 impl outrig::harness::event::Payload
@@ -2103,6 +2123,9 @@ pub outrig::harness::event::FacilityBrief::type_name: alloc::string::String
 #[non_exhaustive] pub struct outrig::harness::event::Held
 pub outrig::harness::event::Held::name: alloc::string::String
 pub outrig::harness::event::Held::type_name: alloc::string::String
+#[non_exhaustive] pub struct outrig::harness::event::ImportedFrom
+pub outrig::harness::event::ImportedFrom::agent: core::option::Option<alloc::string::String>
+pub outrig::harness::event::ImportedFrom::session: core::option::Option<alloc::string::String>
 #[non_exhaustive] pub struct outrig::harness::event::InputBrief
 pub outrig::harness::event::InputBrief::name: alloc::string::String
 pub outrig::harness::event::InputBrief::preview: alloc::string::String
@@ -2115,6 +2138,7 @@ pub fn outrig::harness::event::InvocationId::fmt(&self, &mut core::fmt::Formatte
 #[non_exhaustive] pub struct outrig::harness::event::LeftOut
 pub outrig::harness::event::LeftOut::message: u64
 pub outrig::harness::event::LeftOut::part: u64
+pub outrig::harness::event::LeftOut::reason: outrig::harness::event::Omission
 pub outrig::harness::event::LeftOut::turn: u64
 #[non_exhaustive] pub struct outrig::harness::event::McpCallEnded
 pub outrig::harness::event::McpCallEnded::blocks: core::option::Option<alloc::collections::btree::map::BTreeMap<alloc::string::String, u64>>
@@ -2151,10 +2175,13 @@ pub outrig::harness::event::ModelCall::cut: core::option::Option<u64>
 pub outrig::harness::event::ModelCall::estimate: u64
 pub outrig::harness::event::ModelCall::evicted: alloc::vec::Vec<outrig::harness::event::Chosen>
 pub outrig::harness::event::ModelCall::left_out: alloc::vec::Vec<outrig::harness::event::LeftOut>
-pub outrig::harness::event::ModelCall::opening: core::option::Option<serde_json::value::Value>
+pub outrig::harness::event::ModelCall::opening: core::option::Option<alloc::boxed::Box<outrig::harness::history::Message>>
 pub outrig::harness::event::ModelCall::refused: alloc::vec::Vec<outrig::harness::event::RefusedTurn>
 pub outrig::harness::event::ModelCall::round: u32
 pub outrig::harness::event::ModelCall::withheld: alloc::vec::Vec<outrig::harness::event::Chosen>
+#[non_exhaustive] pub struct outrig::harness::event::OmittedCount
+pub outrig::harness::event::OmittedCount::count: u64
+pub outrig::harness::event::OmittedCount::reason: outrig::harness::event::Omission
 #[non_exhaustive] pub struct outrig::harness::event::RefusedTurn
 pub outrig::harness::event::RefusedTurn::notice: alloc::string::String
 pub outrig::harness::event::RefusedTurn::turn: u64
@@ -2207,6 +2234,135 @@ pub outrig::harness::event::Usage::total_tokens: u64
 impl core::iter::traits::accum::Sum for outrig::harness::event::Usage
 pub fn outrig::harness::event::Usage::sum<I: core::iter::traits::iterator::Iterator<Item = outrig::harness::event::Usage>>(I) -> outrig::harness::event::Usage
 pub const outrig::harness::event::DEFAULT_CAPACITY: usize
+pub mod outrig::harness::history
+#[non_exhaustive] pub enum outrig::harness::history::ImportError
+pub outrig::harness::history::ImportError::Field
+pub outrig::harness::history::ImportError::Field::field: alloc::string::String
+pub outrig::harness::history::ImportError::Field::why: alloc::string::String
+pub outrig::harness::history::ImportError::Format
+pub outrig::harness::history::ImportError::Format::found: alloc::string::String
+pub outrig::harness::history::ImportError::NoPrimary
+pub outrig::harness::history::ImportError::Turn
+pub outrig::harness::history::ImportError::Turn::field: alloc::string::String
+pub outrig::harness::history::ImportError::Turn::turn: u64
+pub outrig::harness::history::ImportError::Turn::why: alloc::string::String
+pub outrig::harness::history::ImportError::Version
+pub outrig::harness::history::ImportError::Version::found: u64
+#[non_exhaustive] pub enum outrig::harness::history::Part
+pub outrig::harness::history::Part::Opaque(outrig::harness::history::Opaque)
+pub outrig::harness::history::Part::Text(outrig::harness::history::Text)
+pub outrig::harness::history::Part::ToolCall(outrig::harness::history::ToolCall)
+pub outrig::harness::history::Part::ToolResult(outrig::harness::history::ToolResult)
+pub outrig::harness::history::Part::Unsupported(outrig::harness::history::Unsupported)
+#[non_exhaustive] pub enum outrig::harness::history::ResultContent
+pub outrig::harness::history::ResultContent::Json
+pub outrig::harness::history::ResultContent::Json::other: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+pub outrig::harness::history::ResultContent::Json::value: serde_json::value::Value
+pub outrig::harness::history::ResultContent::Text
+pub outrig::harness::history::ResultContent::Text::other: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+pub outrig::harness::history::ResultContent::Text::text: alloc::string::String
+pub outrig::harness::history::ResultContent::Unsupported
+pub outrig::harness::history::ResultContent::Unsupported::other: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+pub outrig::harness::history::ResultContent::Unsupported::what: alloc::string::String
+#[non_exhaustive] pub enum outrig::harness::history::Role
+pub outrig::harness::history::Role::Assistant
+pub outrig::harness::history::Role::System
+pub outrig::harness::history::Role::User
+#[non_exhaustive] pub enum outrig::harness::history::Stop
+pub outrig::harness::history::Stop::Aborted(alloc::string::String)
+pub outrig::harness::history::Stop::Error(alloc::string::String)
+pub outrig::harness::history::Stop::Length
+pub outrig::harness::history::Stop::Stop
+pub outrig::harness::history::Stop::ToolUse
+#[non_exhaustive] pub struct outrig::harness::history::AgentRecord
+pub outrig::harness::history::AgentRecord::class: core::option::Option<alloc::string::String>
+pub outrig::harness::history::AgentRecord::depth: u32
+pub outrig::harness::history::AgentRecord::id: alloc::string::String
+pub outrig::harness::history::AgentRecord::model: alloc::string::String
+pub outrig::harness::history::AgentRecord::name: core::option::Option<alloc::string::String>
+pub outrig::harness::history::AgentRecord::other: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+pub outrig::harness::history::AgentRecord::parent: core::option::Option<alloc::string::String>
+#[non_exhaustive] pub struct outrig::harness::history::Continuation
+pub outrig::harness::history::Continuation::model_requests: core::option::Option<outrig::harness::ModelRequests>
+pub outrig::harness::history::Continuation::other: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+pub outrig::harness::history::Continuation::selection: core::option::Option<serde_json::value::Value>
+#[non_exhaustive] pub struct outrig::harness::history::Conversation
+pub outrig::harness::history::Conversation::agent: core::option::Option<outrig::harness::history::AgentRecord>
+pub outrig::harness::history::Conversation::calls: alloc::vec::Vec<serde_json::value::Value>
+pub outrig::harness::history::Conversation::continuation: outrig::harness::history::Continuation
+pub outrig::harness::history::Conversation::format: alloc::string::String
+pub outrig::harness::history::Conversation::other: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+pub outrig::harness::history::Conversation::promoted: alloc::vec::Vec<u64>
+pub outrig::harness::history::Conversation::sequence: core::option::Option<u64>
+pub outrig::harness::history::Conversation::session: core::option::Option<alloc::string::String>
+pub outrig::harness::history::Conversation::turns: alloc::vec::Vec<outrig::harness::history::Turn>
+pub outrig::harness::history::Conversation::usage: core::option::Option<outrig::harness::history::UsageTotals>
+pub outrig::harness::history::Conversation::version: u64
+impl outrig::harness::history::Conversation
+pub fn outrig::harness::history::Conversation::from_json(serde_json::value::Value) -> core::result::Result<Self, outrig::harness::history::ImportError>
+#[non_exhaustive] pub struct outrig::harness::history::Message
+pub outrig::harness::history::Message::origin: core::option::Option<outrig::harness::history::Origin>
+pub outrig::harness::history::Message::other: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+pub outrig::harness::history::Message::parts: alloc::vec::Vec<outrig::harness::history::Part>
+pub outrig::harness::history::Message::role: outrig::harness::history::Role
+pub outrig::harness::history::Message::stop: core::option::Option<outrig::harness::history::Stop>
+#[non_exhaustive] pub struct outrig::harness::history::Opaque
+pub outrig::harness::history::Opaque::data: serde_json::value::Value
+pub outrig::harness::history::Opaque::kind: alloc::string::String
+pub outrig::harness::history::Opaque::other: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+pub outrig::harness::history::Opaque::provenance: outrig::harness::history::Provenance
+pub outrig::harness::history::Opaque::provider: alloc::string::String
+pub outrig::harness::history::Opaque::replay: core::option::Option<bool>
+pub outrig::harness::history::Opaque::text: core::option::Option<alloc::string::String>
+#[non_exhaustive] pub struct outrig::harness::history::Origin
+pub outrig::harness::history::Origin::api: core::option::Option<alloc::string::String>
+pub outrig::harness::history::Origin::context: core::option::Option<alloc::string::String>
+pub outrig::harness::history::Origin::provenance: outrig::harness::history::Provenance
+pub outrig::harness::history::Origin::provider: alloc::string::String
+pub outrig::harness::history::Origin::response_id: core::option::Option<alloc::string::String>
+pub outrig::harness::history::Origin::response_model: core::option::Option<alloc::string::String>
+pub outrig::harness::history::Origin::vendor: core::option::Option<alloc::string::String>
+#[non_exhaustive] pub struct outrig::harness::history::Provenance
+pub outrig::harness::history::Provenance::call_id: core::option::Option<u64>
+pub outrig::harness::history::Provenance::identifier: alloc::string::String
+pub outrig::harness::history::Provenance::model: core::option::Option<alloc::string::String>
+pub outrig::harness::history::Provenance::other: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+pub outrig::harness::history::Provenance::provider_row: core::option::Option<alloc::string::String>
+pub outrig::harness::history::Provenance::session: core::option::Option<alloc::string::String>
+#[non_exhaustive] pub struct outrig::harness::history::Text
+pub outrig::harness::history::Text::item: core::option::Option<serde_json::value::Value>
+pub outrig::harness::history::Text::other: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+pub outrig::harness::history::Text::text: alloc::string::String
+#[non_exhaustive] pub struct outrig::harness::history::ToolCall
+pub outrig::harness::history::ToolCall::arguments: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+pub outrig::harness::history::ToolCall::id: alloc::string::String
+pub outrig::harness::history::ToolCall::invalid_arguments: core::option::Option<alloc::string::String>
+pub outrig::harness::history::ToolCall::issued: bool
+pub outrig::harness::history::ToolCall::item: core::option::Option<serde_json::value::Value>
+pub outrig::harness::history::ToolCall::name: alloc::string::String
+pub outrig::harness::history::ToolCall::other: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+#[non_exhaustive] pub struct outrig::harness::history::ToolResult
+pub outrig::harness::history::ToolResult::call: alloc::string::String
+pub outrig::harness::history::ToolResult::content: alloc::vec::Vec<outrig::harness::history::ResultContent>
+pub outrig::harness::history::ToolResult::error: bool
+pub outrig::harness::history::ToolResult::issued: bool
+pub outrig::harness::history::ToolResult::name: alloc::string::String
+pub outrig::harness::history::ToolResult::other: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+#[non_exhaustive] pub struct outrig::harness::history::Turn
+pub outrig::harness::history::Turn::id: u64
+pub outrig::harness::history::Turn::incomplete: bool
+pub outrig::harness::history::Turn::messages: alloc::vec::Vec<outrig::harness::history::Message>
+pub outrig::harness::history::Turn::other: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+pub outrig::harness::history::Turn::round: u32
+#[non_exhaustive] pub struct outrig::harness::history::Unsupported
+pub outrig::harness::history::Unsupported::other: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+pub outrig::harness::history::Unsupported::what: alloc::string::String
+#[non_exhaustive] pub struct outrig::harness::history::UsageTotals
+pub outrig::harness::history::UsageTotals::attempts: u64
+pub outrig::harness::history::UsageTotals::other: serde_json::map::Map<alloc::string::String, serde_json::value::Value>
+pub outrig::harness::history::UsageTotals::usage: core::option::Option<outrig::harness::event::Usage>
+pub const outrig::harness::history::FORMAT: &str
+pub const outrig::harness::history::VERSION: u64
 #[non_exhaustive] pub enum outrig::harness::AgentKind
 pub outrig::harness::AgentKind::Primary
 #[non_exhaustive] pub outrig::harness::AgentKind::Request
@@ -2496,10 +2652,12 @@ pub fn outrig::harness::ServiceErrorCategory::as_str(self) -> &'static str
 pub outrig::harness::SessionEnd::NotStarted(outrig::harness::Stopped)
 pub outrig::harness::SessionEnd::ShutDown(outrig::harness::ShutdownReport)
 #[non_exhaustive] pub enum outrig::harness::SessionError
+pub outrig::harness::SessionError::Busy(alloc::string::String)
 pub outrig::harness::SessionError::Closed(outrig::harness::Closed)
 pub outrig::harness::SessionError::Construct
 pub outrig::harness::SessionError::Construct::class: alloc::string::String
 pub outrig::harness::SessionError::Construct::error: alloc::boxed::Box<outrig::harness::RootError>
+pub outrig::harness::SessionError::History(outrig::harness::history::ImportError)
 pub outrig::harness::SessionError::NoAgent(alloc::string::String)
 pub outrig::harness::SessionError::NoPrimary
 pub outrig::harness::SessionError::Primary
@@ -2690,6 +2848,7 @@ impl outrig::harness::ConstructSpec
 pub fn outrig::harness::ConstructSpec::alias(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn outrig::harness::ConstructSpec::arg(self, impl core::convert::Into<alloc::string::String>, outrig::harness::Argument) -> Self
 pub fn outrig::harness::ConstructSpec::class(&self) -> &str
+pub fn outrig::harness::ConstructSpec::history(self, outrig::harness::history::Conversation) -> Self
 pub fn outrig::harness::ConstructSpec::model_request_limit(self, core::num::nonzero::NonZeroU32) -> Self
 pub fn outrig::harness::ConstructSpec::model_request_warnings(self, impl core::iter::traits::collect::IntoIterator<Item = core::num::nonzero::NonZeroU32>) -> Self
 pub fn outrig::harness::ConstructSpec::new(impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
@@ -3037,6 +3196,7 @@ pub fn outrig::harness::Session::closer(&self) -> outrig::harness::Closer
 pub async fn outrig::harness::Session::construct(&self, outrig::harness::ConstructSpec) -> core::result::Result<outrig::harness::RootHandle, outrig::harness::SessionError>
 pub fn outrig::harness::Session::constructed(&self) -> core::option::Option<outrig::harness::RootHandle>
 pub fn outrig::harness::Session::container_name(&self) -> &str
+pub fn outrig::harness::Session::export_history(&self, &str) -> core::result::Result<outrig::harness::history::Conversation, outrig::harness::SessionError>
 pub fn outrig::harness::Session::id(&self) -> &str
 pub fn outrig::harness::Session::interrupter(&self) -> core::option::Option<impl core::ops::function::Fn() -> core::option::Option<alloc::string::String> + core::marker::Send + core::marker::Sync + 'static>
 pub fn outrig::harness::Session::mcp(&self) -> &outrig::harness::McpServices
@@ -3063,6 +3223,7 @@ pub fn outrig::harness::SessionBuilder::channel(self, outrig::harness::ChannelDe
 pub fn outrig::harness::SessionBuilder::check(&self) -> core::result::Result<(), outrig::harness::SessionError>
 pub fn outrig::harness::SessionBuilder::construct(self, outrig::harness::ConstructSpec) -> Self
 pub fn outrig::harness::SessionBuilder::container(self, outrig::LaunchSpec) -> Self
+pub fn outrig::harness::SessionBuilder::history(self, outrig::harness::history::Conversation) -> Self
 pub fn outrig::harness::SessionBuilder::mcp(self, impl core::convert::Into<alloc::string::String>, outrig::harness::McpServiceSpec) -> Self
 pub fn outrig::harness::SessionBuilder::mcp_identity<K, V>(self, impl core::iter::traits::collect::IntoIterator<Item = (K, V)>) -> Self where K: core::convert::Into<alloc::string::String>, V: core::convert::Into<alloc::string::String>
 pub fn outrig::harness::SessionBuilder::mcp_policy(self, outrig::harness::McpPolicy) -> Self

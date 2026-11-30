@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::time::SystemTime;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::event::{AttemptId, MessageId};
 
@@ -265,7 +265,7 @@ impl fmt::Display for RoundStop {
 /// A model request is a logical one: a call the agent's model was asked to answer, counted once,
 /// when a provider first answers it, however many retries or moves to another model it took. A
 /// call no provider answered is not counted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ModelRequests {
     /// The model requests counted since the agent started, or since its count was last reset.

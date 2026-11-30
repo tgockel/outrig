@@ -1438,6 +1438,7 @@ mod tests {
     use rig::test_utils::{MOCK_API, MOCK_PROVIDER, MockFrame, MockScript};
 
     use super::*;
+    use crate::agent::budget::Budget;
     use crate::agent::mock_http::{Link, REFUSED_PORT, refused_cause, transport_failure};
 
     /// A non-success status as the HTTP loop hands it back once its retries
@@ -1717,7 +1718,7 @@ mod tests {
                     None,
                 );
                 slot.begin_call();
-                slot.candidate("m", "m", None);
+                slot.candidate(&Budget::with_room("m", 100_000).identified("m"), None);
                 let calls = Arc::default();
                 let model = RetryingModel::new(
                     Model::new(
@@ -1830,7 +1831,10 @@ mod tests {
             None,
         );
         slot.begin_call();
-        slot.candidate("sonnet", "claude-sonnet-4-6", Some(4096));
+        slot.candidate(
+            &Budget::with_room("sonnet", 100_000).identified("claude-sonnet-4-6"),
+            Some(4096),
+        );
         let model = RetryingModel::new(
             always_unusable(&std::sync::Arc::default(), slot.clone()),
             RetryPolicy {

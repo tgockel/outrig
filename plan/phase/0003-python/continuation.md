@@ -149,11 +149,16 @@ another:
 - **Text, tool calls and tool results.** To every provider: whole.
 
 "Omitted, recorded" means the part is kept in the store, never sent, named in each call's manifest
-as left out with its reason, and counted in the resume notice. The Responses column stands while
-#716 -- which supplies Responses routing with client-supplied context and no `previous_response_id`
-chain (OR-SUS7) -- leaves the eligibility of encrypted reasoning unresolved; when that issue settles
-it, the row changes and the format version does not, since the rule is the importer's and not the
-file's. Nothing is invented, rewritten or promised portable: a signed block goes back only to the
+as left out with its reason, and counted in the resume notice. #716 -- which supplies Responses
+routing with client-supplied context and no `previous_response_id` chain (OR-SUS7) -- closed before
+`0003-58`, sending a Responses row back the encrypted reasoning it wrote itself within a session;
+`0003-58` keeps the column for an attached conversation, whose row of the same name a new session
+cannot verify answers for the same account, and records the part as from another session. As
+built, the rule also compares the model within a style: rig sends a reply's reasoning back as
+reasoning only to the exact model that wrote it, and to any other as the model's own text, so a
+Chat Completions model is sent only its own `reasoning_content` and one Anthropic model none of
+another's thinking (`0003-58`'s `## Decisions`). The rule is the importer's and not the file's, so
+a change to it changes no format version. Nothing is invented, rewritten or promised portable: a signed block goes back only to the
 provider that signed it. `0003-58` makes the view's own `Wire::takes` provenance-aware, so that one
 rule serves both the import and every later call; `potential/cost-aware-commentary-preamble.md`
 records the per-wire rule as it stands today.
@@ -173,27 +178,29 @@ name, with a member no longer present falling back to the head and the resume no
 which `0003-58` names and `0003-59` fills. `model-policy.md` owns what both fields mean, and
 `0003-64` composes both notice lines, since both tasks land before it.
 
-**Export at a quiescent boundary.** `Session::export_history()` -- the spelling is the task's --
-reads every agent's store under the store's lock and refuses while a round runs, an execution
-holds a slot or a child is not idle, naming what runs. That is the "simplest spike" the
-adversarial review named (its issue 1): one agent's turns at a boundary with no Python running
-and no open request. `0003-62`'s cut calls the same export after the pause, when the boundary
-has been established rather than found.
+**Export, per agent, at its quiescent point.** `Session::export_history(agent)` reads that agent's
+store under the store's lock and refuses while the agent's round runs or its execution holds the
+interpreter's slot, naming what runs; another agent running refuses nothing. An owner need not
+want every agent saved, nor every saved agent started again, so the unit is one agent's
+conversation (`0003-58`, revised on review). That is the "simplest spike" the adversarial
+review named (its issue 1): one agent's turns at a boundary with no Python running and no open
+request. `0003-62`'s cut calls the same export, for each agent it saves, after the pause, when
+the boundary has been established rather than found.
 
-**Import on the builder.** `SessionBuilder::history(part)` -- the spelling is the task's -- checks
-the version by name and refuses an unknown one with the version named, validates every turn against
-the model, and seeds the store before the agent is built: `History::new` is made in
-`Agent::assemble` (`crates/outrig/src/agent/mod.rs:286`), and the imported turns are mirrored into
-the interpreter through `push_turn` (`crates/outrig/src/python/host.rs:1492-1500`) once the kernel
-opens, under their original ids, so `runtime.history.turns` reads as it did. Round numbering
-continues from the last imported round. Promotions are restored. The window stays the default
-(`history.rs:55-60`). The imported turns are recorded by one event naming their count and what was
-omitted, and not re-emitted as `turn.committed`, since this session did not commit them. Import runs
-no source. When the root is owner-constructed (`0003-46`), the document's root store is attached to
-the `ConstructSpec` by the agent id the manifest names: the builder form seeds it as the root's
-kernel opens, before its orienting round, and `Session::construct` on a started session names the
-import in its spec and seeds the same way; an import whose root no spec constructs is refused at the
-start, naming the id. `0003-58` builds the attachment and the refusal; `0003-46` lands before it.
+**Import, attached where the owner creates the agent.** `SessionBuilder::history(conversation)`
+for the primary, `ConstructSpec::history(conversation)` for an owner-constructed root, and
+`outrig.Agent(..., history=conversation)` for a host program's root each check the version by name
+and refuse an unknown one with the version named, validate every turn against the model, and seed
+the store before the agent's first round: `Agent::attach` seeds the store `Agent::assemble`
+made, right after the agent is built, and the imported turns are mirrored into the interpreter
+through `push_turn`, under their original ids, so `runtime.history.turns` reads as it did. Round
+numbering continues from the last imported round. Promotions are restored. The window stays the
+default. The imported turns are recorded by one event naming their count and what was omitted,
+and not re-emitted as `turn.committed`, since this session did not commit them. Import runs no
+source. A root's attachment goes on the owner's spawn line, so a Rust owner's
+`ConstructSpec` -- the builder form or `Session::construct` -- and a host program's
+`outrig.Agent` take one path; a builder with no primary refuses `history`, naming the spec as
+where it goes. Nothing is restored that the owner does not attach.
 
 What travels beside the turns is the task's fork, with the recommendation that the per-call
 manifests travel, since they are small and are "the only precise answer to 'what did this decision
@@ -412,7 +419,7 @@ files. For each writer that can:
   listing, so a reader knows what was running and unproven. The barrier's length is the task's
   fork.
 
-**Capture and packaging.** After the barrier the cut exports every agent's history ("The
+**Capture and packaging.** After the barrier the cut exports each saved agent's history ("The
 format"), reads each designated file from the host mount into a staging area, encodes each
 designated datum, writes the manifest, and hands the package to the storage adapter as **staged**.
 From that point the staged package is immutable: a save releases the pause and the session

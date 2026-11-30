@@ -34,8 +34,9 @@ pub(crate) const PROTOCOL: u64 = 3;
 /// import, which take well under a second.
 const GREETING: Duration = Duration::from_secs(30);
 /// The longest line the engine reads from the program; a longer one is discarded with a
-/// warning. A request's body, or an agent class instance's inputs, are in one.
-const LINE_MAX: usize = 1 << 20;
+/// warning. A request's body, an agent class instance's inputs, or a conversation attached to
+/// one, are in one: 256 MiB, about fifteen thousand turns of 16 KiB results.
+const LINE_MAX: usize = 1 << 28;
 /// The longest drain a program may ask a session's shutdown for: an hour, so a mistyped grace
 /// cannot hold a session open for days. The engine's own steps after the drain are not counted.
 const DRAIN_MAX: Duration = Duration::from_secs(3600);
@@ -241,6 +242,21 @@ pub(crate) async fn serve(
             Some("question.settle") => {
                 let command = Command::Question(Value::Object(request.clone()));
                 if let Err(why) = route(&sessions, &request, command) {
+                    out.refuse(id, why).await;
+                }
+            }
+            Some("history.export") => {
+                let routed = match request.get("agent").and_then(Value::as_str) {
+                    Some(agent) => {
+                        let command = Command::Export {
+                            reply: id.clone(),
+                            agent: agent.to_string(),
+                        };
+                        route(&sessions, &request, command)
+                    }
+                    None => Err("a history.export that names no agent".to_string()),
+                };
+                if let Err(why) = routed {
                     out.refuse(id, why).await;
                 }
             }

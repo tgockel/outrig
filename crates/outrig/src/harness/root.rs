@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 
 use super::event::{AgentInstanceId, AgentRequestId};
+use super::history::Conversation;
 use super::stop::{AgentState, ModelRequests, RoundFacts, Snapshot, Status};
 use crate::agent::children::{Children, channel_texts};
 use crate::agent::orientation::ChannelText;
@@ -52,6 +53,7 @@ pub struct ConstructSpec {
     pub(crate) aliases: Vec<String>,
     pub(crate) model_request_limit: Option<NonZeroU32>,
     pub(crate) model_request_warnings: Option<Vec<NonZeroU32>>,
+    pub(crate) history: Option<Conversation>,
 }
 
 impl ConstructSpec {
@@ -66,7 +68,26 @@ impl ConstructSpec {
             aliases: Vec::new(),
             model_request_limit: None,
             model_request_warnings: None,
+            history: None,
         }
+    }
+
+    /// Attach `conversation`, which a session exported
+    /// ([`Session::export_history`](super::Session::export_history)), to the
+    /// root: its store holds the conversation's turns under their ids before
+    /// its first round, mirrored into `runtime.history`, with its promotions,
+    /// and its rounds are numbered on from the conversation's last. Its count
+    /// of model requests goes on from the conversation's, unless
+    /// [`ConstructSpec::model_request_limit`] gives it a limit of its own. No
+    /// source runs. What its model cannot be sent of the conversation is left
+    /// out of every call, and each call's `model.call` says so.
+    ///
+    /// A conversation that cannot be attached -- of another format or version,
+    /// or with a turn the root cannot hold -- fails the root's launch, naming
+    /// what is wrong and where.
+    pub fn history(mut self, conversation: Conversation) -> Self {
+        self.history = Some(conversation);
+        self
     }
 
     /// Hold the root to `limit` model requests, in place of the configuration's
@@ -440,6 +461,9 @@ impl Owner {
                 spec.model_request_limit,
                 spec.model_request_warnings.as_deref(),
             ),
+            "history": spec.history.as_ref().map(|history| {
+                serde_json::to_value(history).expect("a conversation encodes as JSON")
+            }),
         });
         let answer = self.asked(number, line).await;
         let child = answer["child"].as_str().map(str::to_string);

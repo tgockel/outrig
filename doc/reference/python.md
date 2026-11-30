@@ -283,6 +283,21 @@ Replace the model-request limit of `agent` with `limit`, an int of at least 1, k
 its count: otherwise as `reset_model_requests`. A limit at or below the count leaves the
 agent at its limit.
 
+#### `outrig.Session.export_history`
+
+```python
+async def export_history(self, agent): ...
+```
+
+The conversation of `agent`, an `outrig.Agent` this program constructed in this session,
+as a dict in OutRig's own format: every turn under its id, the turns it promoted, what each
+of its model calls was sent, what its model requests used, and its count of them. Keep it
+as JSON, and give it as `history=` to an agent constructed in a later session: that agent
+goes on from it. Waits for the agent's launch, and is taken while nothing of it runs:
+raises `RuntimeError`, naming what runs, while a round of its is open or its code is
+running; `outrig.AgentReleased` for an agent released; and `outrig.SessionClosing` once
+the session is closing.
+
 #### `outrig.Session.inject`
 
 ```python
@@ -1073,7 +1088,7 @@ class adds to its child's instructions by returning `outrig.Section`s from
 ```python
 class Agent:
     def __init__(self, *, model=None, model_requests=None, session=None, facilities=None,
-                 **inputs): ...
+                 history=None, **inputs): ...
 ```
 
 The base of an agent class: each instance is one long-lived child agent, and each method
@@ -1147,8 +1162,8 @@ is constructed on the running event loop its handles belong to, and its child is
 `session`, the current `outrig.Session` when not given, on `model` or `default-model`. Its types
 reach the child as data, and each reply is decoded here, into this program's own. The instance
 stays here, so its child has no `self`, and one collected unreleased is released then. Construct
-it, and leave its `async with`, inside the session's, whose exit releases it. In an agent's
-kernel `session=` is refused; on the host, `facilities=` is, with `NotImplementedError`.
+it, and leave its `async with`, inside the session's, whose exit releases it. `session=` and
+`history=`, what `Session.export_history` returned, are the host's; `facilities=`, a kernel's.
 
 #### `outrig.Agent.facilities`
 

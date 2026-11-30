@@ -67,9 +67,9 @@ PROTOCOL = 3
 # it drops the oldest. The engine holds as many for this program, and drops past it too, counted.
 EVENT_CAPACITY = 4096
 # The longest line the engine reads, in bytes, its newline aside: it discards a longer one
-# unanswered, having no id to answer it by. A request's body, and an instance's inputs, are in one,
-# bounded as a kernel's message is.
-LINE_MAX = 1 << 20
+# unanswered, having no id to answer it by. A request's body, an instance's inputs, and a
+# conversation attached to it are in one: 256 MiB, about fifteen thousand turns of 16 KiB results.
+LINE_MAX = 1 << 28
 # The longest grace the engine takes for a session's shutdown, in seconds: an hour.
 GRACE_MAX = 3600
 _dying = threading.Lock()  # taken by the one call to `_die` that runs
@@ -197,7 +197,9 @@ class _Connection:
         return self.post(kind, **fields).result()
 
     def _read(self):
-        pending = b""
+        # The chunks of a line not yet ended, joined once it ends: a line of many reads -- a
+        # conversation exported whole -- is copied and searched once, not once per read.
+        pending = []
         while True:
             try:
                 chunk = os.read(self.fds[0], 1 << 16)
@@ -210,10 +212,16 @@ class _Connection:
                 self._break("the engine that runs this program is gone")
                 _lost()
                 return
-            pending += chunk
-            while b"\n" in pending:
-                line, _, pending = pending.partition(b"\n")
-                self._deliver(line)
+            start = 0
+            end = chunk.find(b"\n")
+            while end >= 0:
+                pending.append(chunk[start:end])
+                self._deliver(b"".join(pending))
+                pending.clear()
+                start = end + 1
+                end = chunk.find(b"\n", start)
+            if start < len(chunk):
+                pending.append(chunk[start:])
 
     def _deliver(self, line):
         try:
@@ -1331,10 +1339,25 @@ class Session:
         await self._model_requests(agent, False, _agents.model_request_count(limit, "limit"))
 
     async def _model_requests(self, agent, reset, limit):
+        await self._root(agent).model_requests(reset, limit)
+
+    def _root(self, agent):
+        """What this program keeps of `agent`, an `outrig.Agent` it constructed in this session."""
         root = _agents._runs(agent) if isinstance(agent, _agents.Agent) else None
         if not isinstance(root, _Root) or root.session is not self:
             raise TypeError(f"{agent!r} is no outrig.Agent this program constructed in this session")
-        await root.model_requests(reset, limit)
+        return root
+
+    async def export_history(self, agent):
+        """The conversation of `agent`, an `outrig.Agent` this program constructed in this session,
+        as a dict in OutRig's own format: every turn under its id, the turns it promoted, what each
+        of its model calls was sent, what its model requests used, and its count of them. Keep it
+        as JSON, and give it as `history=` to an agent constructed in a later session: that agent
+        goes on from it. Waits for the agent's launch, and is taken while nothing of it runs:
+        raises `RuntimeError`, naming what runs, while a round of its is open or its code is
+        running; `outrig.AgentReleased` for an agent released; and `outrig.SessionClosing` once
+        the session is closing."""
+        return await self._root(agent).export_history()
 
     def inject(self, name, obj, *, serialize=False):
         """Give every agent of the session `obj`, an object this program holds, as the binding
@@ -1548,6 +1571,7 @@ _ERRORS = {
     "budget": _agents.BudgetExhausted,
     "failed": _agents.AgentRequestFailed,
     "cancelled": _agents.RequestCancelled,
+    "busy": RuntimeError,
 }
 # A request's status when it ends with a launch's error, by the error's class.
 _REASONS = {
@@ -1562,7 +1586,7 @@ class _Root:
     child of a session: its launch, the requests made before its child exists, and those open.
     Nothing here holds the instance, so that collecting it releases the child."""
 
-    def __init__(self, agent, inputs, model, session, facilities, model_requests):
+    def __init__(self, agent, inputs, model, session, facilities, model_requests, history):
         cls = type(agent)
         if facilities is not None:
             raise NotImplementedError(
@@ -1606,7 +1630,7 @@ class _Root:
         line = {
             "session": session._handle, "name": self.name, "prompt": inspect.cleandoc(cls.__doc__),
             "model": model, "kind": "request", "manifest": manifest,
-            "model_requests": model_requests,
+            "model_requests": model_requests, "history": history,
             "channels": [
                 {"name": name, "doc": m.doc, "request_type": schema._describe(m.request_type),
                  "reply_type": schema._describe(m.reply_type), "request": m.request.text(),
@@ -1782,6 +1806,22 @@ class _Root:
         error = answer.get("error")
         if error is not None:
             raise _ERRORS.get(error.get("kind"), ValueError)(error.get("message"))
+
+    async def export_history(self):
+        """The child's conversation, as the program that owns its session, once its launch has
+        answered: `Session.export_history`'s."""
+        await asyncio.wait([self.launching])
+        if self.child is None or self.closed:
+            raise copy.copy(self.error or _agents.AgentReleased(f"{self} was released"))
+        try:
+            answer = await asyncio.wrap_future(_connection.post(
+                "history.export", session=self.session._handle, agent=self.child))
+        except RuntimeError as e:  # the session is not running, or the connection broke
+            raise _agents.SessionClosing(str(e)) from None
+        error = answer.get("error")
+        if error is not None:
+            raise _ERRORS.get(error.get("kind"), ValueError)(error.get("message"))
+        return answer["history"]
 
     async def _release(self, how):
         """Release the child `how` -- `explicit`, `async_with` or `collected` -- once its launch has

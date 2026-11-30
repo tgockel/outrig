@@ -40,8 +40,8 @@ use rig::completion::CompletionResponse;
 use rig::error::ProviderError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::budget::Budget;
-use super::history::Adjacent;
+use super::budget::{Budget, Wire};
+use super::history::{Adjacent, Issuer};
 use super::request_limit::{Reached, RequestLimit};
 use crate::events::Events;
 use crate::harness::event::{
@@ -451,13 +451,28 @@ struct AnsweredAttempt {
     _place: Option<OwnedSemaphorePermit>,
 }
 
-/// What a request was sent with: its candidate's row, the identifier it named,
-/// and its output-token ceiling.
-#[derive(Default)]
+/// What a request was sent with: its candidate's rows and protocol, the
+/// identifier it named, and its output-token ceiling.
 struct Settings {
     model: String,
+    /// The model row's `[providers.<name>]` row.
+    provider: String,
+    /// The protocol its provider speaks.
+    wire: Wire,
     identifier: String,
     max_tokens: Option<u32>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            provider: String::new(),
+            wire: Wire::ChatCompletions,
+            identifier: String::new(),
+            max_tokens: None,
+        }
+    }
 }
 
 impl CallSlot {
@@ -577,15 +592,24 @@ impl CallSlot {
         Some((call.call, call.last?))
     }
 
-    /// The `[models.<name>]` row the call in flight is with: the candidate its
-    /// latest request went to, which is the one that answered once one has.
-    /// The reply itself names only the provider and the wire identifier, which
-    /// two rows at different endpoints can share.
-    pub(crate) fn answered_model(&self) -> Option<String> {
+    /// The model the call in flight is with: the candidate its latest request
+    /// went to, which is the one that answered once one has, with its rows,
+    /// its protocol and the call. The reply itself names only the provider and
+    /// the wire identifier, which two rows at different endpoints can share.
+    pub(crate) fn answered(&self) -> Option<Issuer> {
         let state = self.state();
         let call = state.call.as_ref()?;
         call.last?;
-        Some(call.settings.model.clone())
+        let settings = &call.settings;
+        Some(Issuer {
+            model: settings.model.clone(),
+            provider: settings.provider.clone(),
+            wire: settings.wire,
+            identifier: settings.identifier.clone(),
+            call: Some(call.call),
+            session: None,
+            imported: false,
+        })
     }
 
     /// A call begins, and is named.
@@ -605,12 +629,15 @@ impl CallSlot {
         call
     }
 
-    /// The call moves to a candidate: what its requests go with from here.
-    pub(crate) fn candidate(&self, model: &str, identifier: &str, max_tokens: Option<u32>) {
+    /// The call moves to the candidate `budget` is for, its reply held to
+    /// `max_tokens`: what its requests go with from here.
+    pub(crate) fn candidate(&self, budget: &Budget, max_tokens: Option<u32>) {
         if let Some(call) = &mut self.state().call {
             call.settings = Arc::new(Settings {
-                model: model.to_string(),
-                identifier: identifier.to_string(),
+                model: budget.model.clone(),
+                provider: budget.provider.clone(),
+                wire: budget.wire,
+                identifier: budget.identifier.clone(),
                 max_tokens,
             });
             call.answered = None;
@@ -1016,7 +1043,10 @@ mod tests {
     fn sent() -> (CallSlot, Pending) {
         let slot = CallSlot::default();
         slot.begin_call();
-        slot.candidate("sonnet", MODEL, Some(4096));
+        slot.candidate(
+            &Budget::with_room("sonnet", 100_000).identified(MODEL),
+            Some(4096),
+        );
         let pending = slot.sending().expect("a call is in flight");
         (slot, pending)
     }
@@ -1111,7 +1141,10 @@ mod tests {
     /// settled: what the ledger records for it.
     fn spend_through(slot: &CallSlot, usage: Usage) -> AttemptId {
         slot.begin_call();
-        slot.candidate("sonnet", MODEL, Some(4096));
+        slot.candidate(
+            &Budget::with_room("sonnet", 100_000).identified(MODEL),
+            Some(4096),
+        );
         let pending = slot.sending().expect("a call is in flight");
         pending.answered(None).arrived(&bytes(serde_json::json!({
             "usage": {
@@ -1171,7 +1204,10 @@ mod tests {
         let ledger = Ledger::new(Events::off(), Some(1), Some(19));
         let slot = CallSlot::new(ledger.clone(), Events::off(), None);
         slot.begin_call();
-        slot.candidate("sonnet", MODEL, Some(4096));
+        slot.candidate(
+            &Budget::with_room("sonnet", 100_000).identified(MODEL),
+            Some(4096),
+        );
         let place = ledger.place().await;
         let settling = slot.awaiting();
         let answered = slot.sending().expect("a call is in flight").answered(place);
@@ -1273,10 +1309,13 @@ mod tests {
     fn a_calls_last_request_outlives_a_candidate_that_sent_none() {
         let slot = CallSlot::new(Ledger::new(Events::off(), None, None), Events::off(), None);
         slot.begin_call();
-        slot.candidate("head", MODEL, None);
+        slot.candidate(&Budget::with_room("head", 100_000).identified(MODEL), None);
         let pending = slot.sending().expect("a call in flight");
         let (_, attempt) = pending.failed("HTTP 503 Service Unavailable".to_string());
-        slot.candidate("fallback", MODEL, None);
+        slot.candidate(
+            &Budget::with_room("fallback", 100_000).identified(MODEL),
+            None,
+        );
         assert_eq!(slot.last_attempt(), None, "the fallback sent nothing");
         assert_eq!(
             slot.last_recorded(),

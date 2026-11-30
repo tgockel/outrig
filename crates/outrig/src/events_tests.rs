@@ -3,13 +3,11 @@ use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
-use rig::completion::Message;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::*;
 use crate::McpUndecodedTool;
-use crate::agent::rig_json;
 use crate::error::McpFailureKind;
 use crate::harness::event::*;
 use crate::harness::{
@@ -124,7 +122,10 @@ async fn every_record_is_a_cloudevent_with_only_standard_attributes_at_the_top()
 /// silent change to every reader's input.
 #[test]
 fn each_event_has_exactly_its_data_fields() {
-    let opening = Message::user("1 message is waiting");
+    let opening_json =
+        json!({"role": "user", "parts": [{"type": "text", "text": "1 message is waiting"}]});
+    let opening: crate::harness::history::Message =
+        serde_json::from_value(opening_json.clone()).expect("an opening");
     let tools = vec![ToolDefinition {
         name: "submit_python".to_string(),
         description: "d".to_string(),
@@ -166,7 +167,7 @@ fn each_event_has_exactly_its_data_fields() {
                 turn: 0,
                 round: 1,
                 incomplete: false,
-                messages: vec![rig_json(&opening)],
+                messages: vec![opening.clone()],
             },
             "turn.committed",
             &["turn", "round", "incomplete", "messages"],
@@ -196,7 +197,7 @@ fn each_event_has_exactly_its_data_fields() {
                     turn: 2,
                     why: Why::Promoted,
                 }],
-                opening: Some(rig_json(&opening)),
+                opening: Some(Box::new(opening.clone())),
                 adjacent: vec![Repeat {
                     turn: None,
                     role: Role::User,
@@ -205,6 +206,7 @@ fn each_event_has_exactly_its_data_fields() {
                     turn: 0,
                     message: 1,
                     part: 0,
+                    reason: Omission::OtherProvider,
                 }],
                 refused: vec![RefusedTurn {
                     turn: 0,
@@ -225,6 +227,31 @@ fn each_event_has_exactly_its_data_fields() {
             },
             "exec.submitted",
             &["execid", "source"],
+        ),
+        (
+            Payload::HistoryExported {
+                turns: 3,
+                sequence: 40,
+            },
+            "history.exported",
+            &["turns", "sequence"],
+        ),
+        (
+            Payload::HistoryImported {
+                version: 1,
+                from: ImportedFrom {
+                    session: Some(text("s")),
+                    agent: Some(text("c1")),
+                },
+                turns: 3,
+                promoted: vec![1],
+                omitted: vec![OmittedCount {
+                    reason: Omission::OtherProvider,
+                    count: 2,
+                }],
+            },
+            "history.imported",
+            &["version", "from", "turns", "promoted", "omitted"],
         ),
         (
             Payload::SessionState {
@@ -1637,15 +1664,10 @@ fn each_event_has_exactly_its_data_fields() {
     assert_eq!(data["adjacent"], json!([{"turn": null, "role": "user"}]));
     assert_eq!(
         data["left_out"],
-        json!([{"turn": 0, "message": 1, "part": 0}])
+        json!([{"turn": 0, "message": 1, "part": 0, "reason": "other-provider"}])
     );
-    // rig's own form of the message. Compared as JSON: read back, rig fills in
-    // an empty `additional_params` the original did not have.
-    assert_eq!(
-        data["opening"],
-        serde_json::to_value(&opening).expect("rig encodes it")
-    );
-    serde_json::from_value::<Message>(data["opening"].clone()).expect("and reads it back");
+    // OutRig's own form of the message, which an exported conversation holds.
+    assert_eq!(data["opening"], opening_json);
     // OutRig's tool definition is written as rig's was.
     assert_eq!(
         serde_json::to_value(&tools[0]).expect("encodes"),

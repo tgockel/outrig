@@ -1,6 +1,6 @@
 use rig::completion::Message;
 use rig::completion::message::{
-    AssistantContent, AssistantMessage, CallId as RigCallId, Reasoning, ToolName,
+    AssistantContent, AssistantMessage, CallId as RigCallId, Origin, Reasoning, ToolName,
     ToolResultContent, UserContent,
 };
 use serde_json::json;
@@ -9,9 +9,9 @@ use super::{
     Adjacent, History, Manifest, Prompt, Refused, Role, Store, TooLarge, Why, Window, notice,
     split_turns, without_results,
 };
-use crate::agent::budget::{self, Budget, MIN_REPLY, Scale, candidate};
+use crate::agent::budget::{self, Budget, MIN_REPLY, Scale, Wire, candidate};
 use crate::agent::tool;
-use crate::harness::event::{CallId, WindowSource};
+use crate::harness::event::{CallId, Omission, WindowSource};
 use crate::python::host::ContextChange;
 use crate::python::testing::{Fake, round_trip};
 
@@ -23,9 +23,25 @@ fn name() -> ToolName {
     ToolName::new(tool::NAME).expect("a name")
 }
 
-/// A reply of `parts`, hand-built: no origin, no stop.
+/// A reply of `parts`, hand-built with no stop, from model `m`: over
+/// Anthropic's wire when a part of it is signed as Anthropic signs its
+/// thinking, and over Chat Completions' otherwise, where unsigned reasoning
+/// comes from.
 fn reply(parts: Vec<AssistantContent>) -> Message {
-    Message::Assistant(AssistantMessage::new(parts))
+    let signed = parts.iter().any(|part| {
+        matches!(part, AssistantContent::Reasoning(reasoning)
+            if Wire::of_native(reasoning.native.as_ref()) == Wire::Messages)
+    });
+    let wire = if signed {
+        Wire::Messages
+    } else {
+        Wire::ChatCompletions
+    };
+    Message::Assistant(AssistantMessage::new(parts).with_origin(Origin::new(
+        wire.api(),
+        wire.vendor(),
+        "m",
+    )))
 }
 
 /// The result `text` of call `id`, as a message of its own.
@@ -750,6 +766,7 @@ fn the_latest_turn_is_never_evicted_and_too_large_names_it() {
     store.turns[10].tokens = 500;
     let budget = Budget {
         model: "small".into(),
+        identifier: "small".into(),
         window: 1_000,
         window_source: WindowSource::Assumed,
         reserve: 250,
@@ -759,6 +776,7 @@ fn the_latest_turn_is_never_evicted_and_too_large_names_it() {
         provider: "p".into(),
         wire: crate::agent::budget::Wire::ChatCompletions,
         alternation: crate::config::RoleAlternation::Relaxed,
+        unbound: false,
     };
     let err = store.assemble(&budget, None).expect_err("450 of room");
     assert_eq!(
@@ -881,7 +899,7 @@ fn a_turn_too_large_for_the_scaled_room_says_so() {
         assert!(text.contains(needle), "{needle:?} in {text}");
     }
     let at_rule = TooLarge {
-        budget: rule,
+        budget: Box::new(rule),
         ..err
     };
     assert!(!at_rule.to_string().contains("counted down"), "{at_rule}");
@@ -1282,6 +1300,27 @@ fn reasoned_round(
     calls_of(store, turns, budget)
 }
 
+/// A reply of no parts, which an attached conversation can hold, is sent as
+/// nothing, as a reply none of whose parts the call takes is: the provider
+/// library refuses an empty message before sending it. The call's record
+/// rebuilds what it was sent.
+#[test]
+fn a_reply_of_no_parts_is_not_sent() {
+    let mut store = Store::default();
+    store.begin_round(Message::user("go"));
+    let empty = Message::Assistant(AssistantMessage::new(Vec::new()));
+    let turns = [(vec![empty, call("c1", "1"), tool_result("c1", "ok")], 10)];
+    let calls = calls_of(&mut store, turns, &Budget::with_room("m", 1_000));
+    let (sent, manifest) = &calls[0];
+    assert!(
+        sent.iter().all(
+            |message| !matches!(message, Message::Assistant(reply) if reply.content.is_empty())
+        ),
+        "{sent:#?}"
+    );
+    assert_eq!(&store.reconstruct(manifest), sent);
+}
+
 /// To Anthropic, a call leaves out the thinking a change to what came before
 /// it made stale, which the API would refuse as bound to another
 /// conversation: from the first turn a cut changed what came before, on. The
@@ -1291,8 +1330,6 @@ fn reasoned_round(
 #[test]
 fn a_cut_leaves_out_the_thinking_it_made_stale_and_no_more() {
     use super::LeftOut;
-    use crate::agent::budget::Wire;
-
     let anthropic = Budget {
         wire: Wire::Messages,
         ..Budget::with_room("m", 100)
@@ -1322,7 +1359,8 @@ fn a_cut_leaves_out_the_thinking_it_made_stale_and_no_more() {
             .map(|turn| LeftOut {
                 turn,
                 message: 0,
-                part: 0
+                part: 0,
+                reason: Omission::Stale,
             })
             .collect::<Vec<_>>()
     );
@@ -1338,13 +1376,22 @@ fn a_cut_leaves_out_the_thinking_it_made_stale_and_no_more() {
     assert_eq!(reasoned(sent), ["c0", "c26", "c27", "c28", "c29"]);
 }
 
-/// An OpenAI-compatible provider's reasoning carries no binding to the
-/// conversation, so a call to one is sent all of it, cut or not.
+/// A Chat Completions model's own reasoning carries no binding to the
+/// conversation, so a call to it is sent all of it, cut or not.
 #[test]
-fn a_cut_leaves_every_turns_thinking_to_an_openai_compatible_call() {
+fn a_cut_leaves_every_turns_thinking_to_a_chat_completions_call() {
     let mut store = Store::default();
     store.begin_round(Message::user("round 1"));
-    let calls = reasoned_round(&mut store, 30, &Budget::with_room("m", 100));
+    let budget = Budget::with_room("m", 100);
+    let turns = (0..30).map(|n| {
+        let call = format!("c{n}");
+        let reasoned = reply(vec![
+            AssistantContent::Reasoning(Reasoning::new(&call)),
+            AssistantContent::tool_call(&call, name(), json!({"source": call})),
+        ]);
+        (vec![reasoned, tool_result(&call, "ok")], 10)
+    });
+    let calls = calls_of(&mut store, turns, &budget);
     let (sent, manifest) = calls.last().expect("thirty calls");
     assert!(manifest.left_out.is_empty(), "{manifest:?}");
     assert_eq!(
@@ -1361,8 +1408,6 @@ fn a_cut_leaves_every_turns_thinking_to_an_openai_compatible_call() {
 /// it, stays.
 #[test]
 fn a_window_that_moves_on_leaves_out_the_thinking_after_the_gap() {
-    use crate::agent::budget::Wire;
-
     let mut store = Store {
         window: Window {
             first: 1,
@@ -1396,8 +1441,6 @@ fn a_window_that_moves_on_leaves_out_the_thinking_after_the_gap() {
 fn a_promotion_sent_as_nothing_leaves_the_thinking_after_it() {
     use rig::completion::message::Reasoning;
 
-    use crate::agent::budget::Wire;
-
     // Round 2 closes on an OpenAI-compatible model's thinking alone.
     let mut store = Store {
         window: Window {
@@ -1428,16 +1471,16 @@ fn a_promotion_sent_as_nothing_leaves_the_thinking_after_it() {
     assert_eq!(reasoned(&sent), ["c4", "c5"]);
 }
 
-/// A call is sent only the reasoning its provider can take back. To
-/// Anthropic, an unsigned block -- another provider's -- is left out, and with
-/// it a reply of nothing else; Anthropic's own signed block goes as it came.
-/// The manifest names each part left out, so the record alone rebuilds the
-/// call, and the turns keep everything.
+/// A call is sent only the reasoning its own model wrote. To Anthropic, an
+/// unsigned block -- a Chat Completions model's -- is left out, and with it a
+/// reply of nothing else; Anthropic's own signed block goes as it came. To a
+/// Chat Completions model, its own reasoning goes, and Anthropic's signed
+/// block does not: rig would send it as plain text. The manifest names each
+/// part left out and why, so the record alone rebuilds the call, and the turns
+/// keep everything.
 #[test]
 fn a_call_is_sent_only_the_reasoning_its_provider_takes() {
     use super::LeftOut;
-    use crate::agent::budget::Wire;
-
     let unsigned = AssistantContent::Reasoning(Reasoning::new("thinking it over"));
     let signed = signed("weighing it");
     let mut store = Store::default();
@@ -1456,24 +1499,16 @@ fn a_call_is_sent_only_the_reasoning_its_provider_takes() {
         .iter()
         .flat_map(|turn| turn.messages.clone())
         .collect();
+    let other = |turn, message| LeftOut {
+        turn,
+        message,
+        part: 0,
+        reason: Omission::OtherProvider,
+    };
 
     for (wire, left_out) in [
-        (
-            Wire::Messages,
-            vec![
-                LeftOut {
-                    turn: 0,
-                    message: 1,
-                    part: 0,
-                },
-                LeftOut {
-                    turn: 1,
-                    message: 0,
-                    part: 0,
-                },
-            ],
-        ),
-        (Wire::ChatCompletions, Vec::new()),
+        (Wire::Messages, vec![other(0, 1), other(1, 0)]),
+        (Wire::ChatCompletions, vec![other(2, 0)]),
     ] {
         let budget = Budget {
             wire,
@@ -1637,8 +1672,6 @@ fn a_cut_keeps_what_a_strict_view_withholds_withheld() {
 /// it, the thinking after it is.
 #[test]
 fn a_withheld_turn_makes_the_thinking_after_it_stale_only_once_it_is_sent() {
-    use crate::agent::budget::Wire;
-
     let mut store = one_round_cut_short();
     store.begin_round(Message::user("round 5"));
     let anthropic = Budget {
@@ -1669,8 +1702,6 @@ fn a_withheld_turn_makes_the_thinking_after_it_stale_only_once_it_is_sent() {
 /// what follows too. The call is sent what alternates.
 #[test]
 fn a_strict_view_withholds_the_results_stale_thinking_answered() {
-    use crate::agent::budget::Wire;
-
     // Rounds 1 and 2 close on text, and round 3 on thinking alone after its
     // one call.
     let mut store = Store {
@@ -1787,8 +1818,6 @@ fn an_emptied_reply_leaves_its_round_ending_on_results() {
     use rig::completion::message::Reasoning;
 
     use super::LeftOut;
-    use crate::agent::budget::Wire;
-
     let mut store = Store {
         window: Window {
             first: 1,
@@ -1815,7 +1844,8 @@ fn an_emptied_reply_leaves_its_round_ending_on_results() {
         [LeftOut {
             turn: 2,
             message: 0,
-            part: 0
+            part: 0,
+            reason: Omission::OtherProvider,
         }]
     );
     assert_eq!(roles(&sent), [Role::User, Role::Assistant, Role::User]);
@@ -1987,4 +2017,244 @@ fn a_refused_turn_is_counted_with_its_notices() {
     let (_, manifest) = store.assemble(&alone, None).expect("room");
     assert_eq!(manifest.evicted, [(0, Why::Round)]);
     assert_eq!(manifest.estimate, noted);
+}
+
+/// A reply of `parts` from `issuer`'s model, as rig records it: over the wire
+/// format its style names, its origin the model its request named.
+fn reply_by(issuer: &super::Issuer, parts: Vec<AssistantContent>) -> Message {
+    Message::Assistant(AssistantMessage::new(parts).with_origin(Origin::new(
+        issuer.wire.api(),
+        issuer.wire.vendor(),
+        &issuer.identifier,
+    )))
+}
+
+fn issuer(wire: Wire, model: &str, identifier: &str, call: u64) -> super::Issuer {
+    super::Issuer {
+        model: model.into(),
+        provider: format!("{model}-provider"),
+        wire,
+        identifier: identifier.into(),
+        call: Some(CallId::new(call)),
+        session: None,
+        imported: false,
+    }
+}
+
+/// A call to `model`, `identifier` over `wire`, with room for anything.
+fn to(wire: Wire, model: &str, identifier: &str) -> Budget {
+    Budget {
+        wire,
+        identifier: identifier.into(),
+        ..Budget::with_room(model, ROOMY)
+    }
+}
+
+/// Commit, to `history`, a conversation holding every kind of part one can:
+/// round 1 (turns 0 to 2) a call made beside Anthropic's signed and redacted
+/// thinking, a call beside a Chat Completions model's reasoning, and the
+/// close; round 2 (turn 3) a call beside a Responses model's encrypted
+/// reasoning, which the round ended while it ran.
+fn every_kind(history: &History) {
+    let opus = issuer(Wire::Messages, "opus", "claude-m", 1);
+    let gpt = issuer(Wire::ChatCompletions, "gpt", "gpt-m", 2);
+    let o = issuer(Wire::Responses, "o", "o-m", 4);
+    let reasoned =
+        |text: &str, item| AssistantContent::Reasoning(Reasoning::new(text)).with_native(item);
+    let redacted = AssistantContent::Reasoning(Reasoning {
+        text: String::new(),
+        redacted: true,
+        native: None,
+    })
+    .with_native(json!({"type": "redacted_thinking", "data": "sealed"}));
+    let submit =
+        |id: &str, source: &str| AssistantContent::tool_call(id, name(), json!({"source": source}));
+    history.begin_round(Message::user("go"));
+    history.commit_by(
+        Some(opus.clone()),
+        vec![
+            reply_by(
+                &opus,
+                vec![signed("plan"), redacted, submit("c1", "print(1)")],
+            ),
+            tool_result("c1", "1"),
+        ],
+        false,
+    );
+    history.commit_by(
+        Some(gpt.clone()),
+        vec![
+            reply_by(
+                &gpt,
+                vec![
+                    reasoned("mull", json!({"reasoning_content": "mull"})),
+                    submit("c2", "print(2)"),
+                ],
+            ),
+            tool_result("c2", "2"),
+        ],
+        false,
+    );
+    history.commit_by(
+        Some(opus.clone()),
+        vec![reply_by(&opus, vec![AssistantContent::text("done")])],
+        false,
+    );
+    history.finish_round();
+    history.begin_round(Message::user("again"));
+    history.commit_by(
+        Some(o.clone()),
+        vec![
+            reply_by(
+                &o,
+                vec![
+                    reasoned(
+                        "weigh",
+                        json!({"type": "reasoning", "id": "rs_1", "encrypted_content": "c2ln"}),
+                    ),
+                    submit("c3", "import time; time.sleep(60)"),
+                ],
+            ),
+            tool_result("c3", "[outrig: the round ended before this call finished]"),
+        ],
+        true,
+    );
+    history.finish_round();
+}
+
+/// Every line `fake` was sent, until the next round trip.
+async fn lines(
+    interpreter: &crate::python::host::Interpreter,
+    fake: &mut Fake,
+) -> Vec<serde_json::Value> {
+    let (lines, ()) = tokio::join!(
+        async {
+            let mut lines = Vec::new();
+            loop {
+                let line = fake.next().await;
+                if line["t"] == "inv" {
+                    fake.inventory(&line["id"]).await;
+                    return lines;
+                }
+                lines.push(line);
+            }
+        },
+        async {
+            interpreter.inventory().await.expect("an inventory");
+        }
+    );
+    lines
+}
+
+/// A conversation exported from one store and attached to another, before its
+/// first round, is the same conversation: its turns are mirrored into the new
+/// interpreter under their ids -- round, prompt, text, each call's source and
+/// result, and whether its round ended while its calls ran -- its promotions
+/// follow them, its rounds go on from its last, and the next call is sent what
+/// the first store's would have been. It exports again as it came.
+#[tokio::test]
+async fn an_attached_conversation_is_the_conversation_it_was() {
+    let (first, mut first_fake) = Fake::connected().await;
+    let before = History::new(first.clone(), Window::DEFAULT);
+    every_kind(&before);
+    first_fake
+        .send(json!({"t": "promote", "agent": "primary", "turns": [0, 3]}))
+        .await;
+    let mirrored = lines(&first, &mut first_fake).await;
+    assert_eq!(mirrored.len(), 4, "{mirrored:#?}");
+    let conversation = before.export("s1");
+    assert_eq!(conversation.promoted, [0, 3]);
+
+    let (second, mut second_fake) = Fake::connected().await;
+    let after = History::new(second.clone(), Window::DEFAULT);
+    let opus = to(Wire::Messages, "opus", "claude-m");
+    after.seed(History::prepare(&conversation).expect("it attaches"), &opus);
+    let seeded = lines(&second, &mut second_fake).await;
+    let (turns, promoted) = seeded.split_at(4);
+    assert_eq!(turns, mirrored, "each turn mirrored as it was");
+    assert_eq!(
+        promoted,
+        [json!({"t": "promoted", "agent": "primary", "id": 0, "turns": [0, 3]})]
+    );
+    assert_eq!(after.next_round(), before.next_round());
+    assert_eq!(after.next_round(), 3);
+    assert_eq!(
+        after.export("s2").turns,
+        conversation.turns,
+        "it exports as it came, each reply naming the session that wrote it"
+    );
+
+    // The next call to Anthropic's model is sent what it would have been, its
+    // own signed and redacted thinking and nothing of any other model's.
+    let next = |history: &History, budget: &Budget| {
+        history.open_round(budget, |_| "next".to_string());
+        let (sent, manifest) = history.assemble(budget, CallId::new(9)).expect("room");
+        (sent, manifest.carried, manifest.left_out)
+    };
+    let (sent, carried, left_out) = next(&after, &opus);
+    assert_eq!(
+        (sent.clone(), carried.clone(), left_out.clone()),
+        next(&before, &opus)
+    );
+    let reasons: Vec<(usize, Omission)> = left_out
+        .iter()
+        .map(|left| (left.turn, left.reason))
+        .collect();
+    assert_eq!(
+        reasons,
+        [(1, Omission::OtherProvider), (3, Omission::OtherProvider)]
+    );
+    // To the Responses row that wrote turn 3's reasoning, its ciphertext goes
+    // back from the store it was written in, and not from the one it was
+    // attached to.
+    let o = to(Wire::Responses, "o", "o-m");
+    let of_turn_3 = |history: &History| {
+        let (_, manifest) = history.assemble(&o, CallId::new(10)).expect("room");
+        manifest
+            .left_out
+            .into_iter()
+            .filter(|left| left.turn == 3)
+            .map(|left| left.reason)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(of_turn_3(&before), []);
+    assert_eq!(of_turn_3(&after), [Omission::OtherSession]);
+}
+
+/// What an attached conversation holds that this OutRig does not know -- a
+/// field, an opaque part of a kind it does not know -- is kept and exported
+/// again as it came, and the unknown part is never sent: each call names it
+/// left out.
+#[tokio::test]
+async fn what_this_outrig_does_not_know_is_kept_and_never_sent() {
+    let (first, _first_fake) = Fake::connected().await;
+    let before = History::new(first, Window::DEFAULT);
+    every_kind(&before);
+    let mut conversation = before.export("s1");
+    conversation.turns[0]
+        .other
+        .insert("future".into(), json!(1));
+    let crate::harness::history::Part::Opaque(opaque) =
+        &mut conversation.turns[0].messages[1].parts[0]
+    else {
+        panic!("signed thinking is an opaque part");
+    };
+    opaque.kind = "quantum-reasoning".into();
+
+    let (second, _second_fake) = Fake::connected().await;
+    let after = History::new(second, Window::DEFAULT);
+    let opus = to(Wire::Messages, "opus", "claude-m");
+    after.seed(History::prepare(&conversation).expect("it attaches"), &opus);
+    assert_eq!(after.export("s2").turns, conversation.turns);
+    after.open_round(&opus, |_| "next".to_string());
+    let (_, manifest) = after.assemble(&opus, CallId::new(1)).expect("room");
+    assert!(
+        manifest
+            .left_out
+            .iter()
+            .any(|left| (left.turn, left.message, left.part, left.reason)
+                == (0, 1, 0, Omission::UnknownKind)),
+        "{:?}",
+        manifest.left_out
+    );
 }

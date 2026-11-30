@@ -64,6 +64,7 @@ mod builder;
 pub(crate) mod channels;
 mod error;
 pub mod event;
+pub mod history;
 pub(crate) mod lifecycle;
 pub(crate) mod mcp;
 pub(crate) mod mcp_placement;

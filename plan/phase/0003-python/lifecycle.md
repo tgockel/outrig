@@ -457,6 +457,17 @@ session.
   once. Cleanup covers the program's group, each session's bindings group and each container --
   what the engine started -- and no unrelated process.
 
+**History export** (`0003-58`)
+
+- *In progress at the close.* An export reads one agent's store under the lock the store commits
+  under and returns without waiting on anything, so one the close comes to finishes as it would
+  have, and its owner holds a whole conversation. Outcome: the conversation, or the refusal it
+  would have met. Invoked: not a boundary request. Effects: none; nothing runs.
+- *Asked for after the close.* A Rust owner's export of an agent still in the registry is
+  answered as at any other time; a host program's, over the owner connection once the session is
+  shutting down, is refused, the session not running, as every other request then is. Nothing is
+  left waiting.
+
 A release closes one child's subtree the same way while the rest of the session runs on
 ("Releasing a child", below).
 

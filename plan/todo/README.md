@@ -106,7 +106,6 @@ phase.
 
 | Task      | What it settles                                     |
 | --------- | ----------------------------------------------------|
-| `0003-58` | History has a format of OutRig's own                |
 | `0003-59` | An alias member stays selected                      |
 | `0003-60` | A session assesses the cost of sleeping             |
 | `0003-61` | The agent designates what survives                  |

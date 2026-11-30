@@ -7869,6 +7869,37 @@ fn an_agent_class_is_constructed_then_attached() {
     assert_eq!(asked["channels"][0]["name"], "register");
 }
 
+/// Only the session's owner attaches a conversation, to a root it constructs: agent code's
+/// `history=` is refused, a dict as an agent's kernel attaches none and anything else as no
+/// conversation, and nothing refused asks the host anything.
+#[test]
+fn agent_code_attaches_no_conversation() {
+    let mut k = Interpreter::start();
+    let (said, notices) = k.noted(
+        PRIMARY,
+        1,
+        &py(r#"
+            import outrig
+            class Plain(outrig.Agent):
+                "doc"
+                @outrig.agent
+                async def fizz(self, message: str) -> int:
+                    "doc"
+            for history in ({"format": "outrig.conversation"}, "a conversation"):
+                try:
+                    Plain(history=history)
+                except TypeError as e:
+                    print(str(e).split(",")[0])
+            "#),
+    );
+    assert_eq!(
+        said,
+        "Plain(history=...) attaches a conversation\nhistory is a conversation \
+         Session.export_history returned\n"
+    );
+    assert!(notices.is_empty(), "nothing asked: {notices:?}");
+}
+
 /// `self` is the instance in its child, and no other name the child binds may take it: an input
 /// named `self` never reaches the constructor's inputs, since `self=` is its first parameter's; a
 /// facility keyed `self` is refused naming the key; and so is a class the child would bind under

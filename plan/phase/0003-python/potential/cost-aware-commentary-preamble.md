@@ -12,10 +12,12 @@ first 2, the recent 6, anything promoted), and readable from code at no context 
 The harness already accounts for the other channel the sentence leaves unnamed. Reasoning arrives
 two ways: as a usage field (`Usage.reasoning_tokens`, recorded per attempt in the ledger) and as
 content (`AssistantContent::Reasoning`, whose blocks are signed, encrypted, or redacted).
-`budget.rs`'s `Wire` decides which of the latter travels on re-send: Anthropic's signed or redacted
-blocks go back whole, unsigned reasoning is left out of an Anthropic call, and an
-OpenAI-compatible wire takes everything. So both the commentary and the re-sent reasoning cost
-input on every call that carries them.
+`budget.rs`'s `Wire` decided which of the latter travels on re-send: Anthropic's signed or
+redacted blocks went back whole, unsigned reasoning was left out of an Anthropic call, and an
+OpenAI-compatible wire took everything. `0003-58` replaced that per-wire rule with one per model:
+a call is sent the reasoning its own model wrote and no other's, since rig sends another model's
+as plain text, and an Anthropic model's only signed and not stale. So both the commentary and the
+re-sent reasoning cost input on every call that carries them.
 
 ## Alternative
 

@@ -339,6 +339,19 @@ impl RequestLimit {
         }
     }
 
+    /// Go on from `saved`, an attached conversation's count: its count, its limit and its
+    /// thresholds, each already warned at or passed not warned at again, and none skipped.
+    pub(crate) fn restore(&self, saved: &ModelRequests) {
+        let mut state = self.state();
+        let mut warnings = saved.warnings.clone();
+        warnings.sort_unstable_by(|a, b| b.cmp(a));
+        warnings.dedup();
+        state.spent = saved.spent;
+        state.limit = saved.limit;
+        state.warnings = warnings;
+        state.warned = saved.warned.iter().copied().collect();
+    }
+
     /// As if `spent` model requests had been counted, for a test standing in for a count a
     /// resume carries.
     #[cfg(test)]

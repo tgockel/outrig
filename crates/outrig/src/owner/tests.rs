@@ -1786,7 +1786,7 @@ async fn a_sessions_inputs_are_checked_when_it_is_made() {
     bed.write(
         "inputs.py",
         r#"
-        import asyncio, json, outrig
+        import asyncio, json, outrig, outrig._host
 
         def refused(make):
             try:
@@ -1828,6 +1828,9 @@ async fn a_sessions_inputs_are_checked_when_it_is_made() {
                         pass
                 except RuntimeError as e:
                     out[name] = str(e)
+            # The bound is 256 MiB, which a test does not build a line of: held to 1 MiB here, the
+            # line below is over it, and the check is the same.
+            outrig._host.LINE_MAX = 1 << 20
             too_long = outrig.Session(mounts=[f"/{'m' * 200}/{n}" for n in range(5000)])
             reading = asyncio.create_task(drain(too_long.events()))
             await asyncio.sleep(0)

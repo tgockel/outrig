@@ -53,7 +53,7 @@ pub(crate) const ANTHROPIC_FALLBACK_MAX_TOKENS: u32 = 32_768;
 /// Anthropic's, so a request through this one carries neither the field nor
 /// its beta. Same endpoint, same key, same quirks.
 const ANTHROPIC_UNBOUND: Dialect = Dialect {
-    name: "anthropic-unbound",
+    name: super::budget::UNBOUND,
     quirks: Quirks::anthropic(),
     ..ANTHROPIC
 };
@@ -278,7 +278,6 @@ where
         .map(|model| Binding::new(RetryingModel::new(model, policy.clone(), retries.clone())));
     let model = ModelCandidate::new(
         RetryingModel::new(model, policy.clone(), retries),
-        &candidate.model_identifier,
         budget,
         binding,
     );

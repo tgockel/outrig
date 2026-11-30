@@ -104,7 +104,7 @@ refuses or degrades naming the writer it could not control.
   `degraded` naming the writers, since nothing proved they were done, and refused under the clean
   policy; no difference and nothing listed is clean. A writer that cannot reach any designated
   path imposes nothing, and no undesignated file is read.
-- **Capture and packaging.** After the barrier: `0003-58`'s export of every agent's store; each
+- **Capture and packaging.** After the barrier: `0003-58`'s export of each saved agent's store; each
   designated file read from the host mount into a staging directory OutRig owns (fork 4); each
   designated datum encoded; the manifest written -- the format version, the checkpoint identity
   `0003-63` finishes, the stream sequence of the cut, the designated set with each entry's digest

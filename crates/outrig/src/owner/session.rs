@@ -44,7 +44,7 @@ use crate::harness::event::{Received, Subscription};
 use crate::harness::mcp::check_connect_budget;
 use crate::harness::{
     ApplicationSpec, Closer, ContainerSpec, DEFAULT_DRAIN, McpPlacement, McpPolicy, McpServiceSpec,
-    Session, SessionBuilder, ShutdownReport, Stopped, TrustAnchor, container_spec,
+    Session, SessionBuilder, SessionError, ShutdownReport, Stopped, TrustAnchor, container_spec,
 };
 use crate::image;
 use crate::supervise::{Owed, Tracked};
@@ -430,6 +430,11 @@ pub(crate) enum Command {
         reply: Value,
         live: Live,
     },
+    /// Export an agent's conversation: see [`Session::export_history`].
+    Export {
+        reply: Value,
+        agent: String,
+    },
     /// A line its serving module wrote about its live objects: see
     /// [`Relay::program_line`](crate::python::hosted::Relay::program_line).
     Live(Value),
@@ -657,6 +662,24 @@ pub(crate) async fn run(
                         relay.program_line(line);
                     }
                 }
+                Some(Command::Export { reply, agent }) => {
+                    let line = match session.export_history(&agent) {
+                        Ok(history) => json!({"t": "history.export", "id": reply, "history": history}),
+                        Err(why) => {
+                            let kind = match why {
+                                SessionError::NoAgent(_) => "released",
+                                SessionError::Busy(_) => "busy",
+                                _ => "other",
+                            };
+                            json!({
+                                "t": "history.export",
+                                "id": reply,
+                                "error": {"kind": kind, "message": why.to_string()},
+                            })
+                        }
+                    };
+                    out.send(line).await;
+                }
                 Some(Command::Shutdown { reply, grace }) => {
                     let shutdowns = &context.shutdowns;
                     let pumps = (pump, children, told);
@@ -803,7 +826,8 @@ async fn refuse(command: Command, out: &Out) {
         Command::Agent(line) | Command::Question(line) => line["id"].clone(),
         Command::Close { reply }
         | Command::Shutdown { reply, .. }
-        | Command::Inject { reply, .. } => reply,
+        | Command::Inject { reply, .. }
+        | Command::Export { reply, .. } => reply,
         Command::Live(_) => Value::Null,
     };
     if !id.is_null() {

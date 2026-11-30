@@ -155,6 +155,11 @@ pub(crate) async fn run(
     instance: Option<u64>,
     task: bool,
 ) {
+    // Declared first, so a runner stopped mid-round drops it after the round's own record.
+    let _gone = Gone {
+        registry: &registry,
+        id: &id,
+    };
     // The first wait after a failed round, and what a round that ends resets it to.
     #[cfg(test)]
     let first = FIRST_WAIT.take().unwrap_or(RETRY_FIRST);
@@ -553,6 +558,23 @@ pub(crate) async fn run(
 /// waiting for it to be given, is read by the next round without passing the
 /// place a round opens on a new one, so the failure of an earlier submission's
 /// round is not cleared before it, and is never this one's.
+/// A runner, gone however it went -- returned, or stopped mid-round by a close
+/// or a release -- has no round open: what reads the child's round, such as
+/// its owner's export, waits on nothing. Dropped after the round it was in,
+/// whose drop records how that round ended.
+struct Gone<'a> {
+    registry: &'a Registry,
+    id: &'a str,
+}
+
+impl Drop for Gone<'_> {
+    fn drop(&mut self) {
+        if let Some(children) = self.registry.upgrade() {
+            children.round_ended(self.id, None);
+        }
+    }
+}
+
 fn cause_of(cut: Option<&(u64, String)>, submission: u64) -> Option<&str> {
     cut.filter(|(of, _)| *of == submission)
         .map(|(_, failure)| failure.as_str())

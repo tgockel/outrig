@@ -2237,3 +2237,113 @@ async fn the_requirements_program_injects_a_live_object() {
     assert!(!system.contains("Not this line"), "{system}");
     assert!(!told(&second), "the second is oriented instead");
 }
+
+/// A program exports its instance's conversation -- the turns the session committed, the
+/// instance's record, as a dict -- once the instance is at rest, and attaches it to an instance
+/// it constructs in a later session, which goes on from it: its `runtime.history` holds the
+/// conversation's turns under their ids, then its own. A conversation longer than a line of the
+/// owner's connection held before is attached all the same, and exported again whole, its reply
+/// read across many reads of the connection.
+#[tokio::test]
+async fn a_program_exports_a_conversation_and_attaches_it_to_another_instance() {
+    let script = format!(
+        r#"
+import asyncio, json
+import outrig
+{ASKER}
+async def exported(session, agent):
+    for _ in range(500):
+        try:
+            return await session.export_history(agent)
+        except RuntimeError as e:
+            if "round" not in str(e):
+                raise
+            await asyncio.sleep(0.02)
+    raise TimeoutError("never at rest")
+
+async def main():
+    async with outrig.Session() as session:
+        agent = Asker()
+        await agent.ready()
+        answered = await agent.ask("x")
+        doc = await exported(session, agent)
+        await agent.release()
+    print(json.dumps(doc), flush=True)
+    doc["padding"] = "x" * (2 << 20)
+    async with outrig.Session() as session:
+        agent = Asker(history=doc)
+        await agent.ready()
+        seen = json.loads(await agent.ask("look"))
+        again = await exported(session, agent)
+    expected = [[t["id"], t["round"], t["incomplete"]] for t in doc["turns"]]
+    print(json.dumps([answered, seen[:len(expected)] == expected, len(seen) > len(expected),
+                      again["padding"] == doc["padding"]]), flush=True)
+
+asyncio.run(main())
+"#
+    );
+    let answer = "d = await runtime.channels['ask'].receive()\nawait d.reply('done ' + d.body)";
+    let look = "import json\nd = await runtime.channels['ask'].receive()\nawait \
+                d.reply(json.dumps([[t.id, t.round, t.incomplete] for t in runtime.history.turns]))";
+    let run = owned(
+        "OUTRIG_TEST_OWNED_HISTORY",
+        "",
+        &script,
+        vec![(
+            "ROLE asker",
+            ready_then(super::children_tests::serving_each(vec![
+                answer.to_string(),
+                look.to_string(),
+            ])),
+        )],
+    )
+    .await;
+    let (ran, records, _) = run.finish().await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    let printed = ran.json();
+    let doc = &printed[0];
+    assert_eq!(doc["format"], "outrig.conversation");
+    assert_eq!(doc["agent"]["parent"], "owner");
+    assert_eq!(doc["agent"]["depth"], 1);
+    assert_eq!(
+        printed[1],
+        json!(["done x", true, true, true]),
+        "{}",
+        ran.stderr
+    );
+    // The turns it holds are those the first session committed, as its log records them; each
+    // reply's provenance names the session that wrote it, which the log's leaves to its record.
+    let turns = doc["turns"].as_array().expect("turns");
+    let committed: Vec<Value> = of_kind(&records, "turn.committed")
+        .into_iter()
+        .filter(|turn| {
+            turn["turn"]
+                .as_u64()
+                .is_some_and(|id| id < turns.len() as u64)
+        })
+        .map(|turn| turn["messages"].clone())
+        .collect();
+    let exported: Vec<Value> = turns
+        .iter()
+        .map(|turn| without_sessions(turn["messages"].clone()))
+        .collect();
+    assert_eq!(exported, committed);
+    let imported = of_kind(&records, "history.imported");
+    assert_eq!(imported.len(), 1);
+    assert_eq!(imported[0]["turns"], turns.len());
+}
+
+/// `value` without any `session` field, at any depth.
+fn without_sessions(value: Value) -> Value {
+    match value {
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .filter(|(key, _)| key != "session")
+                .map(|(key, value)| (key, without_sessions(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(without_sessions).collect()),
+        other => other,
+    }
+}

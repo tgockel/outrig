@@ -458,7 +458,8 @@ the head back starts a new session, or resumes under an alias whose order puts i
 Per agent, the `selection` field of `0003-58`'s continuation-metadata section holds `alias`, the
 alias row's name; `member`, the pinned member's name; `order`, the member names in the alias's
 order at the time; and `policy`. `0003-59` fills it at export. At import (`0003-58`'s
-`SessionBuilder::history`; `0003-64`'s resume) the alias is resolved as the catalog stands at
+attach -- `SessionBuilder::history`, `ConstructSpec::history`, `outrig.Agent(history=)`;
+`0003-64`'s resume) the alias is resolved as the catalog stands at
 resume, and the pin is restored by **name**: the member among the new candidates with that name,
 wherever it stands in the order, so reordering `[a, b, c]` to `[c, b, a]` leaves the pin on `b`
 (A-05-2). A member no longer present -- removed, renamed, or not selectable in this build -- falls

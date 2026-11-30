@@ -1689,3 +1689,140 @@ class ProjectReader(outrig.Agent):
         assert_eq!(report.verdict(), Verdict::Clean, "{report:?}");
     }
 }
+
+/// The conversation of `root`, once nothing of it runs: its round over, the closing turn of the
+/// request it answered committed.
+async fn exported(
+    session: &crate::harness::Session,
+    root: &RootHandle,
+) -> crate::harness::history::Conversation {
+    let agent = agent_of(root);
+    within(async {
+        loop {
+            match session.export_history(&agent) {
+                Ok(conversation) => return conversation,
+                Err(SessionError::Busy(_)) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(other) => panic!("{other}"),
+            }
+        }
+    })
+    .await
+}
+
+/// A root that answered a request is exported with its record -- launched by the owner, at
+/// depth 1 -- and its conversation attached to a root the builder constructs: that root's
+/// orienting round opens on the attached turns, numbered after their last round. Constructed on a
+/// started session, through `Session::construct`, a root is attached to the same way.
+#[tokio::test]
+async fn a_roots_conversation_is_attached_to_the_root_its_spec_constructs() {
+    let var = "OUTRIG_TEST_ROOT_ATTACH_KEY";
+    let (tree, _app) = owned(
+        var,
+        "",
+        vec![("ROLE reviewer", reviewing(REVIEWS))],
+        |builder| builder,
+    )
+    .await;
+    let root = within(tree.session.construct(reviewer()))
+        .await
+        .expect("constructed");
+    within(root.ready()).await.expect("ready");
+    let request = root.request("review", json!("src/main.py")).expect("sent");
+    within(request.outcome()).await.expect("answered");
+    let conversation = exported(&tree.session, &root).await;
+    let written = serde_json::to_value(&conversation).expect("encodes");
+    assert_eq!(written["agent"]["id"], agent_of(&root));
+    assert_eq!(written["agent"]["parent"], "owner");
+    assert_eq!(written["agent"]["depth"], 1);
+    assert_eq!(written["agent"]["class"], "review.agents.Reviewer");
+    let last = conversation.turns.last().expect("turns").round;
+    assert_eq!(last, 2, "its orienting round, and the request's");
+    let turns = conversation.turns.len();
+    tree.end().await;
+
+    let attached = conversation.clone();
+    let (tree, _app) = owned(
+        var,
+        "",
+        vec![("ROLE reviewer", reviewing(REVIEWS))],
+        move |builder| builder.construct(reviewer().history(attached)),
+    )
+    .await;
+    let built = tree.session.constructed().expect("the builder's root");
+    within(built.ready()).await.expect("ready");
+    let later = within(tree.session.construct(reviewer().history(conversation)))
+        .await
+        .expect("constructed");
+    within(later.ready()).await.expect("ready");
+    let ids = [agent_of(&built), agent_of(&later)];
+    let (_, events, requests) = tree.end().await;
+    let made = of_agent(&requests, "ROLE reviewer");
+    for id in &ids {
+        let subject = format!("agent/{id}");
+        let opened = kind(&events, "round.started", Some(&subject));
+        assert_eq!(data(opened[0])["round"], last + 1, "{id}");
+        let imported = kind(&events, "history.imported", Some(&subject));
+        assert_eq!(data(imported[0])["turns"], turns, "{id}");
+    }
+    // Each orienting round's first request carries the code the earlier root ran.
+    let orienting: Vec<_> = made.iter().filter(|request| launching(request)).collect();
+    assert_eq!(orienting.len(), 2);
+    for request in orienting {
+        assert!(
+            request
+                .body
+                .to_string()
+                .contains("runtime.channels['review'].receive()"),
+            "{:#}",
+            request.body
+        );
+    }
+}
+
+/// An export waits for nothing: refused while the root's round is open, naming the round, while
+/// another root at rest exports.
+#[tokio::test]
+async fn an_export_is_refused_while_the_roots_round_runs_and_not_for_another_root() {
+    let (tree, _app) = owned(
+        "OUTRIG_TEST_ROOT_EXPORT_BUSY_KEY",
+        "",
+        vec![
+            ("ROLE reviewer", stalling()),
+            ("ROLE holder", reviewing("pass")),
+        ],
+        |builder| builder,
+    )
+    .await;
+    let busy = within(tree.session.construct(reviewer()))
+        .await
+        .expect("constructed");
+    within(busy.ready()).await.expect("ready");
+    let idle = within(
+        tree.session.construct(
+            ConstructSpec::new("review.agents:Holder", "fast")
+                .arg("task", Argument::data(json!({"title": "t", "priority": 1}))),
+        ),
+    )
+    .await
+    .expect("constructed");
+    within(idle.ready()).await.expect("ready");
+    let _open = busy.request("review", json!("src/main.py")).expect("sent");
+    tree.seen("round.started", 3).await;
+    match tree.session.export_history(&agent_of(&busy)) {
+        Err(SessionError::Busy(why)) => assert!(why.contains("is in round 2"), "{why}"),
+        other => panic!("refused while its round runs: {other:?}"),
+    }
+    let conversation = tree
+        .session
+        .export_history(&agent_of(&idle))
+        .expect("the other root is at rest");
+    assert_eq!(conversation.turns.len(), 1, "its orienting round's turn");
+    // Admission closing stops the busy root's round where it waits on its model, and the root
+    // exports once it has: its round is over however it ended.
+    tree.session.close_admission();
+    let conversation = exported(&tree.session, &busy).await;
+    assert_eq!(conversation.turns.len(), 1, "its orienting round's turn");
+    tree.end().await;
+}

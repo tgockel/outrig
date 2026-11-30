@@ -4,6 +4,7 @@ use std::fmt;
 
 use serde::Serialize;
 
+use super::history::ImportError;
 use super::root::RootError;
 use crate::agent::AgentError;
 
@@ -53,6 +54,15 @@ pub enum SessionError {
     /// launched under it, or it was released. The text says which.
     #[error("{0}")]
     NoAgent(String),
+    /// A conversation given to attach could not be attached: why, and where in
+    /// it. Nothing was started.
+    #[error("the conversation could not be attached: {0}")]
+    History(#[from] ImportError),
+    /// The agent is not at a point its conversation can be exported from: a
+    /// round of its is open, or an execution of its holds its interpreter. The
+    /// text names which.
+    #[error("{0}")]
+    Busy(String),
 }
 
 /// What went wrong, rendered as text: what OutRig's own types and the model

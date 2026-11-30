@@ -208,8 +208,8 @@ pub enum Payload {
         /// or lowered it, or `None` when none is sent.
         max_tokens: Option<u32>,
     },
-    /// A turn of the conversation, as it was committed. `messages` are rig's
-    /// message JSON, whose form can change with a rig upgrade.
+    /// A turn of the conversation, as it was committed, in the form an
+    /// exported conversation holds it ([`history`](super::history)).
     #[non_exhaustive]
     TurnCommitted {
         /// Its id, from 0, in commit order.
@@ -221,7 +221,7 @@ pub enum Payload {
         incomplete: bool,
         /// The turn's messages: a round's first turn begins with the round's
         /// opening.
-        messages: Vec<Value>,
+        messages: Vec<super::history::Message>,
     },
     /// The text of a model's reply, as the call that made it returned. A
     /// reply with no text says nothing here.
@@ -904,6 +904,33 @@ pub enum Payload {
         spent_after: u32,
         /// Its limit after, or `None` for none.
         limit_after: Option<u32>,
+    },
+    /// The owner exported the event's subject's conversation
+    /// ([`Session::export_history`](super::Session::export_history)).
+    #[non_exhaustive]
+    HistoryExported {
+        /// How many turns it holds.
+        turns: u64,
+        /// The id of the latest event published before it, which the
+        /// conversation names as where it was taken.
+        sequence: u64,
+    },
+    /// A conversation the owner attached to the event's subject seeded its
+    /// store, before its first round. Its turns are not recorded again as
+    /// `turn.committed`, since this session did not commit them.
+    #[non_exhaustive]
+    HistoryImported {
+        /// The conversation's format version.
+        version: u64,
+        /// The session and the agent it was exported from, as it says.
+        from: ImportedFrom,
+        /// How many turns it holds.
+        turns: u64,
+        /// The turns it holds promoted, by id.
+        promoted: Vec<u64>,
+        /// Its parts the agent's first model cannot be sent, counted by why:
+        /// each call leaves them out, and its `model.call` says so.
+        omitted: Vec<OmittedCount>,
     },
     /// A typed call -- `@outrig.agent`'s -- that `parent`'s code made, whose
     /// child is the event's subject: the declaration's `__module__` and
@@ -1873,6 +1900,8 @@ impl Payload {
             Payload::ModelLimitWarned { .. } => "model.limit.warned",
             Payload::ModelLimitReached { .. } => "model.limit.reached",
             Payload::ModelLimitReset { .. } => "model.limit.reset",
+            Payload::HistoryExported { .. } => "history.exported",
+            Payload::HistoryImported { .. } => "history.imported",
             Payload::AgentCallStarted { .. } => "agent.call.started",
             Payload::AgentCallEnded { .. } => "agent.call.ended",
             Payload::AgentInstanceStarted { .. } => "agent.instance.started",
@@ -2320,9 +2349,8 @@ pub struct ModelCall {
     /// model's turns alternate; empty unless `budget.role_alternation` is
     /// [`RoleAlternation::Strict`].
     pub withheld: Vec<Chosen>,
-    /// The round's opening, as rig's message JSON, when it was the call's
-    /// prompt.
-    pub opening: Option<Value>,
+    /// The round's opening, when it was the call's prompt.
+    pub opening: Option<Box<super::history::Message>>,
     /// Where one role follows itself in what was sent.
     pub adjacent: Vec<Repeat>,
     /// The parts of carried turns the call's provider cannot take, which it was
@@ -2441,8 +2469,68 @@ pub struct LeftOut {
     pub turn: u64,
     /// The message, counted from 0 within the turn's `messages`.
     pub message: u64,
-    /// The part, counted from 0 within the message's `content`.
+    /// The part, counted from 0 within the message's `parts`.
     pub part: u64,
+    /// Why the call was not sent it.
+    pub reason: Omission,
+}
+
+/// Where an attached conversation came from, as it says.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ImportedFrom {
+    /// The session that exported it.
+    pub session: Option<String>,
+    /// The agent it was there.
+    pub agent: Option<String>,
+}
+
+/// How many of an attached conversation's parts the agent's first model
+/// cannot be sent, for one reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct OmittedCount {
+    /// Why.
+    pub reason: Omission,
+    /// How many.
+    pub count: u64,
+}
+
+/// Why a call was not sent a part of a turn it carried. A provider takes back
+/// reasoning, and its own items, only from the model that wrote them, and some
+/// only under conditions of their own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum Omission {
+    /// Reasoning no signature, or ciphertext, of the call's provider vouches
+    /// for.
+    Unsigned,
+    /// Anthropic thinking a change to what came before it, since it was
+    /// written, made stale: Anthropic's API refuses it.
+    Stale,
+    /// What a model called in another provider style wrote.
+    OtherProvider,
+    /// What another model of the same style wrote, which it would read as its
+    /// own words.
+    OtherModel,
+    /// What the same model wrote through another provider, as the provider
+    /// library names it -- Anthropic's API asked to drop stale thinking, and
+    /// the same API not asked, are two -- which it would read as its own words.
+    OtherVendor,
+    /// Responses reasoning another `[models.<name>]` row wrote, whose
+    /// ciphertext is bound to that row's account.
+    OtherRow,
+    /// Responses reasoning an earlier session wrote, whose account this session
+    /// cannot verify is the call's.
+    OtherSession,
+    /// A provider's item it does not take back.
+    NotReplayed,
+    /// A part of an attached conversation this OutRig does not know, or content
+    /// it does not send.
+    UnknownKind,
+    /// Reasoning whose writer is not known.
+    UnknownOrigin,
 }
 
 /// A carried turn whose results a provider refused a call for, which the call
@@ -2662,7 +2750,8 @@ pub struct Background {
 
 /// Tokens, as a provider reported them. Where a provider reported nothing,
 /// the field that holds a `Usage` is `None`, never zeros.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 #[non_exhaustive]
 pub struct Usage {
     /// Every input token, the cache's read and write included, on every

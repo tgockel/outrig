@@ -42,12 +42,12 @@
 use std::io;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use rig::completion::message::{Api, AssistantContent, AssistantMessage};
+use rig::completion::message::{Api, AssistantContent, AssistantMessage, Native};
 use rig::completion::{Message, Usage};
 
 use super::resolve::{LlmResolveError, ResolvedCandidate, ResolvedProvider};
-use crate::config::RoleAlternation;
-use crate::harness::event::WindowSource;
+use crate::config::{ApiStyle, RoleAlternation};
+use crate::harness::event::{Omission, WindowSource};
 
 /// The window a model is held to when its row names none and its provider
 /// reports none. Below the window of every current hosted model this loop is
@@ -193,6 +193,8 @@ pub(crate) struct Budget {
     pub(crate) model: String,
     /// The `[providers.<name>]` row that model row names.
     pub(crate) provider: String,
+    /// The model identifier its requests name.
+    pub(crate) identifier: String,
     /// The whole window, in tokens.
     pub(crate) window: u32,
     /// Where `window` came from.
@@ -216,26 +218,29 @@ pub(crate) struct Budget {
     /// alternate, which settles what a call to it can be sent of a
     /// conversation cut between turns.
     pub(crate) alternation: RoleAlternation,
+    /// Whether calls go through the candidate's model built not to ask
+    /// Anthropic's API for `drop_block`, its endpoint having refused that: a
+    /// provider of another name to rig ([`UNBOUND`]), which takes back no
+    /// thinking written through the model that asks, nor gives that model any.
+    pub(crate) unbound: bool,
 }
 
 /// Which provider's protocol a candidate speaks, for what a call to it can
-/// carry of a conversation other providers wrote.
+/// carry of a conversation other models wrote.
 ///
-/// Reasoning is the part that does not travel. Anthropic's API takes a
-/// thinking block back only with the signature it was signed with. rig keeps
-/// that signature in the block's provider item (`Reasoning::native`), and a
-/// block without one -- an OpenAI-compatible provider's `reasoning_content`,
-/// or Anthropic's own once a change to the conversation made it stale -- rig
-/// would send to Anthropic as plain text, which says the model's thinking
-/// aloud in its own turn. A call to Anthropic leaves such a block out instead;
-/// Anthropic's own, signed or redacted, goes back whole. rig's OpenAI adapter
-/// sends any reasoning as `reasoning_content` beside its reply, so an
-/// Chat Completions candidate takes everything. A Responses candidate takes a
-/// reasoning item only with its `encrypted_content`, which `store: false`
-/// needs to replay it, and only from the row that wrote it, since the
-/// ciphertext is bound to that row's account; rig would send any other --
-/// another provider's, or one with no ciphertext -- as the model's own words
-/// in an assistant message.
+/// Reasoning is the part that does not travel ([`Target::judge`]). rig sends a
+/// reply's reasoning back as reasoning only to the exact model that wrote it --
+/// the same wire format, provider and model identifier, its `origin` -- and to
+/// any other as plain text in the model's own turn, which says the model's
+/// thinking aloud as if it had said it. So a call is sent the reasoning of the
+/// model it goes to, and nothing of any other's. Within that, Anthropic's API
+/// takes a thinking block back only with the signature it was signed with --
+/// rig keeps it in the block's provider item (`Reasoning::native`) -- and not
+/// once a change to what came before made it stale; and a Responses candidate
+/// takes a reasoning item only with its `encrypted_content`, which `store:
+/// false` needs to replay it, only from the row that wrote it, since the
+/// ciphertext is bound to that row's account, and never from a conversation an
+/// earlier session wrote, whose account this one cannot verify.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wire {
     ChatCompletions,
@@ -249,31 +254,145 @@ const ANTHROPIC_API: Api = Api::from_static("anthropic.messages");
 /// The wire format whose reasoning items carry `encrypted_content`.
 const RESPONSES_API: Api = Api::from_static("openai.responses");
 
-impl Wire {
-    /// Whether a call in this protocol can carry `part` of a model's reply,
-    /// in a turn whose thinking is `stale`: bound to a conversation a later
-    /// call changed what came before it in, which Anthropic refuses. A
-    /// `foreign` turn is one another `[models.<name>]` row wrote.
-    pub(crate) fn takes(self, part: &AssistantContent, stale: bool, foreign: bool) -> bool {
-        match (self, part) {
-            (Wire::Messages, AssistantContent::Reasoning(reasoning)) => {
-                !stale
-                    && reasoning
-                        .native
-                        .as_ref()
-                        .is_some_and(|native| native.reasoning_blob(&ANTHROPIC_API).is_some())
+/// The wire format of Chat Completions.
+const CHAT_API: Api = Api::from_static("openai.chat");
+
+/// rig's name for the provider of an Anthropic candidate's model built not to
+/// ask for `drop_block`: Anthropic's own, renamed, so rig does not ask.
+pub(crate) const UNBOUND: &str = "anthropic-unbound";
+
+/// Which model wrote a reply, as far as judging what of it a call is sent
+/// needs: its protocol, its provider as rig names it, its `[models.<name>]`
+/// row (empty when it is not known), the identifier its request named, and
+/// whether an earlier session wrote it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Writer<'a> {
+    /// `None` for a wire format none of these is.
+    pub(crate) wire: Option<Wire>,
+    pub(crate) vendor: &'a str,
+    pub(crate) model: &'a str,
+    pub(crate) identifier: &'a str,
+    pub(crate) imported: bool,
+}
+
+/// The model a call goes to: its protocol, its `[models.<name>]` row, the
+/// identifier its requests name, and whether it goes through the model built
+/// not to ask for `drop_block`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Target<'a> {
+    pub(crate) wire: Wire,
+    pub(crate) model: &'a str,
+    pub(crate) identifier: &'a str,
+    pub(crate) unbound: bool,
+}
+
+impl Target<'_> {
+    /// Whether a call to this model can be sent `part` of a reply `writer`
+    /// wrote, in a turn whose thinking is `stale`: bound to a conversation a
+    /// later call changed what came before it in, which Anthropic refuses.
+    /// `Err` says why not. Text, tool calls and anything but reasoning and a
+    /// provider's own items always go.
+    pub(crate) fn judge(
+        self,
+        part: &AssistantContent,
+        writer: Option<Writer<'_>>,
+        stale: bool,
+    ) -> Result<(), Omission> {
+        let native = match part {
+            AssistantContent::Reasoning(reasoning) => reasoning.native.as_ref(),
+            AssistantContent::Opaque(opaque) if !opaque.replay => {
+                return Err(Omission::NotReplayed);
             }
+            AssistantContent::Opaque(_) => None,
+            _ => return Ok(()),
+        };
+        let reasoning = matches!(part, AssistantContent::Reasoning(_));
+        let writer = writer.ok_or(Omission::UnknownOrigin)?;
+        if writer.wire != Some(self.wire) {
+            return Err(Omission::OtherProvider);
+        }
+        if writer.identifier != self.identifier {
+            return Err(Omission::OtherModel);
+        }
+        if writer.vendor != self.vendor() {
+            return Err(Omission::OtherVendor);
+        }
+        let blob = |api: &Api| native.is_some_and(|native| native.reasoning_blob(api).is_some());
+        match self.wire {
+            Wire::Messages if reasoning && !blob(&ANTHROPIC_API) => Err(Omission::Unsigned),
+            Wire::Messages if reasoning && stale => Err(Omission::Stale),
+            Wire::Responses if writer.imported => Err(Omission::OtherSession),
             // The ciphertext is bound to the account that wrote it, which rig
             // does not compare: two rows can share a model identifier and
             // answer for different accounts.
-            (Wire::Responses, AssistantContent::Reasoning(reasoning)) => {
-                !foreign
-                    && reasoning
-                        .native
-                        .as_ref()
-                        .is_some_and(|native| native.reasoning_blob(&RESPONSES_API).is_some())
-            }
-            _ => true,
+            Wire::Responses if writer.model != self.model => Err(Omission::OtherRow),
+            Wire::Responses if reasoning && !blob(&RESPONSES_API) => Err(Omission::Unsigned),
+            _ => Ok(()),
+        }
+    }
+
+    /// The provider, as rig names it, a call to this model goes through, and
+    /// which rig compares a reply's `origin` with to replay it as the model's
+    /// own.
+    fn vendor(self) -> &'static str {
+        if self.unbound {
+            UNBOUND
+        } else {
+            self.wire.vendor()
+        }
+    }
+}
+
+impl Wire {
+    const ALL: [Wire; 3] = [Wire::ChatCompletions, Wire::Responses, Wire::Messages];
+
+    /// The wire format rig names this protocol's replies by, in their `origin`.
+    pub(crate) fn api(self) -> Api {
+        match self {
+            Wire::ChatCompletions => CHAT_API,
+            Wire::Responses => RESPONSES_API,
+            Wire::Messages => ANTHROPIC_API,
+        }
+    }
+
+    /// The protocol of the wire format rig names `api`, if it is one of these.
+    pub(crate) fn of_api(api: &Api) -> Option<Wire> {
+        Self::ALL.into_iter().find(|wire| &wire.api() == api)
+    }
+
+    /// The provider, as rig names it, of the models a candidate of this
+    /// protocol is built on -- rig's own Anthropic and OpenAI clients -- which
+    /// rig records each reply's `origin` under.
+    pub(crate) fn vendor(self) -> &'static str {
+        match self {
+            Wire::ChatCompletions | Wire::Responses => rig::providers::openai::PROVIDER_NAME,
+            Wire::Messages => rig::providers::anthropic::PROVIDER_NAME,
+        }
+    }
+
+    /// The `style` the configuration spells this protocol as, which an
+    /// exported conversation names its models' protocols by.
+    pub(crate) fn style(self) -> &'static str {
+        match self {
+            Wire::ChatCompletions => ApiStyle::ChatCompletions,
+            Wire::Responses => ApiStyle::Responses,
+            Wire::Messages => ApiStyle::Messages,
+        }
+        .as_str()
+    }
+
+    /// The protocol the configuration spells `style`, if it is one.
+    pub(crate) fn of_style(style: &str) -> Option<Wire> {
+        Self::ALL.into_iter().find(|wire| wire.style() == style)
+    }
+
+    /// The protocol whose provider items `native` is one of: Anthropic's,
+    /// Responses', or Chat Completions' for an item of neither.
+    pub(crate) fn of_native(native: Option<&Native>) -> Wire {
+        match native {
+            Some(native) if native.reasoning_blob(&ANTHROPIC_API).is_some() => Wire::Messages,
+            Some(native) if native.reasoning_blob(&RESPONSES_API).is_some() => Wire::Responses,
+            _ => Wire::ChatCompletions,
         }
     }
 
@@ -320,6 +439,7 @@ impl Budget {
         let budget = Budget {
             model: candidate.model_name.clone(),
             provider: candidate.provider_name.clone(),
+            identifier: candidate.model_identifier.clone(),
             window,
             window_source,
             reserve,
@@ -332,6 +452,7 @@ impl Budget {
                 ResolvedProvider::Messages { .. } => Wire::Messages,
             },
             alternation: candidate.provider.role_alternation(),
+            unbound: false,
         };
         if budget.room() < MIN_ROOM {
             return Err(LlmResolveError::WindowTooSmall(budget));
@@ -350,6 +471,16 @@ impl Budget {
             );
         }
         Ok(budget)
+    }
+
+    /// The model a call held to this allowance goes to.
+    pub(crate) fn target(&self) -> Target<'_> {
+        Target {
+            wire: self.wire,
+            model: &self.model,
+            identifier: &self.identifier,
+            unbound: self.unbound,
+        }
     }
 
     /// What of the conversation one call may carry, in the rule's tokens: the
@@ -471,6 +602,7 @@ impl Budget {
         Budget {
             model: model.to_string(),
             provider: "p".to_string(),
+            identifier: model.to_string(),
             window: u32::try_from(room).expect("a test's room fits a window"),
             window_source: WindowSource::Configured,
             reserve: 0,
@@ -479,6 +611,16 @@ impl Budget {
             max_tokens: None,
             wire: Wire::ChatCompletions,
             alternation: RoleAlternation::Relaxed,
+            unbound: false,
+        }
+    }
+
+    /// This allowance for a model whose requests name `identifier`.
+    #[cfg(test)]
+    pub(crate) fn identified(self, identifier: &str) -> Budget {
+        Budget {
+            identifier: identifier.to_string(),
+            ..self
         }
     }
 
@@ -860,21 +1002,228 @@ mod tests {
         assert_eq!(Wire::Messages.reported_input(&Usage::new()), 0);
     }
 
+    /// A call takes reasoning, and a provider's own items, only from the model
+    /// it goes to, and then only in the form that model's wire reads: each
+    /// pairing names why not.
     #[test]
-    fn a_responses_call_takes_only_reasoning_that_carries_its_ciphertext() {
-        use rig::completion::message::Reasoning;
-        let plain = AssistantContent::Reasoning(Reasoning::new("hm"));
-        let sealed = AssistantContent::Reasoning(Reasoning::new("hm")).with_native(
-            serde_json::json!({"type": "reasoning", "id": "rs_1", "encrypted_content": "c2ln"}),
+    fn a_call_takes_reasoning_only_from_its_own_model_in_a_form_its_wire_reads() {
+        use rig::completion::message::{Opaque, Reasoning};
+        use serde_json::{Value, json};
+
+        let reasoning = |native: Option<Value>| {
+            let part = AssistantContent::Reasoning(Reasoning::new("hm"));
+            native.map_or(part.clone(), |native| part.with_native(native))
+        };
+        let plain = reasoning(None);
+        let sealed = reasoning(Some(
+            json!({"type": "reasoning", "id": "rs_1", "encrypted_content": "c2ln"}),
+        ));
+        let signed = reasoning(Some(json!({"type": "thinking", "signature": "sig"})));
+        let item = |replay| {
+            AssistantContent::Opaque(Opaque {
+                item: json!({"type": "web_search_call"}),
+                replay,
+            })
+        };
+        let to = |wire| Target {
+            wire,
+            model: "row",
+            identifier: "id",
+            unbound: false,
+        };
+        let from = |wire: Wire, model, identifier, imported| {
+            Some(Writer {
+                wire: Some(wire),
+                vendor: wire.vendor(),
+                model,
+                identifier,
+                imported,
+            })
+        };
+        use Omission::*;
+        use Wire::*;
+        let cases = [
+            (
+                Messages,
+                &signed,
+                from(Messages, "row", "id", false),
+                false,
+                Ok(()),
+            ),
+            (
+                Messages,
+                &signed,
+                from(Messages, "other", "id", false),
+                false,
+                Ok(()),
+            ),
+            (
+                Messages,
+                &signed,
+                from(Messages, "row", "id", true),
+                false,
+                Ok(()),
+            ),
+            (
+                Messages,
+                &signed,
+                from(Messages, "row", "id", false),
+                true,
+                Err(Stale),
+            ),
+            (
+                Messages,
+                &signed,
+                from(Messages, "row", "other", false),
+                false,
+                Err(OtherModel),
+            ),
+            (
+                Messages,
+                &plain,
+                from(Messages, "row", "id", false),
+                false,
+                Err(Unsigned),
+            ),
+            (
+                Messages,
+                &plain,
+                from(ChatCompletions, "row", "id", false),
+                false,
+                Err(OtherProvider),
+            ),
+            (
+                Messages,
+                &sealed,
+                from(Responses, "row", "id", false),
+                false,
+                Err(OtherProvider),
+            ),
+            (
+                ChatCompletions,
+                &plain,
+                from(ChatCompletions, "row", "id", false),
+                false,
+                Ok(()),
+            ),
+            (
+                ChatCompletions,
+                &plain,
+                from(ChatCompletions, "x", "other", false),
+                false,
+                Err(OtherModel),
+            ),
+            (
+                ChatCompletions,
+                &signed,
+                from(Messages, "row", "id", false),
+                false,
+                Err(OtherProvider),
+            ),
+            (
+                ChatCompletions,
+                &sealed,
+                from(Responses, "row", "id", false),
+                false,
+                Err(OtherProvider),
+            ),
+            (
+                Responses,
+                &sealed,
+                from(Responses, "row", "id", false),
+                false,
+                Ok(()),
+            ),
+            (
+                Responses,
+                &sealed,
+                from(Responses, "other", "id", false),
+                false,
+                Err(OtherRow),
+            ),
+            (
+                Responses,
+                &sealed,
+                from(Responses, "row", "id", true),
+                false,
+                Err(OtherSession),
+            ),
+            (
+                Responses,
+                &plain,
+                from(Responses, "row", "id", false),
+                false,
+                Err(Unsigned),
+            ),
+            (
+                Responses,
+                &signed,
+                from(Messages, "row", "id", false),
+                false,
+                Err(OtherProvider),
+            ),
+            (
+                Responses,
+                &item(true),
+                from(Responses, "row", "id", false),
+                false,
+                Ok(()),
+            ),
+            (
+                Responses,
+                &item(true),
+                from(Responses, "row", "id", true),
+                false,
+                Err(OtherSession),
+            ),
+            (
+                Responses,
+                &item(false),
+                from(Responses, "row", "id", false),
+                false,
+                Err(NotReplayed),
+            ),
+            (Messages, &signed, None, false, Err(UnknownOrigin)),
+        ];
+        for (n, (wire, part, writer, stale, judged)) in cases.into_iter().enumerate() {
+            assert_eq!(to(wire).judge(part, writer, stale), judged, "case {n}");
+        }
+        // Through Anthropic's model built not to ask for `drop_block`, which rig names another
+        // provider: thinking written through the one goes back only through it.
+        let unbound = Target {
+            unbound: true,
+            ..to(Messages)
+        };
+        let asked = from(Messages, "row", "id", false);
+        let unasked = asked.map(|writer| Writer {
+            vendor: UNBOUND,
+            ..writer
+        });
+        assert_eq!(unbound.judge(&signed, asked, false), Err(OtherVendor));
+        assert_eq!(unbound.judge(&signed, unasked, false), Ok(()));
+        assert_eq!(
+            to(Messages).judge(&signed, unasked, false),
+            Err(OtherVendor)
         );
-        let signed = AssistantContent::Reasoning(Reasoning::new("hm"))
-            .with_native(serde_json::json!({"type": "thinking", "signature": "sig"}));
-        assert!(Wire::Responses.takes(&sealed, false, false));
-        assert!(!Wire::Responses.takes(&sealed, false, true));
-        assert!(!Wire::Responses.takes(&plain, false, false));
-        assert!(!Wire::Responses.takes(&signed, false, false));
-        // Anything but reasoning goes through.
-        assert!(Wire::Responses.takes(&AssistantContent::text("hi"), false, false));
+        // A wire format none of these is: rig would not take it back as its own.
+        let foreign = Some(Writer {
+            wire: None,
+            vendor: "mock",
+            model: "row",
+            identifier: "id",
+            imported: false,
+        });
+        assert_eq!(
+            to(Messages).judge(&signed, foreign, false),
+            Err(OtherProvider)
+        );
+        // Anything but reasoning and a provider's items always goes.
+        for wire in [Messages, ChatCompletions, Responses] {
+            assert_eq!(
+                to(wire).judge(&AssistantContent::text("hi"), None, true),
+                Ok(())
+            );
+        }
     }
 
     #[test]

@@ -104,7 +104,7 @@ resumed session.
   pinned member in use for an agent on an alias, beside `model` as named.
 - **Continuation metadata.** The `selection` field of `0003-58`'s section, per agent: `alias`,
   `member`, `order` and `policy`, written at export for an agent on a sticky alias and null
-  otherwise. At import (`0003-58`'s `SessionBuilder::history`), the alias is resolved as the
+  otherwise. At import (`0003-58`'s attach, `SessionBuilder::history` or `ConstructSpec::history`), the alias is resolved as the
   catalog stands, and the pin is restored by name, wherever the member stands in the new order;
   a member not among the new candidates falls back to the head with `fallback: true`; a saved
   selection for an alias now `head`, or for an agent now on a concrete row, is kept unapplied and

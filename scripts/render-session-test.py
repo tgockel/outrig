@@ -198,31 +198,31 @@ def ordinary(
                 "round": 1,
                 "incomplete": False,
                 "messages": [
-                    {"role": "user", "content": [{"type": "text", "text": "[outrig] 1 message"}]},
+                    {"role": "user", "parts": [{"type": "text", "text": "[outrig] 1 message"}]},
                     {
                         "role": "assistant",
-                        "content": [
+                        "parts": [
                             {
                                 "type": "text",
                                 "text": "Running it.",
-                                "native": {
-                                    "item": {"type": "text", "text": "Running it."},
-                                    "fingerprint": "9f3c1a2b4d5e6f70",
-                                },
+                                "item": {"type": "text", "text": "Running it."},
                             },
                             {
-                                "type": "toolcall",
-                                "id": {"provider": "toolu_1"},
-                                "function": {
-                                    "name": "submit_python",
-                                    "arguments": {"source": source},
-                                },
+                                "type": "tool_call",
+                                "id": "toolu_1",
+                                "name": "submit_python",
+                                "arguments": {"source": source},
                             },
                         ],
                         "origin": {
+                            "provider": "messages",
+                            "identifier": "m",
+                            "model": "sonnet",
+                            "provider_row": "claude",
+                            "call_id": 1,
+                            "session": "s",
                             "api": "anthropic.messages",
-                            "provider": "anthropic",
-                            "model": "m",
+                            "vendor": "anthropic",
                             "response_model": "m",
                             "response_id": "msg_1",
                         },
@@ -230,10 +230,10 @@ def ordinary(
                     },
                     {
                         "role": "user",
-                        "content": [
+                        "parts": [
                             {
-                                "type": "toolresult",
-                                "call": {"provider": "toolu_1"},
+                                "type": "tool_result",
+                                "call": "toolu_1",
                                 "name": "submit_python",
                                 "content": [{"type": "text", "text": "the result"}],
                             }
@@ -250,7 +250,7 @@ def ordinary(
                 "round": 1,
                 "incomplete": False,
                 "messages": [
-                    {"role": "assistant", "content": [{"type": "text", "text": "Done."}]}
+                    {"role": "assistant", "parts": [{"type": "text", "text": "Done."}]}
                 ],
             },
         ),
@@ -415,7 +415,7 @@ def every_event() -> list[tuple[str, dict, str | None]]:
     calls = [{"index": 0, "model": "m", "call_id": 1, "attempt_id": 2, "usage": usage}]
     a = "agent/primary"
     c = "agent/c1"
-    message = {"role": "user", "content": [{"type": "text", "text": "opening"}]}
+    message = {"role": "user", "parts": [{"type": "text", "text": "opening"}]}
     return [
         ("session.state", {"state": "starting"}, None),
         (
@@ -729,38 +729,63 @@ def every_event() -> list[tuple[str, dict, str | None]]:
                     message,
                     {
                         "role": "assistant",
-                        "content": [
+                        "parts": [
                             {"type": "text", "text": "t"},
                             {
-                                "type": "toolcall",
-                                "id": {"provider": "c"},
-                                "function": {"name": "submit_python", "arguments": {"source": "s"}},
+                                "type": "tool_call",
+                                "id": "c",
+                                "name": "submit_python",
+                                "arguments": {"source": "s"},
                             },
                             {
-                                "type": "toolcall",
-                                "id": {"local": "c2"},
-                                "function": {
-                                    "name": "submit_python",
-                                    "arguments": {"source": "refused"},
-                                },
+                                "type": "tool_call",
+                                "id": "c2",
+                                "issued": True,
+                                "name": "submit_python",
+                                "arguments": {"source": "refused"},
                             },
                             {
-                                "type": "toolcall",
-                                "id": {"provider": "c3"},
-                                "function": {"name": "other", "arguments": {"x": "a"}},
+                                "type": "tool_call",
+                                "id": "c3",
+                                "name": "other",
+                                "arguments": {"x": "a"},
                             },
-                            {"type": "reasoning", "text": "r"},
-                            {"type": "reasoning", "text": "", "redacted": True},
+                            {
+                                "type": "opaque",
+                                "provider": "messages",
+                                "kind": "signed-reasoning",
+                                "text": "r",
+                                "data": {"type": "thinking", "signature": "sig"},
+                                "provenance": {"identifier": "m", "model": "sonnet"},
+                            },
+                            {
+                                "type": "opaque",
+                                "provider": "messages",
+                                "kind": "redacted-reasoning",
+                                "data": {"type": "redacted_thinking", "data": "sealed"},
+                                "provenance": {"identifier": "m"},
+                            },
+                            {
+                                "type": "opaque",
+                                "provider": "responses",
+                                "kind": "provider-item",
+                                "data": {"type": "web_search_call"},
+                                "replay": True,
+                                "provenance": {"identifier": "o"},
+                            },
+                            {"type": "unsupported", "what": "image"},
                         ],
+                        "origin": {"provider": "messages", "identifier": "m"},
                         "stop": "tool_use",
                     },
                     {
                         "role": "user",
-                        "content": [
+                        "parts": [
                             {
-                                "type": "toolresult",
-                                "call": {"provider": "c"},
+                                "type": "tool_result",
+                                "call": "c",
                                 "name": "submit_python",
+                                "error": False,
                                 "content": [
                                     {"type": "text", "text": "t"},
                                     {"type": "json", "value": {"k": "v"}},
@@ -768,7 +793,7 @@ def every_event() -> list[tuple[str, dict, str | None]]:
                             }
                         ],
                     },
-                    {"role": "system", "content": "s"},
+                    {"role": "system", "parts": [{"type": "text", "text": "s"}]},
                 ],
             },
             a,
@@ -976,6 +1001,18 @@ def every_event() -> list[tuple[str, dict, str | None]]:
                 "limit_before": 3,
                 "spent_after": 0,
                 "limit_after": 5,
+            },
+            "agent/c2",
+        ),
+        ("history.exported", {"turns": 3, "sequence": 40}, "agent/c2"),
+        (
+            "history.imported",
+            {
+                "version": 1,
+                "from": {"session": "s0", "agent": "c1"},
+                "turns": 3,
+                "promoted": [1],
+                "omitted": [{"reason": "other-provider", "count": 2}],
             },
             "agent/c2",
         ),
@@ -1329,7 +1366,7 @@ def every_event() -> list[tuple[str, dict, str | None]]:
 
 # The tags rig's JSON tells a turn's items apart by. The string sweep leaves them as they are, so
 # each item is read the way it would be; the sweep of every field plants them too.
-TAGS = r"(turn\.committed\.data\.messages\.\d+|model\.call\.data\.opening)(\..+)?\.(role|type)"
+TAGS = r"(turn\.committed\.data\.messages\.\d+|model\.call\.data\.opening)(\..+)?\.(role|type|kind)"
 
 # Where a field is not on the page, and why. Everything else the sweep plants must be found.
 NOT_SHOWN = [
@@ -1350,6 +1387,14 @@ NOT_SHOWN = [
     r"turn\.committed\.data\.messages\.\d+\.content\.\d+\.native(\..+)?",
     # Which provider and model wrote a turn, and how it stopped, are the call's to show.
     r"turn\.committed\.data\.messages\.\d+\.(origin\..+|stop)",
+    # In OutRig's own form: a call's id and the call a result answers, which are identifiers and
+    # not readings; the tool a result came from, shown with its call; and which provider style
+    # and model wrote a part, which the call shows.
+    r"turn\.committed\.data\.messages\.\d+\.parts\.\d+\.(id|call|name)",
+    r"turn\.committed\.data\.messages\.\d+\.parts\.\d+\.(provider|provenance\..+)",
+    # A provider's own item behind a part, which the part's text already renders, and the data of
+    # an opaque part: a signature or ciphertext only its provider reads.
+    r"turn\.committed\.data\.messages\.\d+\.parts\.\d+\.(item|data)(\..+)?",
     # A connection's own id, the container end, its Zeek state, and the session and container it
     # belongs to, which the page already names.
     r"network\.(uid|id\.orig_h|conn_state|outrig\.session_id|outrig\.container)",
@@ -1917,12 +1962,91 @@ class RenderSession(unittest.TestCase):
         self.assertIn("There is no session.json.", self.page(ordinary(), session=False))
 
     def test_a_call_names_what_its_provider_was_not_sent(self) -> None:
-        left_out = {"left_out": [{"turn": 0, "message": 1, "part": 0}]}
+        left_out = {
+            "left_out": [
+                {"turn": 0, "message": 1, "part": 0, "reason": "other-provider"},
+                {"turn": 0, "message": 1, "part": 1},
+            ]
+        }
         events = [
             (kind, data | left_out) if kind == "model.call" else (kind, data)
             for kind, data in ordinary()
         ]
-        self.assertIn("left out of turn 0: part 0 of message 1", self.page(events))
+        html = self.page(events)
+        self.assertIn(
+            "left out of turn 0: part 0 of message 1, what a model of another provider style wrote",
+            html,
+        )
+        # A log written before calls said why names none.
+        self.assertIn(
+            "left out of turn 0: part 1 of message 1, which this model&#39;s provider cannot take",
+            html,
+        )
+
+    def test_an_attached_conversation_says_where_it_came_from_and_what_is_never_sent(self) -> None:
+        html = self.page(
+            ordinary()
+            + [
+                (
+                    "history.imported",
+                    {
+                        "version": 1,
+                        "from": {"session": "s0", "agent": "c1"},
+                        "turns": 3,
+                        "promoted": [1],
+                        "omitted": [{"reason": "other-session", "count": 2}],
+                    },
+                ),
+                ("history.exported", {"turns": 5, "sequence": 40}),
+            ]
+        )
+        self.assertIn("conversation attached: 3 turns of c1 in session s0", html)
+        self.assertIn("2 reasoning an earlier session encrypted", html)
+        self.assertIn("conversation exported: 5 turns, after event 40", html)
+
+    def test_a_turn_a_log_holds_in_rigs_form_still_renders(self) -> None:
+        """A log written before OutRig had a form of its own holds each turn as rig's JSON."""
+        rig = {
+            "turn": 0,
+            "round": 1,
+            "incomplete": False,
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "[outrig] 1 message"}]},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "reasoning", "text": "thinking it over"},
+                        {"type": "text", "text": "Running it."},
+                        {
+                            "type": "toolcall",
+                            "id": {"provider": "toolu_1"},
+                            "function": {"name": "other", "arguments": {"x": "a"}},
+                        },
+                    ],
+                    "origin": {"api": "anthropic.messages", "provider": "anthropic", "model": "m"},
+                    "stop": "tool_use",
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "toolresult",
+                            "call": {"provider": "toolu_1"},
+                            "name": "other",
+                            "content": [{"type": "text", "text": "the result"}],
+                        }
+                    ],
+                },
+            ],
+        }
+        events = [
+            (kind, rig if kind == "turn.committed" and data.get("turn") == 0 else data)
+            for kind, data in ordinary()
+        ]
+        html = self.page(events)
+        self.assertIn("thinking it over", html)
+        self.assertIn("Running it.", html)
+        self.assertIn("call to other", html)
 
     def test_a_refusal_of_what_a_call_carried_names_what_was_sent_in_its_place(self) -> None:
         refused = {"refused": [{"turn": 0, "notice": "[outrig: not sent -- refused]"}]}
@@ -2222,39 +2346,40 @@ class RenderSession(unittest.TestCase):
     # -- what a damaged or crafted record does not get to do ----------------------------------
 
     def test_a_rejected_call_does_not_claim_its_siblings_execution(self) -> None:
-        for id_kind in ("provider", "local"):
+        for issued in (False, True):
             for explicit_success in (False, True):
-                with self.subTest(id_kind=id_kind, explicit_success=explicit_success):
+                with self.subTest(issued=issued, explicit_success=explicit_success):
                     events = ordinary()
                     turn = next(data for kind, data in events if kind == "turn.committed")
                     assistant, results = turn["messages"][1:]
-                    valid = assistant["content"][-1]
-                    rejected_id, valid_id = ("toolu_0", "toolu_1") if id_kind == "provider" else (0, 1)
-                    valid["id"] = {id_kind: valid_id}
-                    results["content"][0]["call"] = valid["id"]
+                    valid = assistant["parts"][-1]
+                    rejected_id, valid_id = ("0", "1") if issued else ("toolu_0", "toolu_1")
+                    valid["id"], valid["issued"] = valid_id, issued
+                    results["parts"][0]["call"] = valid_id
+                    results["parts"][0]["issued"] = issued
                     if explicit_success:
-                        results["content"][0]["is_error"] = False
+                        results["parts"][0]["error"] = False
                     rejected = {
-                        "type": "toolcall",
-                        "id": {id_kind: rejected_id},
-                        "function": {
-                            "name": "submit_python",
-                            "arguments": {**valid["function"]["arguments"], "extra": True},
-                        },
+                        "type": "tool_call",
+                        "id": rejected_id,
+                        "issued": issued,
+                        "name": "submit_python",
+                        "arguments": {**valid["arguments"], "extra": True},
                     }
-                    assistant["content"][-1:] = [
+                    assistant["parts"][-1:] = [
                         rejected,
                         {"type": "text", "text": "Valid call follows."},
                         valid,
                     ]
                     # The error follows the successful result: pair by id, not by position.
-                    results["content"].append(
+                    results["parts"].append(
                         {
-                            "type": "toolresult",
-                            "call": rejected["id"],
+                            "type": "tool_result",
+                            "call": rejected_id,
+                            "issued": issued,
                             "name": "submit_python",
                             "content": [{"type": "text", "text": payload("REJECTION")}],
-                            "is_error": True,
+                            "error": True,
                         }
                     )
                     html = self.page(events)
@@ -2270,15 +2395,15 @@ class RenderSession(unittest.TestCase):
         events = ordinary()
         turn = next(data for kind, data in events if kind == "turn.committed")
         assistant, results = turn["messages"][1:]
-        valid = assistant["content"][-1]
-        assistant["content"][-1:] = [
-            {**valid, "id": {"provider": "toolu_0"}},
+        valid = assistant["parts"][-1]
+        assistant["parts"][-1:] = [
+            {**valid, "id": "toolu_0"},
             {"type": "text", "text": "Second call follows."},
             valid,
         ]
-        results["content"].insert(
+        results["parts"].insert(
             0,
-            {**results["content"][0], "call": {"provider": "toolu_0"}},
+            {**results["parts"][0], "call": "toolu_0"},
         )
         html = self.page(events)
         first, second = html.split("Second call follows.", 1)

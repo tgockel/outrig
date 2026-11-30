@@ -54,8 +54,8 @@ happened since.
   the owner does not supply again is a lost name; designated files written into the owner-supplied
   workspace from the host side before the interpreter starts, a present-and-different path handled
   per fork 2, and designated data made available to the agent per fork 4; history imported as
-  `0003-58` does, before the agent is built, attached to the root's `ConstructSpec` by agent id when
-  the root is owner-constructed (`0003-46`); and each external channel's registry seeded from the
+  `0003-58` does, before the agent is built, attached through the root's `ConstructSpec::history`
+  when the root is owner-constructed (`0003-46`); and each external channel's registry seeded from the
   manifest before the first round (`0003-53`, `0003-65`) -- the consumed and acknowledged
   watermarks, each unread item id as awaiting redelivery under its saved delivery id, the
   received-and-unanswered inbound request ids and the outstanding outbound request ids with their

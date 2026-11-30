@@ -27,6 +27,7 @@ mod budget;
 mod build;
 mod channel;
 pub(crate) mod children;
+mod conversation;
 mod failover;
 mod history;
 mod instructions;
@@ -59,9 +60,8 @@ pub use self::channel::UserChannel;
 
 use self::build::RigAgent;
 use self::channel::Announcer;
-#[cfg(test)]
-pub(crate) use self::history::rig_json;
-use self::history::{History, Window};
+use self::history::Window;
+pub(crate) use self::history::{History, Prepared};
 use self::ledger::CallSlot;
 use self::resolve::LlmResolveError;
 pub(crate) use self::resolve::{ResolvedAgent, find_agent};
@@ -343,6 +343,19 @@ impl Agent {
         )
     }
 
+    /// Seed this agent's conversation, before its first round, with `attached`:
+    /// a conversation its owner attached, judged by the model each call starts
+    /// at for what of it that model cannot be sent.
+    pub(crate) fn attach(&self, attached: Prepared) {
+        let head = self
+            .agent
+            .model
+            .budgets()
+            .next()
+            .expect("a chain is never empty");
+        self.history.seed(attached, head);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn assemble(
         resolved: &ResolvedAgent,
@@ -531,6 +544,10 @@ mod agent_tests;
 #[cfg(test)]
 #[path = "children_tests.rs"]
 mod children_tests;
+
+#[cfg(test)]
+#[path = "attach_tests.rs"]
+mod attach_tests;
 
 #[cfg(test)]
 #[path = "typed_tests.rs"]

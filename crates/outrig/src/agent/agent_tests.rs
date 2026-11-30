@@ -19,7 +19,7 @@ use super::AgentError;
 use super::budget::{ASSUMED_CONTEXT_WINDOW, DEFAULT_REPLY_RESERVE};
 use super::build::{ANTHROPIC_FALLBACK_MAX_TOKENS, anthropic_model};
 use super::channel::Announcer;
-use super::history::{LeftOut, Manifest, Why, Window, as_sent};
+use super::history::{Manifest, Why, Window, as_sent};
 use super::mock_http::{
     self, CannedResponse, MODEL, MODEL_CEILING, RecordedRequest, Style, check_wire, failure,
     strict_refusal, submit, text_reply, undecodable,
@@ -49,7 +49,7 @@ const UNRECOGNIZED_MODEL: &str = "claude-3-5-sonnet-20241022";
 /// conversation it was written in, so each call asks Anthropic to drop a
 /// block whose conversation a cut of the view changed rather than refuse the
 /// call. rig asks that for no other model, [`MODEL`] among them.
-const BINDING_MODEL: &str = "claude-sonnet-5-5";
+pub(super) const BINDING_MODEL: &str = "claude-sonnet-5-5";
 
 /// A session that holds no binding and no skill.
 const NOTHING_HELD: Holdings<'static> = Holdings {
@@ -238,7 +238,7 @@ pub(super) async fn watched(dir: Option<&std::path::Path>) -> (Events, Subscript
 }
 
 /// The source of the next submission `events` publishes as it starts to run.
-async fn next_submission(events: &mut Subscription) -> String {
+pub(super) async fn next_submission(events: &mut Subscription) -> String {
     loop {
         match events.recv().await.expect("the session is running") {
             Received::Event(event) => {
@@ -306,7 +306,7 @@ pub(super) async fn round(agent: &mut Session, message: &str) -> String {
 /// Send `message`, then run the round it starts until `reached`, and drop it
 /// there, as Ctrl-C at the REPL does. `biased` polls `reached` first, so a
 /// round that could return in the same poll is dropped all the same.
-async fn dropped_round(agent: &mut Session, message: &str, reached: impl Future) {
+pub(super) async fn dropped_round(agent: &mut Session, message: &str, reached: impl Future) {
     post(agent, message).await;
     tokio::select! {
         biased;
@@ -2624,7 +2624,7 @@ async fn every_cut(style: Style, var: &str) -> (Session, Vec<RecordedRequest>, V
 }
 
 /// [`every_cut`], recording in `dir` when one is given.
-async fn every_cut_recorded(
+pub(super) async fn every_cut_recorded(
     style: Style,
     var: &str,
     dir: Option<&std::path::Path>,
@@ -4281,14 +4281,16 @@ fn rebuilt(
     let place = |value: &serde_json::Value, key: &str| {
         usize::try_from(value[key].as_u64().expect("a place")).expect("a place fits")
     };
-    let left_out: Vec<LeftOut> = call["left_out"]
+    let left_out: Vec<(usize, usize, usize)> = call["left_out"]
         .as_array()
         .expect("left_out")
         .iter()
-        .map(|part| LeftOut {
-            turn: place(part, "turn"),
-            message: place(part, "message"),
-            part: place(part, "part"),
+        .map(|part| {
+            (
+                place(part, "turn"),
+                place(part, "message"),
+                place(part, "part"),
+            )
         })
         .collect();
     let mut messages: Vec<rig::completion::Message> = call["carried"]
@@ -4301,9 +4303,32 @@ fn rebuilt(
         })
         .collect();
     if !call["opening"].is_null() {
-        messages.push(serde_json::from_value(call["opening"].clone()).expect("a message"));
+        messages.push(from_log(&call["opening"]));
     }
     messages
+}
+
+/// Each committed turn's messages, as `records` holds them, read back into
+/// rig's form.
+fn logged_turns(records: &[serde_json::Value]) -> Vec<Vec<rig::completion::Message>> {
+    events::of_kind(records, "turn.committed")
+        .iter()
+        .map(|turn| {
+            turn["messages"]
+                .as_array()
+                .expect("a turn's messages")
+                .iter()
+                .map(from_log)
+                .collect()
+        })
+        .collect()
+}
+
+/// A message as the log records it, in OutRig's own form, read back into
+/// rig's.
+fn from_log(message: &serde_json::Value) -> rig::completion::Message {
+    let message = serde_json::from_value(message.clone()).expect("OutRig's form of a message");
+    super::conversation::message_in(&message).expect("a message rig holds")
 }
 
 /// Every `model.call` in `records` rebuilds, from the log alone, what its
@@ -4314,10 +4339,7 @@ fn each_call_rebuilds(
     records: &[serde_json::Value],
     received: &[(&str, Style, &[RecordedRequest])],
 ) {
-    let turns: Vec<Vec<rig::completion::Message>> = events::of_kind(records, "turn.committed")
-        .iter()
-        .map(|turn| serde_json::from_value(turn["messages"].clone()).expect("rig's messages"))
-        .collect();
+    let turns = logged_turns(records);
     let mut next = vec![0; received.len()];
     for call in events::of_kind(records, "model.call") {
         let model = call["budget"]["model"].as_str().expect("a model");
@@ -4341,7 +4363,7 @@ fn each_call_rebuilds(
 }
 
 /// The log alone rebuilds what each call sent the provider: every committed
-/// turn's messages, in rig's own form, and each call's manifest naming which
+/// turn's messages, in OutRig's own form, and each call's manifest naming which
 /// it carried. Exercised across every cut the view makes, through each
 /// adapter, against what the mock received.
 #[tokio::test]
@@ -4364,8 +4386,12 @@ async fn each_call_is_rebuilt_from_the_event_log_alone() {
                 "turn.committed" => {
                     assert_eq!(data["turn"], turns.len(), "{style:?}: turns in order");
                     turns.push(
-                        serde_json::from_value(data["messages"].clone())
-                            .expect("rig's own messages"),
+                        data["messages"]
+                            .as_array()
+                            .expect("a turn's messages")
+                            .iter()
+                            .map(from_log)
+                            .collect(),
                     );
                 }
                 "model.call" => {
@@ -6669,10 +6695,7 @@ async fn a_move_to_a_smaller_window_is_sent_a_view_assembled_for_it() {
         "{moved_call:#}"
     );
 
-    let turns: Vec<Vec<rig::completion::Message>> = events::of_kind(&records, "turn.committed")
-        .iter()
-        .map(|turn| serde_json::from_value(turn["messages"].clone()).expect("rig's messages"))
-        .collect();
+    let turns = logged_turns(&records);
     for (call, request) in [(head_call, headed), (moved_call, moved)] {
         assert_eq!(
             on_the_wire(Style::Messages, rebuilt(&turns, call)),
@@ -6812,7 +6835,7 @@ async fn a_turn_no_model_of_the_chain_can_hold_ends_its_round_and_later_rounds_g
 
 /// The blocks of `kind` in the messages `request` carried, as the Anthropic
 /// API received them.
-fn blocks(request: &RecordedRequest, kind: &str) -> Vec<serde_json::Value> {
+pub(super) fn blocks(request: &RecordedRequest, kind: &str) -> Vec<serde_json::Value> {
     messages(request)
         .iter()
         .filter_map(|message| message["content"].as_array())
@@ -7030,7 +7053,7 @@ async fn the_anthropic_head_is_sent_none_of_the_reasoning_its_fallback_wrote() {
     let calls = events::of_kind(&records, "model.call");
     assert_eq!(
         calls.last().expect("the head's second call")["left_out"],
-        json!([{"turn": 0, "message": 1, "part": 0}]),
+        json!([{"turn": 0, "message": 1, "part": 0, "reason": "other-provider"}]),
         "the opening, then the reply whose reasoning is left out"
     );
     each_call_rebuilds(

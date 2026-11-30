@@ -800,6 +800,31 @@ class Builder:
         after = count(d.get("spent_after"), d.get("limit_after"))
         self.add(f"model-request count changed by its {text(d.get('by'))}: {before} -> {after}")
 
+    def on_history_exported(self, d: dict) -> None:
+        self.add(
+            f"conversation exported: {text(d.get('turns'))} turns, after event "
+            f"{text(d.get('sequence'))}"
+        )
+
+    def on_history_imported(self, d: dict) -> None:
+        source = obj(d.get("from"))
+        summary = f"conversation attached: {text(d.get('turns'))} turns"
+        if source.get("agent") is not None:
+            summary += f" of {text(source.get('agent'))}"
+        if source.get("session") is not None:
+            summary += f" in session {text(source.get('session'))}"
+        parts = [Part("format version", text(d.get("version")))]
+        promoted = [text(t) for t in seq(d.get("promoted"))]
+        if promoted:
+            parts.append(Part("promoted", ", ".join(promoted)))
+        omitted = [
+            f"{text(o.get('count'))} {LEFT_OUT.get(text(o.get('reason')), text(o.get('reason')))}"
+            for o in objs(d.get("omitted"))
+        ]
+        if omitted:
+            parts.append(Part("never sent to its first model", "\n".join(omitted), True))
+        self.add(summary, parts=parts)
+
     def on_agent_question_asked(self, d: dict) -> None:
         qid = key(d.get("question"))
         body = text(d.get("body"))
@@ -1300,7 +1325,8 @@ class Builder:
             f"role alternation: {text(budget.get('role_alternation'))}",
         ] + [
             f"left out of turn {text(part.get('turn'))}: part {text(part.get('part'))} of message "
-            f"{text(part.get('message'))}, which this model's provider cannot take"
+            f"{text(part.get('message'))}, "
+            + LEFT_OUT.get(text(part.get("reason")), "which this model's provider cannot take")
             for part in objs(d.get("left_out"))
         ] + [
             f"{text(a.get('role'))} follows itself at "
@@ -1675,23 +1701,47 @@ def id_gaps(ids: list[int]) -> list[tuple[int, int]]:
     return gaps
 
 
+# What `model.call`'s `left_out` and `history.imported`'s `omitted` give as a reason, said.
+LEFT_OUT = {
+    "unsigned": "reasoning no signature or ciphertext of this model's provider vouches for",
+    "stale": "thinking a change before it made stale",
+    "other-provider": "what a model of another provider style wrote",
+    "other-model": "what another model wrote",
+    "other-vendor": "what this model wrote through another provider",
+    "other-row": "reasoning another model row's account encrypted",
+    "other-session": "reasoning an earlier session encrypted",
+    "not-replayed": "a provider item its provider does not take back",
+    "unknown-kind": "a part this OutRig does not know",
+    "unknown-origin": "reasoning whose writer is not known",
+}
+
+
+def items(message: dict) -> object:
+    """A message's parts: OutRig's own `parts`, or, in a log written before OutRig had a form
+    of its own, rig's `content`."""
+    return message.get("parts", message.get("content"))
+
+
 def turn_parts(messages: object, claim) -> list[Part]:
-    """A turn's messages, in rig's JSON: tagged by `role`, and each item by `type`. A log
-    written before rig 0.45 left assistant items untagged, so those are told apart by their
-    fields."""
+    """A turn's messages, in OutRig's own form: tagged by `role`, and each part by `type`. A log
+    written before that holds rig's JSON, which this reads too: as of rig 0.45 each item tagged
+    by `type`, and before it assistant items untagged, told apart by their fields."""
     # Results follow the assistant message. Read them first: a rejected call submitted no
     # source, and must not consume an execution belonging to a sibling with the same source.
     results = {
         key(item.get("call")): item
         for message in objs(messages)
         if message.get("role") == "user"
-        for item in objs(message.get("content"))
-        if item.get("type") == "toolresult" and item.get("call") is not None
+        for item in objs(items(message))
+        if item.get("type") in ("tool_result", "toolresult") and item.get("call") is not None
     }
     parts: list[Part] = []
     for message in objs(messages):
         role = text(message.get("role"))
-        content = message.get("content")
+        content = items(message)
+        if role == "system" and isinstance(content, list):
+            parts.append(Part(role, "\n".join(text(obj(c).get("text")) for c in content), True))
+            continue
         if role == "system" or not isinstance(content, list):
             parts.append(Part(role or "message", text(content), True))
             continue
@@ -1710,7 +1760,7 @@ def user_part(item: dict) -> Part:
     kind = text(item.get("type"))
     if kind == "text":
         return Part("sent to the model", text(item.get("text")), True)
-    if kind == "toolresult":
+    if kind in ("tool_result", "toolresult"):
         body = "\n".join(result_block(obj(c)) for c in seq(item.get("content")))
         return Part("the tool result the model read", body)
     return Part(kind or "user content", text(item))
@@ -1728,8 +1778,13 @@ def result_block(block: dict) -> str:
 
 def assistant_part(item: dict, claim, result: dict | None = None) -> Part:
     kind = text(item.get("type"))
-    if kind == "toolcall" or "function" in item:
-        function = obj(item.get("function"))
+    if kind in ("tool_call", "toolcall") or "function" in item:
+        # OutRig's own form names the call's tool and arguments on the part, rig's in `function`.
+        function = (
+            {"name": item.get("name"), "arguments": item.get("arguments")}
+            if kind == "tool_call"
+            else obj(item.get("function"))
+        )
         arguments = function.get("arguments")
         if isinstance(arguments, str):
             with contextlib.suppress(ValueError, RecursionError):
@@ -1738,7 +1793,7 @@ def assistant_part(item: dict, claim, result: dict | None = None) -> Part:
         if isinstance(source, str):
             # Code that ran returns a successful tool result, even if Python raised. Older
             # logs have no error flag, and keep the source-only matching they used before.
-            if obj(result).get("is_error") is True:
+            if obj(result).get("error") is True or obj(result).get("is_error") is True:
                 name = text(function.get("name"))
                 body = "\n".join(result_block(c) for c in objs(result.get("content")))
                 return Part(f"{name}, rejected before submission", body, True)
@@ -1757,8 +1812,20 @@ def assistant_part(item: dict, claim, result: dict | None = None) -> Part:
         return Part("the model", text(item.get("text")), True)
     if kind == "image":
         return Part("an image the model produced", text(item.get("media_type")))
+    if kind == "opaque" and "kind" in item:
+        # OutRig's own: reasoning, typed by its provider style and kind, or a provider's item.
+        sort = text(item.get("kind"))
+        if sort.endswith("reasoning"):
+            body = text(item.get("text"))
+            if not body:
+                withheld = sort == "redacted-reasoning"
+                body = "[reasoning the provider withheld]" if withheld else f"[{sort}, unread]"
+            return Part("reasoning", body)
+        return Part("a provider item with no reading here", text(item.get("data")))
     if kind == "opaque":
         return Part("a provider item with no reading here", text(item.get("item")))
+    if kind == "unsupported":
+        return Part("content OutRig does not carry", text(item.get("what")))
     if isinstance(item.get("content"), list):
         body = []
         for block in objs(item["content"]):

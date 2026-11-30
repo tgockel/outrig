@@ -149,7 +149,9 @@ pub(crate) const SIZE_RESENDS: u32 = 3;
 pub(crate) trait Candidate: Send + Sync {
     /// The wire identifier this candidate sends, which is not the model name --
     /// `anthropic.claude-opus-5-v1:0` is not `opus-5-bedrock`.
-    fn model_identifier(&self) -> &str;
+    fn model_identifier(&self) -> &str {
+        &self.budget().identifier
+    }
 
     /// What a call to this candidate may carry, and the output-token ceiling it
     /// carries, computed at build time through the same precedence for every
@@ -185,6 +187,13 @@ pub(crate) trait Candidate: Send + Sync {
         false
     }
 
+    /// Whether calls go through this candidate's model built not to ask for
+    /// `drop_block`, since its endpoint refused a request that asked
+    /// ([`Self::unbind`]).
+    fn unbound(&self) -> bool {
+        false
+    }
+
     /// Run one completion against this candidate.
     fn completion(
         &self,
@@ -201,7 +210,6 @@ pub(crate) trait Candidate: Send + Sync {
 /// time it gets here.
 pub(crate) struct ModelCandidate {
     model: RetryingModel,
-    model_identifier: String,
     budget: Budget,
     /// For an Anthropic candidate, the same model built not to ask for
     /// `drop_block`, which its calls go through once its endpoint has refused
@@ -212,15 +220,9 @@ pub(crate) struct ModelCandidate {
 }
 
 impl ModelCandidate {
-    pub(crate) fn new(
-        model: RetryingModel,
-        model_identifier: impl Into<String>,
-        budget: Budget,
-        binding: Option<Binding>,
-    ) -> Self {
+    pub(crate) fn new(model: RetryingModel, budget: Budget, binding: Option<Binding>) -> Self {
         Self {
             model,
-            model_identifier: model_identifier.into(),
             budget,
             binding,
             prompt_caching: false,
@@ -254,10 +256,6 @@ impl Binding {
 }
 
 impl Candidate for ModelCandidate {
-    fn model_identifier(&self) -> &str {
-        &self.model_identifier
-    }
-
     fn budget(&self) -> &Budget {
         &self.budget
     }
@@ -277,6 +275,12 @@ impl Candidate for ModelCandidate {
             .is_some_and(|binding| !binding.refused.swap(true, Ordering::Relaxed))
     }
 
+    fn unbound(&self) -> bool {
+        self.binding
+            .as_ref()
+            .is_some_and(|binding| binding.refused.load(Ordering::Relaxed))
+    }
+
     fn completion(
         &self,
         mut request: CompletionRequest,
@@ -284,7 +288,7 @@ impl Candidate for ModelCandidate {
         Box<dyn Future<Output = Result<CompletionResponse, ProviderError>> + Send + '_>,
     > {
         let (model, unbound) = match &self.binding {
-            Some(binding) if binding.refused.load(Ordering::Relaxed) => (&binding.unbound, true),
+            Some(binding) if self.unbound() => (&binding.unbound, true),
             _ => (&self.model, false),
         };
         if self.prompt_caching {
@@ -484,10 +488,14 @@ impl FailoverModel {
     /// provider's rejections have set.
     fn held_to(&self, index: usize) -> Budget {
         let calibration = &self.calibrations[index];
-        self.candidates[index]
-            .budget()
-            .scaled(calibration.get())
-            .limited(calibration.limit())
+        let candidate = &self.candidates[index];
+        Budget {
+            unbound: candidate.unbound(),
+            ..candidate
+                .budget()
+                .scaled(calibration.get())
+                .limited(calibration.limit())
+        }
     }
 
     /// The `[models.<name>]` row every call is tried against first.
@@ -873,11 +881,7 @@ impl FailoverModel {
                 let max_tokens = viewed
                     .as_ref()
                     .map_or(budget.max_tokens, |viewed| viewed.budget.max_tokens);
-                self.slot.candidate(
-                    candidate.model_name(),
-                    candidate.model_identifier(),
-                    max_tokens,
-                );
+                self.slot.candidate(&budget, max_tokens);
                 if withholding.is_some() {
                     // Its retries were the first send's.
                     self.slot.send_once();
@@ -935,6 +939,8 @@ impl FailoverModel {
                         // sent again without asking, as every later call to it
                         // is.
                         if refuses_binding(&error) && candidate.unbind() {
+                            // Sent what the model it now goes through takes.
+                            budget.unbound = true;
                             tracing::warn!(
                                 "model {} refused the request that asked for drop_block \
                                  ({error}); sending it and every later call without asking, and \
@@ -1095,10 +1101,6 @@ mod tests {
     }
 
     impl Candidate for Scripted {
-        fn model_identifier(&self) -> &str {
-            &self.budget.model
-        }
-
         fn budget(&self) -> &Budget {
             &self.budget
         }
@@ -1290,7 +1292,7 @@ mod tests {
                     turn: Some(3),
                     round: 1,
                     estimate: 9_000,
-                    budget: budget.clone(),
+                    budget: Box::new(budget.clone()),
                 });
             }
             let adjacent = named(&self.adjacent_for).then_some(Adjacent {
@@ -2374,7 +2376,7 @@ mod tests {
             turn: Some(3),
             round: 1,
             estimate: 9_000,
-            budget: budget("only", None),
+            budget: Box::new(budget("only", None)),
         }));
         assert!(unfit_report(&too_large).is_some(), "{too_large:?}");
         assert!(too_large.retryable);
