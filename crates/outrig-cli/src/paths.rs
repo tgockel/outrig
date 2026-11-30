@@ -126,7 +126,7 @@ pub(crate) fn image_dir_rel(name: &str) -> PathBuf {
 }
 
 pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<()> {
-    write_atomic_all(&[(path, contents)])
+    write_atomic_all(&[(path, contents, WriteMode::Replace)])
 }
 
 /// Publish a complete file only if the target is still absent. Unlike
@@ -147,7 +147,7 @@ pub(crate) fn write_atomic_noclobber(path: &Path, contents: &str) -> Result<()> 
 /// directory entry was kept. Leaves conflict advice to the caller: not every
 /// create-only phase supports `--force`.
 pub(crate) fn write_atomic_if_absent(path: &Path, contents: &str) -> Result<bool> {
-    match stage(path, contents, StageMode::CreateOnly)?.persist_noclobber(path) {
+    match stage(path, contents, WriteMode::CreateOnly)?.persist_noclobber(path) {
         Ok(_) => Ok(true),
         Err(err) if err.error.kind() == ErrorKind::AlreadyExists => Ok(false),
         Err(err) => Err(OutrigError::from(err)),
@@ -179,21 +179,37 @@ pub(crate) fn write_if_absent(path: &Path, contents: &str) -> Result<bool> {
 
 /// Writes each file atomically, in order, after staging every one in a temp
 /// file beside its target: creating, writing, or syncing any of them fails
-/// before a single target changes. Only a failed rename can leave the
-/// earlier files written and the later ones not.
-pub(crate) fn write_atomic_all(files: &[(&Path, &str)]) -> Result<()> {
+/// before a single target changes. A publication failure (including a
+/// create-only conflict) leaves earlier files written and later ones untouched.
+pub(crate) fn write_atomic_all(files: &[(&Path, &str, WriteMode)]) -> Result<()> {
     let staged = files
         .iter()
-        .map(|&(path, contents)| stage(path, contents, StageMode::Replace).map(|tmp| (tmp, path)))
+        .map(|&(path, contents, mode)| stage(path, contents, mode).map(|tmp| (tmp, path, mode)))
         .collect::<Result<Vec<_>>>()?;
-    for (tmp, path) in staged {
-        tmp.persist(path).map_err(OutrigError::from)?;
+    for (tmp, path, mode) in staged {
+        match mode {
+            WriteMode::Replace => {
+                tmp.persist(path).map_err(OutrigError::from)?;
+            }
+            WriteMode::CreateOnly => match tmp.persist_noclobber(path) {
+                Ok(_) => (),
+                Err(err) if err.error.kind() == ErrorKind::AlreadyExists => {
+                    return Err(OutrigError::Configuration(format!(
+                        "{} already exists; pass --force to overwrite.",
+                        path.display()
+                    )));
+                }
+                Err(err) => return Err(OutrigError::from(err)),
+            },
+        }
     }
     Ok(())
 }
 
+/// Whether publication may replace an existing directory entry. Create-only
+/// staging also avoids adopting metadata from a target that appeared meanwhile.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum StageMode {
+pub(crate) enum WriteMode {
     CreateOnly,
     Replace,
 }
@@ -212,12 +228,12 @@ enum StageMode {
 /// and the temp file starts `0600`, never broader than the target, so nobody
 /// can open it in the window before it takes the target's mode and keep a
 /// descriptor to what is written next.
-fn stage(path: &Path, contents: &str, mode: StageMode) -> Result<NamedTempFile> {
+fn stage(path: &Path, contents: &str, mode: WriteMode) -> Result<NamedTempFile> {
     let parent = path.parent().ok_or_else(|| {
         OutrigError::Configuration(format!("path has no parent: {}", path.display()))
     })?;
     std::fs::create_dir_all(parent).path_ctx("create directory", parent)?;
-    let existing = if mode == StageMode::Replace {
+    let existing = if mode == WriteMode::Replace {
         std::fs::metadata(path).ok()
     } else {
         None
@@ -1276,7 +1292,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         fs::write(&target, "old").unwrap();
         // Choose a target mode distinct from the new-file mode under any umask.
-        let fresh = stage(&dir.path().join("absent"), "new", StageMode::CreateOnly).unwrap();
+        let fresh = stage(&dir.path().join("absent"), "new", WriteMode::CreateOnly).unwrap();
         let fresh_mode = fresh.as_file().metadata().unwrap().permissions().mode() & 0o777;
         let target_mode = if fresh_mode == 0 { 0o600 } else { 0 };
         fs::set_permissions(&target, Permissions::from_mode(target_mode)).unwrap();
@@ -1284,7 +1300,7 @@ mod tests {
 
         // Create-only staging must use the same permissions as a new file,
         // rather than copying the permissions (or group/ACL) of the link's target.
-        let staged = stage(&path, "new", StageMode::CreateOnly).unwrap();
+        let staged = stage(&path, "new", WriteMode::CreateOnly).unwrap();
         assert_eq!(
             staged.as_file().metadata().unwrap().permissions().mode() & 0o777,
             fresh_mode,
@@ -1300,6 +1316,59 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
+    #[test]
+    fn write_atomic_all_create_only_conflict_keeps_later_file_and_cleans_staging() {
+        for symlink in [false, true] {
+            let dir = tempdir().unwrap();
+            let first = dir.path().join("Dockerfile");
+            let second = dir.path().join("config.toml");
+            let missing = dir.path().join("missing");
+            if symlink {
+                std::os::unix::fs::symlink(&missing, &first).unwrap();
+            } else {
+                fs::write(&first, "concurrent Dockerfile").unwrap();
+            }
+            fs::write(&second, "original config").unwrap();
+
+            let err = write_atomic_all(&[
+                (&first, "generated", WriteMode::CreateOnly),
+                (&second, "new config", WriteMode::Replace),
+            ])
+            .unwrap_err();
+
+            assert!(err.to_string().contains("already exists; pass --force"));
+            if symlink {
+                assert_eq!(fs::read_link(&first).unwrap(), missing);
+                assert!(!missing.exists());
+            } else {
+                assert_eq!(fs::read_to_string(&first).unwrap(), "concurrent Dockerfile");
+            }
+            assert_eq!(fs::read_to_string(&second).unwrap(), "original config");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn write_atomic_all_stages_later_files_before_create_only_publication() {
+        let dir = tempdir().unwrap();
+        let first = dir.path().join("Dockerfile");
+        let blocker = dir.path().join("blocker");
+        fs::write(&blocker, "not a directory").unwrap();
+
+        write_atomic_all(&[
+            (&first, "generated", WriteMode::CreateOnly),
+            (
+                &blocker.join("config.toml"),
+                "new config",
+                WriteMode::Replace,
+            ),
+        ])
+        .unwrap_err();
+
+        assert!(!first.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     /// A file that can't be staged fails the write before any file changes,
     /// the ones listed ahead of it included, and leaves no temp file behind.
     #[test]
@@ -1311,8 +1380,11 @@ mod tests {
         let blocker = tmp.path().join("blocker");
         fs::write(&blocker, "").unwrap();
 
-        write_atomic_all(&[(&first, "new"), (&blocker.join("second"), "new")])
-            .expect_err("the second file's directory can't be created");
+        write_atomic_all(&[
+            (&first, "new", WriteMode::Replace),
+            (&blocker.join("second"), "new", WriteMode::Replace),
+        ])
+        .expect_err("the second file's directory can't be created");
 
         assert_eq!(fs::read_to_string(&first).unwrap(), "old");
         let mut left: Vec<_> = fs::read_dir(tmp.path())
@@ -1332,7 +1404,11 @@ mod tests {
         let Some(dir) = std::env::var_os("OUTRIG_UMASK_DIR").map(PathBuf::from) else {
             return;
         };
-        write_atomic_all(&[(&dir.join("fresh"), "new"), (&dir.join("existing"), "new")]).unwrap();
+        write_atomic_all(&[
+            (&dir.join("fresh"), "new", WriteMode::Replace),
+            (&dir.join("existing"), "new", WriteMode::Replace),
+        ])
+        .unwrap();
     }
 
     /// #405: a written file follows the umask like any other the user

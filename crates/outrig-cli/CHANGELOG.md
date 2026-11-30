@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `image add` without `--force` now preserves a Dockerfile created during its prompts
+  and reports the conflict without changing the repo config. (#1086)
+
 - `init` and the `image add` bootstrap now preserve a repo config created during their
   prompts and report the conflict without suggesting `--force`, which never rewrites a
   repo config. (#1085)

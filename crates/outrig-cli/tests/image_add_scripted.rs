@@ -979,3 +979,64 @@ async fn bootstrap_keeps_a_repo_config_created_during_prompts() {
     assert_eq!(read_config(&cwd), "# created during bootstrap prompts\n");
     assert_eq!(entries(target.parent().unwrap()), ["config.toml"]);
 }
+
+/// #1086: the pre-prompt absence check is not a reservation. Publication
+/// must keep a Dockerfile another writer creates while we ask for answers.
+#[tokio::test]
+async fn dockerfile_created_during_prompts_is_only_replaced_with_force() {
+    use outrig_cli::init::prompt::TerminalPrompt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, duplex};
+
+    for force in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        seed_repo(tmp.path(), STANDARD_SEED);
+        let target = coding_dockerfile(tmp.path());
+        let (mut stdin_w, stdin_r) = duplex(4096);
+        let (stderr_w, mut stderr_r) = duplex(4096);
+        let mut prompt = TerminalPrompt::new(BufReader::new(stdin_r), stderr_w);
+        let competing_writer = async {
+            // The first prompt is emitted only after the conflict probe.
+            stderr_r.read_u8().await.unwrap();
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(&target, "# created during prompts\n").unwrap();
+            stdin_w.write_all(b"\n\n\n").await.unwrap();
+        };
+        let (result, ()) = timeout(TEST_TIMEOUT, async {
+            tokio::join!(
+                run_with(tmp.path(), Some("coding".to_string()), force, &mut prompt),
+                competing_writer
+            )
+        })
+        .await
+        .expect("image add must not hang");
+
+        if force {
+            result.expect("--force must replace the competing Dockerfile");
+            assert!(
+                std::fs::read_to_string(&target)
+                    .unwrap()
+                    .starts_with("FROM ")
+            );
+            assert!(read_config(tmp.path()).contains("[images.coding]"));
+        } else {
+            let msg = result
+                .expect_err("must preserve the competing Dockerfile")
+                .to_string();
+            assert!(msg.contains(&target.display().to_string()), "{msg}");
+            assert!(
+                msg.contains("already exists") && msg.contains("--force"),
+                "{msg}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&target).unwrap(),
+                "# created during prompts\n"
+            );
+            assert_eq!(read_config(tmp.path()), STANDARD_SEED);
+        }
+        assert_eq!(entries(target.parent().unwrap()), ["Dockerfile"]);
+        assert_eq!(
+            entries(&tmp.path().join(".agents/outrig")),
+            ["config.toml", "images"]
+        );
+    }
+}

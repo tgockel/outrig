@@ -20,7 +20,7 @@ use crate::error::{OutrigError, Result};
 use crate::image_setup::render::{self, BaseImage, McpServer, Toolchain};
 use crate::init::prompt::{self, Field, PromptSource};
 use crate::init::repo as init_repo;
-use crate::paths::{image_dir, image_dir_rel, repo_config_path, write_atomic_all};
+use crate::paths::{WriteMode, image_dir, image_dir_rel, repo_config_path, write_atomic_all};
 use outrig::config::{ConfigValidationError, check_build_image_name};
 use outrig::error::IoPathExt;
 
@@ -139,10 +139,19 @@ async fn run_inner(
     }
     // Staged together, so a config that can't be written doesn't leave a
     // Dockerfile behind to refuse the retry. The Dockerfile lands first, so
-    // a config never names one that isn't there.
+    // a config never names one that isn't there. Without --force, publication
+    // must still refuse a Dockerfile created while the prompts were open.
     write_atomic_all(&[
-        (&dockerfile_path, &dockerfile),
-        (&cfg_path, &doc.to_string()),
+        (
+            &dockerfile_path,
+            &dockerfile,
+            if force {
+                WriteMode::Replace
+            } else {
+                WriteMode::CreateOnly
+            },
+        ),
+        (&cfg_path, &doc.to_string(), WriteMode::Replace),
     ])?;
     eprintln!(
         "[outrig] wrote {}",
