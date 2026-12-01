@@ -241,8 +241,10 @@ error: .agents/outrig/images/hello-outrig-standard/Dockerfile
 With `--force`, the Dockerfile is replaced and the `[images.<name>]` block is rewritten in
 place (preserving surrounding TOML).
 
-Nothing is written until every prompt is answered, and a config that can't be written leaves the
-Dockerfile unwritten too, new or replaced, so a retry isn't refused over it.
+Nothing is written until every prompt is answered. Both files are staged before either is
+published, so a staging failure (including a config path replaced by a directory) leaves the
+Dockerfile untouched. If publishing the config fails after the Dockerfile lands, it may remain
+without a config block; a retry may need `--force` to replace it.
 
 ## outrig image init
 

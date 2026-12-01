@@ -714,6 +714,84 @@ async fn an_images_that_is_not_a_table_is_refused_before_any_prompt() {
     }
 }
 
+/// Replace the config during the first image-add prompt, after it was read.
+struct DirectoryOnSelect<'a, P> {
+    inner: P,
+    path: &'a Path,
+}
+
+impl<P: PromptSource> PromptSource for DirectoryOnSelect<'_, P> {
+    async fn ask_string(&mut self, field: &Field, default: &str) -> Result<String> {
+        self.inner.ask_string(field, default).await
+    }
+
+    async fn ask_bool(&mut self, field: &Field, default: bool) -> Result<bool> {
+        self.inner.ask_bool(field, default).await
+    }
+
+    async fn ask_select(&mut self, field: &Field, default_idx: usize) -> Result<usize> {
+        std::fs::remove_file(self.path).unwrap();
+        std::fs::create_dir(self.path).unwrap();
+        self.inner.ask_select(field, default_idx).await
+    }
+
+    async fn ask_multiselect(
+        &mut self,
+        field: &Field,
+        default_indices: &[usize],
+    ) -> Result<Vec<usize>> {
+        self.inner.ask_multiselect(field, default_indices).await
+    }
+}
+
+/// #1097: a config replaced by a directory during the prompts must be
+/// refused at staging, before publishing either the new or forced Dockerfile.
+#[tokio::test]
+async fn a_config_replaced_by_a_directory_leaves_dockerfile_untouched() {
+    for force in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        seed_repo(tmp.path(), STANDARD_SEED);
+        let cfg = tmp.path().join(".agents/outrig/config.toml");
+        let dockerfile = coding_dockerfile(tmp.path());
+        if force {
+            std::fs::create_dir_all(dockerfile.parent().unwrap()).unwrap();
+            std::fs::write(&dockerfile, "# mine\n").unwrap();
+        }
+        let (inner, _stderr) = scripted_prompt(b"\n\n\n").await;
+        let mut prompt = DirectoryOnSelect { inner, path: &cfg };
+        let err = timeout(
+            TEST_TIMEOUT,
+            run_with(tmp.path(), Some("coding".to_string()), force, &mut prompt),
+        )
+        .await
+        .expect("run_with must not hang")
+        .expect_err("a directory cannot be replaced by config.toml");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&cfg.display().to_string()) && msg.contains("directory"),
+            "{msg}"
+        );
+        if force {
+            assert_eq!(std::fs::read_to_string(&dockerfile).unwrap(), "# mine\n");
+        } else {
+            assert!(!dockerfile.exists());
+        }
+        std::fs::remove_dir(&cfg).unwrap();
+        std::fs::write(&cfg, STANDARD_SEED).unwrap();
+        if !force {
+            let (mut retry, _stderr) = scripted_prompt(b"\n\n\n").await;
+            timeout(
+                TEST_TIMEOUT,
+                run_with(tmp.path(), Some("coding".to_string()), false, &mut retry),
+            )
+            .await
+            .expect("retry must not hang")
+            .expect("retry without --force must succeed");
+            assert!(dockerfile.is_file());
+        }
+    }
+}
+
 /// Runs `image add coding` with `.agents/outrig` read-only, so the config
 /// can't be written while the Dockerfile's directory, made up front, can.
 /// `None` when this user isn't held to the mode bits, as root isn't: the

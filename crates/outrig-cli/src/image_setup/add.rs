@@ -137,10 +137,10 @@ async fn run_inner(
     if set_default {
         doc["default-image"] = value(name.as_str());
     }
-    // Staged together, so a config that can't be written doesn't leave a
-    // Dockerfile behind to refuse the retry. The Dockerfile lands first, so
-    // a config never names one that isn't there. Without --force, publication
-    // must still refuse a Dockerfile created while the prompts were open.
+    // Staging failures (including a config directory) leave the Dockerfile
+    // untouched. Publication can still fail after the Dockerfile lands; the
+    // config never names one that isn't there. Without --force, publication
+    // must refuse a Dockerfile created while the prompts were open.
     write_atomic_all(&[
         (
             &dockerfile_path,

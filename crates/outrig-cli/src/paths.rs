@@ -180,28 +180,40 @@ pub(crate) fn write_if_absent(path: &Path, contents: &str) -> Result<bool> {
 /// Writes each file atomically, in order, after staging every one in a temp
 /// file beside its target: creating, writing, or syncing any of them fails
 /// before a single target changes. A publication failure (including a
-/// create-only conflict) leaves earlier files written and later ones untouched.
+/// create-only conflict) leaves earlier files written and later ones untouched;
+/// the error names any files already published.
 pub(crate) fn write_atomic_all(files: &[(&Path, &str, WriteMode)]) -> Result<()> {
     let staged = files
         .iter()
         .map(|&(path, contents, mode)| stage(path, contents, mode).map(|tmp| (tmp, path, mode)))
         .collect::<Result<Vec<_>>>()?;
+    let mut published = Vec::new();
     for (tmp, path, mode) in staged {
-        match mode {
-            WriteMode::Replace => {
-                tmp.persist(path).map_err(OutrigError::from)?;
-            }
+        let result = match mode {
+            WriteMode::Replace => tmp.persist(path).map(|_| ()).map_err(OutrigError::from),
             WriteMode::CreateOnly => match tmp.persist_noclobber(path) {
-                Ok(_) => (),
+                Ok(_) => Ok(()),
                 Err(err) if err.error.kind() == ErrorKind::AlreadyExists => {
-                    return Err(OutrigError::Configuration(format!(
+                    Err(OutrigError::Configuration(format!(
                         "{} already exists; pass --force to overwrite.",
                         path.display()
-                    )));
+                    )))
                 }
-                Err(err) => return Err(OutrigError::from(err)),
+                Err(err) => Err(OutrigError::from(err)),
             },
+        };
+        if let Err(err) = result {
+            if published.is_empty() {
+                return Err(err);
+            }
+            return Err(OutrigError::Configuration(format!(
+                "publishing {} failed: {err}; already written: {}. \
+                 A retry may need --force to replace it",
+                path.display(),
+                published.join(", "),
+            )));
         }
+        published.push(path.display().to_string());
     }
     Ok(())
 }
@@ -233,6 +245,17 @@ fn stage(path: &Path, contents: &str, mode: WriteMode) -> Result<NamedTempFile> 
         OutrigError::Configuration(format!("path has no parent: {}", path.display()))
     })?;
     std::fs::create_dir_all(parent).path_ctx("create directory", parent)?;
+    // A directory cannot be replaced by a file rename. Refuse it while
+    // staging, before an earlier file in write_atomic_all is published.
+    // Inspect the entry itself: a symlink to a directory *can* be replaced.
+    if mode == WriteMode::Replace
+        && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+    {
+        return Err(OutrigError::Configuration(format!(
+            "{} is a directory; refusing to replace it",
+            path.display()
+        )));
+    }
     let existing = if mode == WriteMode::Replace {
         std::fs::metadata(path).ok()
     } else {
@@ -1314,6 +1337,26 @@ mod tests {
         fs::set_permissions(&target, Permissions::from_mode(0o600)).unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), "old");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn write_atomic_all_reports_an_earlier_publication_on_later_failure() {
+        let dir = tempdir().unwrap();
+        let first = dir.path().join("Dockerfile");
+        let second = dir.path().join("config.toml");
+        fs::write(&second, "existing").unwrap();
+
+        let err = write_atomic_all(&[
+            (&first, "generated", WriteMode::CreateOnly),
+            (&second, "new config", WriteMode::CreateOnly),
+        ])
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(&first.display().to_string()), "{msg}");
+        assert!(msg.contains(&second.display().to_string()), "{msg}");
+        assert!(msg.contains("already written") && msg.contains("--force"), "{msg}");
+        assert_eq!(fs::read_to_string(&first).unwrap(), "generated");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "existing");
     }
 
     #[test]
