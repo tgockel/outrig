@@ -234,6 +234,17 @@ the session.
   with its binding, `unknown`, and the container stop ends the callback. Invoked: yes, the outer
   call's target. Effects: as for a running call.
 
+**Advisory assessments** (`0003-60`)
+
+- *Reading facts when admission closes.* Facts already read remain; each loop query, hook or
+  process-group probe still waiting returns `Unavailable`, with the close as its reason, without
+  waiting for the blocked authority. Invoked: the optional hook may have run before the close;
+  no model call is made by a facts-only read. Effects: facts-only reads prepare and save nothing.
+- *Consultation round in progress at the close.* The owner stops waiting for its advice, which
+  is discarded; the model round already opened runs on as any round does, and its next submission
+  is refused after admission closes. Invoked: the model was asked once. Effects: whatever code it
+  already ran stands, but the consultation neither prepares nor saves anything by itself.
+
 **Child work** (`0003-30`)
 
 - *Running.* Outcome: cancelled -- the child's round makes no further model call, and a completion

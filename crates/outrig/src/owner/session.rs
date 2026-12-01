@@ -29,7 +29,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use super::connection::Out;
 use super::{LeftOpen, SessionEnd};
@@ -43,8 +43,9 @@ use crate::harness::bindings::Brief;
 use crate::harness::event::{Received, Subscription};
 use crate::harness::mcp::check_connect_budget;
 use crate::harness::{
-    ApplicationSpec, Closer, ContainerSpec, DEFAULT_DRAIN, McpPlacement, McpPolicy, McpServiceSpec,
-    Session, SessionBuilder, SessionError, ShutdownReport, Stopped, TrustAnchor, container_spec,
+    ApplicationSpec, AssessOptions, Closer, ContainerSpec, DEFAULT_DRAIN, McpPlacement, McpPolicy,
+    McpServiceSpec, Session, SessionBuilder, SessionError, ShutdownReport, Stopped, TrustAnchor,
+    container_spec,
 };
 use crate::image;
 use crate::supervise::{Owed, Tracked};
@@ -430,6 +431,11 @@ pub(crate) enum Command {
         reply: Value,
         live: Live,
     },
+    /// Read the session's advisory facts, with a bounded optional application hook.
+    Assess {
+        reply: Value,
+        options: AssessOptions,
+    },
     /// Export an agent's conversation: see [`Session::export_history`].
     Export {
         reply: Value,
@@ -595,6 +601,19 @@ pub(crate) async fn run(
         }
     };
 
+    let session = Arc::new(session);
+    let mut assessments = JoinSet::new();
+    // Collection holds the session. Reply delivery does not: a blocked owner pipe must not
+    // keep shutdown from taking the session and stopping its resources.
+    let (assess_tx, mut assess_rx) = mpsc::unbounded_channel::<Value>();
+    let assessment_delivery = {
+        let out = out.clone();
+        tokio::spawn(async move {
+            while let Some(line) = assess_rx.recv().await {
+                out.send(line).await;
+            }
+        })
+    };
     let live = session.live();
     if let Some(relay) = &live {
         tokio::spawn(to_program(handle, relay.attach_program(), out.clone()));
@@ -633,6 +652,9 @@ pub(crate) async fn run(
     }
     loop {
         tokio::select! {
+            Some(result) = assessments.join_next(), if !assessments.is_empty() => {
+                if let Err(error) = result { tracing::warn!("assessment task failed: {error}"); }
+            }
             Some(notice) = questions.recv() => {
                 use crate::harness::QuestionNotice;
                 let line = match notice {
@@ -662,6 +684,15 @@ pub(crate) async fn run(
                         relay.program_line(line);
                     }
                 }
+                Some(Command::Assess { reply, options }) => {
+                    let session = Arc::clone(&session);
+                    let answers = assess_tx.clone();
+                    assessments.spawn(async move {
+                        let assessment = session.assess(options).await;
+                        let _ = answers.send(json!({"t": "session.assess", "id": reply,
+                            "assessment": assessment.json()}));
+                    });
+                }
                 Some(Command::Export { reply, agent }) => {
                     let line = match session.export_history(&agent) {
                         Ok(history) => json!({"t": "history.export", "id": reply, "history": history}),
@@ -681,10 +712,15 @@ pub(crate) async fn run(
                     out.send(line).await;
                 }
                 Some(Command::Shutdown { reply, grace }) => {
+                    session.close_admission();
+                    while assessments.join_next().await.is_some() {}
+                    drop(assess_tx);
+                    let session = Arc::try_unwrap(session)
+                        .unwrap_or_else(|_| panic!("an assessment still holds the session"));
                     let shutdowns = &context.shutdowns;
-                    let pumps = (pump, children, told);
+                    let ongoing = (pump, children, told, assessment_delivery);
                     let ended =
-                        shut_down(session, grace, reply, commands, &out, pumps, shutdowns).await;
+                        shut_down(session, grace, reply, commands, &out, ongoing, shutdowns).await;
                     return ended.map(|report| LeftOpen { id, end: SessionEnd::ShutDown(report) });
                 }
                 None => break,
@@ -694,10 +730,15 @@ pub(crate) async fn run(
     }
     // The program is gone, and left the session open: its live objects went with it.
     session.close_admission();
+    while assessments.join_next().await.is_some() {}
+    drop(assess_tx);
+    let session = Arc::try_unwrap(session)
+        .unwrap_or_else(|_| panic!("an assessment still holds the session"));
     if let Some(relay) = &live {
         relay.program_gone();
     }
     let report = session.shutdown(DEFAULT_DRAIN).await;
+    let _ = assessment_delivery.await;
     children.detach_owner().await;
     let _ = pump.await;
     Some(LeftOpen {
@@ -734,7 +775,12 @@ async fn shut_down(
     reply: Value,
     mut commands: mpsc::UnboundedReceiver<Command>,
     out: &Out,
-    (pump, children, told): (JoinHandle<()>, Children, JoinHandle<()>),
+    (pump, children, told, assessment_delivery): (
+        JoinHandle<()>,
+        Children,
+        JoinHandle<()>,
+        JoinHandle<()>,
+    ),
     shutdowns: &AtomicUsize,
 ) -> Option<ShutdownReport> {
     let mut replies = vec![reply];
@@ -774,6 +820,9 @@ async fn shut_down(
     children.detach_owner().await;
     let _ = told.await;
     let _ = pump.await;
+    // All queued assessment answers are framed before the final shutdown reply, but resource
+    // teardown above never waited on the owner's pipe capacity.
+    let _ = assessment_delivery.await;
     let answer = report_json(&report);
     let mut delivered = !out.gone().is_cancelled();
     for reply in replies {
@@ -827,7 +876,8 @@ async fn refuse(command: Command, out: &Out) {
         Command::Close { reply }
         | Command::Shutdown { reply, .. }
         | Command::Inject { reply, .. }
-        | Command::Export { reply, .. } => reply,
+        | Command::Export { reply, .. }
+        | Command::Assess { reply, .. } => reply,
         Command::Live(_) => Value::Null,
     };
     if !id.is_null() {
@@ -1073,6 +1123,86 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+
+    /// Reply delivery can be backpressured without keeping the session alive: shutdown runs
+    /// before its pipe is drained, and assessment answers still precede the final report.
+    #[tokio::test]
+    async fn a_blocked_assessment_reply_does_not_delay_resource_shutdown() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::net::unix::pipe;
+
+        let config = Config::load_from_str("").expect("config");
+        let session = SessionBuilder::new(config, None, None)
+            .no_primary()
+            .start_on_host()
+            .await
+            .expect("session");
+        let session = Arc::new(session);
+        let (reading, writing) = nix::unistd::pipe().expect("pipe");
+        let out = Out::new(
+            pipe::Sender::from_owned_fd(writing).expect("sender"),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let reader = pipe::Receiver::from_owned_fd(reading).expect("receiver");
+        let filling = {
+            let out = out.clone();
+            tokio::spawn(async move {
+                out.send(json!({"t": "padding", "bytes": "x".repeat(1 << 20)}))
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        let (answers, mut received) = mpsc::unbounded_channel();
+        let delivering = {
+            let out = out.clone();
+            tokio::spawn(async move {
+                while let Some(line) = received.recv().await {
+                    out.send(line).await;
+                }
+            })
+        };
+        let collecting = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move {
+                let snapshot = session
+                    .assess(crate::harness::AssessOptions::default())
+                    .await;
+                answers
+                    .send(json!({"t": "session.assess", "assessment": snapshot.json()}))
+                    .expect("reply queued");
+            })
+        };
+        crate::python::testing::within(collecting)
+            .await
+            .expect("collected");
+        assert!(!filling.is_finished(), "the pipe was not backpressured");
+        session.close_admission();
+        let session = Arc::try_unwrap(session).unwrap_or_else(|_| panic!("collector kept session"));
+        let report = crate::python::testing::within(session.shutdown(Duration::ZERO)).await;
+        assert_eq!(report.stopped, Stopped::Proven);
+        assert!(
+            !filling.is_finished(),
+            "shutdown waited for the pipe to drain"
+        );
+        let report_sender = tokio::spawn(async move {
+            delivering.await.expect("delivery");
+            out.send(json!({"t": "session.shutdown"})).await
+        });
+        let ordered = crate::python::testing::within(async {
+            let mut reader = BufReader::new(reader);
+            let mut kinds = Vec::new();
+            for _ in 0..3 {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.expect("read line");
+                kinds.push(serde_json::from_str::<Value>(&line).expect("JSON")["t"].clone());
+            }
+            kinds
+        })
+        .await;
+        assert_eq!(ordered, ["padding", "session.assess", "session.shutdown"]);
+        assert!(filling.await.expect("fill"));
+        assert!(report_sender.await.expect("report"));
+    }
 
     /// A program's sidecar that asks for the workspace sees the session's working directory at
     /// its host path, as it asks, with each read-only mount inside it read-only still; asking

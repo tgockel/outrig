@@ -19,6 +19,17 @@ without touching each other, from one ensured image. [The container facade besid
 
 ### Added
 
+- **Assess a session before deciding whether to interrupt it.** `Session::assess` returns a
+  stamped roster and bounded reads of loop tasks, channel counts, child requests, in-flight
+  executions and hosted/MCP calls, and known writers; a blocked loop is timed out rather than
+  guessed at. The Python owner can call `await session.assess(...)` for the same facts. An
+  optional `outrig.Agent.assess` hook supplies application context, and `consult` spends one
+  advisory model round on the primary or each root without preparing or saving anything.
+  Consultation rounds do not advance the request-warning baseline or count as attempts on a
+  child's requests. Closing admission returns unread facts as unavailable and discards advice
+  while a consultation already opened runs on.
+
+
 - **An alias's calls can stay on the member that answered.** `selection = "sticky"` on a
   `[models.<name>]` alias row (`config::Selection`, `Model::selection`; `head` stays the default)
   starts each agent's model calls at the member that last answered one rather than at the head.

@@ -489,6 +489,7 @@ pub(crate) fn child_preamble(
                 " `{alias}` is the `{alias}` its constructor was given, the same object."
             );
         }
+        text.push_str(" `assess` is a reserved method of `outrig.Agent`: your class may override it             to give the owner optional assessment context; it is not a request channel. The             owner may ask repeatedly, and a call prepares or saves nothing.");
         text.push_str(if root {
             " Keep your own state on `self`, not in a module's globals, which every agent that \
              imports the module shares. You run until that program releases you, or as the \

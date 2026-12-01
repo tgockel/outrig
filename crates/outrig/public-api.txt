@@ -1606,6 +1606,10 @@ pub outrig::harness::event::Payload::ChannelSettled::request: outrig::harness::e
 pub outrig::harness::event::Payload::ContextDemoted::turns: alloc::vec::Vec<u64>
 #[non_exhaustive] pub outrig::harness::event::Payload::ContextPromoted
 pub outrig::harness::event::Payload::ContextPromoted::turns: alloc::vec::Vec<u64>
+#[non_exhaustive] pub outrig::harness::event::Payload::ContinuationAssessed
+pub outrig::harness::event::Payload::ContinuationAssessed::consulted: bool
+pub outrig::harness::event::Payload::ContinuationAssessed::hook: bool
+pub outrig::harness::event::Payload::ContinuationAssessed::sequence: u64
 #[non_exhaustive] pub outrig::harness::event::Payload::ExecAbandoned
 pub outrig::harness::event::Payload::ExecAbandoned::execid: outrig::harness::event::ExecId
 pub outrig::harness::event::Payload::ExecAbandoned::why: outrig::harness::event::Abandoned
@@ -2534,6 +2538,11 @@ impl outrig::harness::Facility
 pub fn outrig::harness::Facility::binding(impl core::convert::Into<alloc::string::String>) -> Self
 pub fn outrig::harness::Facility::channel(impl core::convert::Into<alloc::string::String>) -> Self
 pub fn outrig::harness::Facility::service(impl core::convert::Into<alloc::string::String>) -> Self
+#[non_exhaustive] pub enum outrig::harness::Fact<T>
+pub outrig::harness::Fact::Present(T)
+pub outrig::harness::Fact::TimedOut
+pub outrig::harness::Fact::Unavailable
+pub outrig::harness::Fact::Unavailable::why: alloc::string::String
 #[non_exhaustive] pub enum outrig::harness::FailureClass
 pub outrig::harness::FailureClass::Authentication
 pub outrig::harness::FailureClass::ContentPolicy
@@ -2774,6 +2783,9 @@ pub outrig::harness::WithdrawAnswer::Withdrawn
 #[non_exhaustive] pub enum outrig::harness::WithdrawEnd
 pub outrig::harness::WithdrawEnd::Cancelled
 pub outrig::harness::WithdrawEnd::Released
+#[non_exhaustive] pub struct outrig::harness::Advice
+pub outrig::harness::Advice::agent: alloc::string::String
+pub outrig::harness::Advice::text: outrig::harness::Fact<alloc::string::String>
 #[non_exhaustive] pub struct outrig::harness::AgentRow
 pub outrig::harness::AgentRow::depth: u32
 pub outrig::harness::AgentRow::id: alloc::string::String
@@ -2812,6 +2824,28 @@ pub outrig::harness::ApprovalRequest::subject: outrig::harness::ApprovalSubject
 impl outrig::harness::ApprovalRequest
 pub fn outrig::harness::ApprovalRequest::about(self, outrig::harness::ApprovalSubject) -> Self
 pub fn outrig::harness::ApprovalRequest::new(impl core::convert::Into<alloc::string::String>, core::option::Option<std::path::PathBuf>, impl core::convert::Into<std::path::PathBuf>, impl core::convert::Into<alloc::string::String>) -> Self
+#[non_exhaustive] pub struct outrig::harness::AssessOptions
+pub outrig::harness::AssessOptions::consult: bool
+pub outrig::harness::AssessOptions::deadline: core::time::Duration
+pub outrig::harness::AssessOptions::hook: bool
+impl core::default::Default for outrig::harness::AssessOptions
+pub fn outrig::harness::AssessOptions::default() -> Self
+#[non_exhaustive] pub struct outrig::harness::Assessment
+pub outrig::harness::Assessment::advice: alloc::vec::Vec<outrig::harness::Advice>
+pub outrig::harness::Assessment::at: std::time::SystemTime
+pub outrig::harness::Assessment::bindings_group: outrig::harness::Fact<core::option::Option<alloc::vec::Vec<alloc::string::String>>>
+pub outrig::harness::Assessment::child_requests: alloc::vec::Vec<outrig::harness::ChildRequest>
+pub outrig::harness::Assessment::designation: outrig::harness::Fact<serde_json::value::Value>
+pub outrig::harness::Assessment::hosted: alloc::vec::Vec<outrig::harness::HostedInFlight>
+pub outrig::harness::Assessment::last_save: outrig::harness::Fact<serde_json::value::Value>
+pub outrig::harness::Assessment::live_objects: alloc::vec::Vec<alloc::string::String>
+pub outrig::harness::Assessment::loops: alloc::vec::Vec<outrig::harness::LoopTasks>
+pub outrig::harness::Assessment::mcp: alloc::vec::Vec<(alloc::string::String, outrig::harness::McpServiceOutcome)>
+pub outrig::harness::Assessment::mcp_writers: alloc::vec::Vec<outrig::harness::McpWriter>
+pub outrig::harness::Assessment::roster: outrig::harness::Roster
+pub outrig::harness::Assessment::sequence: u64
+pub outrig::harness::Assessment::services: alloc::vec::Vec<outrig::harness::ServiceInFlight>
+pub outrig::harness::Assessment::slots: alloc::vec::Vec<(alloc::string::String, outrig::harness::event::ExecId)>
 pub struct outrig::harness::BindingSpec
 impl outrig::harness::BindingSpec
 pub fn outrig::harness::BindingSpec::new(outrig::config::Binding) -> Self
@@ -2851,6 +2885,10 @@ pub outrig::harness::ChannelClose::sends: alloc::vec::Vec<outrig::harness::SendA
 pub outrig::harness::ChannelClose::unacknowledged: alloc::vec::Vec<alloc::string::String>
 pub outrig::harness::ChannelClose::uncertain: alloc::vec::Vec<outrig::harness::UncertainAtClose>
 pub outrig::harness::ChannelClose::unread: alloc::vec::Vec<alloc::string::String>
+#[non_exhaustive] pub struct outrig::harness::ChannelCount
+pub outrig::harness::ChannelCount::channel: alloc::string::String
+pub outrig::harness::ChannelCount::delivered: u64
+pub outrig::harness::ChannelCount::unread: usize
 pub struct outrig::harness::ChannelDefinition
 impl outrig::harness::ChannelDefinition
 pub fn outrig::harness::ChannelDefinition::bound(self, usize) -> Self
@@ -2889,6 +2927,11 @@ pub outrig::harness::ChannelSnapshot::unacknowledged: alloc::vec::Vec<outrig::ha
 pub outrig::harness::ChannelSnapshot::uncertain: alloc::vec::Vec<outrig::harness::UncertainItem>
 pub outrig::harness::ChannelSnapshot::unread: alloc::vec::Vec<outrig::harness::InboundItem>
 pub outrig::harness::ChannelSnapshot::wake: outrig::harness::Wake
+#[non_exhaustive] pub struct outrig::harness::ChildRequest
+pub outrig::harness::ChildRequest::agent: alloc::string::String
+pub outrig::harness::ChildRequest::channel: core::option::Option<alloc::string::String>
+pub outrig::harness::ChildRequest::id: u64
+pub outrig::harness::ChildRequest::position: &'static str
 pub struct outrig::harness::Choice
 pub outrig::harness::Choice::description: alloc::string::String
 pub outrig::harness::Choice::label: alloc::string::String
@@ -2955,6 +2998,14 @@ pub outrig::harness::HostedCall::binding: alloc::string::String
 pub outrig::harness::HostedCall::outcome: outrig::harness::event::HostedOutcome
 pub outrig::harness::HostedCall::reason: core::option::Option<outrig::harness::event::HostedReason>
 pub outrig::harness::HostedCall::request: outrig::harness::event::RequestId
+#[non_exhaustive] pub struct outrig::harness::HostedInFlight
+pub outrig::harness::HostedInFlight::agent: alloc::string::String
+pub outrig::harness::HostedInFlight::binding: alloc::string::String
+pub outrig::harness::HostedInFlight::dispatched: bool
+pub outrig::harness::HostedInFlight::id: outrig::harness::event::RequestId
+pub outrig::harness::HostedInFlight::live: bool
+pub outrig::harness::HostedInFlight::member: core::option::Option<alloc::string::String>
+pub outrig::harness::HostedInFlight::operation: outrig::harness::event::Operation
 #[non_exhaustive] pub struct outrig::harness::Inbound
 pub outrig::harness::Inbound::body: serde_json::value::Value
 pub outrig::harness::Inbound::correlation: core::option::Option<alloc::string::String>
@@ -2984,6 +3035,13 @@ pub outrig::harness::LogLoss::path: std::path::PathBuf
 pub outrig::harness::LogLoss::records: u64
 impl core::fmt::Display for outrig::harness::LogLoss
 pub fn outrig::harness::LogLoss::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub struct outrig::harness::LoopTasks
+pub outrig::harness::LoopTasks::agent: alloc::string::String
+pub outrig::harness::LoopTasks::application: core::option::Option<outrig::harness::Fact<core::option::Option<serde_json::value::Value>>>
+pub outrig::harness::LoopTasks::channels: outrig::harness::Fact<alloc::vec::Vec<outrig::harness::ChannelCount>>
+pub outrig::harness::LoopTasks::hook_ran: core::option::Option<bool>
+pub outrig::harness::LoopTasks::more: core::option::Option<usize>
+pub outrig::harness::LoopTasks::tasks: outrig::harness::Fact<alloc::vec::Vec<alloc::string::String>>
 #[non_exhaustive] pub struct outrig::harness::McpPolicy
 pub outrig::harness::McpPolicy::connect_budget: core::time::Duration
 pub outrig::harness::McpPolicy::reconnect_max: u32
@@ -3050,6 +3108,7 @@ pub outrig::harness::McpWriter::placement: outrig::harness::McpPlacementKind
 pub outrig::harness::McpWriter::service: alloc::string::String
 pub outrig::harness::McpWriter::writes: outrig::harness::McpWrites
 impl outrig::harness::McpWriter
+pub fn outrig::harness::McpWriter::can_pause(&self) -> bool
 pub fn outrig::harness::McpWriter::is_writer(&self) -> bool
 #[non_exhaustive] pub struct outrig::harness::MethodDescription
 pub outrig::harness::MethodDescription::description: alloc::string::String
@@ -3237,6 +3296,13 @@ pub fn outrig::harness::ServiceError::new(outrig::harness::ServiceErrorCategory,
 impl core::error::Error for outrig::harness::ServiceError
 impl core::fmt::Display for outrig::harness::ServiceError
 pub fn outrig::harness::ServiceError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub struct outrig::harness::ServiceInFlight
+pub outrig::harness::ServiceInFlight::agent: alloc::string::String
+pub outrig::harness::ServiceInFlight::dispatched: bool
+pub outrig::harness::ServiceInFlight::id: outrig::harness::event::ServiceCallId
+pub outrig::harness::ServiceInFlight::kind: core::option::Option<outrig::harness::event::ServiceKind>
+pub outrig::harness::ServiceInFlight::method: alloc::string::String
+pub outrig::harness::ServiceInFlight::service: alloc::string::String
 #[non_exhaustive] pub struct outrig::harness::ServicePolicy
 pub outrig::harness::ServicePolicy::call_deadline: core::time::Duration
 pub outrig::harness::ServicePolicy::cancel_grace: core::time::Duration
@@ -3247,6 +3313,7 @@ pub fn outrig::harness::ServicePolicy::default() -> Self
 pub struct outrig::harness::Session
 impl outrig::harness::Session
 pub fn outrig::harness::Session::application(&self) -> core::option::Option<&outrig::harness::ApplicationIdentity>
+pub async fn outrig::harness::Session::assess(&self, outrig::harness::AssessOptions) -> outrig::harness::Assessment
 pub fn outrig::harness::Session::channel(&self, &str) -> core::option::Option<outrig::harness::Channel>
 pub fn outrig::harness::Session::channels(&self) -> alloc::vec::Vec<outrig::harness::ChannelSnapshot>
 pub fn outrig::harness::Session::close_admission(&self)

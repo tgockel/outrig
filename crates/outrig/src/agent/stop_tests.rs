@@ -210,6 +210,28 @@ async fn unavailable(watch: Watch) {
     assert_eq!(error, "HTTP 503 Service Unavailable");
     assert_eq!(class, Some(FailureClass::Outage));
     assert_eq!(next_attempt.duration_since(since).ok(), Some(WAIT));
+    let assessed = within(
+        tree.session
+            .assess(crate::harness::AssessOptions::default()),
+    )
+    .await;
+    let row = assessed
+        .roster
+        .agents
+        .iter()
+        .find(|row| row.id == agent_of(&root))
+        .expect("the retrying root");
+    assert_eq!(
+        row.state,
+        Some(crate::harness::RosterState::Agent(first.state.clone()))
+    );
+    assert_eq!(row.outstanding.map(|o| o.unread + o.taken), Some(1));
+    assert!(
+        assessed
+            .child_requests
+            .iter()
+            .any(|r| r.agent == row.id && Some(r.id) == request.id().map(|id| id.get()))
+    );
     assert!(open(&request).await, "{watch:?}: the request stays open");
     let second = within(root.next_stop(first.seq)).await;
     let AgentState::Unavailable {
@@ -477,7 +499,86 @@ async fn spinning(watch: Watch) {
     // The model's call is answered at once, so its code is spinning by now.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(root.status(), running, "{watch:?}");
+    let began = std::time::Instant::now();
+    let assessed = within(tree.session.assess(crate::harness::AssessOptions {
+        deadline: Duration::from_millis(40),
+        hook: false,
+        consult: false,
+    }))
+    .await;
+    assert!(
+        began.elapsed() < Duration::from_secs(1),
+        "assessment exceeded its bound"
+    );
+    let id = root.agent().expect("launched root");
+    let loop_state = assessed
+        .loops
+        .iter()
+        .find(|row| row.agent == id)
+        .expect("root loop");
+    assert!(
+        matches!(loop_state.tasks, crate::harness::Fact::TimedOut),
+        "{loop_state:?}"
+    );
+    assert_eq!(
+        assessed
+            .roster
+            .agents
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| &row.state),
+        Some(&Some(crate::harness::RosterState::Agent(
+            running.state.clone()
+        )))
+    );
     within(root.release()).await;
     assert_eq!(root.status().state, AgentState::Released);
+    tree.end().await;
+}
+
+/// A blocked kernel's unfinished assessment facts become unavailable as soon as admission
+/// closes, without waiting for its loop's deadline or inferring task names.
+#[tokio::test]
+async fn assessment_in_progress_returns_unread_facts_at_close() {
+    let (tree, _app, root) = ready_root(
+        "OUTRIG_TEST_ASSESS_CLOSE_KEY",
+        Watch::Gathered,
+        scripted(vec![submit("c1", &py("while True:\n    pass"))]),
+    )
+    .await;
+    let seq = root.status().seq;
+    let _request = root.request("review", json!("a.py")).expect("sent");
+    reached(&root, seq, |state| {
+        matches!(state, AgentState::Running { .. })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let assessment = tree.session.assess(crate::harness::AssessOptions {
+        deadline: Duration::from_secs(3),
+        hook: true,
+        consult: false,
+    });
+    let close = async {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        tree.session.close_admission();
+    };
+    let began = std::time::Instant::now();
+    let (assessment, ()) = within(async { tokio::join!(assessment, close) }).await;
+    assert!(began.elapsed() < Duration::from_secs(2));
+    let loop_state = assessment
+        .loops
+        .iter()
+        .find(|row| row.agent == agent_of(&root))
+        .expect("root");
+    assert!(
+        matches!(&loop_state.tasks, crate::harness::Fact::Unavailable { why }
+        if why.contains("closing")),
+        "{loop_state:?}"
+    );
+    assert!(
+        matches!(&loop_state.application, Some(crate::harness::Fact::Unavailable { why })
+        if why.contains("closing")),
+        "{loop_state:?}"
+    );
     tree.end().await;
 }

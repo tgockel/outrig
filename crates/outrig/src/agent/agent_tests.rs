@@ -8111,9 +8111,13 @@ async fn a_reasoning_only_reply_cut_at_the_ceiling_fails_the_round() {
 /// nothing.
 #[tokio::test]
 async fn a_round_that_leaves_a_task_running_names_it() {
-    let (mut agent, _requests) = agent_over(
+    let (events, mut watched) = watched(None).await;
+    let (mut agent, mut requests) = agent_with(
+        events,
+        Style::Messages,
         "OUTRIG_TEST_AGENT_STILL_RUNNING",
         MODEL,
+        "",
         "max-tokens = 4096",
         vec![
             submit("toolu_1", "x = 1"),
@@ -8135,6 +8139,46 @@ async fn a_round_that_leaves_a_task_running_names_it() {
             names: vec!["ci_run".to_string()],
             more: 0
         }
+    );
+    assert_eq!(mock_http::drain(&mut requests).len(), 4);
+    assert_eq!(submissions(&mut watched).len(), 2);
+    let workspace = tempfile::tempdir().expect("workspace");
+    let unchanged = workspace.path().join("untouched");
+    std::fs::write(&unchanged, b"as it was").expect("file");
+    let before = agent
+        .export_history("primary")
+        .expect("resting")
+        .turns
+        .len();
+    for _ in 0..10 {
+        let assessed = within(agent.assess(crate::harness::AssessOptions::default())).await;
+        let primary = assessed
+            .loops
+            .iter()
+            .find(|row| row.agent == "primary")
+            .expect("loop");
+        assert_eq!(
+            primary.tasks,
+            crate::harness::Fact::Present(vec!["ci_run".into()])
+        );
+        assert!(assessed.at <= std::time::SystemTime::now());
+    }
+    assert!(
+        submissions(&mut watched).is_empty(),
+        "assessment submitted code"
+    );
+    assert!(
+        mock_http::drain(&mut requests).is_empty(),
+        "assessment called the model"
+    );
+    assert_eq!(std::fs::read(&unchanged).expect("file"), b"as it was");
+    assert_eq!(
+        agent
+            .export_history("primary")
+            .expect("resting")
+            .turns
+            .len(),
+        before
     );
 }
 
@@ -8773,4 +8817,142 @@ mod e2e {
     async fn a_facade_container_stopped_first_leaves_a_session_running() {
         a_facade_container_beside_a_session(First::Facade).await;
     }
+}
+
+/// Consultation is one recorded round, not a submission or preparation. Its fixed opening
+/// explicitly says the owner is only asking, and the model's text is advisory.
+#[tokio::test]
+async fn consulting_the_primary_opens_one_advisory_round() {
+    let (agent, mut requests) = agent_over(
+        "OUTRIG_TEST_ASSESS_CONSULT_KEY",
+        MODEL,
+        "max-tokens = 4096",
+        vec![text_reply("restore would take five minutes")],
+    )
+    .await;
+    let options = crate::harness::AssessOptions {
+        consult: true,
+        ..Default::default()
+    };
+    let assessed = within(agent.assess(options)).await;
+    assert_eq!(assessed.advice.len(), 1);
+    assert_eq!(assessed.advice[0].agent, "primary");
+    assert_eq!(
+        assessed.advice[0].text,
+        crate::harness::Fact::Present("restore would take five minutes".into())
+    );
+    let recorded = mock_http::drain(&mut requests);
+    assert_eq!(recorded.len(), 1);
+    let opening = text_of(&messages(&recorded[0])[0]["content"]);
+    assert_eq!(
+        opening,
+        format!("[outrig] {}.", crate::harness::assessment::CONSULT_OPENING)
+    );
+    assert_eq!(
+        agent
+            .export_history("primary")
+            .expect("resting")
+            .turns
+            .len(),
+        1
+    );
+}
+
+/// When the owner's bound ends, the model call is not cancelled: its reply later commits a turn.
+#[tokio::test]
+async fn primary_consultation_survives_the_owners_deadline() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let waiting = Arc::clone(&release);
+    let responder: mock_http::Responder = Arc::new(move |_| {
+        let release = Arc::clone(&waiting);
+        Box::pin(async move {
+            release.notified().await;
+            text_reply("late advice")
+        })
+    });
+    let (addr, mut requests, _) = mock_http::routed(vec![("", responder)], None).await;
+    let var = "OUTRIG_TEST_ASSESS_PRIMARY_TIMEOUT_KEY";
+    let cfg = config(addr, var, MODEL, "max-tokens = 4096");
+    let agent = agent_of(&cfg, var, Events::off()).await;
+    let options = crate::harness::AssessOptions {
+        consult: true,
+        deadline: std::time::Duration::from_millis(20),
+        ..Default::default()
+    };
+    let assessed = within(agent.assess(options)).await;
+    assert!(
+        matches!(&assessed.advice[0].text, crate::harness::Fact::Unavailable { why }
+        if why.contains("deadline"))
+    );
+    assert_eq!(mock_http::drain(&mut requests).len(), 1);
+    assert!(
+        matches!(agent.export_history("primary"), Err(crate::harness::SessionError::Busy(why))
+        if why.contains("round open")),
+        "a detached model round must block export"
+    );
+    release.notify_one();
+    within(async {
+        loop {
+            if agent
+                .export_history("primary")
+                .is_ok_and(|h| h.turns.len() == 1)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+/// A consultation carries the model-limit notice it acknowledges: a reset must not disappear
+/// merely because this opening asks for advice instead of working a request.
+#[tokio::test]
+async fn consultation_tells_the_model_of_a_queued_limit_reset() {
+    let (mut agent, mut requests) = agent_over(
+        "OUTRIG_TEST_ASSESS_LIMIT_NOTICE_KEY",
+        MODEL,
+        "max-tokens = 4096\nmodel-request-limit = 4",
+        vec![text_reply("first"), text_reply("advice")],
+    )
+    .await;
+    assert_eq!(round(&mut agent, "go").await, "first");
+    agent.reset_model_requests("primary", None).expect("reset");
+    let assessed = within(agent.assess(crate::harness::AssessOptions {
+        consult: true,
+        ..Default::default()
+    }))
+    .await;
+    assert_eq!(
+        assessed.advice[0].text,
+        crate::harness::Fact::Present("advice".into())
+    );
+    let recorded = mock_http::drain(&mut requests);
+    assert_eq!(recorded.len(), 2);
+    let sent = messages(&recorded[1]);
+    let opening = text_of(&sent.last().expect("consultation opening")["content"]);
+    assert!(opening.contains("reset"), "{opening}");
+}
+
+/// A threshold warning is as visible in a paid consultation as in a normal next round.
+#[tokio::test]
+async fn consultation_tells_the_model_of_a_queued_limit_warning() {
+    let (mut agent, mut requests) = agent_over(
+        "OUTRIG_TEST_ASSESS_LIMIT_WARNING_KEY",
+        MODEL,
+        "max-tokens = 4096\nmodel-request-limit = 3\nmodel-request-warnings = [2]",
+        vec![text_reply("first"), text_reply("advice")],
+    )
+    .await;
+    assert_eq!(round(&mut agent, "go").await, "first");
+    within(agent.assess(crate::harness::AssessOptions {
+        consult: true,
+        ..Default::default()
+    }))
+    .await;
+    let recorded = mock_http::drain(&mut requests);
+    assert_eq!(recorded.len(), 2);
+    let sent = messages(&recorded[1]);
+    let opening = text_of(&sent.last().expect("consultation opening")["content"]);
+    assert!(opening.contains("2 model requests remain"), "{opening}");
 }

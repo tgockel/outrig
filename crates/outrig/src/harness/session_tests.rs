@@ -266,3 +266,78 @@ mod e2e {
         assert_eq!(asked.load(Ordering::SeqCst), 0, "the resolver was asked");
     }
 }
+
+/// A cheap read of a session with no agents does not start a round or call a model.
+#[tokio::test]
+async fn assessing_without_consultation_does_not_start_work() {
+    let (addr, mut requests) = mock_http::start(Vec::new()).await;
+    let mut builder = SessionBuilder::new(config(addr, true), None, None)
+        .secrets(counting().0)
+        .no_primary();
+    let mut events = builder.subscribe();
+    let session = start(builder).await;
+    let before = session.roster().seq;
+    let mut seen = received(&mut events);
+    for _ in 0..10 {
+        let last = seen.last().expect("start emitted an event").id;
+        let assessment = within(session.assess(super::AssessOptions::default())).await;
+        assert_eq!(assessment.sequence, last);
+        let new = received(&mut events);
+        assert_eq!(new.len(), 1);
+        assert!(matches!(new[0].payload, Payload::ContinuationAssessed {
+            sequence, consulted: false, hook: false,
+        } if sequence == last));
+        seen.extend(new);
+        assert_eq!(assessment.roster.seq, before);
+        assert!(assessment.roster.agents.is_empty());
+        assert!(assessment.loops.is_empty());
+        assert!(assessment.advice.is_empty());
+        assert!(assessment.at <= std::time::SystemTime::now());
+    }
+    let huge = within(session.assess(super::AssessOptions {
+        deadline: std::time::Duration::MAX,
+        ..Default::default()
+    }))
+    .await;
+    assert!(huge.loops.is_empty(), "an enormous deadline must not panic");
+    let report = within(session.shutdown(DEFAULT_DRAIN)).await;
+    assert_eq!(report.stopped, Stopped::Proven);
+    seen.extend(received(&mut events));
+    assert!(
+        seen.iter().all(|event| !matches!(
+            event.payload,
+            Payload::ExecSubmitted { .. } | Payload::TurnCommitted { .. }
+        )),
+        "assessment started work"
+    );
+    assert!(mock_http::drain(&mut requests).is_empty(), "model called");
+}
+
+/// The interpreter, not a cached event tally, counts unread user messages.
+#[tokio::test]
+async fn assessment_reads_primary_channel_without_a_model_round() {
+    let (addr, mut requests) = mock_http::start(Vec::new()).await;
+    let builder =
+        SessionBuilder::new(config(addr, true), Some("coding"), None).secrets(counting().0);
+    let session = start(builder).await;
+    let user = session.user_channel().expect("primary user channel");
+    within(user.send("first")).await.expect("first message");
+    within(user.send("second")).await.expect("second message");
+    let assessed = within(session.assess(super::AssessOptions::default())).await;
+    assert_eq!(assessed.roster.agents.len(), 1);
+    assert!(assessed.slots.is_empty());
+    let loop_state = &assessed.loops[0];
+    assert_eq!(loop_state.agent, "primary");
+    assert_eq!(loop_state.tasks, super::Fact::Present(Vec::new()));
+    let super::Fact::Present(channels) = &loop_state.channels else {
+        panic!("channel count unavailable: {:?}", loop_state.channels);
+    };
+    let user = channels
+        .iter()
+        .find(|channel| channel.channel == "user")
+        .expect("user");
+    assert_eq!(user.delivered, 2);
+    assert_eq!(user.unread, 2);
+    assert!(mock_http::drain(&mut requests).is_empty());
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}

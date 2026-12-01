@@ -106,7 +106,6 @@ phase.
 
 | Task      | What it settles                                     |
 | --------- | ----------------------------------------------------|
-| `0003-60` | A session assesses the cost of sleeping             |
 | `0003-61` | The agent designates what survives                  |
 | `0003-62` | A cut on which history and bytes agree              |
 | `0003-63` | Save and sleep report truthfully                    |

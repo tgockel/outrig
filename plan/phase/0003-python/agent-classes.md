@@ -272,6 +272,10 @@ and answers by its delivery. Letting `complete` answer "the one outstanding requ
 
 ## The child's rounds
 
+A host-opened assessment or designation round does not count as an attempt to work the requests
+held by the child: neither its unchanged-request warning nor its cancellation follows from that
+round, and it moves no comparison baseline.
+
 A request child is driven by the host as every child is: a Rust runner calls the model and
 submits the child's Python (`0003-30`). What the request machinery adds is when a round starts and
 what the model is told.

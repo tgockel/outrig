@@ -376,6 +376,15 @@ leaves its request uncertain. The session's close drain may cut a call short reg
 timeout. The eight-call cap stays fixed; changing a slow store's timeout does not increase its
 concurrency.
 
+## Assessing a live session
+
+`Session::assess(AssessOptions::default()).await` reads a roster and bounded runtime facts without
+opening a model round or saving anything. A fact whose loop or writer did not answer is marked
+unavailable or timed out. Set `options.hook` to ask an agent class's optional `assess` method for
+application context, or `options.consult` to pay for a separate advisory model round. A host
+program calls `await session.assess(hook=True, consult=True)` for the same snapshot and advice.
+Neither form is a decision to shut down or resume the session.
+
 ## The container facade beside `harness`
 
 An application can run an engine of its own over the container facade beside one over `harness`,

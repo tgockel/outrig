@@ -208,6 +208,42 @@ pub(crate) async fn run(
         if children.closed() || children.released(&id) {
             return;
         }
+        if orienting.is_none()
+            && let Some(reply) = children.take_consultation(&id)
+        {
+            let count = agent.slot().limit().read();
+            if count.limit.is_some_and(|limit| count.spent >= limit) {
+                let _ = reply.send(Err("the agent is at its model-request limit".into()));
+                continue;
+            }
+            let opened = agent.history.next_round();
+            round = Some(opened);
+            if !children.advisory_opened(&id, opened) {
+                let _ = reply.send(Err("the agent was released before consultation".into()));
+                return;
+            }
+            drop(children);
+            let ended = agent.consult(false).await;
+            let Some(children) = registry.upgrade() else {
+                return;
+            };
+            let facts = ended.as_ref().ok().map(|finished| RoundFacts {
+                round: opened,
+                reply: finished.reply.clone(),
+                stopped: finished.stopped.clone(),
+                reasoning: finished.reasoning.clone(),
+                sends: children.sends_in(&id, opened),
+            });
+            children.round_ended(&id, facts);
+            let _ = reply.send(
+                ended
+                    .map(|finished| finished.reply)
+                    .map_err(|error| error.to_string()),
+            );
+            // Nothing about the requests was announced, answered or warned here. Preserve
+            // baseline, warning, and the readiness of a normal request-driven round.
+            continue;
+        }
         let open = children.open(&id);
         ending.retain(|(request, ..)| open.contains(request));
         if !ending.is_empty() {

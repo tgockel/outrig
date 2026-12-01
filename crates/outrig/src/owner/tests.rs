@@ -2423,6 +2423,8 @@ async fn a_live_call_still_running_at_shutdown_is_not_proven_stopped() {
                     session.inject("slow", Slow())
                     wait.raise_flag("injected")
                     await wait.flag("napping")
+                    assessed = await session.assess()
+                    open("assessed.json", "w").write(json.dumps(assessed["hosted"]))
             except outrig.ShutdownException as e:
                 print(json.dumps({
                     "verdict": e.report.verdict,
@@ -2444,6 +2446,15 @@ async fn a_live_call_still_running_at_shutdown_is_not_proven_stopped() {
     run_in(&bed, &interpreter, "a", "pass", "a-open").await;
     exec_in(&bed, &interpreter, "a", 2, "slow.nap(4)", "a-napped");
     let ran = bed.finish(program).await;
+    let assessed = written(&bed, "assessed.json");
+    assert!(
+        assessed
+            .as_array()
+            .is_some_and(|calls| calls.iter().any(|call| call["binding"] == "slow"
+                && call["live"] == true
+                && call["dispatched"] == true)),
+        "live call not in assessment: {assessed}"
+    );
     assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
     let lines = ran.json();
     let report = &lines[0];
@@ -3340,4 +3351,70 @@ async fn a_host_program_receives_and_answers_typed_questions() {
         ran.json()[0]["answered"],
         serde_json::json!([true, true, true])
     );
+}
+
+/// The Python owner gets the same stamped, empty roster and loop list a Rust owner reads from a
+/// new session without a primary; requesting the hook does not invent an application result.
+#[tokio::test]
+async fn python_owner_reads_advisory_assessment() {
+    let bed = Bed::new();
+    bed.write(
+        "assesses.py",
+        r#"
+        import asyncio, json, outrig
+
+        async def main():
+            async with outrig.Session() as session:
+                first = await session.assess()
+                second = await session.assess(hook=True, deadline=0.25)
+                print(json.dumps([first, second]), flush=True)
+
+        asyncio.run(main())
+        "#,
+    );
+    let program = bed
+        .start("assesses.py", bed.config("", false), bed.sessions(), |p| p)
+        .await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    let read = &ran.json()[0];
+    let rows = read.as_array().expect("assessments");
+    for row in rows {
+        assert_eq!(row["roster"]["agents"], serde_json::json!([]));
+        assert_eq!(row["loops"], serde_json::json!([]));
+        assert_eq!(row["slots"], serde_json::json!([]));
+        assert_eq!(row["live_objects"], serde_json::json!([]));
+        assert!(row["sequence"].as_u64().is_some());
+        assert!(row["at"].as_f64().is_some());
+    }
+    assert!(rows[1]["sequence"].as_u64() > rows[0]["sequence"].as_u64());
+}
+
+/// An idle live object is still a known writer in a Python owner's assessment.
+#[tokio::test]
+async fn assessment_names_an_idle_live_object() {
+    let bed = Bed::new();
+    bed.write(
+        "live-assess.py",
+        r#"
+        import asyncio, json, outrig
+        async def main():
+            session = outrig.Session()
+            session.inject("store", object())
+            async with session:
+                print(json.dumps((await session.assess())["live_objects"]))
+        asyncio.run(main())
+        "#,
+    );
+    let program = bed
+        .start(
+            "live-assess.py",
+            bed.config("", false),
+            bed.sessions(),
+            |p| p,
+        )
+        .await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(ran.json(), [serde_json::json!(["store"])]);
 }

@@ -179,3 +179,48 @@ Each is a mock-driven test unless it says otherwise.
   flight, which the facts read.
 - `crates/outrig/src/agent/runner.rs`, `children.rs`, `orientation.rs`; `crates/outrig/src/python/
   host.rs`, `hosted.rs`, `outrig/_interpreter.py`, `outrig/_agents.py`, `outrig/_host.py`.
+
+## Decisions
+
+- Consultation openings include pending model-request notices through the same `orientation::told`
+  path as normal rounds. The round acknowledges only notices the model was actually sent. A
+  primary's export holds its conversation gate throughout the export: a consultation that outlives
+  the owner's deadline still makes `export_history` Busy until the round ends.
+- A host owner's assessment collector holds the session only until it queues a reply. A separate
+  writer, which owns no session reference, can wait on output backpressure while shutdown starts
+  and stops resources. Its replies drain before the shutdown report, preserving framing and order.
+- Timed-out hook queries retire their registrations on drop; kernel retirement removes any that
+  remain. The hook can still finish later. Exception formatting uses the safe interpreter helper,
+  and a reply past the host's encoded-byte limit becomes a small explicit error rather than an
+  unanswered query. The encoded-byte check uses the interpreter's reserve-aware retry, without
+  reinvoking the hook if the first encoding ran out of memory. Rust deadlines above 60 seconds
+  are clamped, avoiding instant overflow.
+- Optional consultation queues a separate advisory round in each root's runner, or runs one
+  serialized against the primary's normal rounds with a shared conversation gate. A deadline
+  ends only the owner's wait; the queued or running model round remains. A child's runner records
+  the round but preserves its request baseline and warning state, so a request gets precisely the
+  normal nudge, warning, then cancellation sequence after the consultation. The registry marks
+  the round advisory, omitting its number even from a request that arrives during it. The
+  consultation opening never names requests.
+- Owner assessments run on their own tasks so a shutdown command can close admission while a
+  probe is pending. The lifecycle's reusable close token ends unread fact probes immediately;
+  an assessment's model round, if opened, runs on and its advice is discarded. Shutdown waits
+  for assessment replies before consuming the session, without holding up the close itself.
+- Child request IDs are read from the registry's request records, not inferred from the roster's
+  counts or from events; hosted calls come from each relay's live call map, including calls still
+  queued and calls the host program serves. A callable proxy can expose its operation as `call`
+  with no member, even when Python invoked it through `fx.record(...)`.
+- The Python owner's `session.assess` request returns the same structured roster, facts and
+  advisory replies the Rust `Assessment` holds as JSON.
+- The optional base-class hook is `assess`. A subclass can override it synchronously or
+  asynchronously; its returned data must belong to the serializable subset. An absent instance
+  or the default hook returns `None`. Exceptions are reported by type, and an unresponsive loop
+  is timed out against the shared deadline. A root constructed by a host Python program has
+  no `self` in its child kernel; its hook result is `None`, not a cross-thread call to the host
+  program's instance. A root constructed inside its kernel (`Session::construct`) has `self`.
+- The facts-only assessment reads the roster once, stamps it with the last published event and
+  wall time, then reads occupied slots under the interpreter's lock. Loop task names and channel
+  counts are queried concurrently against one shared deadline. A kernel that fails or misses the
+  bound is reported as unavailable or timed out, never reconstructed from the event stream.
+- `continuation.assessed` is emitted *after* the read and carries the pre-event sequence, so the
+  stamp identifies what preceded the assessment rather than the diagnostic about the assessment.

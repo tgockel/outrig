@@ -343,6 +343,14 @@ pub(crate) struct Tasks {
     pub(crate) more: usize,
 }
 
+/// What an optional application hook returned, or why it could not return data.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ApplicationResult {
+    pub(crate) data: Option<Value>,
+    pub(crate) error: Option<String>,
+    pub(crate) ran: bool,
+}
+
 /// What the interpreter read of a regular file.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct FileText {
@@ -574,6 +582,10 @@ enum Query {
     Post(oneshot::Sender<Result<usize, String>>),
     Pending(oneshot::Sender<Channels>),
     Tasks(oneshot::Sender<Tasks>),
+    Assessment {
+        agent: Arc<str>,
+        waiter: oneshot::Sender<ApplicationResult>,
+    },
     /// A file read: what the interpreter made of it, or why it could not.
     File(oneshot::Sender<Result<Option<FileText>, String>>),
     /// Bindings declared: every kernel has a stub of each.
@@ -663,6 +675,12 @@ enum Reply {
         id: ExecId,
         #[serde(flatten)]
         tasks: Tasks,
+    },
+    /// The result of the optional application hook, or the exception it raised.
+    Assessment {
+        id: ExecId,
+        #[serde(flatten)]
+        result: ApplicationResult,
     },
     /// The answer to a file read: the file, when there was a regular file, or
     /// why there is none to give.
@@ -1134,6 +1152,15 @@ impl Interpreter {
         }
     }
 
+    /// Executions holding a kernel slot now, read under the same lock that changes them.
+    pub(crate) fn occupied_slots(&self) -> Vec<(String, ExecId)> {
+        lock(&self.table)
+            .kernels
+            .iter()
+            .filter_map(|(agent, kernel)| Some((agent.to_string(), kernel.slot.as_ref()?.id)))
+            .collect()
+    }
+
     /// Hand each line a kernel sends about child agents to `lines`, from now
     /// on.
     pub(crate) fn attach_children(&self, lines: ChildLines) {
@@ -1424,6 +1451,39 @@ impl Interpreter {
     /// loop is not turning.
     pub(crate) async fn tasks(&self) -> Result<Tasks, InterpreterError> {
         self.query("tasks", Query::Tasks).await
+    }
+
+    /// The hook queries still registered for this agent, for tests of timeout and retirement.
+    #[cfg(test)]
+    pub(crate) fn pending_assessments(&self) -> usize {
+        lock(&self.table)
+            .queries
+            .values()
+            .filter(
+                |query| matches!(query, Query::Assessment { agent, .. } if agent == &self.agent),
+            )
+            .count()
+    }
+
+    /// Run the optional application assessment hook on this agent's loop.
+    /// `None` if this agent has no instance, or the base method returned none.
+    pub(crate) async fn assess(&self) -> Result<ApplicationResult, InterpreterError> {
+        let (waiter, receiver) = oneshot::channel();
+        let id = self.ask(
+            json!({"t": "assess"}),
+            Query::Assessment {
+                agent: Arc::clone(&self.agent),
+                waiter,
+            },
+            |_, _| {},
+        )?;
+        // When the owner gives up waiting, the hook may keep running, but its reply no longer
+        // owns a registration in the host's query table.
+        let _registration = AssessmentRegistration {
+            table: Arc::clone(&self.table),
+            id,
+        };
+        answer(&self.table, receiver).await
     }
 
     /// The text of the regular file at `path` in the interpreter's container,
@@ -2330,6 +2390,25 @@ impl Table {
         if let Some(waiter) = self.ending.remove(agent) {
             let _ = waiter.send(());
         }
+        self.queries.retain(|_, query| {
+            !matches!(query, Query::Assessment { agent: owner, .. } if owner.as_ref() == agent)
+        });
+    }
+}
+
+/// A timed-out or abandoned hook query releases only its host registration. The Python hook
+/// may finish later, and its late answer is ignored without cancelling its permitted work.
+struct AssessmentRegistration {
+    table: Arc<Mutex<Table>>,
+    id: ExecId,
+}
+
+impl Drop for AssessmentRegistration {
+    fn drop(&mut self) {
+        let mut table = lock(&self.table);
+        if matches!(table.queries.get(&self.id), Some(Query::Assessment { .. })) {
+            table.queries.remove(&self.id);
+        }
     }
 }
 
@@ -2722,6 +2801,12 @@ fn dispatch(table: &Mutex<Table>, lines: &Lines, line: &[u8]) {
                 let _ = waiter.send(channels);
             }
             _ => tracing::warn!("ignored pending counts {id}, which nothing asked for"),
+        },
+        Reply::Assessment { id, result } => match lock(table).queries.remove(&id) {
+            Some(Query::Assessment { waiter, .. }) => {
+                let _ = waiter.send(result);
+            }
+            _ => tracing::warn!("ignored application assessment {id}, which nothing asked for"),
         },
         Reply::Tasks { id, tasks } => match lock(table).queries.remove(&id) {
             Some(Query::Tasks(waiter)) => {

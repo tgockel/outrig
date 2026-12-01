@@ -1348,6 +1348,25 @@ class Session:
             raise TypeError(f"{agent!r} is no outrig.Agent this program constructed in this session")
         return root
 
+    async def assess(self, *, deadline=2.0, hook=False, consult=False):
+        """Read a stamped, non-mutating assessment from the host. `hook=True` also invokes the
+        optional `outrig.Agent.assess` method in each agent's kernel. `deadline` is a number of
+        seconds between 0 and 60, shared by every part of the assessment.
+        A root constructed in the host program has no `self` in its child kernel and returns no
+        application context; a root constructed in its kernel can implement the hook.
+        Neither this read nor the hook prepares or saves the session. `consult=True` asks
+        the primary (or each root when none exists) for model advice, at the cost of a round.
+        """
+        if not isinstance(deadline, (int, float)) or isinstance(deadline, bool):
+            raise TypeError("deadline must be a number of seconds")
+        if not isinstance(hook, bool) or not isinstance(consult, bool):
+            raise TypeError("hook and consult must be booleans")
+        answer = await asyncio.wrap_future(_connection.post(
+            "session.assess", session=self._handle,
+            deadline=deadline, hook=hook, consult=consult,
+        ))
+        return answer["assessment"]
+
     async def export_history(self, agent):
         """The conversation of `agent`, an `outrig.Agent` this program constructed in this session,
         as a dict in OutRig's own format: every turn under its id, the turns it promoted, what each

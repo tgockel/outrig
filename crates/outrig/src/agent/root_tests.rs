@@ -25,8 +25,8 @@ use crate::harness::event::RequestEnd;
 use crate::harness::services_tests::Fixture;
 use crate::harness::skills::DirectorySource;
 use crate::harness::{
-    ApplicationSpec, Argument, ConstructSpec, Facility, RootError, RootHandle, Service,
-    SessionBuilder, SessionError, Verdict,
+    ApplicationSpec, Argument, AssessOptions, ConstructSpec, Facility, Fact, RootError, RootHandle,
+    Service, SessionBuilder, SessionError, Verdict,
 };
 use crate::python::testing::{pip_env, py, wheel_links, within};
 
@@ -61,10 +61,82 @@ class Reviewer(outrig.Agent):
     def describe(self):
         return "a reviewer"
 
+    def assess(self):
+        return {"index": "stale"}
+
     @outrig.agent
     async def review(self, path: str) -> Verdict:
         """Review the file at `path`."""
         ...
+
+
+# A reserved base method cannot be declared as a request channel.
+try:
+    class InvalidAssessment(outrig.Agent):
+        """ROLE invalid assessment."""
+
+        @outrig.agent
+        async def assess(self, value: str) -> str:
+            """The base method, not a request channel."""
+            ...
+except TypeError as exc:
+    assert "cannot be named 'assess'" in str(exc), str(exc)
+else:
+    raise AssertionError("assess was accepted as a request channel")
+
+
+class AssessmentSlow(Reviewer):
+    """ROLE assessment slow. The optional hook does not answer at once."""
+
+    async def assess(self):
+        await asyncio.sleep(1)
+        return {"index": "late"}
+
+
+class AssessmentRetry(Reviewer):
+    """ROLE assessment retry. Encoding needs the interpreter's memory reserve."""
+
+    def assess(self):
+        import sys
+        machine = sys.modules["__main__"]
+        original = machine._refuse_long
+        def once(*args, **kwargs):
+            machine._refuse_long = original
+            raise MemoryError("one attempted encoding")
+        machine._refuse_long = once
+        self.assess_calls = getattr(self, "assess_calls", 0) + 1
+        return {"index": self.assess_calls}
+
+
+class AssessmentLarge(Reviewer):
+    """ROLE assessment large. The hook's JSON escaping crosses the reply limit."""
+
+    def assess(self):
+        return {"index": "€" * 3_000_000}
+
+
+class AssessmentBrokenMessage(Reviewer):
+    """ROLE assessment broken message. The hook's exception cannot be formatted."""
+
+    def assess(self):
+        class Broken(Exception):
+            def __str__(self):
+                raise RuntimeError("cannot format")
+        raise Broken()
+
+
+class AssessmentInvalid(Reviewer):
+    """ROLE assessment invalid. The hook returns data outside the serializable subset."""
+
+    def assess(self):
+        return object()
+
+
+class AssessmentRaising(Reviewer):
+    """ROLE assessment raising. The optional hook raises."""
+
+    def assess(self):
+        raise ValueError("bad index")
 
 
 class Holder(outrig.Agent):
@@ -969,6 +1041,18 @@ async fn a_root_ends_by_its_release_or_the_sessions_close() {
     let open = released.request("review", json!("a.py")).expect("sent");
     let left = kept.request("review", json!("b.py")).expect("sent");
     tree.seen("round.started", 4).await;
+    let assessment = within(tree.session.assess(AssessOptions::default())).await;
+    assert!(
+        assessment
+            .child_requests
+            .iter()
+            .any(|request| request.agent == agent_of(&kept)
+                && request.channel.as_deref() == Some("review")
+                && Some(request.id) == left.id().map(|id| id.get())
+                && request.position == "unread"),
+        "request not in registry assessment: {:?}",
+        assessment.child_requests
+    );
     within(released.release()).await;
     assert!(
         matches!(within(open.outcome()).await, Err(RootError::Released(_))),
@@ -1824,5 +1908,426 @@ async fn an_export_is_refused_while_the_roots_round_runs_and_not_for_another_roo
     tree.session.close_admission();
     let conversation = exported(&tree.session, &busy).await;
     assert_eq!(conversation.turns.len(), 1, "its orienting round's turn");
+    tree.end().await;
+}
+
+/// A requested hook runs on the instance's loop and returns data, a typed exception, or a
+/// deadline; the base method contributes none for an instance without an override.
+#[tokio::test]
+async fn application_assessment_is_optional_bounded_and_preserves_errors() {
+    let (tree, _app) = owned(
+        "OUTRIG_TEST_ROOT_ASSESS_HOOK_KEY",
+        "",
+        vec![
+            (
+                "ROLE reviewer",
+                ready_then(scripted(vec![text_reply("done")])),
+            ),
+            (
+                "ROLE assessment slow",
+                ready_then(scripted(vec![text_reply("done")])),
+            ),
+            (
+                "ROLE assessment retry",
+                ready_then(scripted(vec![text_reply("done")])),
+            ),
+            (
+                "ROLE assessment large",
+                ready_then(scripted(vec![text_reply("done")])),
+            ),
+            (
+                "ROLE assessment broken message",
+                ready_then(scripted(vec![text_reply("done")])),
+            ),
+            (
+                "ROLE assessment invalid",
+                ready_then(scripted(vec![text_reply("done")])),
+            ),
+            (
+                "ROLE assessment raising",
+                ready_then(scripted(vec![text_reply("done")])),
+            ),
+            (
+                "ROLE holder",
+                ready_then(scripted(vec![text_reply("done")])),
+            ),
+        ],
+        |builder| builder,
+    )
+    .await;
+    let cases = [
+        ("Reviewer", "value"),
+        ("AssessmentSlow", "timeout"),
+        ("AssessmentRaising", "error"),
+        ("AssessmentInvalid", "invalid"),
+        ("AssessmentBrokenMessage", "broken"),
+        ("AssessmentLarge", "large"),
+        ("AssessmentRetry", "retry"),
+        ("Holder", "none"),
+    ];
+    for (class, expected) in cases {
+        let spec = if class == "Holder" {
+            ConstructSpec::new("review.agents:Holder", "fast")
+                .arg("task", Argument::data(json!({"title": "t", "priority": 1})))
+        } else {
+            ConstructSpec::new(format!("review.agents:{class}"), "fast")
+                .arg("task", Argument::data(json!({"title": "t", "priority": 1})))
+        };
+        let root = within(tree.session.construct(spec))
+            .await
+            .expect("construct");
+        within(root.ready()).await.expect("orienting round");
+        let id = agent_of(&root);
+        let assessed = within(tree.session.assess(AssessOptions {
+            hook: true,
+            consult: false,
+            deadline: std::time::Duration::from_millis(if expected == "timeout" {
+                100
+            } else {
+                3000
+            }),
+        }))
+        .await;
+        let application = assessed
+            .loops
+            .iter()
+            .find(|row| row.agent == id)
+            .and_then(|row| row.application.as_ref())
+            .expect("hook result");
+        assert_eq!(
+            assessed
+                .loops
+                .iter()
+                .find(|row| row.agent == id)
+                .unwrap()
+                .hook_ran,
+            if expected == "timeout" {
+                None
+            } else {
+                Some(true)
+            },
+            "{class}: {application:?}"
+        );
+        match expected {
+            "value" => assert_eq!(*application, Fact::Present(Some(json!({"index": "stale"})))),
+            "none" => assert_eq!(*application, Fact::Present(None)),
+            "timeout" => assert_eq!(*application, Fact::TimedOut),
+            "error" => assert!(
+                matches!(application, Fact::Unavailable { why }
+                if why.contains("ValueError: bad index")),
+                "{application:?}"
+            ),
+            "retry" => assert_eq!(*application, Fact::Present(Some(json!({"index": 1})))),
+            "large" => assert!(
+                matches!(application, Fact::Unavailable { why }
+                if why.contains("reply limit")),
+                "{application:?}"
+            ),
+            "broken" => assert!(
+                matches!(application, Fact::Unavailable { why }
+                if why.contains("Broken") && why.contains("could not be read")),
+                "{application:?}"
+            ),
+            "invalid" => assert!(
+                matches!(application, Fact::Unavailable { why }
+                if why.contains("TypeError") && why.contains("serializable subset")),
+                "{application:?}"
+            ),
+            _ => unreachable!(),
+        }
+        if expected == "timeout" {
+            let kernel = tree.session.interpreter().for_agent(&id);
+            assert_eq!(
+                kernel.pending_assessments(),
+                0,
+                "timed-out hook retained a query"
+            );
+        }
+        within(root.release()).await;
+        if expected == "timeout" {
+            assert_eq!(
+                tree.session
+                    .interpreter()
+                    .for_agent(&id)
+                    .pending_assessments(),
+                0,
+                "released root retained a hook query"
+            );
+        }
+    }
+    let (_, events, _) = tree.end().await;
+    assert!(
+        kind(&events, "continuation.assessed", None)
+            .iter()
+            .any(|event| data(event)["hook"] == true),
+        "no confirmed hook diagnostic"
+    );
+}
+
+/// A session without a primary consults its roots, not local request children; the runner's
+/// advisory round leaves the ordinary request baseline alone.
+#[tokio::test]
+async fn consulting_a_root_opens_one_advisory_round() {
+    let (tree, _app) = owned(
+        "OUTRIG_TEST_ROOT_CONSULT_KEY",
+        "",
+        vec![(
+            "ROLE reviewer",
+            ready_then(scripted(vec![text_reply("restore is cheap")])),
+        )],
+        |builder| builder,
+    )
+    .await;
+    let root = within(tree.session.construct(reviewer()))
+        .await
+        .expect("root");
+    within(root.ready()).await.expect("oriented");
+    let options = AssessOptions {
+        consult: true,
+        ..Default::default()
+    };
+    let assessed = within(tree.session.assess(options)).await;
+    assert_eq!(assessed.advice.len(), 1);
+    assert_eq!(assessed.advice[0].agent, agent_of(&root));
+    assert_eq!(
+        assessed.advice[0].text,
+        Fact::Present("restore is cheap".into())
+    );
+    let (_, events, requests) = tree.end().await;
+    let assessed_events = kind(&events, "continuation.assessed", None);
+    assert_eq!(assessed_events.len(), 1);
+    assert_eq!(data(assessed_events[0])["consulted"], true);
+    let root_calls = of_agent(&requests, "ROLE reviewer");
+    assert_eq!(root_calls.len(), 2);
+    assert_eq!(
+        opening(root_calls[1]),
+        format!("[outrig] {}.", crate::harness::assessment::CONSULT_OPENING)
+    );
+}
+
+/// A consultation that misses the bound reports unavailable; its round is not aborted just
+/// because the owner stopped waiting for advice.
+#[tokio::test]
+async fn consultation_deadline_does_not_cancel_the_roots_round() {
+    let (tree, _app) = owned(
+        "OUTRIG_TEST_ROOT_CONSULT_TIMEOUT_KEY",
+        "",
+        vec![("ROLE reviewer", stalling())],
+        |builder| builder,
+    )
+    .await;
+    let root = within(tree.session.construct(reviewer()))
+        .await
+        .expect("root");
+    within(root.ready()).await.expect("oriented");
+    let assessed = within(tree.session.assess(AssessOptions {
+        deadline: std::time::Duration::from_millis(30),
+        consult: true,
+        hook: false,
+    }))
+    .await;
+    assert!(
+        matches!(&assessed.advice[0].text, Fact::Unavailable { why }
+        if why.contains("deadline")),
+        "{:?}",
+        assessed.advice
+    );
+    tree.seen("round.started", 2).await;
+    let (_, _, requests) = tree.end().await;
+    assert_eq!(of_agent(&requests, "ROLE reviewer").len(), 2);
+}
+
+/// A consultation queued while a request round is ending is not its warning round: the
+/// following ordinary warning still happens, and only that warning can trigger cancellation.
+#[tokio::test]
+async fn consultation_does_not_advance_a_request_warning_baseline() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (ordered, started, proceed) = (
+        Arc::clone(&calls),
+        Arc::clone(&entered),
+        Arc::clone(&release),
+    );
+    let responder: Responder = Arc::new(move |_| {
+        let n = ordered.fetch_add(1, Ordering::SeqCst);
+        let entered = Arc::clone(&started);
+        let release = Arc::clone(&proceed);
+        Box::pin(async move {
+            match n {
+                0 => submit("c1", &py("d = await runtime.channels['review'].receive()")),
+                1 => {
+                    entered.notify_one();
+                    release.notified().await;
+                    text_reply("taken")
+                }
+                2 => text_reply("advice"),
+                _ => text_reply("unchanged"),
+            }
+        })
+    });
+    let (tree, _app) = owned(
+        "OUTRIG_TEST_ROOT_CONSULT_EXEMPT_KEY",
+        "",
+        vec![("ROLE reviewer", ready_then(responder))],
+        |builder| builder,
+    )
+    .await;
+    let root = within(tree.session.construct(reviewer()))
+        .await
+        .expect("root");
+    within(root.ready()).await.expect("oriented");
+    let request = root.request("review", json!("a.py")).expect("sent");
+    within(entered.notified()).await;
+    let options = AssessOptions {
+        consult: true,
+        ..Default::default()
+    };
+    let assessment = tree.session.assess(options);
+    let freeing = async {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        release.notify_one();
+    };
+    let (assessment, ()) = within(async { tokio::join!(assessment, freeing) }).await;
+    assert_eq!(assessment.advice[0].text, Fact::Present("advice".into()));
+    let Err(RootError::Cancelled(why)) = within(request.outcome()).await else {
+        panic!("the request was not cancelled after the warning");
+    };
+    assert!(why.contains("without answering it"), "{why}");
+    let (_, events, requests) = tree.end().await;
+    let rounds = of_agent(&requests, "ROLE reviewer");
+    assert_eq!(rounds.len(), 6, "{rounds:?}");
+    assert!(opening(rounds[3]).contains("nothing is being saved"));
+    assert!(
+        opening(rounds[5]).contains("cancelled"),
+        "{}",
+        opening(rounds[5])
+    );
+    let ended = kind(&events, "agent.request.ended", None);
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    let result = data(ended[0]);
+    let counted = result["rounds"].as_array().expect("rounds");
+    assert!(
+        !counted.contains(&json!(3)),
+        "advisory round was counted on the request: {counted:?}"
+    );
+    let cancelled = kind(&events, "agent.request.cancelled", None);
+    assert_eq!(cancelled.len(), 1, "{cancelled:?}");
+    let completed = kind(&events, "model.round.completed", None);
+    assert!(
+        completed
+            .last()
+            .is_some_and(|round| cancelled[0].id > round.id),
+        "request ended before the warning round finished"
+    );
+}
+
+/// Admission closing while the consultation's model call is open ends the owner's wait, not
+/// the already-open round. Its answer cannot be mistaken for advice at the close.
+#[tokio::test]
+async fn consultation_in_progress_at_close_discards_its_advice() {
+    let (tree, _app) = owned(
+        "OUTRIG_TEST_ROOT_CONSULT_CLOSE_KEY",
+        "",
+        vec![("ROLE reviewer", stalling())],
+        |builder| builder,
+    )
+    .await;
+    let root = within(tree.session.construct(reviewer()))
+        .await
+        .expect("root");
+    within(root.ready()).await.expect("oriented");
+    let assessment = tree.session.assess(AssessOptions {
+        deadline: std::time::Duration::from_secs(10),
+        consult: true,
+        hook: false,
+    });
+    let close = async {
+        tree.seen("round.started", 2).await;
+        tree.session.close_admission();
+    };
+    let (assessed, ()) = within(async { tokio::join!(assessment, close) }).await;
+    assert!(
+        matches!(&assessed.advice[0].text, Fact::Unavailable { why }
+        if why.contains("closing")),
+        "{:?}",
+        assessed.advice
+    );
+    let (_, _, requests) = tree.end().await;
+    assert_eq!(of_agent(&requests, "ROLE reviewer").len(), 2);
+}
+
+/// A session with no primary asks every root once, not just the first one or its local children.
+#[tokio::test]
+async fn consultation_reaches_each_root_without_a_primary() {
+    let responder: Responder = Arc::new(|_| Box::pin(async { text_reply("advice") }));
+    let (tree, _app) = owned(
+        "OUTRIG_TEST_ROOT_CONSULT_ALL_KEY",
+        "",
+        vec![("ROLE reviewer", ready_then(responder))],
+        |builder| builder,
+    )
+    .await;
+    let first = within(tree.session.construct(reviewer()))
+        .await
+        .expect("first root");
+    let second = within(tree.session.construct(reviewer()))
+        .await
+        .expect("second root");
+    within(first.ready()).await.expect("first ready");
+    within(second.ready()).await.expect("second ready");
+    let assessed = within(tree.session.assess(AssessOptions {
+        consult: true,
+        ..Default::default()
+    }))
+    .await;
+    assert_eq!(assessed.advice.len(), 2);
+    assert_eq!(assessed.advice[0].agent, agent_of(&first));
+    assert_eq!(assessed.advice[1].agent, agent_of(&second));
+    assert!(
+        assessed
+            .advice
+            .iter()
+            .all(|advice| advice.text == Fact::Present("advice".into()))
+    );
+    let (_, _, requests) = tree.end().await;
+    assert_eq!(of_agent(&requests, "ROLE reviewer").len(), 4);
+}
+
+/// Releasing a kernel while its hook is suspended forgets the host registration even if no
+/// assessment reply can come from a cancelled Python coroutine.
+#[tokio::test]
+async fn a_released_root_forgets_its_unanswered_hook_query() {
+    let (tree, _app) = owned(
+        "OUTRIG_TEST_ASSESS_RELEASE_QUERY_KEY",
+        "",
+        vec![(
+            "ROLE assessment slow",
+            ready_then(scripted(vec![text_reply("done")])),
+        )],
+        |builder| builder,
+    )
+    .await;
+    let spec = ConstructSpec::new("review.agents:AssessmentSlow", "fast")
+        .arg("task", Argument::data(json!({"title": "t", "priority": 1})));
+    let root = within(tree.session.construct(spec)).await.expect("root");
+    within(root.ready()).await.expect("ready");
+    let agent = agent_of(&root);
+    let kernel = tree.session.interpreter().for_agent(&agent);
+    let awaiting = tokio::spawn({
+        let kernel = kernel.clone();
+        async move { kernel.assess().await }
+    });
+    within(async {
+        while kernel.pending_assessments() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    within(root.release()).await;
+    assert_eq!(kernel.pending_assessments(), 0);
+    assert!(within(awaiting).await.expect("join").is_err());
     tree.end().await;
 }

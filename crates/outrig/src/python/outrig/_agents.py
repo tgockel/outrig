@@ -1093,13 +1093,11 @@ class Agent(metaclass=_Attaching):
     released or the session ends. The metaclass derives from `abc.ABCMeta`, so abstract mixins work;
     a mixin whose metaclass is another raises `TypeError` as the class is made.
 
-    In a program `outrig run-new` runs on the host, `Reviewer(**inputs, model=None, session=None)`
-    is constructed on the running event loop its handles belong to, and its child is a root child of
-    `session`, the current `outrig.Session` when not given, on `model` or `default-model`. Its types
-    reach the child as data, and each reply is decoded here, into this program's own. The instance
-    stays here, so its child has no `self`, and one collected unreleased is released then. Construct
-    it, and leave its `async with`, inside the session's, whose exit releases it. `session=` and
-    `history=`, what `Session.export_history` returned, are the host's; `facilities=`, a kernel's.
+    In a host program, `Reviewer(session=...)` starts a root child of that session (or the current
+    session), on `model` or `default-model`. Its types cross as data, and replies are decoded in
+    the program. The instance stays on the host, so its child has no `self`. Construct it inside
+    the session's `async with`; releasing either ends the child. `session=` and `history=` are
+    host-only; `facilities=` is a kernel's.
     """
 
     # What the runtime keeps of the instance, once it is attached; and the request channels its
@@ -1139,6 +1137,12 @@ class Agent(metaclass=_Attaching):
         # instance with, once its construction has finished.
         self._outrig_facilities = None if facilities is None else dict(facilities)
         self._outrig_given = (inputs, model, session, self._outrig_facilities, limited, history)
+
+    def assess(self):
+        """Optional application assessment context: serializable data or None. May be async.
+        Repeated calls must not prepare or save work.
+        """
+        return None
 
     @property
     def facilities(self):

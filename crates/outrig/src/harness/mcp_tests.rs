@@ -930,6 +930,23 @@ async fn writers_are_read_from_the_declarations() {
             .mcp("viewing", McpServiceSpec::sidecar(viewing(&[]))),
     )
     .await;
+    let assessed = within(session.assess(super::AssessOptions::default())).await;
+    assert_eq!(assessed.mcp.len(), 6);
+    assert_eq!(assessed.mcp_writers.len(), 6);
+    assert!(
+        assessed
+            .mcp_writers
+            .iter()
+            .any(|writer| writer.service == "cmd" && writer.placement == McpPlacementKind::Command)
+    );
+    assert!(
+        assessed
+            .mcp_writers
+            .iter()
+            .any(|writer| writer.service == "rw" && writer.placement == McpPlacementKind::Sidecar)
+    );
+    let json = assessed.json();
+    assert_eq!(json["mcp_writers"][0]["pauseable"], false);
     let writers: HashMap<String, McpWrites> = session
         .mcp()
         .writers()
@@ -1148,6 +1165,15 @@ async fn a_stop_ends_calls_and_the_container() {
     let mcp = session.mcp().clone();
     let mut slow = session.interpreter().submit("err(side.slow)").unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
+    let assessed = within(session.assess(super::AssessOptions::default())).await;
+    assert!(
+        assessed
+            .services
+            .iter()
+            .any(|call| call.service == "side" && call.method == "slow" && call.dispatched),
+        "MCP call not in flight: {:?}",
+        assessed.services
+    );
     let stopped = mcp.quiesce("side", Quiesce::Stop, Duration::ZERO).await;
     assert!(
         matches!(stopped, QuiesceOutcome::Quiesced { .. }),

@@ -513,6 +513,14 @@ pub struct McpWriter {
 }
 
 impl McpWriter {
+    /// Whether its sidecar can be paused independently of the primary container.
+    pub fn can_pause(&self) -> bool {
+        matches!(
+            self.placement,
+            McpPlacementKind::Sidecar | McpPlacementKind::PrimaryView
+        )
+    }
+
     /// Whether it can write anything the session mounts.
     pub fn is_writer(&self) -> bool {
         self.writes != McpWrites::Nothing

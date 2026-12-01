@@ -283,6 +283,20 @@ Replace the model-request limit of `agent` with `limit`, an int of at least 1, k
 its count: otherwise as `reset_model_requests`. A limit at or below the count leaves the
 agent at its limit.
 
+#### `outrig.Session.assess`
+
+```python
+async def assess(self, *, deadline=2.0, hook=False, consult=False): ...
+```
+
+Read a stamped, non-mutating assessment from the host. `hook=True` also invokes the
+optional `outrig.Agent.assess` method in each agent's kernel. `deadline` is a number of
+seconds between 0 and 60, shared by every part of the assessment.
+A root constructed in the host program has no `self` in its child kernel and returns no
+application context; a root constructed in its kernel can implement the hook.
+Neither this read nor the hook prepares or saves the session. `consult=True` asks
+the primary (or each root when none exists) for model advice, at the cost of a round.
+
 #### `outrig.Session.export_history`
 
 ```python
@@ -1157,13 +1171,20 @@ is attached at once, and its child runs on if the constructor then raises, until
 released or the session ends. The metaclass derives from `abc.ABCMeta`, so abstract mixins work;
 a mixin whose metaclass is another raises `TypeError` as the class is made.
 
-In a program `outrig run-new` runs on the host, `Reviewer(**inputs, model=None, session=None)`
-is constructed on the running event loop its handles belong to, and its child is a root child of
-`session`, the current `outrig.Session` when not given, on `model` or `default-model`. Its types
-reach the child as data, and each reply is decoded here, into this program's own. The instance
-stays here, so its child has no `self`, and one collected unreleased is released then. Construct
-it, and leave its `async with`, inside the session's, whose exit releases it. `session=` and
-`history=`, what `Session.export_history` returned, are the host's; `facilities=`, a kernel's.
+In a host program, `Reviewer(session=...)` starts a root child of that session (or the current
+session), on `model` or `default-model`. Its types cross as data, and replies are decoded in
+the program. The instance stays on the host, so its child has no `self`. Construct it inside
+the session's `async with`; releasing either ends the child. `session=` and `history=` are
+host-only; `facilities=` is a kernel's.
+
+#### `outrig.Agent.assess`
+
+```python
+def assess(self): ...
+```
+
+Optional application assessment context: serializable data or None. May be async.
+Repeated calls must not prepare or save work.
 
 #### `outrig.Agent.facilities`
 

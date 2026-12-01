@@ -431,6 +431,12 @@ three times for one call before the rejection ends it.
 - `model.limit.reset` -- the session's owner reset the subject's count, or raised its limit:
   `spent_before`, `limit_before`, `spent_after`, `limit_after`, a limit `null` for none. Its
   model is told once, as a warning is. Only the owner can: no agent's code lifts a limit.
+- `continuation.assessed` -- the owner read an advisory assessment. `sequence` is the latest
+  published event at the read, before this diagnostic; `consulted` says whether an agent was
+  selected for a model consultation, and `hook` whether any hook was confirmed to have run. A
+  timed-out hook may have run, and its `application` fact reports the uncertainty. No save or
+  preparation follows from
+  this event.
 - `history.exported` -- the session's owner exported the subject's conversation
   ([Conversations](#conversations)): `turns`, how many it holds; and `sequence`, the id of the
   latest event published before it, which the conversation names as where it was taken.

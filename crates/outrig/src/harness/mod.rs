@@ -74,6 +74,7 @@ pub use questions::{
     Answer, Choice, QUESTION_BYTES_MAX, QUESTION_CHANNEL, QUESTION_CHOICES_MAX, QUESTIONS_MAX,
     Question, QuestionBackend, QuestionContext, QuestionNotice, QuestionReference,
 };
+pub(crate) mod assessment;
 mod registry;
 mod report;
 mod root;
@@ -86,6 +87,10 @@ pub(crate) mod stop;
 use std::time::Duration;
 
 pub use self::application::{ApplicationIdentity, ApplicationSpec};
+pub use self::assessment::{
+    Advice, AssessOptions, Assessment, ChannelCount, ChildRequest, Fact, HostedInFlight, LoopTasks,
+    ServiceInFlight,
+};
 pub(crate) use self::proxy::connect_proxy_url;
 
 pub use self::approval::{Approval, ApprovalRequest, ApprovalSubject, Approver};

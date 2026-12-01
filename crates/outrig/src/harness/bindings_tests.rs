@@ -1107,6 +1107,31 @@ async fn shutdown_during_a_slow_call_kills_it_and_reports_it_unknown() {
         .submit(&format!("fx.record(60, 'slow', started={})", started.py()))
         .unwrap_or_else(|e| panic!("{e}"));
     raised(&started).await;
+    let assessment = within(session.assess(super::AssessOptions {
+        deadline: Duration::from_millis(250),
+        hook: false,
+        consult: false,
+    }))
+    .await;
+    assert!(
+        assessment
+            .hosted
+            .iter()
+            .any(|call| call.binding == "fx" && call.operation == Operation::Call && !call.live),
+        "hosted call not visible: {:?}",
+        assessment.hosted
+    );
+    assert!(
+        assessment.slots.iter().any(|(agent, _)| agent == "primary"),
+        "the hosted execution should hold its kernel: {:?}",
+        assessment.slots
+    );
+    assert!(
+        matches!(&assessment.bindings_group, super::Fact::Present(Some(members))
+        if members.iter().any(|member| member.contains(&pid.as_raw().to_string()))),
+        "bindings process absent from its group: {:?}",
+        assessment.bindings_group
+    );
     let report = within(session.shutdown(Duration::from_millis(300))).await;
     let events = taken(&mut events);
     let calls = calls_of(&report, &events);

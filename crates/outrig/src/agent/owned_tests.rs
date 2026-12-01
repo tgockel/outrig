@@ -2424,3 +2424,96 @@ asyncio.run(main())
     );
     assert!(!of_agent(&requests, "ROLE reader").is_empty());
 }
+
+/// An owner shutdown can close admission while an assessment hook is sleeping; the pending
+/// assessment is answered with the close, and its answer precedes the shutdown report.
+#[tokio::test]
+async fn an_owner_shutdown_does_not_wait_for_a_blocked_assessment() {
+    let script = r#"
+import asyncio, json, time, outrig
+class Slow(outrig.Agent):
+    """ROLE slow assessment. The agent loop stops turning."""
+    @outrig.agent
+    async def review(self, path: str) -> str:
+        """A request to start a model round."""
+        ...
+async def main():
+    began = time.monotonic()
+    session = outrig.Session()
+    try:
+        async with session:
+            root = Slow()
+            await root.ready()
+            root.review("x")
+            await asyncio.sleep(.3)
+            assessment = asyncio.create_task(session.assess(deadline=15))
+            await asyncio.sleep(.2)
+    except outrig.ShutdownException:
+        pass
+    read = await assessment
+    print(json.dumps({"elapsed": time.monotonic()-began,
+        "tasks": next(row for row in read["loops"] if row["agent"] != "primary")["tasks"]}))
+asyncio.run(main())
+"#;
+    let run = owned(
+        "OUTRIG_TEST_OWNER_ASSESS_CLOSE_KEY",
+        "",
+        script,
+        vec![(
+            "ROLE slow assessment",
+            ready_then(scripted(vec![submit("c1", "while True:\n    pass")])),
+        )],
+    )
+    .await;
+    let (ran, _, _) = run.finish().await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    let result = &ran.json()[0];
+    assert!(
+        result["elapsed"].as_f64().is_some_and(|s| s < 12.),
+        "{result}"
+    );
+    assert_eq!(result["tasks"]["status"], "unavailable", "{result}");
+    assert!(result["tasks"]["why"].as_str().unwrap().contains("closing"));
+}
+
+/// A host program can request the same model consultation a Rust owner can, and reads the
+/// advisory text with its agent id beside the stamped facts.
+#[tokio::test]
+async fn a_python_owner_consults_its_root() {
+    let script = r#"
+import asyncio, json, outrig
+class Advisor(outrig.Agent):
+    """ROLE assessment advisor. Give an advisory reply."""
+    @outrig.agent
+    async def review(self, path: str) -> str:
+        """A request channel."""
+        ...
+async def main():
+    async with outrig.Session() as session:
+        advisor = Advisor()
+        await advisor.ready()
+        read = await session.assess(consult=True)
+        print(json.dumps({"agents": len(read["roster"]["agents"]),
+            "advice": read["advice"], "sequence": read["sequence"]}))
+asyncio.run(main())
+"#;
+    let run = owned(
+        "OUTRIG_TEST_PYTHON_OWNER_CONSULT_KEY",
+        "",
+        script,
+        vec![(
+            "ROLE assessment advisor",
+            ready_then(scripted(vec![text_reply("five minutes")])),
+        )],
+    )
+    .await;
+    let (ran, _, requests) = run.finish().await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    let read = &ran.json()[0];
+    assert_eq!(read["agents"], 1);
+    assert_eq!(
+        read["advice"][0]["text"],
+        json!({"status":"present", "value":"five minutes"})
+    );
+    assert_eq!(of_agent(&requests, "ROLE assessment advisor").len(), 2);
+}

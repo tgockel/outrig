@@ -915,6 +915,16 @@ pub enum Payload {
         /// conversation names as where it was taken.
         sequence: u64,
     },
+    /// The owner asked for a non-mutating assessment of the session.
+    #[non_exhaustive]
+    ContinuationAssessed {
+        /// Latest event published when the facts were read.
+        sequence: u64,
+        /// Whether the owner asked for model consultation.
+        consulted: bool,
+        /// Whether the owner asked for application context.
+        hook: bool,
+    },
     /// A conversation the owner attached to the event's subject seeded its
     /// store, before its first round. Its turns are not recorded again as
     /// `turn.committed`, since this session did not commit them.
@@ -1942,6 +1952,7 @@ impl Payload {
             Payload::ModelLimitReached { .. } => "model.limit.reached",
             Payload::ModelLimitReset { .. } => "model.limit.reset",
             Payload::HistoryExported { .. } => "history.exported",
+            Payload::ContinuationAssessed { .. } => "continuation.assessed",
             Payload::HistoryImported { .. } => "history.imported",
             Payload::AgentCallStarted { .. } => "agent.call.started",
             Payload::AgentCallEnded { .. } => "agent.call.ended",

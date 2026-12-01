@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use super::application::{ApplicationIdentity, Prepared};
+use super::assessment::{self, Advice, AssessOptions, Assessment, ChannelCount, Fact, LoopTasks};
 use super::bindings::{Bindings, Brief};
 use super::builder::{self, SessionBuilder};
 use super::channels::{Channel, Channels};
@@ -545,6 +546,233 @@ impl Session {
         self.children.roster()
     }
 
+    /// Read a stamped roster and the runtime's known calls, slots, channels, writers and loop
+    /// tasks, within `options.deadline`. A kernel that does not answer is timed out, never
+    /// guessed at; admission closing ends unread facts as unavailable. By default this is a
+    /// passive read: no model call, turn, preparation or save. With `options.hook`, ask each
+    /// agent's instance for application context on its loop. With `options.consult`, open one
+    /// advisory model round on the primary, or each root if there is none; an unanswered round
+    /// continues after the owner stops waiting, without changing the request-warning baseline.
+    pub async fn assess(&self, options: AssessOptions) -> Assessment {
+        let end = tokio::time::Instant::now() + options.deadline.min(Duration::from_secs(60));
+        let close = self.lifecycle.closing();
+        let roster = self.roster();
+        let sequence = self.interpreter.events().tally().last;
+        let at = std::time::SystemTime::now();
+        let child_requests = self.children.request_positions();
+        let hosted = self.bindings.open_calls();
+        let live_objects = self.bindings.live_objects();
+        let services = self.services.in_flight();
+        let mcp = self.mcp.outcomes();
+        let mcp_writers = self.mcp.writers();
+        let bindings_group = if let Some(pid) = self.bindings.pid() {
+            let probe = tokio::task::spawn_blocking(move || {
+                std::fs::read_dir("/proc").map(|_| {
+                    crate::python::supervisor::group_members(pid)
+                        .into_iter()
+                        .map(|member| member.to_string())
+                        .collect::<Vec<_>>()
+                })
+            });
+            match assessment::bounded(&close, end, probe).await {
+                Ok(Ok(Ok(members))) => Fact::Present(Some(members)),
+                Ok(Ok(Err(error))) => Fact::Unavailable {
+                    why: error.to_string(),
+                },
+                Ok(Err(error)) => Fact::Unavailable {
+                    why: error.to_string(),
+                },
+                Err(fact) => assessment::missing(fact),
+            }
+        } else {
+            Fact::Present(None)
+        };
+        let slots = self
+            .interpreter
+            .occupied_slots()
+            .into_iter()
+            .map(|(agent, id)| (agent, id.public()))
+            .collect();
+        let loops = futures_util::future::join_all(roster.agents.iter().map(|row| async {
+            let kernel = self.interpreter.for_agent(&row.id);
+            let closing = self.lifecycle.closed().is_some();
+            let tasks = async {
+                if closing {
+                    return (
+                        Fact::Unavailable {
+                            why: "the session is closing".into(),
+                        },
+                        None,
+                    );
+                }
+                match assessment::bounded(&close, end, kernel.tasks()).await {
+                    Ok(Ok(tasks)) => (Fact::Present(tasks.names), Some(tasks.more)),
+                    Ok(Err(error)) => (
+                        Fact::Unavailable {
+                            why: error.to_string(),
+                        },
+                        None,
+                    ),
+                    Err(fact) => (assessment::missing(fact), None),
+                }
+            };
+            let channels = async {
+                if closing {
+                    return Fact::Unavailable {
+                        why: "the session is closing".into(),
+                    };
+                }
+                match assessment::bounded(&close, end, kernel.pending()).await {
+                    Ok(Ok(channels)) => Fact::Present(
+                        channels
+                            .into_iter()
+                            .map(|(channel, counts)| ChannelCount {
+                                channel,
+                                delivered: counts.delivered,
+                                unread: counts.pending,
+                            })
+                            .collect(),
+                    ),
+                    Ok(Err(error)) => Fact::Unavailable {
+                        why: error.to_string(),
+                    },
+                    Err(fact) => assessment::missing(fact),
+                }
+            };
+            let application = async {
+                if !options.hook {
+                    return (None, Some(false));
+                }
+                if closing {
+                    return (
+                        Some(Fact::Unavailable {
+                            why: "the session is closing".into(),
+                        }),
+                        None,
+                    );
+                }
+                match assessment::bounded(&close, end, kernel.assess()).await {
+                    Ok(Ok(result)) => {
+                        let fact = match result.error {
+                            Some(why) => Fact::Unavailable { why },
+                            None => Fact::Present(result.data),
+                        };
+                        (Some(fact), Some(result.ran))
+                    }
+                    Ok(Err(error)) => (
+                        Some(Fact::Unavailable {
+                            why: error.to_string(),
+                        }),
+                        None,
+                    ),
+                    Err(fact) => (Some(assessment::missing(fact)), None),
+                }
+            };
+            let ((tasks, more), channels, (application, hook_ran)) =
+                tokio::join!(tasks, channels, application);
+            LoopTasks {
+                agent: row.id.clone(),
+                tasks,
+                more,
+                channels,
+                application,
+                hook_ran,
+            }
+        }))
+        .await;
+        let advice = if options.consult {
+            let consult = |agent: String, reply: Result<String, String>| Advice {
+                agent,
+                text: match reply {
+                    Ok(text) => Fact::Present(text),
+                    Err(why) => Fact::Unavailable { why },
+                },
+            };
+            if let Some(primary) = &self.agent {
+                // The owned clone keeps a timed-out consultation round alive. Normal rounds
+                // share its gate, history and ledger, so they cannot race its conversation.
+                let result = if close.is_cancelled() {
+                    Err("the session is closing".into())
+                } else {
+                    let agent = primary.consultation();
+                    let running = tokio::spawn(async move {
+                        agent
+                            .consult(true)
+                            .await
+                            .map(|finished| finished.reply)
+                            .map_err(|error| error.to_string())
+                    });
+                    match assessment::bounded(&close, end, running).await {
+                        Ok(Ok(reply)) => reply,
+                        Ok(Err(error)) => Err(error.to_string()),
+                        Err(Fact::Unavailable { why }) => Err(why),
+                        Err(_) => {
+                            Err("the model did not answer before the assessment deadline".into())
+                        }
+                    }
+                };
+                vec![consult(PRIMARY.into(), result)]
+            } else {
+                let roots = roster
+                    .agents
+                    .iter()
+                    .filter(|row| matches!(row.kind, super::roster::AgentKind::Root { .. }));
+                futures_util::future::join_all(roots.map(|root| async {
+                    let result = if close.is_cancelled() {
+                        Err("the session is closing".into())
+                    } else {
+                        match self.children.consult(&root.id) {
+                            Some(receiver) => {
+                                match assessment::bounded(&close, end, receiver).await {
+                                    Ok(Ok(reply)) => reply,
+                                    Ok(Err(_)) => {
+                                        Err("the root was released before it answered".into())
+                                    }
+                                    Err(Fact::Unavailable { why }) => Err(why),
+                                    Err(_) => Err(
+                                        "the model did not answer before the assessment deadline"
+                                            .into(),
+                                    ),
+                                }
+                            }
+                            None => Err("the root is no longer running".into()),
+                        }
+                    };
+                    consult(root.id.clone(), result)
+                }))
+                .await
+            }
+        } else {
+            Vec::new()
+        };
+        self.lifecycle.events().emit(Payload::ContinuationAssessed {
+            sequence,
+            consulted: options.consult && !advice.is_empty(),
+            hook: loops.iter().any(|row| row.hook_ran == Some(true)),
+        });
+        Assessment {
+            sequence,
+            at,
+            roster,
+            child_requests,
+            slots,
+            hosted,
+            live_objects,
+            services,
+            mcp,
+            mcp_writers,
+            bindings_group,
+            loops,
+            designation: Fact::Unavailable {
+                why: "the standing designation facility is not implemented yet".into(),
+            },
+            last_save: Fact::Unavailable {
+                why: "the save facility is not implemented yet".into(),
+            },
+            advice,
+        }
+    }
+
     /// Agent `agent`'s conversation -- the primary agent's, `primary`, or any
     /// child's, by the id its events and [`Session::roster`] name -- in the
     /// form of OutRig's own ([`history`](super::history)), for the owner to keep
@@ -560,6 +788,23 @@ impl Session {
     /// events. [`SessionError::NoAgent`] for an id the session does not hold,
     /// or released.
     pub fn export_history(&self, agent: &str) -> Result<Conversation, SessionError> {
+        // A consultation can outlive its owner's wait without occupying the Python slot.
+        // Keep its conversation gate until the export finishes, not just until the busy check.
+        let _primary_guard = if agent == PRIMARY {
+            self.agent
+                .as_ref()
+                .map(|primary| {
+                    primary.export_guard().ok_or_else(|| {
+                        SessionError::Busy(
+                            "the primary agent has a round open; export it between its rounds"
+                                .into(),
+                        )
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let Exportable {
             history,
             slot,

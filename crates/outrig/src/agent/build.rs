@@ -62,6 +62,7 @@ const ANTHROPIC_UNBOUND: Dialect = Dialect {
 /// A Rig agent over a failover chain of the resolved candidates: rig's runner,
 /// and the chain it dispatches every model call to, which is what the round
 /// reads of the agent's model.
+#[derive(Clone)]
 pub(crate) struct RigAgent {
     pub(crate) agent: Agent,
     pub(crate) model: FailoverModel,

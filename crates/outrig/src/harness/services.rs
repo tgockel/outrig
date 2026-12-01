@@ -864,6 +864,25 @@ impl Services {
         });
     }
 
+    /// All calls not yet ended, including ones behind a hold, in call-id order.
+    pub(crate) fn in_flight(&self) -> Vec<super::ServiceInFlight> {
+        let state = self.0.state.borrow();
+        let mut calls: Vec<_> = state
+            .flights
+            .iter()
+            .map(|(id, flight)| super::ServiceInFlight {
+                id: *id,
+                agent: flight.agent.to_string(),
+                service: flight.service.clone(),
+                method: flight.method.clone(),
+                kind: flight.kind,
+                dispatched: flight.dispatched,
+            })
+            .collect();
+        calls.sort_by_key(|call| call.id);
+        calls
+    }
+
     /// The calls of `services` dispatched and not yet ended, in id order.
     pub(crate) fn dispatched(&self, services: &[String]) -> Vec<ServiceCallId> {
         let mut calls = self.calls_where(|flight| flight.dispatched && flight.of(services));

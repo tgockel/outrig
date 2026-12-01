@@ -24,6 +24,8 @@
 //!   `name`, `type`, `doc`, `serialize`), answered once every kernel has the binding;
 //!   `admission.close` (`session`), answered once the gate is closed; and `session.shutdown`
 //!   (`session`, `grace`), answered with the report once the session stopped.
+//!   `session.assess` (`session`, `deadline` in seconds, `hook`, `consult`), answered with
+//!   `assessment` -- a stamped snapshot, with optional advisory model replies.
 //!   `session` is a number the program chooses for each session, so what the engine pushes about
 //!   one can be routed before its start is answered.
 //! - **Its live objects' serving**, both ways, each line naming its `session` and answered by

@@ -332,6 +332,11 @@ impl Relay {
         }))
     }
 
+    /// Names of bindings this endpoint serves, including injected live objects.
+    pub(crate) fn bindings(&self) -> Vec<String> {
+        self.0.state.borrow().bindings.clone()
+    }
+
     /// Whether the endpoint serves `binding`.
     pub(crate) fn holds(&self, binding: &str) -> bool {
         self.0.state.borrow().bindings.iter().any(|b| b == binding)
@@ -597,6 +602,26 @@ impl Relay {
     /// The session is stopping the process: its exit is expected.
     pub(crate) fn stopping(&self) {
         self.with(|s| s.stopping = true);
+    }
+
+    /// Calls the relay has admitted and not seen end, including those still queued.
+    pub(crate) fn open_calls(&self, live: bool) -> Vec<crate::harness::HostedInFlight> {
+        let state = self.0.state.borrow();
+        let mut calls: Vec<_> = state
+            .calls
+            .values()
+            .map(|call| crate::harness::HostedInFlight {
+                id: call.id,
+                agent: call.agent.clone(),
+                binding: call.binding.clone(),
+                live,
+                operation: call.op,
+                member: call.member.clone(),
+                dispatched: call.dispatched,
+            })
+            .collect();
+        calls.sort_by_key(|call| call.id.get());
+        calls
     }
 
     /// Resolves once no request the process was sent is still to end.

@@ -424,6 +424,20 @@ impl Bindings {
         }
     }
 
+    /// Every live object the host program has injected as a binding, even when idle.
+    pub(crate) fn live_objects(&self) -> Vec<String> {
+        self.live.as_ref().map(Relay::bindings).unwrap_or_default()
+    }
+
+    /// Calls currently open at the bindings process and at the host program's live objects.
+    pub(crate) fn open_calls(&self) -> Vec<super::HostedInFlight> {
+        self.relay
+            .iter()
+            .flat_map(|relay| relay.open_calls(false))
+            .chain(self.live.iter().flat_map(|relay| relay.open_calls(true)))
+            .collect()
+    }
+
     /// Each hosted request whose outcome came after admission closed, and that outcome. Read
     /// last: nothing hosted is published after.
     pub(crate) fn report(&self) -> Vec<HostedCall> {
@@ -498,8 +512,7 @@ impl Bindings {
         }
     }
 
-    /// The bindings process's pid, which is its process group's id, for a test.
-    #[cfg(test)]
+    /// The bindings process's pid, which is its process group's id.
     pub(crate) fn pid(&self) -> Option<nix::unistd::Pid> {
         self.process.as_ref().map(supervisor::Process::pid)
     }

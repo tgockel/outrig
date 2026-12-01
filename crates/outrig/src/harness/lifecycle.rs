@@ -11,6 +11,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use tokio_util::sync::CancellationToken;
 
 use super::ClosedBy;
 use super::event::{Payload, SessionState};
@@ -28,6 +29,8 @@ pub(crate) struct Lifecycle {
     closers: Mutex<Vec<OnClose>>,
     /// Set once they have heard.
     told: AtomicBool,
+    /// A reusable close signal for bounded reads, without one callback per assessment.
+    close_signal: CancellationToken,
 }
 
 /// What hears that admission has closed, and why.
@@ -45,6 +48,7 @@ impl Lifecycle {
             gate: OnceLock::new(),
             closers: Mutex::default(),
             told: AtomicBool::new(false),
+            close_signal: CancellationToken::new(),
         })
     }
 
@@ -134,6 +138,11 @@ impl Lifecycle {
         self.tell_closers();
     }
 
+    /// A reusable notification of admission closing, for reads that must stop at the close.
+    pub(crate) fn closing(&self) -> CancellationToken {
+        self.close_signal.clone()
+    }
+
     /// Have `closer` hear that admission has closed, once: when it does, or
     /// at once if it has.
     pub(crate) fn on_close(&self, closer: OnClose) {
@@ -154,6 +163,7 @@ impl Lifecycle {
         if self.told.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.close_signal.cancel();
         let closers = lock(&self.closers).clone();
         for closer in closers {
             closer(&by);

@@ -113,9 +113,58 @@ pub(crate) struct Agent {
     quiet: Option<Quiet>,
     /// Liveness of inbound requests on an owner-driven primary.
     requests: Option<primary::Requests>,
+    /// Serialize model rounds that share this conversation, including advisory ones.
+    round_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Agent {
+    /// Hold this agent's conversation against a round starting while it is exported.
+    /// A detached consultation holds the same lock through its model call.
+    pub(crate) fn export_guard(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.round_gate.try_lock().ok()
+    }
+
+    /// A handle on the same conversation for a consultation that can outlive its owner's wait.
+    pub(crate) fn consultation(&self) -> Self {
+        Self {
+            agent: self.agent.clone(),
+            history: self.history.clone(),
+            tool_call_max: self.tool_call_max,
+            interrupts: self.interrupts.clone(),
+            user: None,
+            announcer: self.announcer.clone(),
+            interpreter: self.interpreter.clone(),
+            lifecycle: Arc::clone(&self.lifecycle),
+            quiet: None,
+            requests: None,
+            round_gate: Arc::clone(&self.round_gate),
+        }
+    }
+
+    /// One host-opened advisory round, which does not consume an announcement or prepare work.
+    pub(crate) async fn consult(&self, primary: bool) -> Result<Finished, AgentError> {
+        let _guard = self.round_gate.lock().await;
+        let _running = if primary {
+            Some(
+                self.lifecycle
+                    .open_round()
+                    .map_err(|by| AgentError::Closed(by.into()))?,
+            )
+        } else {
+            None
+        };
+        self.run_round(
+            |omitted, notices| {
+                orientation::told(
+                    orientation::opening(crate::harness::assessment::CONSULT_OPENING, omitted),
+                    notices,
+                )
+            },
+            None,
+        )
+        .await
+    }
+
     /// Apply request liveness to this owner-driven primary.
     pub(crate) fn watch_requests(&mut self, registry: children::Registry) {
         self.requests = Some(primary::Requests::new(registry));
@@ -166,6 +215,7 @@ impl Agent {
         &self,
         opening: impl Fn(usize, &[String]) -> String,
     ) -> Result<Finished, AgentError> {
+        let _guard = self.round_gate.lock().await;
         self.run_round(opening, self.quiet.as_ref()).await
     }
 
@@ -215,6 +265,7 @@ impl Agent {
     /// the outcome, nothing is sent, and what waits is announced again once
     /// the limit is lifted.
     pub(crate) async fn round(&mut self) -> Result<Option<(Finished, Option<Tasks>)>, AgentError> {
+        let _guard = self.round_gate.lock().await;
         let (announcement, request_opening) = match &mut self.requests {
             Some(requests) => (None, requests.opening(&self.announcer).await?),
             None => (self.announcer.opening().await?, None),
@@ -429,6 +480,7 @@ impl Agent {
             lifecycle,
             quiet,
             requests: None,
+            round_gate: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 }

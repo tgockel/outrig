@@ -9092,6 +9092,39 @@ def _tasks(kernel, request_id, _message):
     kernel.loop.call_soon_threadsafe(kernel.tasks, request_id)
 
 
+def _assess(kernel, request_id, _message):
+    """Run a base-agent assessment hook on its own loop, if this kernel has an instance.
+    Reading the hook is optional, so it does not take the execution slot or start a round.
+    """
+    async def run():
+        answer = {"t": "assessment", "agent": kernel.agent, "id": request_id,
+                  "data": None, "ran": False}
+        try:
+            instance = kernel._boot.get("self")
+            if isinstance(instance, _agents.Agent):
+                answer["ran"] = True
+                value = instance.assess()
+                if inspect.isawaitable(value):
+                    value = await value
+                answer["data"] = _agents.walk(value, "assessment", None)[0]
+        except Exception as exc:
+            answer["error"] = _said_of(exc)[:REPR_MAX]
+        # The host drops a protocol line past 16 MiB unread. Bound the *encoded bytes*, including
+        # JSON escaping, and answer explicitly rather than turning a completed hook into a timeout.
+        try:
+            line = _with_room(lambda: _refuse_long(
+                answer, "assessment reply", "return less application data",
+                limit=SERVICE_LINE_MAX - 1024))
+        except ValueError:
+            answer["data"] = None
+            answer["error"] = "ValueError: assessment result exceeded the 16 MiB reply limit"
+            _send(answer)
+        else:
+            _write_line(line)
+
+    kernel.loop.call_soon_threadsafe(lambda: kernel.loop.create_task(run()))
+
+
 def _answer_ask(kernel, ask_id, message):
     """The host's answer to what `kernel`'s code asked under `ask_id`, handed to the loop that
     waits for it."""
@@ -9416,6 +9449,7 @@ _ROUTES = {
     "promoted": _promoted,
     "inv": _inventory,
     "tasks": _tasks,
+    "assess": _assess,
     "rpc": _rpc,
     "cpu": lambda kernel, request_id, _: kernel.cpu(request_id),
     "cancel": lambda kernel, request_id, _: kernel.cancel(request_id),

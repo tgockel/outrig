@@ -24,7 +24,7 @@ use super::session::{
     self, ApplicationRequest, Command, Context, Live, McpPolicyRequest, McpRequest, MountRequest,
     Request,
 };
-use crate::harness::DEFAULT_DRAIN;
+use crate::harness::{AssessOptions, DEFAULT_DRAIN};
 use crate::python::host::next_line;
 use crate::python::supervisor::quoted;
 
@@ -242,6 +242,23 @@ pub(crate) async fn serve(
             Some("question.settle") => {
                 let command = Command::Question(Value::Object(request.clone()));
                 if let Err(why) = route(&sessions, &request, command) {
+                    out.refuse(id, why).await;
+                }
+            }
+            Some("session.assess") => {
+                let deadline = request
+                    .get("deadline")
+                    .and_then(Value::as_f64)
+                    .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                    .filter(|duration| *duration <= Duration::from_secs(60));
+                let routed = match (deadline, request.get("hook"), request.get("consult")) {
+                    (Some(deadline), Some(Value::Bool(hook)), Some(Value::Bool(consult))) =>
+                        route(&sessions, &request, Command::Assess {
+                            reply: id.clone(), options: AssessOptions { deadline, hook: *hook, consult: *consult },
+                        }),
+                    _ => Err("an assessment needs a deadline of 0 to 60 seconds and boolean hook and consult".into()),
+                };
+                if let Err(why) = routed {
                     out.refuse(id, why).await;
                 }
             }

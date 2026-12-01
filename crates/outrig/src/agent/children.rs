@@ -29,7 +29,7 @@
 //! which ends the request as its lock orders the verdict, a cancel and the
 //! close.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -148,6 +148,8 @@ struct State {
     agents: HashMap<String, Node>,
     /// Every request made of a child, by id.
     requests: BTreeMap<u64, Record>,
+    /// Advisory rounds requested by the owner, each independent of request baselines.
+    consultations: HashMap<String, VecDeque<oneshot::Sender<Result<String, String>>>>,
     /// Child-to-parent questions, retained for attribution and settlement notices.
     questions: BTreeMap<u64, ChildQuestion>,
     /// How many children have been launched: the next is `c` and one more.
@@ -242,6 +244,8 @@ struct ChildNode {
     delivered: BTreeMap<String, u64>,
     /// The round running now, if one is.
     round: Option<u32>,
+    /// An advisory round does not count as a round on a request it spans.
+    advisory: bool,
     /// The agent class instance it serves, if it serves one: for a root
     /// child, the program's number for it, which what it is told names.
     instance: Option<u64>,
@@ -474,6 +478,43 @@ impl Children {
                 state.child(agent)?.round
             }),
         }
+    }
+
+    /// Queue a model consultation for a root's runner, without waking the model at a polling read.
+    pub(crate) fn consult(&self, agent: &str) -> Option<oneshot::Receiver<Result<String, String>>> {
+        let mut state = self.0.state();
+        let wake = Arc::clone(&state.child(agent)?.wake);
+        let (reply, receiver) = oneshot::channel();
+        state
+            .consultations
+            .entry(agent.to_string())
+            .or_default()
+            .push_back(reply);
+        wake.notify_one();
+        Some(receiver)
+    }
+
+    /// The ids and positions of non-ended requests, under the registry's lock.
+    pub(crate) fn request_positions(&self) -> Vec<crate::harness::ChildRequest> {
+        self.0
+            .state()
+            .requests
+            .iter()
+            .filter_map(|(id, record)| {
+                let position = match record.state {
+                    Req::Queued => "queued",
+                    Req::Unread => "unread",
+                    Req::Received(_) => "taken",
+                    Req::Ended(_) => return None,
+                };
+                Some(crate::harness::ChildRequest {
+                    agent: record.child.clone(),
+                    channel: record.channel.clone(),
+                    id: *id,
+                    position,
+                })
+            })
+            .collect()
     }
 
     /// The session's agents as they are now, read in one hold of the state's lock: see
@@ -742,6 +783,10 @@ impl State {
     /// found it live a moment ago must not make it live again. Whether it
     /// opened.
     fn open_round(&mut self, child: &str, round: u32) -> bool {
+        self.open_round_with(child, round, false)
+    }
+
+    fn open_round_with(&mut self, child: &str, round: u32, advisory: bool) -> bool {
         let Some(node) = self.child_mut(child) else {
             return false;
         };
@@ -749,16 +794,19 @@ impl State {
             return false;
         }
         node.round = Some(round);
+        node.advisory = advisory;
         node.life = Life::Running;
         self.say(child, |_| Some(AgentState::Running { round }));
-        for record in self
-            .requests
-            .values_mut()
-            .filter(|record| record.child == child && !matches!(record.state, Req::Ended(_)))
-        {
-            // A round that committed nothing leaves its number to the next.
-            if record.rounds.last() != Some(&round) {
-                record.rounds.push(round);
+        if !advisory {
+            for record in self
+                .requests
+                .values_mut()
+                .filter(|record| record.child == child && !matches!(record.state, Req::Ended(_)))
+            {
+                // A round that committed nothing leaves its number to the next.
+                if record.rounds.last() != Some(&round) {
+                    record.rounds.push(round);
+                }
             }
         }
         true
@@ -770,7 +818,7 @@ impl State {
     /// to list; the end, if the interpreter told of it first, is returned, to be heard now.
     fn record(&mut self, id: u64, mut record: Record) -> Option<Value> {
         if let Some(node) = self.child_mut(&record.child) {
-            record.rounds.extend(node.round);
+            record.rounds.extend(node.round.filter(|_| !node.advisory));
             if let Some(channel) = &record.channel {
                 *node.delivered.entry(channel.clone()).or_default() += 1;
             }
@@ -989,6 +1037,15 @@ fn row(id: &str, node: &Node, outstanding: &HashMap<&str, Outstanding>) -> Optio
 }
 
 impl Inner {
+    /// One advisory round queued for this runner, removed before it opens. The owner may have
+    /// stopped waiting: the round still runs, and its answer is simply discarded.
+    pub(crate) fn take_consultation(
+        &self,
+        agent: &str,
+    ) -> Option<oneshot::Sender<Result<String, String>>> {
+        self.state().consultations.get_mut(agent)?.pop_front()
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
     }
@@ -1251,6 +1308,7 @@ impl Inner {
                         wake: Arc::new(Notify::new()),
                         delivered: BTreeMap::new(),
                         round: None,
+                        advisory: false,
                         instance: line["instance"]["id"].as_u64(),
                         status: watch::Sender::new(launched),
                     }),
@@ -2389,6 +2447,15 @@ impl Inner {
         opened
     }
 
+    /// Advisory rounds have no requests attributed to them, whether their model answers or not.
+    pub(crate) fn advisory_opened(&self, child: &str, round: u32) -> bool {
+        let opened = self.state().open_round_with(child, round, true);
+        if opened {
+            self.tell_life(child);
+        }
+        opened
+    }
+
     /// `child`'s round has ended, with `facts` when it ended with a reply,
     /// which a root keeps for its owner to read; no other child's are read.
     /// Whether it is idle is said only once its runner waits, so a round that
@@ -2403,6 +2470,7 @@ impl Inner {
             return;
         };
         child.round = None;
+        child.advisory = false;
         if let Some(facts) = facts.filter(|_| rooted) {
             child.status.send_modify(|snapshot| snapshot.keep(facts));
         }
@@ -2993,6 +3061,7 @@ mod tests {
             wake: Arc::new(Notify::new()),
             delivered: BTreeMap::new(),
             round: None,
+            advisory: false,
             instance: None,
             status: watch::Sender::new(Snapshot::launching(0)),
         }
