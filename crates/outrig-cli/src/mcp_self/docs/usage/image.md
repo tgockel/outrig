@@ -40,6 +40,12 @@ Answering `y` walks the same repo-config prompts that
 preamble, image-config name, workspace), then continues with the `image add` flow for the
 image-config you named. Given a `<name>`, it skips the image-config name prompt: `<name>` is
 both the image-config `image add` scaffolds and the new config's `default-image`.
+
+If bootstrap stops after writing the repo config but before adding the image, re-run
+`outrig image add` (or `outrig init`). The first image added to a repo with no images and
+no `default-image` becomes its default, including on a re-run. A repo with existing images
+or an explicit `default-image` keeps its current selection.
+
 Answering `n` exits with the same error a strict `find` would have produced -- run
 `outrig init` later when you're ready.
 

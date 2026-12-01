@@ -362,6 +362,87 @@ async fn fallback_yes_with_a_name_writes_it_as_default_image() {
     assert_eq!(entries(&cwd.join(".agents/outrig/images")), ["coding"]);
 }
 
+/// #1098: a stopped bootstrap leaves a repo config but no image. Resuming
+/// via `image add` must select the first successful image just as an
+/// uninterrupted bootstrap does.
+#[tokio::test]
+async fn interrupted_bootstrap_selects_image_on_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("myproj");
+    std::fs::create_dir_all(cwd.join(".git")).unwrap();
+    let global = tmp.path().join("global.toml");
+    std::fs::write(&global, GLOBAL).unwrap();
+
+    // Supply only the repo-config answers, ending at the base-image prompt.
+    let err = add_from(&cwd, &global, Some("coding"), b"\nn\n\n\n\n\n\n")
+        .await
+        .expect_err("image prompts should hit EOF after config was written");
+    assert!(format!("{err}").contains("end of file"), "{err}");
+    assert!(!read_config(&cwd).contains("default-image"));
+    assert!(!coding_dockerfile(&cwd).exists());
+
+    add_from(&cwd, &global, Some("coding"), b"\n\n\n")
+        .await
+        .expect("retry must succeed");
+    let cfg = Config::load_from_str(&read_config(&cwd)).unwrap();
+    assert_eq!(cfg.default_image.as_deref(), Some("coding"));
+    assert!(cfg.images.contains_key("coding"));
+}
+
+/// A Dockerfile collision after the bootstrap config is written must not
+/// prevent a later forced retry from selecting the image.
+#[tokio::test]
+async fn refused_bootstrap_selects_image_on_forced_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("myproj");
+    std::fs::create_dir_all(cwd.join(".git")).unwrap();
+    let dockerfile = coding_dockerfile(&cwd);
+    std::fs::create_dir_all(dockerfile.parent().unwrap()).unwrap();
+    std::fs::write(&dockerfile, "# existing\n").unwrap();
+    let global = tmp.path().join("global.toml");
+    std::fs::write(&global, GLOBAL).unwrap();
+
+    let err = add_from(&cwd, &global, Some("coding"), b"\nn\n\n\n\n\n\n")
+        .await
+        .expect_err("Dockerfile collision must refuse the first attempt");
+    assert!(format!("{err}").contains("--force"), "{err}");
+    assert!(!read_config(&cwd).contains("default-image"));
+
+    let (mut prompt, _stderr) = scripted_prompt(b"\n\n\n").await;
+    run_with(&cwd, Some("coding".into()), true, &mut prompt)
+        .await
+        .expect("forced retry must succeed");
+    let cfg = Config::load_from_str(&read_config(&cwd)).unwrap();
+    assert_eq!(cfg.default_image.as_deref(), Some("coding"));
+    assert!(
+        !std::fs::read_to_string(dockerfile)
+            .unwrap()
+            .contains("# existing")
+    );
+}
+
+/// Existing images and explicit defaults still keep their image selection.
+#[tokio::test]
+async fn adding_to_configured_repos_does_not_select_a_new_default() {
+    for seed in [STANDARD_SEED, "default-image = \"external\"\n"] {
+        let tmp = tempfile::tempdir().unwrap();
+        seed_repo(tmp.path(), seed);
+        let (mut prompt, _stderr) = scripted_prompt(b"\n\n\n").await;
+        run_with(tmp.path(), Some("coding".into()), false, &mut prompt)
+            .await
+            .unwrap();
+        let cfg = Config::load_from_str(&read_config(tmp.path())).unwrap();
+        assert_eq!(
+            cfg.default_image.as_deref(),
+            if seed == STANDARD_SEED {
+                None
+            } else {
+                Some("external")
+            }
+        );
+    }
+}
+
 /// #195: a repo that has a config isn't bootstrapped, whatever name `image
 /// add` is given, so its `default-image` stays as it was.
 #[tokio::test]

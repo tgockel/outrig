@@ -136,7 +136,8 @@ Press Ctrl-C at any prompt to stop; partial files are not written until all answ
 gathered. The repo config is written once its own answers are in, and the first
 image-config's answers come after it: `default-image` is written with that image's block, so
 stopping in between leaves a config that names no image. Run `outrig init` or
-`outrig image add` again to scaffold one.
+`outrig image add` again to scaffold one; if the repo still has no images or
+`default-image`, the first successful image add also selects it as the default.
 
 ## What gets written
 

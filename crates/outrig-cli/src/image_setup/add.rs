@@ -87,7 +87,13 @@ async fn run_inner(
 ) -> Result<()> {
     let cfg_path = repo_config_path(repo_root);
     let mut doc = load_doc(&cfg_path)?;
+    // A bootstrap interrupted after writing its config has no image or
+    // default yet. Its first successful image add must finish the job, even
+    // when this is a later invocation (including a re-run of `init`).
+    // Existing repos with images, or an explicit default, keep their choice.
+    let no_default = doc.get("default-image").is_none();
     let images = images_table(&mut doc, &cfg_path)?;
+    let set_default = set_default || (no_default && images.is_empty());
 
     let name = match name_arg {
         Some(n) => {

@@ -118,6 +118,35 @@ async fn interrupted_before_the_first_image_leaves_no_default_image() {
     assert!(!repo_text.contains("[images."), "{repo_text}");
 }
 
+/// #1098: an `init` re-run after interruption should select the newly
+/// scaffolded image even though the repo config already exists.
+#[tokio::test]
+async fn interrupted_init_selects_first_image_on_rerun() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let global = tmp.path().join("global.toml");
+
+    let (mut prompt, _stderr) = scripted_prompt(&ALL_DEFAULTS[..22]).await;
+    let mut hf = StubHfTreeFetcher::with_files(Vec::<&str>::new());
+    run_with(false, Some(&global), &cwd, &mut prompt, &mut hf)
+        .await
+        .expect_err("EOF at the base-image prompt");
+
+    // Existing global and repo configs: add-first, image name, base,
+    // toolchains, MCPs, add-another.
+    let (mut prompt, _stderr) = scripted_prompt(b"\n\n\n\n\n\n").await;
+    run_with(false, Some(&global), &cwd, &mut prompt, &mut hf)
+        .await
+        .expect("re-run must complete the interrupted bootstrap");
+    let cfg = Config::load(&cwd, Some(&global)).unwrap();
+    assert_eq!(cfg.default_image.as_deref(), Some("repo-standard"));
+    assert!(
+        cwd.join(".agents/outrig/images/repo-standard/Dockerfile")
+            .is_file()
+    );
+}
+
 #[tokio::test]
 async fn idempotent_rerun_leaves_files_untouched() {
     let tmp = tempfile::tempdir().unwrap();

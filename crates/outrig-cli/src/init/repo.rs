@@ -61,8 +61,9 @@ pub async fn ensure(
 /// Returns the resolved repo root paired with `name` (or, when that is
 /// `None` and the bootstrap ran, the name it asked for), and whether this
 /// call is the one that wrote the config: the caller's own signal for
-/// whether to set `default-image`, rather than a separate walk of its own
-/// that a `stat` between the two could answer differently from this one.
+/// whether to set `default-image` on a fresh bootstrap, rather than a
+/// separate walk whose `stat` could disagree with the root it resolved.
+/// An empty repo config can also recover on a later call.
 ///
 /// [`resolve_global_config`] is called twice around the "configure now?"
 /// prompt, not once before it: an explicit `--global-config` that is
