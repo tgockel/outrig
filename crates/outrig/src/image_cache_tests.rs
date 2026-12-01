@@ -1510,6 +1510,232 @@ async fn symlink_inside_a_linked_directory_keys_what_it_resolves_to() {
     );
 }
 
+/// Nested links under a directory alias resolve relative to the alias for
+/// COPY, but their physical parent can select a different ignored file.
+#[tokio::test]
+async fn linked_directory_nested_relative_link_keys_both_routes() {
+    let ctx = make_ctx(&[
+        ("Dockerfile", "FROM scratch\nCOPY meta/selected /selected\n"),
+        (".gitignore", "/real/\n/x\n"),
+        ("x", "alias-v1"),
+        ("real/x", "physical-v1"),
+        ("real/sub/.keep", ""),
+    ]);
+    std::os::unix::fs::symlink("real/sub", ctx.path().join("meta")).unwrap();
+    std::os::unix::fs::symlink("../x", ctx.path().join("real/sub/selected")).unwrap();
+    git_init(ctx.path());
+
+    let dockerfile = ctx.path().join("Dockerfile");
+    let args = BTreeMap::new();
+    let before = key(&dockerfile, &args, ctx.path()).await;
+    let mut tree = TreeHasher::new(ctx.path());
+    tree.listed(Path::new("meta")).unwrap();
+    for path in ["x", "real/x", "meta", "real/sub/selected"] {
+        assert!(
+            tree.stamps.walked.contains_key(&ctx.path().join(path)),
+            "{path}"
+        );
+    }
+    std::fs::write(ctx.path().join("x"), "alias-v2").unwrap();
+    let alias_changed = key(&dockerfile, &args, ctx.path()).await;
+    assert_ne!(before, alias_changed);
+    std::fs::write(ctx.path().join("real/x"), "physical-v2").unwrap();
+    assert_ne!(alias_changed, key(&dockerfile, &args, ctx.path()).await);
+}
+
+/// The alias route and the physical route are separate slots of a nested
+/// link's key. With equal content and mode, which of the two referents
+/// exists must still change the key: `COPY meta/selected` reads only the
+/// alias one, so a cached image from one state is wrong for the other.
+#[tokio::test]
+async fn linked_directory_nested_link_keys_which_referent_exists() {
+    let ctx = make_ctx(&[
+        ("Dockerfile", "FROM scratch\nCOPY meta/selected /selected\n"),
+        (".gitignore", "/real/\n/x\n"),
+        ("real/sub/.keep", ""),
+    ]);
+    std::os::unix::fs::symlink("real/sub", ctx.path().join("meta")).unwrap();
+    std::os::unix::fs::symlink("../x", ctx.path().join("real/sub/selected")).unwrap();
+    git_init(ctx.path());
+
+    let dockerfile = ctx.path().join("Dockerfile");
+    let args = BTreeMap::new();
+    let alias = ctx.path().join("x");
+    let physical = ctx.path().join("real/x");
+    // Pin the mode so the two referents differ only in where they are.
+    let write = |path: &Path| {
+        std::fs::write(path, "same").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    };
+
+    write(&alias);
+    let alias_only = key(&dockerfile, &args, ctx.path()).await;
+    std::fs::remove_file(&alias).unwrap();
+    write(&physical);
+    let physical_only = key(&dockerfile, &args, ctx.path()).await;
+    write(&alias);
+    let both = key(&dockerfile, &args, ctx.path()).await;
+
+    assert_ne!(alias_only, physical_only);
+    assert_ne!(alias_only, both);
+    assert_ne!(physical_only, both);
+}
+
+/// Absolute aliases must never read a matching host directory: buildah
+/// interprets the absolute name inside the build context instead.
+#[tokio::test]
+async fn absolute_directory_alias_reads_context_not_host() {
+    let host = tempfile::tempdir().unwrap();
+    std::fs::write(host.path().join("payload"), "host").unwrap();
+    let rel = host.path().strip_prefix("/").unwrap();
+    let ctx = make_ctx(&[("Dockerfile", "FROM scratch\nCOPY meta /out\n")]);
+    std::fs::create_dir_all(ctx.path().join(rel)).unwrap();
+    std::fs::write(ctx.path().join(rel).join("payload"), "context-v1").unwrap();
+    std::fs::write(
+        ctx.path().join(".gitignore"),
+        format!(
+            "/{}/\n",
+            rel.components()
+                .next()
+                .unwrap()
+                .as_os_str()
+                .to_string_lossy()
+        ),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(host.path(), ctx.path().join("meta")).unwrap();
+    git_init(ctx.path());
+    let dockerfile = ctx.path().join("Dockerfile");
+    let args = BTreeMap::new();
+    let before = key(&dockerfile, &args, ctx.path()).await;
+    std::fs::write(host.path().join("payload"), "host-changed").unwrap();
+    assert_eq!(before, key(&dockerfile, &args, ctx.path()).await);
+    std::fs::write(ctx.path().join(rel).join("payload"), "context-v2").unwrap();
+    assert_ne!(before, key(&dockerfile, &args, ctx.path()).await);
+}
+
+/// A host-dangling absolute directory alias still uses its written name
+/// to resolve relative nested links against the context root.
+#[tokio::test]
+async fn absolute_directory_alias_keys_nested_lexical_target() {
+    let ctx = make_ctx(&[
+        ("Dockerfile", "FROM scratch\nCOPY meta/selected /selected\n"),
+        (".gitignore", "/real/\n/x\n"),
+        ("x", "v1"),
+        ("real/x", "other"),
+        ("real/sub/.keep", ""),
+    ]);
+    std::os::unix::fs::symlink("/real/sub", ctx.path().join("meta")).unwrap();
+    std::os::unix::fs::symlink("../x", ctx.path().join("real/sub/selected")).unwrap();
+    git_init(ctx.path());
+    let dockerfile = ctx.path().join("Dockerfile");
+    let args = BTreeMap::new();
+    let before = key(&dockerfile, &args, ctx.path()).await;
+    std::fs::write(ctx.path().join("x"), "v2").unwrap();
+    assert_ne!(before, key(&dockerfile, &args, ctx.path()).await);
+}
+
+#[tokio::test]
+async fn directory_referent_does_not_admit_outside_hard_link() {
+    let ctx = make_ctx(&[
+        ("Dockerfile", "FROM scratch\nCOPY nested /nested\n"),
+        ("nested/real/data", "payload"),
+    ]);
+    std::os::unix::fs::symlink("real", ctx.path().join("nested/0-link")).unwrap();
+    git_init(ctx.path());
+    let dockerfile = ctx.path().join("Dockerfile");
+    let args = BTreeMap::new();
+    let before = key(&dockerfile, &args, ctx.path()).await;
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::hard_link(
+        ctx.path().join("nested/real/data"),
+        outside.path().join("partner"),
+    )
+    .unwrap();
+    assert_eq!(before, key(&dockerfile, &args, ctx.path()).await);
+}
+
+/// Shared physical subtrees are cached even behind an absolute host-dangling
+/// alias, instead of being walked once per incoming DAG edge.
+#[tokio::test]
+async fn branching_directory_aliases_reuse_physical_digest() {
+    let ctx = make_ctx(&[("Dockerfile", "FROM scratch\nCOPY root /out\n")]);
+    let mut previous = ctx.path().join("last");
+    std::fs::create_dir(&previous).unwrap();
+    for n in (0..18).rev() {
+        let dir = ctx.path().join(format!("node-{n}"));
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["a", "b"] {
+            std::os::unix::fs::symlink(
+                format!("/{}", previous.file_name().unwrap().to_string_lossy()),
+                dir.join(name),
+            )
+            .unwrap();
+        }
+        previous = dir;
+    }
+    std::os::unix::fs::symlink("/node-0", ctx.path().join("root")).unwrap();
+    git_init(ctx.path());
+    let mut tree = TreeHasher::new(ctx.path());
+    tree.listed(Path::new("root")).unwrap();
+    assert!(
+        tree.dir_reads.values().sum::<usize>() < 100,
+        "{:?}",
+        tree.dir_reads
+    );
+}
+
+#[tokio::test]
+async fn many_ordinary_files_do_not_exhaust_session_route_budget() {
+    let ctx = make_ctx(&[
+        ("Dockerfile", "FROM scratch\nCOPY meta /out\n"),
+        (".gitignore", "/payload/\n/sessions/\n"),
+    ]);
+    std::fs::create_dir(ctx.path().join("payload")).unwrap();
+    for n in 0..600 {
+        std::fs::write(ctx.path().join(format!("payload/{n}")), "x").unwrap();
+    }
+    std::os::unix::fs::symlink("payload", ctx.path().join("meta")).unwrap();
+    git_init(ctx.path());
+    let root = std::fs::canonicalize(ctx.path()).unwrap();
+    let target = root.join("sessions/new/session");
+    let cfg = session_dir_test_cfg(&root);
+    refuse_session_dir_in_build_context("tool", &cfg, Path::new("/"), &target, &target)
+        .await
+        .unwrap();
+    super::refuse_session_registry_entry_in_build_context(
+        "tool",
+        &cfg,
+        Path::new("/"),
+        &target,
+        &target,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn many_ordinary_sensitive_subdirectories_do_not_exhaust_route_budget() {
+    let ctx = make_ctx(&[
+        ("Dockerfile", "FROM scratch\nCOPY meta /out\n"),
+        (".gitignore", "/payload/\n"),
+    ]);
+    std::fs::create_dir(ctx.path().join("payload")).unwrap();
+    for n in 0..520 {
+        let dir = ctx.path().join(format!("payload/d{n:03}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("data"), "x").unwrap();
+        std::os::unix::fs::symlink("data", dir.join("link")).unwrap();
+    }
+    std::os::unix::fs::symlink("payload", ctx.path().join("meta")).unwrap();
+    git_init(ctx.path());
+    let dockerfile = ctx.path().join("Dockerfile");
+    let args = BTreeMap::new();
+    let before = key(&dockerfile, &args, ctx.path()).await;
+    std::fs::write(ctx.path().join("payload/d519/data"), "y").unwrap();
+    assert_ne!(before, key(&dockerfile, &args, ctx.path()).await);
+}
+
 /// buildah cleans a link's target before resolving any of it -- a relative
 /// one joined to the link's directory first -- so `alias/..` cancels even
 /// though `alias` is a link: `revision` names `./stamp.txt`, not
@@ -1567,11 +1793,9 @@ async fn git_walk_hashes_nested_ancestor_referents_once() {
         tree.file_reads[payload.strip_prefix(ctx.path()).unwrap()],
         1
     );
-    assert!(
-        tree.dir_reads.values().all(|&reads| reads == 1),
-        "{:?}",
-        tree.dir_reads
-    );
+    // Distinct lexical routes can require separate directory walks: relative
+    // links beneath an alias need not resolve like those beneath its target.
+    assert_eq!(tree.dir_reads[Path::new("d")], 1);
     assert!(tree.active.is_empty());
 
     let dockerfile = ctx.path().join("Dockerfile");
@@ -1889,10 +2113,12 @@ async fn git_acyclic_symlinks_keep_their_key() {
             .unwrap();
     }
     git_init(ctx.path());
-    // Computed before #747's traversal change, with these same fixed modes.
+    // Updated for route-aware nested symlink hashing (`hidden/link` has an alias
+    // route and a physical one, framed as separate slots), with these same fixed
+    // modes. Links met in place keep their unframed record.
     assert_eq!(
         key(&ctx.path().join("Dockerfile"), &BTreeMap::new(), ctx.path()).await,
-        "6bf2d452cc5b8f14"
+        "ce8aee79ac44bce1"
     );
 }
 
@@ -3537,6 +3763,28 @@ async fn refuse_session_registry_entry_skips_external_and_non_build_sources() {
         matches!(err, OutrigError::SessionRegistryEntryInBuildContext { entry: path, .. } if path == entry)
     );
     assert!(!root.join("roots").exists());
+}
+
+#[tokio::test]
+async fn session_probe_refuses_lexical_nested_target() {
+    let ctx = make_ctx(&[
+        ("Dockerfile", "FROM scratch\nCOPY meta/selected /selected\n"),
+        (".gitignore", "/real/\n/sessions/\n"),
+        ("real/sub/.keep", ""),
+    ]);
+    std::os::unix::fs::symlink("real/sub", ctx.path().join("meta")).unwrap();
+    std::os::unix::fs::symlink("../sessions", ctx.path().join("real/sub/selected")).unwrap();
+    git_init(ctx.path());
+    let root = std::fs::canonicalize(ctx.path()).unwrap();
+    let dir = root.join("sessions/new/session");
+    let cfg = session_dir_test_cfg(&root);
+    let err = refuse_session_dir_in_build_context("tool", &cfg, Path::new("/"), &dir, &dir)
+        .await
+        .expect_err("lexical referent reaches session writes");
+    assert!(
+        matches!(err, OutrigError::SessionPathViaSymlinkInBuildContext { .. }),
+        "{err}"
+    );
 }
 
 /// #921: ignoring the session's real path is insufficient when COPY can reach

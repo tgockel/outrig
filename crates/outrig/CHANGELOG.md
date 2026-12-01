@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Build cache keys and stamps now cover the file `COPY` reads through a symlinked directory.
+  A relative link inside the directory is resolved from the route `COPY` named as well as from
+  its physical location, so an edit to an ignored target of either route changes the key, and
+  so does which of the two targets exists. (#1102)
+
 - Git-listed symlinks to ignored directories now include the referent's hard-link topology in
   build cache keys, preventing reuse of images built from independent file copies. Partners
   outside the referent do not affect its topology, and keys remain stable across checkouts. (#956)

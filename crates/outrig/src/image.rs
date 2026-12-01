@@ -816,13 +816,13 @@ async fn session_path_via_symlink(
     let mut trees = vec![PathBuf::new()];
     // The final flag distinguishes a link's referent root (whose failed stat
     // TreeHasher::referent treats as absent) from entries of a traversed tree.
-    let mut seeds: Vec<(PathBuf, Option<PathBuf>, bool)> = Vec::new();
+    let mut seeds: Vec<(PathBuf, Option<PathBuf>, bool, Option<PathBuf>)> = Vec::new();
     while let Some(dir) = trees.pop() {
         let listing = git_tree_listing(&context.join(&dir)).await?;
         if listing.whole_tree {
             // The root fallback was already refused by context_honors_ignore_at.
             // A nested fallback follows links just like TreeHasher::new.
-            seeds.push((dir, None, false));
+            seeds.push((dir, None, false, None));
             continue;
         }
         for (rel, meta) in listing.entries {
@@ -831,43 +831,78 @@ async fn session_path_via_symlink(
                 if is_worktree_root(&context.join(&rel)).await? {
                     trees.push(rel);
                 } else {
-                    seeds.push((rel, None, false));
+                    seeds.push((rel, None, false, None));
                 }
             } else if meta.file_type().is_symlink() {
-                seeds.push((rel, None, false));
+                seeds.push((rel, None, false, None));
             }
         }
     }
     let (context, session_path) = (context.to_path_buf(), session_path.to_path_buf());
     tokio::task::spawn_blocking(move || {
         let mut seen = HashSet::new();
+        let mut probed_directories = HashSet::new();
+        let mut extra_directory_routes = 0;
         let mut stamps = Stamps::default();
-        while let Some((rel, via, referent)) = seeds.pop() {
+        let mut sensitivity = TreeHasher::new(&context);
+        while let Some((rel, via, referent, mut route)) = seeds.pop() {
             let path = context.join(&rel);
             if let Some(link) = &via
                 && session_path_is_written(&session_path, &path, directory)
             {
                 return Ok(Some(link.clone()));
             }
-            if seen.contains(&rel) {
-                continue;
-            }
             let meta = match std::fs::symlink_metadata(&path) {
                 Ok(meta) => meta,
-                // Match TreeHasher::referent, not the stricter entry walk.
                 Err(_) if referent => continue,
                 Err(err) if err.kind() == ErrorKind::NotFound => continue,
                 Err(err) => return Err(err).path_ctx("stat", &path),
             };
-            seen.insert(rel.clone());
+            if meta.is_dir() && route.is_some() && !sensitivity.is_route_sensitive(&rel)? {
+                route = None;
+            }
+            if !seen.insert((rel.clone(), route.clone())) {
+                continue;
+            }
+            if meta.is_dir() && route.is_some() && !probed_directories.insert(rel.clone()) {
+                extra_directory_routes += 1;
+                if extra_directory_routes > 512 {
+                    return Err(std::io::Error::other("too many symlink directory routes"))
+                        .path_ctx("probe", &path);
+                }
+            }
             if meta.file_type().is_symlink() {
-                if let Some(target) = resolve_in_context(&context, &rel, &mut stamps) {
-                    seeds.push((target, Some(via.unwrap_or(rel)), true));
+                let written = route.as_deref().unwrap_or(&rel);
+                let target = std::fs::read_link(&path).path_ctx("read", &path)?;
+                let source = via.unwrap_or_else(|| written.to_path_buf());
+                let lexical = if route.is_some() {
+                    resolve_written_target(&context, written, &target, &mut stamps)
+                } else {
+                    resolve_in_context(&context, &rel, &mut stamps)
+                };
+                if let Some(lexical) = lexical {
+                    seeds.push((
+                        lexical,
+                        Some(source.clone()),
+                        true,
+                        Some(written.to_path_buf()),
+                    ));
+                }
+                if route.is_some()
+                    && let Some(physical) = resolve_in_context(&context, &rel, &mut stamps)
+                {
+                    seeds.push((physical, Some(source), true, None));
                 }
             } else if meta.is_dir() {
                 for entry in std::fs::read_dir(&path).path_ctx("read", &path)? {
                     let entry = entry.path_ctx("read", &path)?;
-                    seeds.push((rel.join(entry.file_name()), via.clone(), false));
+                    let name = entry.file_name();
+                    seeds.push((
+                        rel.join(&name),
+                        via.clone(),
+                        false,
+                        route.as_ref().map(|r| r.join(name)),
+                    ));
                 }
             }
         }
@@ -3284,6 +3319,11 @@ struct TreeHasher<'a> {
     /// order. Metadata-only summaries can be reused across overlapping
     /// referents; topology digests cannot, since each needs its own first links.
     referent_files: HashMap<PathBuf, LinkedFiles>,
+    /// Completed directory digests indexed by physical identity and written route.
+    routed_done: HashMap<(PathBuf, PathBuf), blake3::Hash>,
+    routed_physical: HashSet<PathBuf>,
+    extra_directory_routes: usize,
+    route_sensitive: HashMap<PathBuf, bool>,
     /// Directories and other referents being hashed now, by either route.
     active: HashSet<PathBuf>,
     /// First admitted path per multiply linked regular file. Shared across
@@ -3305,6 +3345,10 @@ impl<'a> TreeHasher<'a> {
             ctx,
             done: HashMap::new(),
             referent_files: HashMap::new(),
+            routed_done: HashMap::new(),
+            routed_physical: HashSet::new(),
+            extra_directory_routes: 0,
+            route_sensitive: HashMap::new(),
             active: HashSet::new(),
             hard_links: None,
             follow_links: true,
@@ -3414,7 +3458,7 @@ impl<'a> TreeHasher<'a> {
     /// Each entry of the directory `ctx/rel`, by name, mode, and digest.
     fn dir(&mut self, rel: &Path) -> Result<blake3::Hash> {
         if !self.follow_links {
-            return self.dir_entries(rel);
+            return self.dir_entries(rel, None);
         }
         if self.hard_links.is_none()
             && let Some((_, digest)) = self.done.get(rel)
@@ -3427,7 +3471,7 @@ impl<'a> TreeHasher<'a> {
         if !self.active.insert(rel.to_path_buf()) {
             return Ok(NO_CONTENT);
         }
-        let result = self.dir_entries(rel);
+        let result = self.dir_entries(rel, None);
         self.active.remove(rel);
         let digest = result?;
         if self.hard_links.is_none() {
@@ -3439,12 +3483,80 @@ impl<'a> TreeHasher<'a> {
         Ok(digest)
     }
 
-    fn dir_entries(&mut self, rel: &Path) -> Result<blake3::Hash> {
+    /// Walk a directory by the name COPY used, retaining that route for nested
+    /// relative links. `physical` tracks the corresponding directory without
+    /// aliases so both interpretations of a nested link are keyed.
+    /// An alias cannot affect a tree whose symlinks are all absolute. Scan
+    /// ordinary descendants only; link referents are keyed independently.
+    fn is_route_sensitive(&mut self, rel: &Path) -> Result<bool> {
+        if let Some(sensitive) = self.route_sensitive.get(rel) {
+            return Ok(*sensitive);
+        }
+        let path = self.ctx.join(rel);
+        let mut sensitive = false;
+        for entry in std::fs::read_dir(&path).path_ctx("read", &path)? {
+            let entry = entry.path_ctx("read", &path)?;
+            let child = rel.join(entry.file_name());
+            let meta = std::fs::symlink_metadata(self.ctx.join(&child))
+                .path_ctx("stat", self.ctx.join(&child))?;
+            if meta.is_dir() && self.is_route_sensitive(&child)? {
+                sensitive = true;
+                break;
+            }
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(self.ctx.join(&child))
+                    .path_ctx("read", self.ctx.join(&child))?;
+                if !target.is_absolute() {
+                    sensitive = true;
+                    break;
+                }
+            }
+        }
+        self.route_sensitive.insert(rel.to_path_buf(), sensitive);
+        Ok(sensitive)
+    }
+
+    fn dir_routed(&mut self, rel: &Path, physical: &Path) -> Result<blake3::Hash> {
+        if !self.is_route_sensitive(physical)? {
+            return Ok(self
+                .referent(physical.to_path_buf())?
+                .map(|(_, digest)| digest)
+                .unwrap_or(NO_CONTENT));
+        }
+        let key = (rel.to_path_buf(), physical.to_path_buf());
+        if let Some(digest) = self.routed_done.get(&key) {
+            return Ok(*digest);
+        }
+        // Different written routes can select different relative referents.
+        // A branching symlink DAG can therefore have exponentially many
+        // semantic routes. Refuse it rather than hang or silently omit inputs.
+        const MAX_ROUTES: usize = 512;
+        if self.routed_physical.contains(physical) && self.extra_directory_routes >= MAX_ROUTES {
+            let path = self.ctx.join(physical);
+            return Err(std::io::Error::other("too many symlink directory routes"))
+                .path_ctx("hash", &path);
+        }
+        if !self.active.insert(physical.to_path_buf()) {
+            return Ok(NO_CONTENT);
+        }
+        // Always read through the context-rooted physical path. The lexical
+        // name is only for resolving relative targets inside the directory.
+        let result = self.dir_entries(rel, Some(physical));
+        self.active.remove(physical);
+        let digest = result?;
+        if !self.routed_physical.insert(physical.to_path_buf()) {
+            self.extra_directory_routes += 1;
+        }
+        self.routed_done.insert(key, digest);
+        Ok(digest)
+    }
+
+    fn dir_entries(&mut self, rel: &Path, physical: Option<&Path>) -> Result<blake3::Hash> {
         #[cfg(test)]
         {
             *self.dir_reads.entry(rel.to_path_buf()).or_default() += 1;
         }
-        let path = self.ctx.join(rel);
+        let path = self.ctx.join(physical.unwrap_or(rel));
         let mut names = std::fs::read_dir(&path)
             .and_then(|entries| {
                 entries
@@ -3456,10 +3568,11 @@ impl<'a> TreeHasher<'a> {
 
         let mut hasher = blake3::Hasher::new();
         for name in names {
-            let rel = rel.join(&name);
-            let path = self.ctx.join(&rel);
+            let child = rel.join(&name);
+            let physical_child = physical.map(|p| p.join(&name));
+            let path = self.ctx.join(physical_child.as_deref().unwrap_or(&child));
             let meta = std::fs::symlink_metadata(&path).path_ctx("stat", &path)?;
-            let digest = self.entry(&rel, &meta)?;
+            let digest = self.entry_routed(&child, &meta, physical_child.as_deref())?;
             update_record(&mut hasher, name.as_bytes(), meta.mode(), &digest);
         }
         Ok(hasher.finalize())
@@ -3468,22 +3581,130 @@ impl<'a> TreeHasher<'a> {
     /// The symlink `ctx/rel`: its text, as `COPY .` keeps it, then the mode
     /// and digest of what `COPY <link>` copies in its place, if anything.
     fn link(&mut self, rel: &Path) -> Result<blake3::Hash> {
-        let path = self.ctx.join(rel);
+        self.link_routed(rel, None)
+    }
+
+    fn entry_routed(
+        &mut self,
+        rel: &Path,
+        meta: &std::fs::Metadata,
+        physical: Option<&Path>,
+    ) -> Result<blake3::Hash> {
+        let Some(physical) = physical else {
+            return self.entry(rel, meta);
+        };
+        self.stamps.record(&self.ctx.join(physical), meta);
+        if meta.is_dir() {
+            self.dir_routed(rel, physical)
+        } else if meta.file_type().is_symlink() {
+            self.link_routed(rel, Some(physical))
+        } else if meta.is_file() {
+            // A referent does not participate in admitted hard-link topology.
+            if let Some((stamp, digest)) = self.done.get(physical)
+                && *stamp == Stamp::of(meta)
+            {
+                return Ok(*digest);
+            }
+            #[cfg(test)]
+            {
+                *self.file_reads.entry(physical.to_path_buf()).or_default() += 1;
+            }
+            let digest = hash_file(&self.ctx.join(physical))?;
+            self.done
+                .insert(physical.to_path_buf(), (Stamp::of(meta), digest));
+            Ok(digest)
+        } else {
+            Ok(NO_CONTENT)
+        }
+    }
+
+    /// The symlink written as `rel`, read from `physical` when a directory alias
+    /// routed the walk there (`None` when `rel` is also where it lives).
+    ///
+    /// A routed link has two referents: the lexical one `COPY` reads, resolved
+    /// from the written route, and the physical one a walk without the alias
+    /// would read. Each is a slot of the digest, framed by its tag and whether
+    /// it exists, so equal referents in different places, or only one of them
+    /// existing, never produce the same bytes. A link met in place has one
+    /// referent and nothing to confuse it with, so it keeps its unframed record.
+    fn link_routed(&mut self, rel: &Path, physical: Option<&Path>) -> Result<blake3::Hash> {
+        let path = self.ctx.join(physical.unwrap_or(rel));
         let target = std::fs::read_link(&path).path_ctx("read", &path)?;
         let mut hasher = blake3::Hasher::new();
         hasher.update(target.as_os_str().as_bytes());
         hasher.update(b"\0");
-        if self.follow_links
-            && let Some(referent) = resolve_in_context(self.ctx, rel, &mut self.stamps)
-            && let Some((mode, digest)) = self.referent(referent.clone())?
-        {
-            hasher.update(&mode.to_le_bytes());
-            hasher.update(digest.as_bytes());
-            if let Some(topology) = self.referent_topology(&referent)? {
-                hasher.update(topology.as_bytes());
-            }
+        if !self.follow_links {
+            return Ok(hasher.finalize());
         }
+        let lexical = 'slot: {
+            let resolved = if physical.is_some() {
+                resolve_written_target(self.ctx, rel, &target, &mut self.stamps)
+            } else {
+                resolve_in_context(self.ctx, rel, &mut self.stamps)
+            };
+            let Some(referent) = resolved else {
+                break 'slot None;
+            };
+            self.referent_routed(referent.clone(), rel)?
+                .map(|(mode, digest)| (referent, mode, digest))
+        };
+        let Some(physical) = physical else {
+            if let Some(lexical) = &lexical {
+                self.update_referent(&mut hasher, lexical, false)?;
+            }
+            return Ok(hasher.finalize());
+        };
+        self.update_slot(&mut hasher, b'L', lexical.as_ref())?;
+        let physical = 'slot: {
+            // Where the alias leads nowhere new, the lexical slot is all there is.
+            if physical == rel {
+                break 'slot None;
+            }
+            let Some(referent) = resolve_in_context(self.ctx, physical, &mut self.stamps) else {
+                break 'slot None;
+            };
+            self.referent(referent.clone())?
+                .map(|(mode, digest)| (referent, mode, digest))
+        };
+        self.update_slot(&mut hasher, b'P', physical.as_ref())?;
         Ok(hasher.finalize())
+    }
+
+    /// One slot of a routed link's digest: its `tag`, whether a referent was
+    /// found, and the referent. Every part has a fixed width or a flag
+    /// announcing it, so no two distinct slot contents share a byte string.
+    fn update_slot(
+        &mut self,
+        hasher: &mut blake3::Hasher,
+        tag: u8,
+        referent: Option<&Referent>,
+    ) -> Result<()> {
+        hasher.update(&[tag, u8::from(referent.is_some())]);
+        if let Some(referent) = referent {
+            self.update_referent(hasher, referent, true)?;
+        }
+        Ok(())
+    }
+
+    /// What a link's referent adds to its digest: mode, content digest, and the
+    /// hard-link topology under it, if any. `flagged` also says whether the
+    /// topology follows, for a record that something else is written after.
+    fn update_referent(
+        &mut self,
+        hasher: &mut blake3::Hasher,
+        (referent, mode, digest): &Referent,
+        flagged: bool,
+    ) -> Result<()> {
+        hasher.update(&mode.to_le_bytes());
+        hasher.update(digest.as_bytes());
+        let topology = self.referent_topology(referent)?;
+        if flagged {
+            hasher.update(&[u8::from(topology.is_some())]);
+        }
+        if let Some(topology) = topology {
+            hasher.update(topology.as_bytes());
+        }
+        Ok(())
     }
 
     /// Key hard links within a copied directory independently of both the
@@ -3541,6 +3762,28 @@ impl<'a> TreeHasher<'a> {
         Ok(files)
     }
 
+    fn referent_routed(
+        &mut self,
+        rel: PathBuf,
+        route: &Path,
+    ) -> Result<Option<(u32, blake3::Hash)>> {
+        if rel == route {
+            return self.referent(rel);
+        }
+        let Ok(meta) = std::fs::symlink_metadata(self.ctx.join(&rel)) else {
+            return Ok(None);
+        };
+        if !meta.is_dir() {
+            return self.referent(rel);
+        }
+        self.stamps.record(&self.ctx.join(&rel), &meta);
+        // Referent walks must not consume slots from the admitted git walk.
+        let links = self.hard_links.take();
+        let digest = self.dir_routed(route, &rel);
+        self.hard_links = links;
+        Ok(Some((meta.mode(), digest?)))
+    }
+
     /// Mode and digest of `ctx/rel`, which a link resolved to. `None` when
     /// nothing is there, or when it is still being hashed -- a loop.
     fn referent(&mut self, rel: PathBuf) -> Result<Option<(u32, blake3::Hash)>> {
@@ -3577,6 +3820,9 @@ type HardLinks = HashMap<(u64, u64), PathBuf>;
 
 /// Paths and identities of multiply linked regular files in a referent tree.
 type LinkedFiles = Vec<(PathBuf, (u64, u64))>;
+
+/// What a link resolved to: its context-relative path, mode, and digest.
+type Referent = (PathBuf, u32, blake3::Hash);
 
 fn earlier_link(links: &mut HardLinks, rel: &Path, identity: (u64, u64)) -> Option<PathBuf> {
     match links.entry(identity) {
@@ -3662,17 +3908,17 @@ fn resolve_in_context(ctx: &Path, rel: &Path, stamps: &mut Stamps) -> Option<Pat
         if lookup_links > MAX_LINKS {
             return None;
         }
-        if first_source {
+        if first_source && pending.is_empty() {
             first_source = false;
             terminal_links += 1;
             if terminal_links > MAX_LINKS {
                 return None;
             }
             lookup_links = 0;
-            // The first source link is cleaned even when more names follow.
-            // Retain its written route to the final component separately from
-            // the physical route used to find intermediate links.
-            let target = clean_lexically(&resolved.join(target));
+            // Clean the source link relative to its written parent, even when
+            // an intermediate directory link changed its physical parent.
+            // Keep that textual route separate from the physical traversal.
+            let target = clean_lexically(&textual.parent().unwrap_or(Path::new("")).join(target));
             textual = target.clone();
             for suffix in pending.iter().rev() {
                 textual.push(suffix);
@@ -3697,6 +3943,18 @@ fn resolve_in_context(ctx: &Path, rel: &Path, stamps: &mut Stamps) -> Option<Pat
         }
     }
     Some(resolved)
+}
+
+/// Resolve a link whose bytes were read through a physical directory route.
+/// Clean relative to the written parent before any further context lookup.
+fn resolve_written_target(
+    ctx: &Path,
+    rel: &Path,
+    target: &Path,
+    stamps: &mut Stamps,
+) -> Option<PathBuf> {
+    let written = clean_lexically(&rel.parent().unwrap_or(Path::new("")).join(target));
+    resolve_in_context(ctx, &written, stamps)
 }
 
 /// `path`'s names alone, each `..` cancelling the one before it and none
