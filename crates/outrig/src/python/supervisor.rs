@@ -210,6 +210,8 @@ pub(crate) struct Process {
     /// The qualified name of the type of what each binding's factory returned, by binding: the
     /// ready line's object.
     types: Value,
+    /// Startup context supplied only by bundled plugins, never arbitrary object hooks.
+    descriptions: Value,
 }
 
 /// Start the process holding the bindings `spec` describes, and wait for every factory to
@@ -280,6 +282,7 @@ pub(crate) async fn start(spec: Spec<'_>) -> Result<Process> {
         events: Some(events_rx),
         stderr: tail,
         types: Value::Null,
+        descriptions: Value::Null,
     };
 
     // The first line is the greeting, read here; the rest are the router's.
@@ -291,6 +294,7 @@ pub(crate) async fn start(spec: Spec<'_>) -> Result<Process> {
         Ok(Ok(Some(_))) => match serde_json::from_slice::<Value>(&line) {
             Ok(message) if message["t"] == "ready" => {
                 process.types = message["types"].clone();
+                process.descriptions = message["descriptions"].clone();
                 None
             }
             Ok(message) if message["t"] == "failed" => {
@@ -344,6 +348,11 @@ impl Process {
     /// The process's pid, which is also its process group's id.
     pub(crate) fn pid(&self) -> Pid {
         self.child.pid()
+    }
+
+    /// Additional startup context for a bundled plugin, or empty for other bindings.
+    pub(crate) fn description(&self, binding: &str) -> &str {
+        self.descriptions[binding].as_str().unwrap_or_default()
     }
 
     /// The qualified name of the type of the object `binding`'s factory returned, such as

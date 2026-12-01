@@ -37,10 +37,16 @@ without touching each other, from one ensured image. [The container facade besid
   `strikes` on a provider row, `strikes` on an alias that is not sticky, and `strikes = 0` fail
   the load. `outrig run` ignores the key and says so.
 
+- `[plugins.github]` gives `run-new` agents a synchronous GitHub API client on the host,
+  using `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`. It supports `GH_HOST`, describes the
+  workspace's origin repository, pins pure-Python dependencies, and wraps endpoint operations
+  so credentials and HTTP request objects cannot be read through the binding. Missing credentials
+  fail startup with setup instructions (#936).
+
 - `[plugins.<name>]` enables a built-in binding recipe, lowered with its config source into the
   ordinary binding approval and execution path. Unknown names and options fail at load; plugins
   cannot shadow hand-written or embedder bindings. `plugins::binding` and `plugins::names` expose
-  the registry to embedders. No user-visible plugins ship yet (#934).
+  the registry to embedders. The registry was introduced in #934.
 
 - `[host] python` and `run-new --python` accept bare names such as `python3`, searched on the
   host's `PATH`. Slash-bearing values retain their explicit-path rules and venv symlinks;

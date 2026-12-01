@@ -1308,9 +1308,10 @@ versions of one package, both sides import the first binding's.
 
 ## `[plugins.<name>]`
 
-An empty table enables a binding whose recipe OutRig ships. This release ships no user-visible
-plugins yet. Unknown plugin names fail at load, with the available names listed; unknown options
-also fail, even in the global config. Omitting `[plugins]` enables nothing.
+An empty table enables a binding whose recipe OutRig ships. This release ships `github` (see
+[GitHub setup and API](https://tgockel.github.io/outrig/concepts/hosted-objects.html#github)).
+Unknown plugin names fail at load, with the available names listed; unknown options also fail,
+even in the global config. Omitting `[plugins]` enables nothing.
 
 A plugin lowers to an ordinary [`[bindings.<name>]`](#bindingsname) declaration: its description,
 pinned requirements, factory and arguments come from OutRig's registry. Its object is available

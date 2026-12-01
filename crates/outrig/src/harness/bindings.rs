@@ -323,26 +323,35 @@ impl Bindings {
     pub(crate) fn briefs(&self) -> Vec<Brief> {
         self.declared
             .iter()
-            .map(|declared| Brief {
-                name: declared.name.clone(),
-                description: if self.host_only {
-                    format!(
-                        "{}\nThis binding uses the operator's host Python. Its packages are not \
+            .map(|declared| {
+                let detail = self
+                    .process
+                    .as_ref()
+                    .map_or("", |p| p.description(&declared.name));
+                let mut description = declared.spec.binding.description.clone();
+                if !detail.is_empty() {
+                    description.push('\n');
+                    description.push_str(detail);
+                }
+                if self.host_only {
+                    description.push_str(
+                        "\nThis binding uses the operator's host Python. Its packages are not \
                         mounted in the container, even if pure Python. Use help() on proxies; \
                         do not rely on importing its classes for isinstance or except. Catch \
                         unavailable library exceptions with rpyc.core.vinegar.GenericException \
                         (or Exception); built-in exceptions retain their built-in types.",
-                        declared.spec.binding.description
-                    )
-                } else {
-                    declared.spec.binding.description.clone()
-                },
-                type_name: self
-                    .process
-                    .as_ref()
-                    .map_or("", |process| process.type_name(&declared.name))
-                    .to_string(),
-                serialize: declared.spec.binding.serialize,
+                    );
+                }
+                Brief {
+                    name: declared.name.clone(),
+                    description,
+                    type_name: self
+                        .process
+                        .as_ref()
+                        .map_or("", |process| process.type_name(&declared.name))
+                        .to_string(),
+                    serialize: declared.spec.binding.serialize,
+                }
             })
             .collect()
     }

@@ -88,6 +88,10 @@ const PACKAGE: &[(&str, &str)] = &[
         "outrig/plugins/__init__.py",
         include_str!("outrig/plugins/__init__.py"),
     ),
+    (
+        "outrig/plugins/github.py",
+        include_str!("outrig/plugins/github.py"),
+    ),
     #[cfg(test)]
     (
         "outrig/plugins/fixture.py",

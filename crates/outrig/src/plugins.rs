@@ -1,14 +1,14 @@
 //! Bindings OutRig knows how to build. Enabling a plugin grants the same host authority as
 //! declaring its full [`Binding`] recipe; repository declarations still require approval.
 
-use crate::config::Binding;
+use crate::config::{Binding, FactoryValue};
 
 /// The names of the plugins this build ships, in alphabetical order.
-/// No user-visible plugins ship yet.
 pub fn names() -> &'static [&'static str] {
     &[
         #[cfg(test)]
         "fixture",
+        "github",
     ]
 }
 
@@ -23,6 +23,34 @@ pub fn binding(name: &str) -> Option<Binding> {
             "outrig.plugins.fixture:make",
             "OutRig's test-only plugin object",
         )),
+        "github" => {
+            let mut binding = Binding::new(
+                "outrig.plugins.github:make",
+                "github is a synchronous GitHub API client (ghapi endpoint groups, e.g. \
+                 github.issues.list_for_repo() and github.issues.create(title=...)). \
+                 Calls run on the host with the user's token, outside the container's network \
+                 policy. help(github) names the origin repository and available groups; \
+                 help(github.issues.create) describes an operation. Results are plain JSON data. \
+                 Client internals, raw responses, streaming and arbitrary URLs are not exposed.",
+            );
+            binding.args = vec![FactoryValue::Path(".".into())];
+            binding.requires = [
+                "ghapi==2.1.5",
+                "fastcore==2.3.12",
+                "fastspec==0.2.12",
+                "fasttransport==0.0.4",
+                "httpx2==2.17.0",
+                "httpcore2==2.17.0",
+                "anyio==4.16.0",
+                "h11==0.16.0",
+                "idna==3.20",
+                "truststore==0.10.5",
+                "typing_extensions==4.16.0",
+            ]
+            .map(str::to_owned)
+            .into();
+            Some(binding)
+        }
         _ => None,
     }
 }

@@ -34,8 +34,8 @@ see [Python Runtime -> Services](python-runtime.md#services).
 
 A plugin is a binding OutRig knows how to build, enabled by an empty
 [`[plugins.<name>]`](../reference/config.md#pluginsname) table instead of a hand-written recipe.
-This release ships no user-visible plugins yet. OutRig supplies the description, pinned packages
-and factory from its own registry, and then treats the result as an ordinary binding.
+OutRig supplies the description, pinned packages and factory from its own registry, and then
+treats the result as an ordinary binding. This release ships the `github` plugin.
 
 Enabling one grants what that binding grants: its factory runs on the host as you, and the agent
 can use the object it returns with your authority. It is not restricted by the container's network
@@ -47,6 +47,49 @@ remembered for that recipe in that repository, not merely for the plugin's name:
 changes the recipe asks again. A global switch, or an embedder supplying the recipe through
 `SessionBuilder::bind`, needs no approval. Plugins share bindings' names, process, ordering and
 mount rules, and appear in `runtime.bindings` with their recipe's description.
+
+### GitHub
+
+```toml
+[plugins.github]
+```
+
+The `github` object calls GitHub's API on the host with your token, selected from `GH_TOKEN`,
+`GITHUB_TOKEN`, then `gh auth token`, in that order. Set a variable on the host or run
+`gh auth login` there before starting the session. With no token, the binding fails at startup,
+before the agent's first round; it does not serve an object whose every call fails. As with
+other bindings, a failed factory ends the session's start.
+
+`GH_HOST` selects an Enterprise host. A data-residency tenant such as `octocorp.ghe.com` uses
+`https://api.octocorp.ghe.com`; Enterprise Server hosts use `https://<host>/api/v3`. Unset or
+`github.com` uses `https://api.github.com`. An explicit HTTP(S) URL is used as the API base as
+written, including its path, for a proxy or a local mock. The `gh` fallback inherits `GH_HOST`.
+The factory reads the workspace's `origin` on the host and tells the agent its `owner/repo`,
+without URL credentials. That repository supplies default `owner` and `repo` arguments; a call
+can override them. Missing or unrecognized origins leave those arguments required.
+
+Agent code uses synchronous [ghapi](https://ghapi.fast.ai/) endpoint groups:
+
+```python
+issues = github.issues.list_for_repo(state="open", per_page=20)
+for issue in issues:
+    print(issue["number"], issue["title"])
+created = github.issues.create(title="A bug", body="Steps to reproduce...")
+print(created["html_url"])
+```
+
+`help(github)` lists groups and the origin repository, and `help(github.issues.create)` describes
+an operation's parameters. Calls return decoded JSON data, not ghapi's client objects; HTTP
+failures raise `RuntimeError` without a request or response object. The plugin exposes endpoint
+groups only: no client internals, arbitrary-URL calls, convenience methods, raw responses,
+streaming or header overrides (`raw_`, `stream`, `headers_`). Route arguments cannot contain
+`.` or `..` path segments, which could escape an API prefix; slash-bearing paths and refs remain
+valid. This prevents public attributes of
+the client, its operations or its responses from revealing authorization headers. Credentials
+stay in the bindings process, not the recipe, environment or mounts sent to the container.
+The client and its transitive dependencies are pinned pure-Python wheels, so the default static
+interpreter needs no other Python on the host. The token's permissions are the plugin's authority;
+use a token scoped to the repositories and operations you intend to grant.
 
 ## Where agent code finds one
 

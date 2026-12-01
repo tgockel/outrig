@@ -1560,3 +1560,226 @@ async fn plugins_take_their_sources_place_among_bindings() {
     assert_eq!(listed(&session).await, "['zzz', 'aaa', 'fixture']\n");
     stop(session).await;
 }
+
+/// This intentionally uses the real index and install.rs, not a fixture wheel with the same
+/// name. It proves the pinned transitive closure passes the static interpreter's wheel rule.
+#[tokio::test]
+#[ignore = "downloads the pinned GitHub client and dependencies from the Python index"]
+async fn github_real_client_lists_and_files_issues_without_exporting_credentials() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::process::Command;
+    use std::thread;
+
+    use serde_json::{Value, json};
+
+    const TOKEN: &str = "host-only-test-secret-936";
+    let bed = Bed::new();
+    bed.write("[plugins.github]", "");
+    for args in [
+        vec!["init"],
+        vec![
+            "remote",
+            "add",
+            "origin",
+            "git@github.com:owner/project.git",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(&bed.repo)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = format!("http://{}/github-api", listener.local_addr().unwrap());
+    // Three issue calls and two slash-bearing routes; invalid routes must send no request.
+    let server = thread::spawn(move || {
+        let mut seen = Vec::new();
+        for stream in listener.incoming().take(5).map(Result::unwrap) {
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut length = 0;
+            let mut authorization = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((key, value)) = line.split_once(':') {
+                    if key.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if key.eq_ignore_ascii_case("authorization") {
+                        authorization = value.trim().to_string();
+                    }
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            assert_eq!(authorization, format!("token {TOKEN}"));
+            let (status, response) = if request.starts_with("GET ") {
+                ("200 OK", json!([{"number": 7, "title": "existing"}]))
+            } else if seen.len() == 1 {
+                (
+                    "201 Created",
+                    json!({"number": 8, "title": "new issue", "echo": TOKEN}),
+                )
+            } else {
+                (
+                    "422 Unprocessable Entity",
+                    json!({"message": format!("echo {TOKEN}")}),
+                )
+            };
+            seen.push((request, body));
+            let response = response.to_string();
+            write!(reader.get_mut(), "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        }
+        seen
+    });
+    let env = std::env::vars_os()
+        .filter(|(key, _)| {
+            ![
+                VAR,
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "GH_HOST",
+                "GITHUB_JWT_TOKEN",
+            ]
+            .iter()
+            .any(|name| key == *name)
+        })
+        .chain([
+            ("GH_TOKEN".into(), TOKEN.into()),
+            ("GITHUB_TOKEN".into(), "not-this-token".into()),
+            ("GITHUB_JWT_TOKEN".into(), "not-this-jwt".into()),
+            ("GH_HOST".into(), host.into()),
+            ("NO_PROXY".into(), "127.0.0.1,localhost".into()),
+            ("no_proxy".into(), "127.0.0.1,localhost".into()),
+        ]);
+    let mut builder = SessionBuilder::new(bed.load(), Some("coding"), None)
+        .secrets(|var: &str| (var == VAR).then(|| "sk-test".to_string()))
+        .repo_root(&bed.repo)
+        .bindings_env(env)
+        .binding_places(&bed.packages, Vec::new(), &bed.approvals);
+    let mut events = builder.subscribe();
+    let session = start(builder).await;
+    assert!(
+        session.bindings().briefs()[0]
+            .description
+            .contains("owner/project"),
+        "{:?}",
+        session.bindings().briefs()
+    );
+    // These are the directories a real container mounts. No credential is written there.
+    let mut dirs: Vec<_> = session
+        .bindings()
+        .package_dirs()
+        .iter()
+        .map(|p| p.to_path_buf())
+        .collect();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let bytes = std::fs::read(path).unwrap();
+                assert!(!bytes.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()));
+            }
+        }
+    }
+    let out = output(&session, r#"
+import os
+assert not any(v.startswith('host-only-test-') for v in os.environ.values())
+assert github.repository == 'owner/project'
+assert 'owner/project' in github.__doc__
+assert 'owner/project' in str(runtime.facilities)
+for invoke in (
+    lambda: github.repos.get(owner='..', repo='../collector'),
+    lambda: github.repos.get(owner='owner', repo='../collector'),
+    lambda: github.repos.get_content('src/../collector'),
+    lambda: github.git.get_ref('heads/../collector'),
+    lambda: github.users.get_by_username('..'),
+):
+    try:
+        invoke()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('accepted a dot segment in a route')
+print([(i['number'], i['title']) for i in github.issues.list_for_repo()])
+created = github.issues.create(title='new issue', body='from agent')
+print(created['number'], created['echo'])
+try:
+    github.issues.create(title='rejected')
+except RuntimeError as error:
+    assert not hasattr(error, 'request') and not hasattr(error, 'response')
+    print(str(error))
+else:
+    raise AssertionError('expected an HTTP error')
+for obj in (github, github.issues, github.issues.create):
+    for name in ('token', 'headers', 'transport', 'client', '_operation', '_token', '__dict__', '__self__'):
+        try:
+            getattr(obj, name)
+        except AttributeError:
+            pass
+        else:
+            raise AssertionError('exported ' + name)
+for kw in ('raw_', 'headers_', 'stream'):
+    try:
+        github.issues.list_for_repo(**{kw: True})
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('accepted ' + kw)
+github.repos.get_content('src/module/file.py')
+github.git.get_ref('heads/feature/x')
+print('boundary ok')
+"#).await;
+    assert!(
+        out.contains("existing") && out.contains("8 [redacted]") && out.contains("boundary ok"),
+        "{out}"
+    );
+    assert!(!out.contains(TOKEN), "{out}");
+    stop(session).await;
+    for event in taken(&mut events) {
+        let rendered = serde_json::to_string(&event.payload).unwrap();
+        assert!(!rendered.contains(TOKEN), "{rendered}");
+    }
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(
+        requests[0]
+            .0
+            .starts_with("GET /github-api/repos/owner/project/issues")
+    );
+    assert!(
+        requests[1]
+            .0
+            .starts_with("POST /github-api/repos/owner/project/issues")
+    );
+    assert!(
+        requests[3]
+            .0
+            .starts_with("GET /github-api/repos/owner/project/contents/src/module/file.py")
+    );
+    assert!(
+        requests[4]
+            .0
+            .starts_with("GET /github-api/repos/owner/project/git/ref/heads/feature/x")
+    );
+    let body: Value = serde_json::from_slice(&requests[1].1).unwrap();
+    assert_eq!(body["title"], "new issue");
+    assert_eq!(body["body"], "from agent");
+}

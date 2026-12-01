@@ -9,9 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `[plugins.github]` gives `run-new` agents a synchronous GitHub API client on the host,
+  using `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`. It supports `GH_HOST`, describes the
+  workspace's origin repository, pins pure-Python dependencies, and wraps endpoint operations
+  so credentials and HTTP request objects cannot be read through the binding. Missing credentials
+  fail startup with setup instructions (#936).
+
 - `[plugins.<name>]` enables an OutRig-supplied binding recipe in `run-new`, with the same
   repository approval and host-path rules as hand-written bindings. Unknown names and options
-  fail at load. This release adds the registry without shipping a user-visible plugin (#934).
+  fail at load. The registry was introduced in #934.
 
 - `[host] python` and `run-new --python` accept bare names such as `python3`, searched on the
   host's `PATH`. Slash-bearing values retain their explicit-path rules and venv symlinks;

@@ -74,3 +74,6 @@ mod hosted_tests;
 #[cfg(test)]
 #[path = "schema_tests.rs"]
 mod schema_tests;
+
+#[cfg(test)]
+mod github_tests;

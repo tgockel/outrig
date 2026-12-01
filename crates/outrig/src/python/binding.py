@@ -17,8 +17,9 @@ container -- and its life.
 Its stdin and stdout carry NDJSON, one kind of line at a time: RPyC frames tagged by binding, agent
 and connection, split into bounded parts (`rpc` lines), both ways; from the owner first, a `start`
 line holding the bindings and the package directories; a `ready` line once every factory has
-returned, naming the type of what each returned, or a `failed` line naming the binding whose factory
-raised and what it raised; `event` lines -- a library's own, and each request's record: its
+returned, naming the type of what each returned and bundled plugins' startup descriptions, or a
+`failed` line naming the binding whose factory raised and what it raised; `event` lines -- a
+library's own, and each request's record: its
 receipt, its dispatch, which holds the request until the owner answers whether the event is
 `published`, refused if it is not, and its end; `cancel` notices of requests whose callers were
 interrupted; and the `control` line that says the session has closed. Everything else it writes
@@ -228,7 +229,8 @@ def main():
     from outrig import _serve
 
     server = _serve.Server(_serve.connection_class(rpyc), _write, _diag)
-    types = {}
+    types, descriptions = {}, {}
+    from outrig.plugins import _description
     for name, factory, args, kwargs, serialize in bindings:
         module, _, attr = factory.partition(":")
         try:
@@ -243,7 +245,9 @@ def main():
             os._exit(1)
         server.hosted[name] = _serve.Hosted(root, serialize)
         types[name] = f"{type(root).__module__}.{type(root).__qualname__}"
-    _send({"t": "ready", "types": types})
+        if detail := _description(root):
+            descriptions[name] = detail
+    _send({"t": "ready", "types": types, "descriptions": descriptions})
     _read(lambda message: _serve.handle(server, message), stream)
     _die("the owner closed the protocol")
 

@@ -95,6 +95,28 @@ mod tests {
     }
 
     #[test]
+    fn github_is_a_pinned_recipe_with_only_a_host_workspace_argument() {
+        let cfg = Config::load_from_str("[plugins.github]").unwrap();
+        let bindings = lower(&cfg).unwrap();
+        let github = &bindings["github"];
+        assert_eq!(github.factory, "outrig.plugins.github:make");
+        assert!(github.requires.iter().any(|r| r == "ghapi==2.1.5"));
+        assert!(github.requires.iter().all(|r| r.contains("==")));
+        assert!(github.kwargs.is_empty());
+        assert_eq!(
+            github
+                .arguments(std::path::Path::new("/host/workspace"))
+                .unwrap(),
+            (
+                serde_json::json!(["/host/workspace"]),
+                serde_json::json!({})
+            )
+        );
+        assert!(crate::plugins::names().contains(&"github"));
+        assert!(Config::load_from_str("[plugins.github]\ntoken = 'not-an-option'").is_err());
+    }
+
+    #[test]
     fn a_programmatic_unknown_name_and_a_collision_are_refused() {
         let mut cfg = Config::default();
         cfg.plugins.insert("nope".into(), Plugin::default());
