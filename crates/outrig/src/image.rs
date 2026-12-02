@@ -814,15 +814,26 @@ async fn session_path_via_symlink(
     directory: bool,
 ) -> Result<Option<PathBuf>> {
     let mut trees = vec![PathBuf::new()];
-    // The final flag distinguishes a link's referent root (whose failed stat
-    // TreeHasher::referent treats as absent) from entries of a traversed tree.
-    let mut seeds: Vec<(PathBuf, Option<PathBuf>, bool, Option<PathBuf>)> = Vec::new();
+    #[derive(Default)]
+    struct Probe {
+        rel: PathBuf,
+        via: Option<PathBuf>,
+        // Referent roots may fail stat, unlike entries of a traversed tree.
+        referent: bool,
+        route: Option<PathBuf>,
+        // Optional intermediate walks can stop at inaccessible inputs.
+        optional: bool,
+    }
+    let mut seeds = Vec::new();
     while let Some(dir) = trees.pop() {
         let listing = git_tree_listing(&context.join(&dir)).await?;
         if listing.whole_tree {
             // The root fallback was already refused by context_honors_ignore_at.
             // A nested fallback follows links just like TreeHasher::new.
-            seeds.push((dir, None, false, None));
+            seeds.push(Probe {
+                rel: dir,
+                ..Probe::default()
+            });
             continue;
         }
         for (rel, meta) in listing.entries {
@@ -831,10 +842,16 @@ async fn session_path_via_symlink(
                 if is_worktree_root(&context.join(&rel)).await? {
                     trees.push(rel);
                 } else {
-                    seeds.push((rel, None, false, None));
+                    seeds.push(Probe {
+                        rel,
+                        ..Probe::default()
+                    });
                 }
             } else if meta.file_type().is_symlink() {
-                seeds.push((rel, None, false, None));
+                seeds.push(Probe {
+                    rel,
+                    ..Probe::default()
+                });
             }
         }
     }
@@ -845,7 +862,14 @@ async fn session_path_via_symlink(
         let mut extra_directory_routes = 0;
         let mut stamps = Stamps::default();
         let mut sensitivity = TreeHasher::new(&context);
-        while let Some((rel, via, referent, mut route)) = seeds.pop() {
+        while let Some(Probe {
+            rel,
+            via,
+            referent,
+            mut route,
+            optional,
+        }) = seeds.pop()
+        {
             let path = context.join(&rel);
             if let Some(link) = &via
                 && session_path_is_written(&session_path, &path, directory)
@@ -855,6 +879,7 @@ async fn session_path_via_symlink(
             let meta = match std::fs::symlink_metadata(&path) {
                 Ok(meta) => meta,
                 Err(_) if referent => continue,
+                Err(err) if optional && err.kind() == ErrorKind::PermissionDenied => continue,
                 Err(err) if err.kind() == ErrorKind::NotFound => continue,
                 Err(err) => return Err(err).path_ctx("stat", &path),
             };
@@ -873,36 +898,73 @@ async fn session_path_via_symlink(
             }
             if meta.file_type().is_symlink() {
                 let written = route.as_deref().unwrap_or(&rel);
-                let target = std::fs::read_link(&path).path_ctx("read", &path)?;
+                let target = match std::fs::read_link(&path) {
+                    Err(err) if optional && err.kind() == ErrorKind::PermissionDenied => continue,
+                    result => result.path_ctx("read", &path)?,
+                };
                 let source = via.unwrap_or_else(|| written.to_path_buf());
                 let lexical = if route.is_some() {
                     resolve_written_target(&context, written, &target, &mut stamps)
                 } else {
                     resolve_in_context(&context, &rel, &mut stamps)
                 };
-                if let Some(lexical) = lexical {
-                    seeds.push((
-                        lexical,
-                        Some(source.clone()),
-                        true,
-                        Some(written.to_path_buf()),
-                    ));
+                if let Some(lexical) = &lexical {
+                    seeds.push(Probe {
+                        rel: lexical.clone(),
+                        via: Some(source.clone()),
+                        referent: true,
+                        route: Some(written.to_path_buf()),
+                        optional,
+                    });
+                }
+                // Match the hasher's intermediate-directory slot under the
+                // written route. Include missing directories too: session
+                // creation can make them newly hashable after this probe.
+                if let Some(intermediate) = resolve_context_path(&context, &rel, &mut stamps, false)
+                    && lexical.as_ref().is_none_or(|path| *path != intermediate)
+                    && std::fs::symlink_metadata(context.join(&intermediate))
+                        .map(|meta| meta.is_dir())
+                        .unwrap_or(true)
+                {
+                    seeds.push(Probe {
+                        rel: intermediate,
+                        via: Some(source.clone()),
+                        referent: true,
+                        route: Some(written.to_path_buf()),
+                        optional: true,
+                    });
                 }
                 if route.is_some()
                     && let Some(physical) = resolve_in_context(&context, &rel, &mut stamps)
                 {
-                    seeds.push((physical, Some(source), true, None));
+                    seeds.push(Probe {
+                        rel: physical,
+                        via: Some(source),
+                        referent: true,
+                        route: None,
+                        optional,
+                    });
                 }
             } else if meta.is_dir() {
-                for entry in std::fs::read_dir(&path).path_ctx("read", &path)? {
-                    let entry = entry.path_ctx("read", &path)?;
+                let entries = match std::fs::read_dir(&path) {
+                    Err(err) if optional && err.kind() == ErrorKind::PermissionDenied => continue,
+                    result => result.path_ctx("read", &path)?,
+                };
+                for entry in entries {
+                    let entry = match entry {
+                        Err(err) if optional && err.kind() == ErrorKind::PermissionDenied => {
+                            continue;
+                        }
+                        result => result.path_ctx("read", &path)?,
+                    };
                     let name = entry.file_name();
-                    seeds.push((
-                        rel.join(&name),
-                        via.clone(),
-                        false,
-                        route.as_ref().map(|r| r.join(name)),
-                    ));
+                    seeds.push(Probe {
+                        rel: rel.join(&name),
+                        via: via.clone(),
+                        referent: false,
+                        route: route.as_ref().map(|r| r.join(name)),
+                        optional,
+                    });
                 }
             }
         }
@@ -3483,39 +3545,99 @@ impl<'a> TreeHasher<'a> {
         Ok(digest)
     }
 
-    /// Walk a directory by the name COPY used, retaining that route for nested
-    /// relative links. `physical` tracks the corresponding directory without
-    /// aliases so both interpretations of a nested link are keyed.
-    /// An alias cannot affect a tree whose symlinks are all absolute. Scan
-    /// ordinary descendants only; link referents are keyed independently.
+    /// An alias cannot affect a tree with no reachable relative links.
+    /// Include absolute directory-link referents in the scan: relative links
+    /// beneath them still resolve from COPY's route. A physical visited set
+    /// bounds cycles and shared absolute-link DAGs without expanding routes.
     fn is_route_sensitive(&mut self, rel: &Path) -> Result<bool> {
-        if let Some(sensitive) = self.route_sensitive.get(rel) {
-            return Ok(*sensitive);
-        }
-        let path = self.ctx.join(rel);
-        let mut sensitive = false;
-        for entry in std::fs::read_dir(&path).path_ctx("read", &path)? {
-            let entry = entry.path_ctx("read", &path)?;
-            let child = rel.join(entry.file_name());
-            let meta = std::fs::symlink_metadata(self.ctx.join(&child))
-                .path_ctx("stat", self.ctx.join(&child))?;
-            if meta.is_dir() && self.is_route_sensitive(&child)? {
-                sensitive = true;
-                break;
+        match self.scan_route_sensitivity(rel) {
+            // An inaccessible optional referent might contain relative links.
+            // Do not let this optimization fail before the actual walk can
+            // encode it as inaccessible (or report a required input's error).
+            Err(OutrigError::Path { source, .. })
+                if source.kind() == ErrorKind::PermissionDenied =>
+            {
+                self.route_sensitive.insert(rel.to_path_buf(), true);
+                Ok(true)
             }
-            if meta.file_type().is_symlink() {
-                let target = std::fs::read_link(self.ctx.join(&child))
-                    .path_ctx("read", self.ctx.join(&child))?;
-                if !target.is_absolute() {
-                    sensitive = true;
-                    break;
+            result => result,
+        }
+    }
+
+    fn scan_route_sensitivity(&mut self, rel: &Path) -> Result<bool> {
+        let mut pending = vec![rel.to_path_buf()];
+        let mut visited = HashSet::new();
+        let mut parents: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+        while let Some(dir) = pending.pop() {
+            if let Some(sensitive) = self.route_sensitive.get(&dir) {
+                if *sensitive {
+                    self.cache_sensitive_routes(dir, &parents);
+                    return Ok(true);
+                }
+                continue;
+            }
+            if !visited.insert(dir.clone()) {
+                continue;
+            }
+            let path = self.ctx.join(&dir);
+            for entry in std::fs::read_dir(&path).path_ctx("read", &path)? {
+                let entry = entry.path_ctx("read", &path)?;
+                let child = dir.join(entry.file_name());
+                let path = self.ctx.join(&child);
+                let meta = std::fs::symlink_metadata(&path).path_ctx("stat", &path)?;
+                if meta.is_dir() {
+                    parents.entry(child.clone()).or_default().push(dir.clone());
+                    pending.push(child);
+                } else if meta.file_type().is_symlink() {
+                    let target = std::fs::read_link(&path).path_ctx("read", &path)?;
+                    if !target.is_absolute() {
+                        self.cache_sensitive_routes(dir, &parents);
+                        return Ok(true);
+                    }
+                    for terminal in [true, false] {
+                        if let Some(referent) =
+                            resolve_context_path(self.ctx, &child, &mut self.stamps, terminal)
+                            && std::fs::symlink_metadata(self.ctx.join(&referent))
+                                .is_ok_and(|meta| meta.is_dir())
+                        {
+                            parents
+                                .entry(referent.clone())
+                                .or_default()
+                                .push(dir.clone());
+                            pending.push(referent);
+                        }
+                    }
                 }
             }
         }
-        self.route_sensitive.insert(rel.to_path_buf(), sensitive);
-        Ok(sensitive)
+        // No node in this reachable graph can reach a relative link. Cache
+        // all of them, but never cache a partial negative result from a cycle.
+        for dir in visited {
+            self.route_sensitive.insert(dir, false);
+        }
+        Ok(false)
     }
 
+    /// Every reverse-reachable parent has a proven path to a relative link.
+    /// Cache the whole proof, not just the scan root, so routed descent does
+    /// not rescan each suffix of a deep directory chain.
+    fn cache_sensitive_routes(&mut self, dir: PathBuf, parents: &HashMap<PathBuf, Vec<PathBuf>>) {
+        let mut pending = vec![dir];
+        let mut visited = HashSet::new();
+        while let Some(dir) = pending.pop() {
+            if !visited.insert(dir.clone()) {
+                continue;
+            }
+            self.route_sensitive.insert(dir.clone(), true);
+            if let Some(parents) = parents.get(&dir) {
+                pending.extend(parents.iter().cloned());
+            }
+        }
+    }
+
+    /// Walk a directory by the name COPY used, retaining that route for nested
+    /// relative links. `physical` tracks the corresponding directory without
+    /// aliases so both interpretations of a nested link are keyed.
     fn dir_routed(&mut self, rel: &Path, physical: &Path) -> Result<blake3::Hash> {
         if !self.is_route_sensitive(physical)? {
             return Ok(self
@@ -3626,7 +3748,9 @@ impl<'a> TreeHasher<'a> {
     /// would read. Each is a slot of the digest, framed by its tag and whether
     /// it exists, so equal referents in different places, or only one of them
     /// existing, never produce the same bytes. A link met in place has one
-    /// referent and nothing to confuse it with, so it keeps its unframed record.
+    /// terminal referent and nothing to confuse it with, so it keeps its
+    /// unframed record. If intermediate traversal selects another directory,
+    /// a domain-separated record also covers that directory under `rel`.
     fn link_routed(&mut self, rel: &Path, physical: Option<&Path>) -> Result<blake3::Hash> {
         let path = self.ctx.join(physical.unwrap_or(rel));
         let target = std::fs::read_link(&path).path_ctx("read", &path)?;
@@ -3648,25 +3772,67 @@ impl<'a> TreeHasher<'a> {
             self.referent_routed(referent.clone(), rel)?
                 .map(|(mode, digest)| (referent, mode, digest))
         };
-        let Some(physical) = physical else {
-            if let Some(lexical) = &lexical {
-                self.update_referent(&mut hasher, lexical, false)?;
-            }
-            return Ok(hasher.finalize());
-        };
-        self.update_slot(&mut hasher, b'L', lexical.as_ref())?;
-        let physical = 'slot: {
-            // Where the alias leads nowhere new, the lexical slot is all there is.
-            if physical == rel {
-                break 'slot None;
-            }
-            let Some(referent) = resolve_in_context(self.ctx, physical, &mut self.stamps) else {
-                break 'slot None;
+        if let Some(physical) = physical {
+            self.update_slot(&mut hasher, b'L', lexical.as_ref())?;
+            let physical = 'slot: {
+                // Where the alias leads nowhere new, the lexical slot is all there is.
+                if physical == rel {
+                    break 'slot None;
+                }
+                let Some(referent) = resolve_in_context(self.ctx, physical, &mut self.stamps)
+                else {
+                    break 'slot None;
+                };
+                self.referent(referent.clone())?
+                    .map(|(mode, digest)| (referent, mode, digest))
             };
-            self.referent(referent.clone())?
-                .map(|(mode, digest)| (referent, mode, digest))
-        };
-        self.update_slot(&mut hasher, b'P', physical.as_ref())?;
+            self.update_slot(&mut hasher, b'P', physical.as_ref())?;
+        } else if let Some(lexical) = &lexical {
+            self.update_referent(&mut hasher, lexical, false)?;
+        }
+
+        // COPY can also name a child beneath this link. In that case all
+        // links in its target are intermediate: follow them before `..`,
+        // rather than cleaning the terminal target. Read via the physical
+        // path (never a host alias), but retain COPY's route for nested links.
+        let intermediate =
+            resolve_context_path(self.ctx, physical.unwrap_or(rel), &mut self.stamps, false);
+        if let Some(referent) = intermediate
+            && lexical
+                .as_ref()
+                .is_none_or(|(path, _, _)| *path != referent)
+            && std::fs::symlink_metadata(self.ctx.join(&referent)).is_ok_and(|meta| meta.is_dir())
+        {
+            // Preserve ordinary-link keys; separate the expanded record's
+            // domain so it cannot be confused with an old unframed record.
+            let terminal = hasher.finalize();
+            let mut expanded = blake3::Hasher::new_derive_key("outrig intermediate directory link");
+            expanded.update(terminal.as_bytes());
+            let result = (|| {
+                let Some((mode, digest)) = self.referent_routed(referent.clone(), rel)? else {
+                    return Ok(false);
+                };
+                self.update_slot(&mut expanded, b'I', Some(&(referent, mode, digest)))?;
+                Ok(true)
+            })();
+            match result {
+                Ok(true) => return Ok(expanded.finalize()),
+                Ok(false) => return Ok(terminal),
+                Err(OutrigError::Path { source, .. })
+                    if source.kind() == ErrorKind::PermissionDenied =>
+                {
+                    // A terminal-only COPY need not read this directory. Its
+                    // path is stamped, and a separate domain distinguishes it
+                    // from every readable referent, including an empty one.
+                    let mut inaccessible = blake3::Hasher::new_derive_key(
+                        "outrig inaccessible intermediate directory link",
+                    );
+                    inaccessible.update(terminal.as_bytes());
+                    return Ok(inaccessible.finalize());
+                }
+                Err(err) => return Err(err),
+            }
+        }
         Ok(hasher.finalize())
     }
 
@@ -3861,6 +4027,17 @@ fn hash_file(path: &Path) -> Result<blake3::Hash> {
 /// ignored directories. `None` past a per-lookup link limit or a terminal
 /// link cycle limit.
 fn resolve_in_context(ctx: &Path, rel: &Path, stamps: &mut Stamps) -> Option<PathBuf> {
+    resolve_context_path(ctx, rel, stamps, true)
+}
+
+/// With `terminal_source` false, resolve a directory prefix of a COPY source:
+/// even its last link is intermediate, since a child component follows it.
+fn resolve_context_path(
+    ctx: &Path,
+    rel: &Path,
+    stamps: &mut Stamps,
+    terminal_source: bool,
+) -> Option<PathBuf> {
     // buildah's maxLoopsFollowed.
     const MAX_LINKS: usize = 64;
     // Still to walk, next component last. Intermediate link targets keep
@@ -3908,7 +4085,7 @@ fn resolve_in_context(ctx: &Path, rel: &Path, stamps: &mut Stamps) -> Option<Pat
         if lookup_links > MAX_LINKS {
             return None;
         }
-        if first_source && pending.is_empty() {
+        if terminal_source && first_source && pending.is_empty() {
             first_source = false;
             terminal_links += 1;
             if terminal_links > MAX_LINKS {
@@ -3925,7 +4102,7 @@ fn resolve_in_context(ctx: &Path, rel: &Path, stamps: &mut Stamps) -> Option<Pat
             }
             push(&mut pending, &target);
             resolved.clear();
-        } else if pending.is_empty() {
+        } else if terminal_source && pending.is_empty() {
             terminal_links += 1;
             if terminal_links > MAX_LINKS {
                 return None;

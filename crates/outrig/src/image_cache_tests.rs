@@ -1543,6 +1543,307 @@ async fn linked_directory_nested_relative_link_keys_both_routes() {
     assert_ne!(alias_changed, key(&dockerfile, &args, ctx.path()).await);
 }
 
+/// An alias used as a parent follows its target physically before `..`.
+/// The selected link bytes must come from that directory, not its terminal
+/// COPY interpretation, and its relative target must retain the alias route.
+#[tokio::test]
+async fn intermediate_directory_alias_keys_and_stamps_nested_link() {
+    let ctx = make_ctx(&[
+        ("Dockerfile", "FROM scratch\nCOPY meta/selected /selected\n"),
+        (".gitignore", "/real/\n/a\n/b\n"),
+        ("a", "terminal-v1"),
+        ("b", "intermediate-v1"),
+        ("real/logical/.keep", ""),
+        ("real/actual/logical/.keep", ""),
+        ("real/actual/sub/.keep", ""),
+    ]);
+    for (target, link) in [
+        ("real/dir/../logical", "meta"),
+        ("actual/sub", "real/dir"),
+        ("../a", "real/logical/selected"),
+        ("../b", "real/actual/logical/selected"),
+    ] {
+        std::os::unix::fs::symlink(target, ctx.path().join(link)).unwrap();
+    }
+    git_init(ctx.path());
+
+    let dockerfile = ctx.path().join("Dockerfile");
+    let args = BTreeMap::new();
+    let before = key(&dockerfile, &args, ctx.path()).await;
+    std::fs::write(ctx.path().join("b"), "intermediate-v2").unwrap();
+    let changed = key(&dockerfile, &args, ctx.path()).await;
+    assert_ne!(before, changed);
+    std::fs::write(ctx.path().join("a"), "terminal-v2").unwrap();
+    assert_ne!(changed, key(&dockerfile, &args, ctx.path()).await);
+
+    let mut tree = TreeHasher::new(ctx.path());
+    tree.listed(Path::new("meta")).unwrap();
+    for rel in [
+        "a",
+        "b",
+        "real/dir",
+        "real/actual/sub",
+        "real/actual/logical",
+        "real/actual/logical/selected",
+    ] {
+        assert!(
+            tree.stamps.walked.contains_key(&ctx.path().join(rel)),
+            "{rel}"
+        );
+    }
+
+    let cfg = build_cfg(ctx.path());
+    let tag = compute_tag_for("coding", &cfg, Path::new(""))
+        .await
+        .unwrap();
+    let no_args = BTreeMap::new();
+    let stamped = key_before_build("coding", &cfg, Path::new(""), &no_args, &tag)
+        .await
+        .unwrap();
+    std::thread::sleep(TIMESTAMP_TICK);
+    std::fs::write(ctx.path().join("b"), "temporary").unwrap();
+    std::fs::write(ctx.path().join("b"), "intermediate-v2").unwrap();
+    assert_eq!(
+        tag,
+        compute_tag_for("coding", &cfg, Path::new(""))
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        ensure_key_still_holds("coding", &cfg, Path::new(""), &no_args, &tag, &stamped).await,
+        Err(OutrigError::BuildContextChanged { .. })
+    ));
+}
+
+/// A directory alias can be useful only as an intermediate component:
+/// terminal resolution may be missing altogether. Exercise both absolute
+/// context-rooted targets and links encountered through an outer alias.
+#[tokio::test]
+async fn intermediate_directory_alias_without_terminal_directory() {
+    for routed in [false, true] {
+        let ctx = make_ctx(&[
+            (
+                "Dockerfile",
+                "FROM scratch\nCOPY outer/meta/selected /selected\n",
+            ),
+            (".gitignore", "/hidden/\n/b\n"),
+            ("b", "copied-v1"),
+            ("hidden/sub/.keep", ""),
+            ("hidden/actual/logical/.keep", ""),
+            ("hidden/actual/sub/.keep", ""),
+        ]);
+        std::os::unix::fs::symlink("actual/sub", ctx.path().join("hidden/dir")).unwrap();
+        std::os::unix::fs::symlink("../../b", ctx.path().join("hidden/actual/logical/selected"))
+            .unwrap();
+        if routed {
+            std::os::unix::fs::symlink("hidden/sub", ctx.path().join("outer")).unwrap();
+            std::os::unix::fs::symlink(
+                "/hidden/dir/../logical",
+                ctx.path().join("hidden/sub/meta"),
+            )
+            .unwrap();
+        } else {
+            std::fs::create_dir(ctx.path().join("outer")).unwrap();
+            std::os::unix::fs::symlink("../hidden/dir/../logical", ctx.path().join("outer/meta"))
+                .unwrap();
+        }
+        git_init(ctx.path());
+        let dockerfile = ctx.path().join("Dockerfile");
+        let args = BTreeMap::new();
+        let before = key(&dockerfile, &args, ctx.path()).await;
+        std::fs::write(ctx.path().join("b"), "copied-v2").unwrap();
+        assert_ne!(
+            before,
+            key(&dockerfile, &args, ctx.path()).await,
+            "routed={routed}"
+        );
+    }
+}
+
+/// Session admission must cover the optional directory walk before session
+/// metadata changes the key. Nested links must keep the written COPY route.
+#[tokio::test]
+async fn intermediate_alias_session_paths_are_refused() {
+    for nested in [false, true] {
+        let ctx = make_ctx(&[
+            ("Dockerfile", "FROM scratch\nCOPY meta /out\n"),
+            (".gitignore", "/real/\n/sessions/\n"),
+            ("real/logical/keep", "terminal"),
+            ("real/actual/sub/keep", ""),
+            ("real/actual/logical/keep", "intermediate"),
+        ]);
+        std::os::unix::fs::symlink("actual/sub", ctx.path().join("real/dir")).unwrap();
+        std::os::unix::fs::symlink("real/dir/../logical", ctx.path().join("meta")).unwrap();
+        if nested {
+            std::os::unix::fs::symlink(
+                "../sessions",
+                ctx.path().join("real/actual/logical/selected"),
+            )
+            .unwrap();
+        }
+        git_init(ctx.path());
+        let root = std::fs::canonicalize(ctx.path()).unwrap();
+        let dir = root.join(if nested {
+            "sessions/new"
+        } else {
+            "real/actual/logical/new"
+        });
+        let cfg = session_dir_test_cfg(&root);
+        let result =
+            refuse_session_dir_in_build_context("tool", &cfg, Path::new("/"), &dir, &dir).await;
+        assert!(
+            matches!(result,
+                Err(OutrigError::SessionPathViaSymlinkInBuildContext { link, .. })
+                if link == root.join("meta")
+            ),
+            "nested={nested}"
+        );
+        assert!(!dir.exists(), "probe must undo temporary directories");
+
+        let entry = dir.join("registry-entry");
+        assert!(
+            super::refuse_session_registry_entry_in_build_context(
+                "tool",
+                &cfg,
+                Path::new("/"),
+                &entry,
+                &entry
+            )
+            .await
+            .is_err(),
+            "registry entry, nested={nested}"
+        );
+    }
+}
+
+/// Buildah can COPY only the terminal directory, so an inaccessible optional
+/// intermediate directory must not abort the key. Changing its permissions
+/// must still change the key or invalidate the pre-build stamps.
+#[tokio::test]
+async fn intermediate_alias_unreadable_directory_is_stamped() {
+    for (mode, routed) in [
+        (0o000, false),
+        (0o100, false),
+        (0o400, false),
+        (0o000, true),
+    ] {
+        let ctx = make_ctx(&[
+            ("Dockerfile", "FROM scratch\nCOPY meta /out\n"),
+            (".gitignore", "/real/\n/sessions/\n"),
+            ("real/logical/keep", "terminal"),
+            ("real/holder/keep", ""),
+            ("real/actual/sub/keep", ""),
+            ("real/actual/logical/payload", "optional"),
+        ]);
+        std::os::unix::fs::symlink("actual/sub", ctx.path().join("real/dir")).unwrap();
+        if routed {
+            std::os::unix::fs::symlink("real/holder", ctx.path().join("meta")).unwrap();
+            std::os::unix::fs::symlink(
+                "/real/dir/../logical",
+                ctx.path().join("real/holder/alias"),
+            )
+            .unwrap();
+        } else {
+            std::os::unix::fs::symlink("real/dir/../logical", ctx.path().join("meta")).unwrap();
+        }
+        git_init(ctx.path());
+        let locked = ctx.path().join("real/actual/logical");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+        let denied = match std::fs::read_dir(&locked) {
+            Err(err) => err.kind() == std::io::ErrorKind::PermissionDenied,
+            Ok(_) => std::fs::symlink_metadata(locked.join("payload"))
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied),
+        };
+        if !denied {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipping: permissions are not enforced for this user");
+            return;
+        }
+        // Restore permissions even if an assertion fails, for tempdir cleanup.
+        struct Unlock(std::path::PathBuf);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _unlock = Unlock(locked.clone());
+        let cfg = build_cfg(ctx.path());
+        let args = BTreeMap::new();
+        let tag = compute_tag_for("coding", &cfg, Path::new(""))
+            .await
+            .unwrap();
+        let stamped = key_before_build("coding", &cfg, Path::new(""), &args, &tag)
+            .await
+            .unwrap();
+        assert!(stamped.walked.contains_key(&locked));
+        ensure_key_still_holds("coding", &cfg, Path::new(""), &args, &tag, &stamped)
+            .await
+            .unwrap();
+        let dir = ctx.path().join("sessions/new");
+        refuse_session_dir_in_build_context("coding", &cfg, Path::new(""), &dir, &dir)
+            .await
+            .unwrap();
+        std::thread::sleep(TIMESTAMP_TICK);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_ne!(
+            tag,
+            compute_tag_for("coding", &cfg, Path::new(""))
+                .await
+                .unwrap()
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            tag,
+            compute_tag_for("coding", &cfg, Path::new(""))
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            ensure_key_still_holds("coding", &cfg, Path::new(""), &args, &tag, &stamped).await,
+            Err(OutrigError::BuildContextChanged { .. })
+        ));
+
+        // Permission errors in required terminal inputs must still surface.
+        let link = ctx
+            .path()
+            .join(if routed { "real/holder/alias" } else { "meta" });
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("/real/actual/logical", &link).unwrap();
+        assert!(matches!(
+            compute_tag_for("coding", &cfg, Path::new("")).await,
+            Err(OutrigError::Path { source, .. })
+                if source.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+    }
+}
+
+/// A positive sensitivity scan proves the entire path to its relative link.
+/// Cache each ancestor so routed descent does not rescan every suffix.
+#[test]
+fn intermediate_alias_sensitivity_caches_the_positive_path() {
+    let ctx = make_ctx(&[]);
+    let mut dirs = vec![std::path::PathBuf::from("payload")];
+    for _ in 0..40 {
+        dirs.push(dirs.last().unwrap().join("sub"));
+    }
+    std::fs::create_dir_all(ctx.path().join(dirs.last().unwrap())).unwrap();
+    std::os::unix::fs::symlink(
+        "missing",
+        ctx.path().join(dirs.last().unwrap()).join("link"),
+    )
+    .unwrap();
+    let mut tree = TreeHasher::new(ctx.path());
+    assert!(tree.is_route_sensitive(&dirs[0]).unwrap());
+    for dir in &dirs {
+        assert_eq!(
+            tree.route_sensitive.get(dir),
+            Some(&true),
+            "{}",
+            dir.display()
+        );
+    }
+}
+
 /// The alias route and the physical route are separate slots of a nested
 /// link's key. With equal content and mode, which of the two referents
 /// exists must still change the key: `COPY meta/selected` reads only the

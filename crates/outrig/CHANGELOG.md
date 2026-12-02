@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Build cache keys and stamps now also walk the directory selected when a copied symlink is an
+  intermediate path component. Nested links retain the written COPY route even when physical
+  traversal before `..` selects a different directory than terminal resolution. Session admission
+  checks these routes too. Inaccessible optional referents are stamped without aborting a build,
+  and positive route-sensitivity scans are reused along the proven directory paths. (#1118)
+
 - Build cache keys and stamps now cover the file `COPY` reads through a symlinked directory.
   A relative link inside the directory is resolved from the route `COPY` named as well as from
   its physical location, so an edit to an ignored target of either route changes the key, and
