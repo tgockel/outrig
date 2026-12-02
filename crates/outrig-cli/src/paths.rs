@@ -2140,7 +2140,20 @@ mod tests {
         } else {
             None
         };
-        let output = cmd.output().unwrap();
+        // The copy was just written, and another test thread's fork can still
+        // hold an inherited descriptor for it open for writing, which makes
+        // exec fail with `ETXTBSY` until that child execs in turn. The
+        // condition clears in microseconds, so a short bounded retry suffices.
+        let mut attempts = 0;
+        let output = loop {
+            match cmd.output() {
+                Err(err) if err.kind() == ErrorKind::ExecutableFileBusy && attempts < 100 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                other => break other.unwrap(),
+            }
+        };
         fs::set_permissions(&root, Permissions::from_mode(0o700)).unwrap();
         assert!(
             output.status.success(),
