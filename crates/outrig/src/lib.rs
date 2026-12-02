@@ -52,6 +52,7 @@ mod nsfork;
 mod outrig_;
 mod owner;
 pub mod plugins;
+mod proc_pin;
 mod process;
 mod python;
 mod repo;

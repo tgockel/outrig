@@ -15,8 +15,9 @@ use std::path::Path;
 
 use crate::error::{OutrigError, Result};
 use crate::image_setup::render::{self, BaseImage, McpServer};
-use crate::paths::write_atomic;
+use crate::paths::{write_atomic, write_atomic_noclobber, write_if_absent};
 use outrig::config::check_build_image_name;
+use outrig::error::IoPathExt as _;
 
 /// Scaffold a standalone image project in `dir` (relative to `cwd`, or `cwd`
 /// itself when `dir` is `None`). The project name -- used as the `image.ref`
@@ -24,7 +25,9 @@ use outrig::config::check_build_image_name;
 ///
 /// Refuses to clobber `Dockerfile` or `image.toml` unless `force` is set;
 /// the existence probe runs before any write so a re-run reports the conflict
-/// without leaving a half-written project. An existing README is always preserved.
+/// without leaving a half-written project. A competing creation after the probe
+/// is also preserved; if it races with the second write, the Dockerfile may
+/// already have been written. An existing README is always preserved.
 pub fn run(cwd: &Path, dir: Option<&Path>, force: bool) -> Result<()> {
     let target_dir = dir.map_or_else(|| cwd.to_path_buf(), |d| cwd.join(d));
     let name = derive_name(&target_dir)?;
@@ -34,11 +37,12 @@ pub fn run(cwd: &Path, dir: Option<&Path>, force: bool) -> Result<()> {
     let readme_path = target_dir.join("README.md");
 
     if !force {
-        let existing: Vec<String> = [&dockerfile_path, &image_toml_path]
-            .into_iter()
-            .filter(|p| p.exists())
-            .map(|p| display_rel(p, cwd).to_string())
-            .collect();
+        let mut existing = Vec::new();
+        for path in [&dockerfile_path, &image_toml_path] {
+            if entry_exists(path)? {
+                existing.push(display_rel(path, cwd).to_string());
+            }
+        }
         if !existing.is_empty() {
             return Err(OutrigError::Configuration(format!(
                 "{} already present; pass --force to overwrite.",
@@ -48,16 +52,30 @@ pub fn run(cwd: &Path, dir: Option<&Path>, force: bool) -> Result<()> {
         }
     }
 
-    write_and_report(&dockerfile_path, &render_dockerfile(), cwd)?;
-    write_and_report(&image_toml_path, &render_image_toml(&name), cwd)?;
-    if readme_path.exists() || readme_path.is_symlink() {
+    write_and_report(&dockerfile_path, &render_dockerfile(), cwd, force)?;
+    write_and_report(&image_toml_path, &render_image_toml(&name), cwd, force)?;
+    // Keep the probe for the common "already present" case. Exclusive creation
+    // also preserves a README created after the probe, even with --force, and
+    // works on shared filesystems without no-replace rename or hard links.
+    if entry_exists(&readme_path)? || !write_if_absent(&readme_path, &render_readme(&name))?
+    {
         eprintln!("[outrig] keeping existing {}", display_rel(&readme_path, cwd));
     } else {
-        write_and_report(&readme_path, &render_readme(&name), cwd)?;
+        eprintln!("[outrig] wrote {}", display_rel(&readme_path, cwd));
     }
 
     eprintln!("[outrig] next: build this image with `outrig image build`");
     Ok(())
+}
+
+/// Probe the entry itself, not its symlink target. Only a missing path is
+/// absent; other stat failures must not grant permission to overwrite it.
+fn entry_exists(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).path_ctx("stat", path).map_err(Into::into),
+    }
 }
 
 /// Derive the project name from the target directory's basename. `Path`'s
@@ -154,8 +172,12 @@ fn render_readme(name: &str) -> String {
     )
 }
 
-fn write_and_report(path: &Path, contents: &str, cwd: &Path) -> Result<()> {
-    write_atomic(path, contents)?;
+fn write_and_report(path: &Path, contents: &str, cwd: &Path, force: bool) -> Result<()> {
+    if force {
+        write_atomic(path, contents)?;
+    } else {
+        write_atomic_noclobber(path, contents)?;
+    }
     eprintln!("[outrig] wrote {}", display_rel(path, cwd));
     Ok(())
 }
@@ -317,6 +339,33 @@ mod tests {
         assert!(msg.contains("Dockerfile"), "{msg}");
     }
 
+    /// Simulate a competing writer after the initial absence check, without
+    /// relying on thread scheduling to hit the small publication window.
+    #[test]
+    fn nonforce_publish_preserves_entry_created_after_probe() {
+        for filename in ["Dockerfile", "image.toml"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join(filename);
+            assert!(!entry_exists(&path).unwrap());
+            std::fs::write(&path, "created by another process").unwrap();
+
+            let err = write_and_report(&path, "generated", tmp.path(), false).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains(filename), "{msg}");
+            assert!(msg.contains("already exists; pass --force to overwrite"), "{msg}");
+            assert_eq!(read(&path), "created by another process");
+        }
+    }
+
+    #[test]
+    fn force_publish_replaces_existing_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("Dockerfile");
+        std::fs::write(&path, "old").unwrap();
+        write_and_report(&path, "new", tmp.path(), true).unwrap();
+        assert_eq!(read(&path), "new");
+    }
+
     #[test]
     fn existing_readme_does_not_block_init_and_is_never_overwritten() {
         for force in [false, true] {
@@ -367,6 +416,72 @@ mod tests {
             assert_eq!(read(&proj.join(filename)), "keep me");
             assert_eq!(std::fs::read_dir(&proj).unwrap().count(), 1);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_build_input_symlinks_require_force() {
+        for filenames in [vec!["Dockerfile"], vec!["image.toml"], vec!["Dockerfile", "image.toml"]] {
+            let tmp = tempfile::tempdir().unwrap();
+            let proj = tmp.path().join("rust-dev");
+            std::fs::create_dir(&proj).unwrap();
+            for filename in &filenames {
+                std::os::unix::fs::symlink(
+                    format!("../shared/{filename}"),
+                    proj.join(filename),
+                )
+                .unwrap();
+            }
+
+            let err = run(tmp.path(), Some(Path::new("rust-dev")), false).unwrap_err();
+
+            let expected = filenames
+                .iter()
+                .map(|filename| format!("rust-dev/{filename}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            assert!(
+                err.to_string().contains(&format!(
+                    "{expected} already present; pass --force to overwrite."
+                )),
+                "{err}"
+            );
+            for filename in &filenames {
+                assert_eq!(
+                    std::fs::read_link(proj.join(filename)).unwrap(),
+                    Path::new(&format!("../shared/{filename}"))
+                );
+            }
+            assert_eq!(std::fs::read_dir(&proj).unwrap().count(), filenames.len());
+            assert!(!tmp.path().join("shared").exists());
+
+            run(tmp.path(), Some(Path::new("rust-dev")), true).unwrap();
+
+            for filename in ["Dockerfile", "image.toml"] {
+                assert!(!proj.join(filename).is_symlink());
+            }
+            assert_eq!(read(&proj.join("Dockerfile")), render_dockerfile());
+            assert_eq!(read(&proj.join("image.toml")), render_image_toml("rust-dev"));
+            assert_eq!(read(&proj.join("README.md")), render_readme("rust-dev"));
+            assert!(!tmp.path().join("shared").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_stat_error_is_reported_before_any_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Resolving a parent symlink loop fails with ELOOP, even as root.
+        let proj = tmp.path().join("rust-dev");
+        std::os::unix::fs::symlink("rust-dev", &proj).unwrap();
+
+        let err = run(tmp.path(), Some(Path::new("rust-dev")), false).unwrap_err();
+
+        let msg = err.to_string();
+        assert!(msg.contains("stat"), "{msg}");
+        assert!(msg.contains("rust-dev/Dockerfile"), "{msg}");
+        assert_eq!(std::fs::read_link(&proj).unwrap(), Path::new("rust-dev"));
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 
     #[test]

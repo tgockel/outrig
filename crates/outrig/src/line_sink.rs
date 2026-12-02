@@ -658,6 +658,7 @@ async fn write_lines<K: Ord + Clone + Send + 'static>(
 
         if let Some(why) = &poisoned {
             LineSink::remember_unwritten(&unwritten, &who, 1, io::Error::other(why.clone()));
+            LineSink::remember_integrity(&unwritten, &who, why);
             LineSink::leave_pending(&pending, &who);
             freed.notify_waiters();
             let _ = done.send(());

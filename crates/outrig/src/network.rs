@@ -19,7 +19,6 @@
 //! that name.
 
 use std::collections::BTreeMap;
-use std::fs::File as StdFile;
 use std::future::Future;
 use std::io::{self, IoSlice, IoSliceMut, Write as _};
 
@@ -54,6 +53,7 @@ use crate::error::{
 };
 use crate::line_sink::{Labels, LineSink, Loss, QUEUE};
 use crate::nsfork;
+use crate::proc_pin::ProcPin;
 use crate::process::{self, Cmd, Transcript};
 use crate::supervise::{Reissue, detach_cleanup_chain};
 
@@ -723,8 +723,8 @@ impl NetworkInterceptor {
     /// refused before anything is changed: whatever it runs as root could
     /// delete the table this installs and leave no record. A borrowed
     /// container (`Container::attach`) has no launch to read, so it is
-    /// refused the same way if the engine reports it currently holds the
-    /// capability, however that came to be (#549).
+    /// refused the same way if the engine reports the capability in its effective
+    /// or bounding set: it could regain a bounding-only capability (#549, #887).
     pub async fn attach(&mut self, container: &Container) -> Result<()> {
         let name = container.name();
         if self.attachments.contains_key(name) {
@@ -741,7 +741,7 @@ impl NetworkInterceptor {
         }
         if container.attached_holds_net_admin().await? {
             return Err(OutrigError::Configuration(format!(
-                "container {name:?} currently holds CAP_NET_ADMIN (reported by `podman \
+                "container {name:?} holds or could acquire CAP_NET_ADMIN (reported by `podman \
                  inspect`), which would let it remove the nftables redirect that network \
                  interception installs; outrig did not launch this borrowed container, so \
                  remove whatever grants it the capability, or run with `[network] \
@@ -752,8 +752,9 @@ impl NetworkInterceptor {
         // Before anything is changed, so a host with no resolver to forward to
         // refuses the attach with nothing to undo.
         let resolvers = host_resolvers()?;
-        let pid = container.pid().await?;
-        let sockets = bind_interceptor_sockets(pid)?;
+        let pin = container.pinned().await?;
+        let pid = pin.pid();
+        let sockets = bind_interceptor_sockets(&pin)?;
         // Before the redirect exists, so the probe leaves through pasta the way
         // a client's connection does without interception.
         let host_alias = if container.uses_pasta().await? {
@@ -776,7 +777,10 @@ impl NetworkInterceptor {
         let resolver = if container.dns_preconfigured() {
             None
         } else {
-            Some(Resolver::open(resolv_conf::Place::Container(pid), name)?)
+            Some(Resolver::open(
+                resolv_conf::Place::Container(Arc::clone(&pin)),
+                name,
+            )?)
         };
 
         // The undo log is this frame's, so a caller that drops this future
@@ -784,7 +788,7 @@ impl NetworkInterceptor {
         // the container back without needing a runtime to do it.
         // Before the first mutation, so a namespace that cannot be identified
         // is a refusal to start rather than an undo that cannot be trusted.
-        let mut rollback = Rollback::new(pid)?;
+        let mut rollback = Rollback::new(&pin)?;
         if let Err(e) = install_interception(
             &run,
             &mut rollback,
@@ -1197,9 +1201,16 @@ impl Rollback {
     /// an undo that cannot tell its namespace from a stranger's is one that
     /// must not run, and this is asked before the first mutation, so a refusal
     /// here means there is nothing to undo yet.
-    fn new(pid: u32) -> Result<Self> {
+    fn new(pin: &ProcPin) -> Result<Self> {
+        let pid = pin.pid();
+        // Through the pin, so the identity recorded is that of the process
+        // that was checked and not of whoever holds its pid by now.
+        let netns = pin.open_file("ns/net").and_then(|ns| {
+            use std::os::unix::fs::MetadataExt;
+            ns.metadata().map(|ns| (ns.dev(), ns.ino()))
+        });
         Ok(Self {
-            netns: match namespace_id(pid) {
+            netns: match classify_namespace(netns, || pin.ensure_live().is_err()) {
                 NamespaceAnswer::Is(netns) => netns,
                 NamespaceAnswer::Gone | NamespaceAnswer::Unknown => {
                     return Err(OutrigError::Configuration(format!(
@@ -1493,7 +1504,12 @@ enum NamespaceAnswer {
 /// checked -- a teardown that quietly failed is the thing this reports --
 /// output teed to the container's transcript, stdout handed back.
 async fn run_step(cmd: Cmd, transcript: Option<Transcript>) -> Result<Vec<u8>> {
-    process::run_capture_logged(cmd, "network", transcript.as_ref())
+    let termination = if cmd.leads_process_group() {
+        process::Termination::KillGroup
+    } else {
+        process::Termination::Kill
+    };
+    process::run_capture_logged_terminating(cmd, "network", transcript.as_ref(), termination, true)
         .await
         .map(|output| output.stdout)
 }
@@ -1570,9 +1586,16 @@ where
     // `--echo --handle` makes the commit report the handle it assigned, in the
     // same transaction that created the table. (nft 0.9.0 and later; outrig
     // already requires `create table`, which is no older.)
-    let echo = run(nsenter_nft(target.pid)
-        .args(["--echo", "--handle", "-f"])
-        .arg(rules.path()))
+    //
+    // Into the namespace `rollback` was armed against and no other, checked
+    // from inside the process that runs nft: `nsenter` resolves the pid when it
+    // runs, and the pin's last say was `Rollback::new`. See
+    // `apply_nft_rules_in_namespace`.
+    let echo = run(apply_nft_rules_in_namespace(
+        target.pid,
+        rollback.netns_inode(),
+        rules.path(),
+    ))
     .await?;
     // The table exists from here on, and so does its name in a ruleset anyone
     // in the namespace can list. Narrowing the undo to the handle is what
@@ -2980,6 +3003,18 @@ async fn resolve_dns(
     };
     match forwarded {
         Ok(response) => {
+            // The resolver may be reached over IPv6 even when the client uses
+            // IPv4, whose UDP payload limit is 20 bytes smaller. Check before
+            // binding: an answer the client cannot receive authorizes nothing.
+            // Dual-stack listeners report IPv4 clients as v4-mapped IPv6.
+            let udp_limit = if canonical(peer).is_ipv4() {
+                65535 - 8 - 20
+            } else {
+                65535 - 8
+            };
+            if matches!(transport, DnsTransport::Udp) && response.len() > udp_limit {
+                return (dns_truncated_reply(raw, query.as_ref()), None);
+            }
             if let Some(query) = &query
                 && dns_response_is_bindable(&response)
             {
@@ -3514,11 +3549,16 @@ fn require_tool(name: &str) -> Result<()> {
     )))
 }
 
-fn bind_interceptor_sockets(pid: u32) -> Result<InterceptorSockets> {
-    let user_ns_path = format!("/proc/{pid}/ns/user");
-    let net_ns_path = format!("/proc/{pid}/ns/net");
-    let user_ns = StdFile::open(&user_ns_path).path_ctx("open", &user_ns_path)?;
-    let net_ns = StdFile::open(&net_ns_path).path_ctx("open", &net_ns_path)?;
+fn bind_interceptor_sockets(pin: &ProcPin) -> Result<InterceptorSockets> {
+    // Through the pin: a descriptor on the namespace of the process that was
+    // checked, not whatever the number names by the time it is opened.
+    let pid = pin.pid();
+    let open = |which: &str| {
+        pin.open_file(&format!("ns/{which}"))
+            .path_ctx("open", format!("/proc/{pid}/ns/{which}"))
+    };
+    let user_ns = open("user")?;
+    let net_ns = open("net")?;
     let (tcp, dns, dns_tcp, probe) =
         bind_interceptor_socket_fds(user_ns.as_raw_fd(), net_ns.as_raw_fd())?;
     let tcp = std::net::TcpListener::from(tcp);
@@ -3702,10 +3742,30 @@ fn bind_to(ty: SockType, addr: SocketAddr) -> nix::Result<OwnedFd> {
 }
 
 fn delete_nft_table(pid: u32, table: &str) -> Cmd {
-    nsenter_nft(pid)
-        .args(["delete", "table", "inet"])
-        .arg(table)
+    // The shell waits on nft rather than execing it. Both must be killed if
+    // an awaited rollback is cancelled; the reaper also honors this group.
+    nsenter_net(pid)
+        .args(["--", "sh", "-c", NFT_DELETE_BY_NAME, "_", table])
+        .in_own_process_group()
 }
+
+/// The pre-commit undo must also succeed when a rejected transaction made no
+/// table. Delete first, then accept only a successful listing that confirms
+/// absence; neither an unavailable nft nor a failed listing proves cleanup.
+/// Run inside the entered namespace so both commands see the same ruleset.
+/// Keep the delete's diagnostic only if the obligation could not be discharged.
+const NFT_DELETE_BY_NAME: &str = r#"
+error=$(nft delete table inet "$1" 2>&1) && exit 0
+status=$?
+if listed=$(nft list tables); then
+    printf '%s\n' "$listed" | grep -qxF "table inet $1"
+    case $? in
+        1) exit 0 ;;
+    esac
+fi
+printf '%s\n' "$error" >&2
+exit "$status"
+"#;
 
 /// Delete the table the kernel gave `handle` to, and nothing else.
 ///
@@ -3758,6 +3818,44 @@ fn delete_nft_table_by_handle(pid: u32, netns: u64, handle: u64) -> Cmd {
 const NFT_DELETE_IN_NAMESPACE: &str = "[ \"$(readlink /proc/self/ns/net)\" = \"$1\" ] || exit 0; \
      exec nft delete table inet handle \"$2\"";
 
+/// Apply the rules file at `rules` with `nft --echo --handle -f`, but only
+/// while the namespace this lands in is the one numbered `netns`.
+///
+/// The same binding as [`delete_nft_table_by_handle`], for the same reason:
+/// `nsenter -t <pid>` resolves the pid when it execs, and nothing between the
+/// last read through the pin ([`Rollback::new`]) and that exec stops the
+/// number passing to another container's init. Checked from outside, the
+/// apply would put the redirect into that stranger's namespace and report
+/// success, and every undo -- keyed to the namespace that was recorded --
+/// would then decline to remove it (#912). Checked here, in the process that
+/// goes on to exec nft, the namespace read back is the one nft acts in.
+///
+/// A refusal exits non-zero having changed nothing anywhere, so the attach
+/// fails with nothing to undo. As with the undo, the shell, `readlink` and
+/// `nft` are the host's.
+fn apply_nft_rules_in_namespace(pid: u32, netns: u64, rules: &Path) -> Cmd {
+    nsenter_net(pid)
+        .args(["--", "sh", "-c"])
+        .arg(NFT_APPLY_IN_NAMESPACE)
+        .arg("_")
+        .arg(format!("net:[{netns}]"))
+        .arg(rules)
+}
+
+/// Apply the rules file at `$2` with `nft --echo --handle -f`, but only while
+/// the namespace this landed in is the one named by `$1`. Unlike
+/// [`NFT_DELETE_IN_NAMESPACE`], a mismatch is a failure: the attach asked for
+/// a redirect, and none was made.
+///
+/// Run as `sh -c <script> _ <namespace> <rules>`, so `_` is `$0` and the two
+/// arguments are `$1` and `$2`.
+const NFT_APPLY_IN_NAMESPACE: &str = "now=\"$(readlink /proc/self/ns/net)\"; \
+     [ \"$now\" = \"$1\" ] || { \
+     echo \"refusing to apply the redirect in network namespace $now: the attach was \
+     armed against $1, and the pid it entered by no longer names that container\" >&2; \
+     exit 1; }; \
+     exec nft --echo --handle -f \"$2\"";
+
 /// The handle nft reports for `table`, from either the echo of the transaction
 /// that created it (`create table inet <name> # handle 3`) or a later listing
 /// of it (`table inet <name> { # handle 3`).
@@ -3786,10 +3884,6 @@ fn echoed_handles(output: &[u8]) -> impl Iterator<Item = (&str, u64)> {
             let (named, handle) = line.split_once("# handle ")?;
             Some((named, handle.split_whitespace().next()?.parse().ok()?))
         })
-}
-
-fn nsenter_nft(pid: u32) -> Cmd {
-    nsenter_net(pid).arg("nft")
 }
 
 /// `nsenter` into the container's user and network namespaces, and no
@@ -4241,6 +4335,15 @@ fn dns_servfail(raw: &[u8], query: Option<&DnsQuery>) -> Option<Vec<u8>> {
     dns_error_reply(raw, query, DNS_RCODE_SERVFAIL)
 }
 
+/// A matching header and question with TC set, so a client whose downstream
+/// UDP transport cannot carry the answer can retry over TCP. No records from
+/// the discarded answer are echoed or bound.
+fn dns_truncated_reply(raw: &[u8], query: Option<&DnsQuery>) -> Option<Vec<u8>> {
+    let mut reply = dns_error_reply(raw, query, 0)?;
+    reply[2] |= 0x02;
+    Some(reply)
+}
+
 /// An answer to `raw` that carries only `rcode`. It echoes the transaction id
 /// and the question, which a stub matches an answer against (glibc discards one
 /// whose question differs from its query's). `query` is `raw` parsed, as
@@ -4531,6 +4634,13 @@ fn dns_label(bytes: &[u8]) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File as StdFile;
+    use std::ops::RangeInclusive;
+
+    /// An undo log keyed to this test process's own namespace.
+    fn this_process_rollback() -> Result<Rollback> {
+        Rollback::new(&ProcPin::open(std::process::id()).expect("pin this process"))
+    }
 
     /// How many audit records may be queued ahead of the writer: the sink's
     /// bound, which a stalled log turns into backpressure on the connections
@@ -4843,6 +4953,9 @@ mod tests {
         /// What nft answers an apply with, in place of the well-formed echo.
         /// For the outputs an attach cannot read a handle out of.
         echo: Option<Vec<u8>>,
+        /// A rejected apply creates nothing; successful commits do. Unlike a
+        /// permissive runner, nft rejects deletion of an absent table.
+        table_exists: Mutex<bool>,
     }
 
     impl FakeRunner {
@@ -4870,7 +4983,27 @@ mod tests {
             // Without this the tests would exercise only the unnarrowed undo,
             // which is the fallback rather than the rule.
             if rendered.contains("--echo --handle") {
+                *self.table_exists.lock().expect("fake table") = true;
                 return Ok(self.echo.clone().unwrap_or_else(complete_commit_echo));
+            }
+            if cmd.exec_args().iter().any(|arg| arg == NFT_DELETE_BY_NAME) {
+                let exists = *self.table_exists.lock().expect("fake table");
+                let result = run_step_gated(fake_nft_delete(exists, 0, 0), None).await;
+                if result.is_ok() {
+                    *self.table_exists.lock().expect("fake table") = false;
+                }
+                return result;
+            }
+            if rendered.contains("delete table inet handle") {
+                *self.table_exists.lock().expect("fake table") = false;
+            } else if rendered.contains("nft delete table inet") {
+                let mut exists = self.table_exists.lock().expect("fake table");
+                if !*exists {
+                    return Err(OutrigError::Configuration(
+                        "nft: No such file or directory".to_string(),
+                    ));
+                }
+                *exists = false;
             }
             Ok(Vec::new())
         }
@@ -4891,6 +5024,89 @@ mod tests {
                 ..Self::default()
             }
         }
+    }
+
+    /// Exercise the real by-name undo shell with an nft model, without
+    /// nsenter or privileges. A missing table fails deletion just as nft does;
+    /// unrelated families and longer names must not count as this table.
+    fn fake_nft_delete(exists: bool, delete_status: i32, list_status: i32) -> Cmd {
+        let script = format!(
+            r#"
+nft() {{
+    case "$1" in
+        delete)
+            if [ {delete_status} -ne 0 ]; then
+                echo 'delete refused' >&2
+                return {delete_status}
+            fi
+            if [ {exists} = false ]; then
+                echo 'No such file or directory' >&2
+                return 1
+            fi
+            ;;
+        list)
+            [ {list_status} -eq 0 ] || return {list_status}
+            printf '%s\n' 'table ip outrig_test' 'table inet outrig_test_suffix'
+            if [ {exists} = true ]; then
+                echo 'table inet outrig_test'
+            fi
+            ;;
+    esac
+}}
+{NFT_DELETE_BY_NAME}
+"#,
+        );
+        Cmd::new("/bin/sh").args(["-c", &script, "_", "outrig_test"])
+    }
+
+    #[test]
+    fn by_name_cleanup_accepts_only_success_or_confirmed_absence() {
+        for (exists, delete_status, list_status, expected) in [
+            (false, 0, 0, 0),       // rejected apply, nothing to remove
+            (true, 0, 0, 0),        // committed apply, successful delete
+            (false, 0, 9, 1),       // missing table, but absence cannot be confirmed
+            (true, 4, 0, 4),        // delete failed and the table is still listed
+            (true, 4, 9, 4),        // listing failed too: keep the delete's status
+            (false, 127, 127, 127), // nft unavailable is not confirmed absence
+        ] {
+            let cmd = fake_nft_delete(exists, delete_status, list_status);
+            let output = std::process::Command::new(cmd.program)
+                .args(cmd.exec_args())
+                .output()
+                .expect("run cleanup script");
+            assert_eq!(output.status.code(), Some(expected), "{output:?}");
+            if expected == 0 {
+                assert!(output.stderr.is_empty(), "{output:?}");
+            } else {
+                assert!(!output.stderr.is_empty(), "{output:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_by_name_cleanup_stays_armed() {
+        for (exists, delete_status, list_status) in [(true, 4, 0), (false, 0, 9)] {
+            let mut rollback = this_process_rollback().expect("this process has a namespace");
+            let armed = rollback.arm(fake_nft_delete(exists, delete_status, list_status));
+            let run = |cmd| run_step_gated(cmd, None);
+            let residue = rollback.undo_now(&run).await;
+            assert_eq!(residue.len(), 1, "{residue:#?}");
+            assert_eq!(rollback.armed().len(), 1);
+            // This test owns a simulated failure, not real interception to reap.
+            rollback.disarm(armed);
+        }
+    }
+
+    #[test]
+    fn by_name_cleanup_does_not_mistake_missing_nft_for_a_missing_table() {
+        let empty = tempfile::tempdir().expect("empty PATH");
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", NFT_DELETE_BY_NAME, "_", "outrig_test"])
+            .env("PATH", empty.path())
+            .output()
+            .expect("run cleanup without nft");
+        assert_eq!(output.status.code(), Some(127), "{output:?}");
+        assert!(!output.stderr.is_empty(), "{output:?}");
     }
 
     /// `install_interception` with the ports and policy default that none of
@@ -4936,7 +5152,7 @@ mod tests {
     /// failed is the thing this reports.
     #[tokio::test]
     async fn a_non_zero_undo_reaches_the_caller() {
-        let mut rollback = Rollback::new(std::process::id()).expect("this process has a namespace");
+        let mut rollback = this_process_rollback().expect("this process has a namespace");
         rollback.arm(Cmd::new("/bin/sh").arg("-c").arg("exit 3"));
 
         let run = |cmd: Cmd| run_step_gated(cmd, None);
@@ -4963,7 +5179,7 @@ mod tests {
     async fn every_undo_runs_after_one_fails_and_the_failures_are_reported() {
         let dir = tempfile::tempdir().expect("tempdir");
         let reached = dir.path().join("reached");
-        let mut rollback = Rollback::new(std::process::id()).expect("this process has a namespace");
+        let mut rollback = this_process_rollback().expect("this process has a namespace");
         // Armed first, so it is discharged last: reaching it at all is the
         // claim.
         rollback.arm(touch(&reached));
@@ -5018,7 +5234,7 @@ mod tests {
         let resolver = FakeResolver::new();
         let fake = FakeRunner::watching(&resolver);
         let run = |cmd: Cmd| fake.run(cmd);
-        let mut rollback = Rollback::new(std::process::id()).expect("this process has a namespace");
+        let mut rollback = this_process_rollback().expect("this process has a namespace");
 
         install(&run, &mut rollback, &target(), &resolver)
             .await
@@ -5204,7 +5420,7 @@ mod tests {
                 // that, so the abort window must not be the one that expires.
                 tasks: JoinSet::new(),
                 idle,
-                rollback: Rollback::new(std::process::id()).expect("a namespace"),
+                rollback: this_process_rollback().expect("a namespace"),
                 transcript: None,
                 audit: audit_sink(dir.path()).await,
                 panics: ConnPanics::default(),
@@ -5343,6 +5559,59 @@ mod tests {
         assert!(
             source.to_string().contains("space") || source.to_string().contains("full"),
             "and not in place of what broke the append: {source}"
+        );
+    }
+
+    /// A prior, recoverable loss must not hide a later integrity failure on
+    /// the shared file when this owner has another record refused.
+    #[tokio::test]
+    async fn a_poisoned_writer_adds_integrity_to_an_owners_prior_loss() {
+        let sink = AuditSink::open(PathBuf::from("/dev/full"), "sid-1".to_string())
+            .await
+            .expect("open sink");
+        let a = sink.for_attachment("outrig-a", 1);
+        let b = sink.for_attachment("outrig-b", 2);
+
+        // Seed the state left by A's failed append and successful rollback.
+        // /dev/full then gives B a real write failure whose rollback fails,
+        // without needing filesystem fault injection for the first failure.
+        // A loss counted this way carries no integrity warning of its own.
+        a.lose(
+            &a.owner(),
+            io::Error::other("A's recoverable write failure"),
+        );
+        write_audit(&b, audit_event()).await;
+        write_audit(&a, audit_event()).await;
+
+        let a_losses = a.take_unwritten();
+        assert_eq!(a_losses.len(), 1, "{a_losses:#?}");
+        let OutrigError::NetworkAuditUnwritten {
+            records,
+            source,
+            integrity,
+            ..
+        } = &a_losses[0]
+        else {
+            panic!("expected an audit loss, got {a_losses:#?}");
+        };
+        assert_eq!(*records, 2, "the refused record is counted exactly once");
+        assert_eq!(source.to_string(), "A's recoverable write failure");
+        assert!(
+            integrity.is_some(),
+            "the earlier loss must not hide the file's integrity failure: {a_losses:#?}"
+        );
+
+        let b_losses = b.take_unwritten();
+        assert!(
+            matches!(
+                b_losses.as_slice(),
+                [OutrigError::NetworkAuditUnwritten {
+                    records: 1,
+                    integrity: Some(_),
+                    ..
+                }]
+            ),
+            "A's refused record must not change B's losses: {b_losses:#?}"
         );
     }
 
@@ -5766,7 +6035,7 @@ mod tests {
         };
         let run = |cmd: Cmd| fake.run(cmd);
         let resolver = FakeResolver::new();
-        let mut rollback = Rollback::new(std::process::id()).expect("this process has a namespace");
+        let mut rollback = this_process_rollback().expect("this process has a namespace");
         install(&run, &mut rollback, &target(), &resolver)
             .await
             .expect("install interception");
@@ -5797,13 +6066,98 @@ mod tests {
         );
     }
 
+    /// The by-name undo waits on nft beneath a shell. Cancelling the wait
+    /// must kill that descendant too, before the armed undo can be reissued.
+    #[tokio::test]
+    async fn cancelling_by_name_rollback_kills_the_blocked_nft_child() {
+        let resolver = FakeResolver::new();
+        let fake = FakeRunner {
+            fail_on: Some("--echo --handle"),
+            ..FakeRunner::default()
+        };
+        let mut rollback = this_process_rollback().expect("this process has a namespace");
+        install(&|cmd| fake.run(cmd), &mut rollback, &target(), &resolver)
+            .await
+            .expect_err("rejected apply leaves the by-name undo armed");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("nft.pid");
+        let run = |cmd: Cmd| {
+            // Skip nsenter, not the production cleanup shell or group policy.
+            // The nft stand-in publishes its pid and blocks as an external
+            // process, rather than only hanging the Rust future.
+            let args = cmd.exec_args();
+            assert_eq!(args[5], "sh");
+            let script = format!(
+                "nft() {{ /bin/sh -c 'echo $$ > \"$1\"; exec sleep 5' _ \"$NFT_PID\"; }}\n{}",
+                args[7].to_str().expect("cleanup script")
+            );
+            let mut host = Cmd::new("/bin/sh")
+                .args(["-c", &script])
+                .args(&args[8..])
+                .env_hidden("NFT_PID", &pid_file);
+            if cmd.leads_process_group() {
+                host = host.in_own_process_group();
+            }
+            run_step_gated(host, None)
+        };
+        let mut undoing = Box::pin(rollback.undo_now(&run));
+        let pid = tokio::select! {
+            _ = &mut undoing => panic!("nft should block"),
+            pid = async {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        if let Ok(text) = std::fs::read_to_string(&pid_file)
+                            && let Ok(pid) = text.trim().parse::<i32>()
+                        {
+                            break pid;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }).await.expect("nft never started")
+            } => pid,
+        };
+        drop(undoing);
+        assert_eq!(rollback.armed().len(), 2, "cancellation keeps both undos");
+
+        let stopped = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+                if stat.is_err()
+                    || stat.as_ref().is_ok_and(|s| {
+                        s.rsplit_once(") ")
+                            .is_some_and(|(_, rest)| rest.starts_with('Z'))
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        // No real interception exists. Discharge the model's table obligation
+        // and restore its resolver without handing nsenter to the reaper.
+        rollback.undo_now(&|_| async { Ok(Vec::new()) }).await;
+        if stopped.is_err() {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        assert!(
+            stopped.is_ok(),
+            "cancelled rollback left nft pid {pid} running"
+        );
+        assert_eq!(resolver.read(), ORIGINAL_RESOLV);
+    }
+
     /// What survives a partial undo survives in arming order, because `Drop`
     /// walks it in reverse. Retained newest-first it would be reversed a
     /// second time.
     #[tokio::test]
     async fn a_partly_discharged_rollback_keeps_its_arming_order() {
         let resolver = FakeResolver::new();
-        let mut rollback = Rollback::new(std::process::id()).expect("this process has a namespace");
+        let mut rollback = this_process_rollback().expect("this process has a namespace");
         rollback.arm(resolver.failing_restore());
         rollback.arm(delete_nft_table(std::process::id(), "outrig_test"));
 
@@ -5833,7 +6187,7 @@ mod tests {
     #[tokio::test]
     async fn an_undo_that_fails_stays_armed_for_the_destructor() {
         let resolver = FakeResolver::new();
-        let mut rollback = Rollback::new(std::process::id()).expect("this process has a namespace");
+        let mut rollback = this_process_rollback().expect("this process has a namespace");
         rollback.arm(resolver.failing_restore());
         rollback.arm(delete_nft_table(std::process::id(), "outrig_test"));
 
@@ -5865,7 +6219,7 @@ mod tests {
             ..FakeRunner::default()
         };
         let run = |cmd: Cmd| fake.run(cmd);
-        let mut rollback = Rollback::new(std::process::id()).expect("this process has a namespace");
+        let mut rollback = this_process_rollback().expect("this process has a namespace");
 
         let resolver = FakeResolver::new();
         let cause = install(&run, &mut rollback, &target(), &resolver)
@@ -5889,7 +6243,7 @@ mod tests {
         assert!(text.contains("outrig-test"), "{text}");
         assert!(text.contains("could not be fully undone"), "{text}");
         assert!(
-            text.contains("delete table inet outrig_test"),
+            text.contains("delete table inet") && text.contains("outrig_test"),
             "the residue is named, not just counted: {text}"
         );
     }
@@ -5905,16 +6259,21 @@ mod tests {
             ..FakeRunner::default()
         };
         let run = |cmd: Cmd| fake.run(cmd);
-        let mut rollback = Rollback::new(std::process::id()).expect("this process has a namespace");
+        let mut rollback = this_process_rollback().expect("this process has a namespace");
 
         let installed = install(&run, &mut rollback, &target(), &resolver).await;
         assert!(installed.is_err(), "the nft apply was injected to fail");
+        assert!(!*fake.table_exists.lock().expect("fake table"));
         let residue = rollback.undo_now(&run).await;
+        assert!(rollback.armed().is_empty(), "no destructor reissue is owed");
 
         assert!(residue.is_empty(), "{residue:#?}");
         let ran = fake.ran();
         assert_eq!(ran.len(), 2, "{ran:#?}");
-        assert!(ran[1].contains("delete table inet outrig_test"), "{ran:#?}");
+        assert!(
+            ran[1].contains("delete table inet") && ran[1].contains("outrig_test"),
+            "{ran:#?}"
+        );
         assert_eq!(resolver.read(), ORIGINAL_RESOLV);
     }
 
@@ -5930,7 +6289,7 @@ mod tests {
         let run = |cmd: Cmd| fake.run(cmd);
         let target = target();
         let resolver = FakeResolver::new();
-        let mut rollback = Rollback::new(std::process::id()).expect("this process has a namespace");
+        let mut rollback = this_process_rollback().expect("this process has a namespace");
         {
             let mut installing = Box::pin(install(&run, &mut rollback, &target, &resolver));
             assert!(
@@ -5943,7 +6302,7 @@ mod tests {
         assert_eq!(armed.len(), 2, "{armed:#?}");
         assert!(armed[0].contains("nameserver 10.0.2.3"), "{armed:#?}");
         assert!(
-            armed[1].contains("delete table inet outrig_test"),
+            armed[1].contains("delete table inet") && armed[1].contains("outrig_test"),
             "{armed:#?}"
         );
     }
@@ -5954,7 +6313,7 @@ mod tests {
     async fn a_dns_preconfigured_container_has_no_resolver_to_restore() {
         let fake = FakeRunner::default();
         let run = |cmd: Cmd| fake.run(cmd);
-        let mut rollback = Rollback::new(std::process::id()).expect("this process has a namespace");
+        let mut rollback = this_process_rollback().expect("this process has a namespace");
 
         install_interception(
             &run,
@@ -5986,7 +6345,7 @@ mod tests {
         let fake = FakeRunner::default();
         let run = |cmd: Cmd| fake.run(cmd);
         let resolver = FakeResolver::new();
-        let mut rollback = Rollback::new(std::process::id()).expect("this process has a namespace");
+        let mut rollback = this_process_rollback().expect("this process has a namespace");
         install(&run, &mut rollback, &target(), &resolver)
             .await
             .expect("install interception");
@@ -6018,6 +6377,102 @@ mod tests {
         );
     }
 
+    /// The apply takes the namespace it was armed against into the process
+    /// that runs nft, rather than trusting the pid `nsenter` resolves at exec
+    /// time to still name that container (#912).
+    #[tokio::test]
+    async fn the_apply_checks_the_namespace_it_lands_in() {
+        let fake = FakeRunner::default();
+        let run = |cmd: Cmd| fake.run(cmd);
+        let resolver = FakeResolver::new();
+        let mut rollback = this_process_rollback().expect("this process has a namespace");
+        install(&run, &mut rollback, &target(), &resolver)
+            .await
+            .expect("install interception");
+
+        let NamespaceAnswer::Is(expected) = namespace_id(std::process::id()) else {
+            panic!("this process has a namespace");
+        };
+        let ran = fake.ran();
+        let apply = ran
+            .iter()
+            .find(|cmd| cmd.contains("nft --echo --handle -f"))
+            .unwrap_or_else(|| panic!("the rules must be applied: {ran:#?}"));
+        assert!(
+            apply.contains("readlink /proc/self/ns/net")
+                && apply.contains(&format!("net:[{}]", expected.1)),
+            "the apply must check the namespace it lands in: {apply}"
+        );
+    }
+
+    /// The apply's script, run for real outside any `nsenter`: in a namespace
+    /// that is not the one named it exits non-zero, says why, and never
+    /// reaches nft; in the one named it hands the rules file to nft.
+    #[test]
+    fn the_apply_script_runs_nft_only_in_the_namespace_it_names() {
+        let bin = tempfile::tempdir().expect("tempdir");
+        let marker = bin.path().join("ran");
+        let nft = bin.path().join("nft");
+        std::fs::write(
+            &nft,
+            format!("#!/bin/sh\nprintf '%s ' \"$@\" > '{}'\n", marker.display()),
+        )
+        .expect("write fake nft");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&nft, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake nft");
+        }
+        let path = format!(
+            "{}:{}",
+            bin.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let apply = |netns: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", NFT_APPLY_IN_NAMESPACE, "_", netns, "/rules"])
+                .env("PATH", &path)
+                .output()
+                .expect("run sh")
+        };
+
+        let wrong = apply("net:[0]");
+        assert!(!wrong.status.success(), "{wrong:?}");
+        assert!(
+            String::from_utf8_lossy(&wrong.stderr).contains("refusing to apply the redirect"),
+            "{wrong:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "nft must not run in a stranger's namespace"
+        );
+
+        let NamespaceAnswer::Is(here) = namespace_id(std::process::id()) else {
+            panic!("this process has a namespace");
+        };
+        // Retried on a transient `ETXTBSY`, as `read_labels_via_fake` in the
+        // image tests is: a spawn on another test thread can fork while the
+        // fake nft's write descriptor is open and hold it until its child
+        // execs or exits, and the shell then reports the file busy (126).
+        let mut right = apply(&format!("net:[{}]", here.1));
+        for _ in 0..100 {
+            let busy = right.status.code() == Some(126)
+                && String::from_utf8_lossy(&right.stderr)
+                    .to_lowercase()
+                    .contains("text file busy");
+            if !busy {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            right = apply(&format!("net:[{}]", here.1));
+        }
+        assert!(right.status.success(), "{right:?}");
+        assert_eq!(
+            std::fs::read_to_string(&marker).expect("nft ran"),
+            "--echo --handle -f /rules "
+        );
+    }
+
     /// Cancelled *in* the apply, the undo is the name and nothing more --
     /// deliberately, and this is the one window in which that is so.
     ///
@@ -6039,7 +6494,7 @@ mod tests {
         };
         let run = |cmd: Cmd| fake.run(cmd);
         let resolver = FakeResolver::new();
-        let mut rollback = Rollback::new(std::process::id()).expect("this process has a namespace");
+        let mut rollback = this_process_rollback().expect("this process has a namespace");
         let target = target();
         {
             let installing = install(&run, &mut rollback, &target, &resolver);
@@ -6051,7 +6506,7 @@ mod tests {
         assert!(
             armed
                 .iter()
-                .any(|cmd| cmd.contains("delete table inet outrig_test")),
+                .any(|cmd| cmd.contains("delete table inet") && cmd.contains("outrig_test")),
             "what the apply may have committed is still owed a removal: {armed:#?}"
         );
         assert!(
@@ -6085,8 +6540,7 @@ mod tests {
             };
             let run = |cmd: Cmd| fake.run(cmd);
             let resolver = FakeResolver::new();
-            let mut rollback =
-                Rollback::new(std::process::id()).expect("this process has a namespace");
+            let mut rollback = this_process_rollback().expect("this process has a namespace");
 
             let failed = install(&run, &mut rollback, &target(), &resolver)
                 .await
@@ -6135,8 +6589,7 @@ mod tests {
             };
             let run = |cmd: Cmd| fake.run(cmd);
             let resolver = FakeResolver::new();
-            let mut rollback =
-                Rollback::new(std::process::id()).expect("this process has a namespace");
+            let mut rollback = this_process_rollback().expect("this process has a namespace");
 
             let failed = install(&run, &mut rollback, &target(), &resolver)
                 .await
@@ -6175,7 +6628,7 @@ mod tests {
         };
         let run = |cmd: Cmd| fake.run(cmd);
         let resolver = FakeResolver::new();
-        let mut rollback = Rollback::new(std::process::id()).expect("this process has a namespace");
+        let mut rollback = this_process_rollback().expect("this process has a namespace");
 
         install(&run, &mut rollback, &target(), &resolver)
             .await
@@ -6214,8 +6667,7 @@ mod tests {
         let second = dir.path().join("second");
 
         {
-            let mut rollback =
-                Rollback::new(std::process::id()).expect("this process has a namespace");
+            let mut rollback = this_process_rollback().expect("this process has a namespace");
             rollback.arm(touch(&first));
             rollback.arm(touch(&second));
         }
@@ -6232,8 +6684,7 @@ mod tests {
     fn a_dropped_rollback_has_put_the_resolver_back_when_it_returns() {
         let resolver = FakeResolver::new();
         {
-            let mut rollback =
-                Rollback::new(std::process::id()).expect("this process has a namespace");
+            let mut rollback = this_process_rollback().expect("this process has a namespace");
             rollback.arm(resolver.restore());
         }
 
@@ -6365,8 +6816,11 @@ mod tests {
     /// discover that is while there is still nothing to undo.
     #[test]
     fn a_rollback_refuses_a_namespace_it_cannot_identify() {
-        // No process can hold pid 0, so nothing names a namespace here.
-        let refused = Rollback::new(0).expect_err("pid 0 has no namespace");
+        // A process that has been reaped has no namespace to name.
+        let mut child = std::process::Command::new("true").spawn().expect("spawn");
+        let pin = ProcPin::open(child.id()).expect("pin the child");
+        child.wait().expect("reap");
+        let refused = Rollback::new(&pin).expect_err("a reaped process has no namespace");
         assert!(
             refused.to_string().contains("could not be identified"),
             "{refused}"
@@ -7552,7 +8006,7 @@ mod tests {
                 cancel: CancellationToken::new(),
                 tasks: JoinSet::new(),
                 idle,
-                rollback: Rollback::new(std::process::id()).expect("a namespace"),
+                rollback: this_process_rollback().expect("a namespace"),
                 transcript: None,
                 audit: audit_sink(dir.path()).await,
                 panics,
@@ -8137,15 +8591,28 @@ mod tests {
         }
     }
 
-    /// Panics, saying why, when `SO_ORIGINAL_DST` cannot be read on loopback.
-    /// Without conntrack, as inside some sandboxes, the accept loop drops
-    /// every connection it is handed, and a test waiting on its records would
-    /// only time out.
-    async fn require_original_dst() {
+    /// Set to any value, a test that needs conntrack panics where it would
+    /// otherwise return early. CI sets it, so a runner that loses conntrack
+    /// still fails loudly rather than quietly testing nothing.
+    const REQUIRE_CONNTRACK: &str = "OUTRIG_TEST_REQUIRE_CONNTRACK";
+
+    /// Whether `SO_ORIGINAL_DST` can be read on loopback here, which is what
+    /// a test of the kernel's own answer needs. Without conntrack -- as in a
+    /// rootless container, which gets none -- the accept loop drops every
+    /// connection it is handed, and a test waiting on its records would only
+    /// time out, so such a test returns early instead and says so on stderr.
+    ///
+    /// Unless [`REQUIRE_CONNTRACK`] is set, where the missing option is a
+    /// broken environment rather than a sandbox, and this panics saying why.
+    async fn original_dst_is_available() -> bool {
         let (_client, intercepted, orig) = accepted_connection().await;
-        if let Err(e) = original_dst(&intercepted, orig) {
-            panic!("SO_ORIGINAL_DST is unavailable here ({e}); this test needs conntrack");
-        }
+        let Err(e) = original_dst(&intercepted, orig) else {
+            return true;
+        };
+        let why = format!("SO_ORIGINAL_DST is unavailable here ({e}); this test needs conntrack");
+        assert!(std::env::var_os(REQUIRE_CONNTRACK).is_none(), "{why}");
+        eprintln!("skipped: {why}");
+        false
     }
 
     /// An attachment carrying as many connections as it may refuses the next
@@ -8549,6 +9016,87 @@ mod tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
+    /// #885: an IPv6 resolver can send 20 bytes more than an IPv4 client
+    /// can receive. The client needs TC to retry over TCP, and the discarded
+    /// answer must not authorize any connections. A native IPv6 client can
+    /// still receive the same answers whole.
+    #[tokio::test]
+    async fn resolver_answers_are_limited_by_the_clients_ip_family() {
+        if !kernel_has_ipv6() {
+            return;
+        }
+        for client_ip in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            for size in [65507, 65508, 65527] {
+                let resolver = UdpSocket::bind("[::1]:0").await.expect("bind resolver");
+                let bindings = empty_bindings();
+                let (listener, cancel, mut tasks) = spawned_dns_loop(
+                    vec![resolver.local_addr().expect("resolver addr")],
+                    bindings.clone(),
+                )
+                .await;
+                let client = UdpSocket::bind(SocketAddr::new(client_ip, 0))
+                    .await
+                    .expect("bind client");
+                let listener = SocketAddr::new(client_ip, listener.port());
+                let mut raw = dns_packet(0x885, DNS_QUERY_FLAGS, "limit.test", &[]);
+                // OPT advertises the maximum UDP payload, with no options.
+                raw[11] = 1;
+                raw.extend_from_slice(&[0, 0, 41, 0xff, 0xff, 0, 0, 0, 0, 0, 0]);
+                client.send_to(&raw, listener).await.expect("send query");
+                let (query, from) = forwarded_query(&resolver, DNS_TIMEOUT)
+                    .await
+                    .expect("the query should reach the resolver");
+                let mut answer = dns_packet(
+                    query.txid,
+                    DNS_RESPONSE_FLAGS,
+                    "limit.test",
+                    &[Rr::A("limit.test", [198, 51, 100, 11], 60)],
+                );
+                // A valid OPT with one EDNS Padding option fills the datagram.
+                let rdlen = (size - answer.len() - 11) as u16;
+                answer[11] = 1;
+                answer.extend_from_slice(&[0, 0, 41, 0xff, 0xff, 0, 0, 0, 0]);
+                answer.extend_from_slice(&rdlen.to_be_bytes());
+                answer.extend_from_slice(&12u16.to_be_bytes());
+                answer.extend_from_slice(&(rdlen - 4).to_be_bytes());
+                answer.resize(size, 0);
+                resolver.send_to(&answer, from).await.expect("send answer");
+
+                let mut reply = vec![0u8; DNS_UDP_MAX_DATAGRAM];
+                let n = tokio::time::timeout(Duration::from_secs(1), client.recv(&mut reply))
+                    .await
+                    .expect("no reply arrived")
+                    .expect("receive reply");
+                if client_ip.is_ipv4() && size > 65507 {
+                    let query = dns_query(&raw).expect("query parses");
+                    assert!(
+                        query.answered_by(listener, listener, &reply[..n]),
+                        "id and question must match"
+                    );
+                    assert_eq!(dns_flags(&reply[..n]).unwrap() & 0x0200, 0x0200);
+                    assert_eq!(n, query.question.end, "only header and question");
+                    assert_eq!(&reply[4..12], &[0, 1, 0, 0, 0, 0, 0, 0]);
+                    assert_eq!(
+                        resolved_names(&bindings, ip("198.51.100.11")),
+                        resolved(&[])
+                    );
+                } else {
+                    assert_eq!(&reply[..n], &answer);
+                    assert_eq!(
+                        resolved_names(&bindings, ip("198.51.100.11")),
+                        resolved(&["limit.test"])
+                    );
+                }
+                cancel.cancel();
+                let failures = stop_tasks(&mut tasks).await;
+                assert!(failures.is_empty(), "{failures:#?}");
+            }
+        }
+    }
+
     /// An IPv4 client reaches the dual-stack listener as a v4-mapped IPv6
     /// peer, and is recorded by the address it actually connected from.
     #[tokio::test]
@@ -8695,7 +9243,9 @@ mod tests {
     /// destination the listener's own address in the first place.
     #[tokio::test]
     async fn a_direct_connection_to_the_listener_is_refused_not_dialed() {
-        require_original_dst().await;
+        if !original_dst_is_available().await {
+            return;
+        }
         dial_the_listener_directly(Ipv4Addr::LOCALHOST.into(), false).await;
     }
 
@@ -9024,11 +9574,17 @@ mod tests {
         // Many to a write, so the buffers fill in few of them.
         let frame = frame.repeat(512);
         // Until the kernel will take no more in either direction, which is
-        // when the loop is parked in a write.
+        // when the loop is parked in a write. Continue a short write from
+        // where it stopped: restarting the batch would cut a frame short
+        // and make the server misread the following frames.
         let mut full = 0;
+        let mut offset = 0;
         while full < 2 {
-            match client.try_write(&frame) {
-                Ok(_) => tokio::task::yield_now().await,
+            match client.try_write(&frame[offset..]) {
+                Ok(n) => {
+                    offset = (offset + n) % frame.len();
+                    tokio::task::yield_now().await;
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     full += 1;
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -9060,37 +9616,109 @@ mod tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
-    /// The port a closed attach's connections still hold in `TIME_WAIT` can
-    /// be bound again at once, which a re-attach to the same container does;
-    /// a port a listener holds still cannot be.
+    /// The kernel's ephemeral port range, the two numbers in
+    /// `/proc/sys/net/ipv4/ip_local_port_range`, or the kernel's own default
+    /// when that cannot be read or parsed.
+    fn ephemeral_port_range() -> RangeInclusive<u16> {
+        let read = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").ok();
+        let parsed = read.and_then(|range| {
+            let mut ends = range.split_whitespace().map(str::parse::<u16>);
+            match (ends.next(), ends.next()) {
+                (Some(Ok(low)), Some(Ok(high))) if low <= high => Some(low..=high),
+                _ => None,
+            }
+        });
+        parsed.unwrap_or(32768..=60999)
+    }
+
+    /// A listening socket on a fixed port outside [`ephemeral_port_range`],
+    /// and the port -- or `None` where the range leaves no port out.
     ///
-    /// The port is an ephemeral one, so between the listener's close and the
-    /// second bind another test in this binary can draw it for a socket of its
-    /// own. That refusal is not this one: a port `TIME_WAIT` holds is refused on
-    /// every try, so a few fresh ports in a row cannot all be taken that way.
+    /// A test that closes a port and binds it again cannot take that port
+    /// from port 0: the kernel hands a socket that binds port 0 a port from
+    /// inside the range, so another test in this binary can be handed this
+    /// one while the test is between its two binds, and `SO_REUSEADDR` admits
+    /// a port held in `TIME_WAIT` but not one a live socket holds.
+    /// `llm::retry`'s `REFUSED_PORT` rests on the same rule.
+    ///
+    /// Candidates run down from just under the range and then up from just
+    /// over it, since anything on the machine may hold any one of them;
+    /// ports under 1024, which an unprivileged process cannot bind, are
+    /// never tried. A host whose range is the whole of `1024 65535`, which
+    /// is a setting an administrator may choose, leaves no candidate at all:
+    /// there the caller skips, since the only port left to ask the question
+    /// with is one the kernel may hand to another test mid-run, which is the
+    /// failure this helper exists to end. A range that leaves candidates and
+    /// has every one of them bound is a different thing, and panics. CI's
+    /// runners keep the kernel's own range, so the test runs there.
+    fn bind_outside_the_ephemeral_range() -> Option<(OwnedFd, u16)> {
+        let range = ephemeral_port_range();
+        let below = (1024..*range.start()).rev();
+        let above = range
+            .end()
+            .checked_add(1)
+            .into_iter()
+            .flat_map(|over| over..=u16::MAX);
+        let mut candidates = below.chain(above).peekable();
+        if candidates.peek().is_none() {
+            eprintln!(
+                "skipped: the ephemeral port range {range:?} leaves no port outside it to \
+                 bind twice"
+            );
+            return None;
+        }
+        for port in candidates {
+            if let Ok(bound) = bind_any(SockType::Stream, port) {
+                return Some((bound, port));
+            }
+        }
+        panic!("every port outside the ephemeral range {range:?} is taken");
+    }
+
+    /// The port a closed attach's connections still hold in `TIME_WAIT` can
+    /// be bound again, which a re-attach to the same container does; a port a
+    /// listener holds still cannot be.
     #[tokio::test]
     async fn the_fixed_listener_port_binds_again_after_a_server_first_close() {
-        let rebound = |_| {
-            let first = std::net::TcpListener::from(bind_any(SockType::Stream, 0).expect("bind"));
-            let port = first.local_addr().expect("addr").port();
-            let client = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
-            let (served, _) = first.accept().expect("accept");
-            // The server closes first, which is what leaves it holding the port.
-            drop(served);
-            drop(client);
-
-            assert!(
-                bind_any(SockType::Stream, port).is_err(),
-                "a live listener's port must stay refused"
-            );
-            drop(first);
-            bind_any(SockType::Stream, port)
+        let Some((first, port)) = bind_outside_the_ephemeral_range() else {
+            return;
         };
-        let tries: Vec<_> = (0..5).map(rebound).collect();
+        let first = std::net::TcpListener::from(first);
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let (served, _) = first.accept().expect("accept");
+        // The server closes first, which is what leaves it holding the port.
+        drop(served);
+        drop(client);
+
         assert!(
-            tries.iter().any(|bound| bound.is_ok()),
-            "bind again with the old connection lingering: {tries:?}"
+            bind_any(SockType::Stream, port).is_err(),
+            "a live listener's port must stay refused"
         );
+        drop(first);
+
+        // Closing the listener does not free its port there and then: a
+        // socket bound by name keeps its port until the socket itself is
+        // destroyed, and that waits on an RCU grace period, which under a
+        // loaded suite is milliseconds away. Measured at up to 16 ms while
+        // the workspace's tests ran, with the lingering connection already in
+        // `TIME_WAIT` -- the bind this waits out is refused by the listener
+        // that has not finished dying, not by the connection (#671).
+        //
+        // The wait cannot hide what the test is for: a `TIME_WAIT` the
+        // kernel will not admit holds the port for a minute, far past the
+        // deadline here, so a bind refused for want of `SO_REUSEADDR` is
+        // still refused when the deadline runs out. Checked by taking the
+        // option off `bind_to`, where this fails as it should.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match bind_any(SockType::Stream, port) {
+                Ok(_) => break,
+                Err(e) if Instant::now() >= deadline => {
+                    panic!("bind again with the old connection lingering: {e}")
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
+            }
+        }
     }
 
     /// The script's shape: `create table` first, then nothing but flat
@@ -11398,40 +12026,45 @@ options edns0
     /// also asks the engine directly, through `Container::attached_holds_net_admin`,
     /// and refuses on what that reports.
     #[tokio::test]
-    async fn a_borrowed_container_holding_net_admin_is_refused_by_its_effective_capabilities() {
+    async fn a_borrowed_container_holding_net_admin_is_refused_by_its_capability_sets() {
         let _emitting = crate::process::process_tests::emitting().await;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let audit = AuditSink::open(dir.path().join(NETWORK_LOG), "sid-1".to_string())
-            .await
-            .expect("open sink");
-        let mut interceptor = NetworkInterceptor {
-            cancel: CancellationToken::new(),
-            policy: Arc::new(compiled(NetworkPolicy::allow_all())),
-            audit,
-            session_id: "sid-1".to_string(),
-            generation: 0,
-            attachments: BTreeMap::new(),
-            retired: Vec::new(),
-        };
-        let container = Container::attached_reporting_effective_caps("[CAP_CHOWN CAP_NET_ADMIN]");
-        assert!(
-            !container.holds_net_admin(),
-            "a borrowed container's launch-derived flag has nothing to say"
-        );
+        for (effective, bounding) in [
+            ("[CAP_CHOWN CAP_NET_ADMIN]", "[]"),
+            ("[]", "[CAP_CHOWN CAP_NET_ADMIN]"),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let audit = AuditSink::open(dir.path().join(NETWORK_LOG), "sid-1".to_string())
+                .await
+                .expect("open sink");
+            let mut interceptor = NetworkInterceptor {
+                cancel: CancellationToken::new(),
+                policy: Arc::new(compiled(NetworkPolicy::allow_all())),
+                audit,
+                session_id: "sid-1".to_string(),
+                generation: 0,
+                attachments: BTreeMap::new(),
+                retired: Vec::new(),
+            };
+            let container = Container::attached_reporting_caps(effective, bounding);
+            assert!(
+                !container.holds_net_admin(),
+                "a borrowed container's launch-derived flag has nothing to say"
+            );
 
-        let refused = interceptor
-            .attach(&container)
-            .await
-            .expect_err("the engine reported CAP_NET_ADMIN, so the attach is refused");
+            let refused = interceptor
+                .attach(&container)
+                .await
+                .expect_err("the engine reported CAP_NET_ADMIN, so the attach is refused");
 
-        let OutrigError::Configuration(message) = refused else {
-            panic!("expected a configuration error, got {refused:?}");
-        };
-        assert!(
-            message.contains("CAP_NET_ADMIN") && message.contains("podman"),
-            "the refusal names the capability and how it was found: {message}"
-        );
-        assert!(interceptor.attachments.is_empty());
+            let OutrigError::Configuration(message) = refused else {
+                panic!("expected a configuration error, got {refused:?}");
+            };
+            assert!(
+                message.contains("CAP_NET_ADMIN") && message.contains("podman"),
+                "the refusal names the capability and how it was found: {message}"
+            );
+            assert!(interceptor.attachments.is_empty());
+        }
     }
 
     /// The same borrowed container, with no `CAP_NET_ADMIN` in what the
@@ -11440,7 +12073,7 @@ options edns0
     /// cannot answer, so the only thing asserted is that the refusal this
     /// test is about does not fire.
     #[tokio::test]
-    async fn a_borrowed_container_without_net_admin_is_not_refused_by_effective_capabilities() {
+    async fn a_borrowed_container_without_net_admin_is_not_refused_by_capability_sets() {
         let _emitting = crate::process::process_tests::emitting().await;
         let dir = tempfile::tempdir().expect("tempdir");
         let audit = AuditSink::open(dir.path().join(NETWORK_LOG), "sid-1".to_string())
@@ -11455,7 +12088,8 @@ options edns0
             attachments: BTreeMap::new(),
             retired: Vec::new(),
         };
-        let container = Container::attached_reporting_effective_caps("[CAP_CHOWN CAP_SYS_CHROOT]");
+        let container =
+            Container::attached_reporting_caps("[CAP_CHOWN]", "[CAP_CHOWN CAP_SYS_CHROOT]");
 
         let refused = interceptor
             .attach(&container)

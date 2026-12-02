@@ -237,7 +237,9 @@ impl McpClient {
             declaration_source,
             log_dir,
             target.transcript(),
-            // An exec'd server's output is not in the container's log.
+            // An exec'd server's output is not in the container's log, so
+            // there is nothing to recover an empty stderr file from --
+            // and nothing to read one as silence on, either (#727).
             None,
             command,
             initialize_within,
@@ -449,6 +451,7 @@ impl McpClient {
             None,
             Path::new(""),
             "(empty)".into(),
+            false,
             failed,
         ))
     }
@@ -473,6 +476,7 @@ impl McpClient {
             Some(std::process::ExitStatus::from_raw(code << 8)),
             Path::new(""),
             stderr_tail.to_string(),
+            false,
             failed,
         )
     }
@@ -563,7 +567,11 @@ impl McpClient {
             true => NO_STDERR.to_string(),
             // Read once: the server may still be running, and the settle wait
             // exists for a writer that has just exited.
-            false => read_stderr_tail_settling_for(&self.stderr_path, Duration::ZERO).await,
+            false => {
+                read_stderr_tail_settling_for(&self.stderr_path, Duration::ZERO)
+                    .await
+                    .text
+            }
         };
         OutrigError::McpToolsListFailed {
             name: self.name.clone(),
@@ -1021,6 +1029,13 @@ pub fn resolve_mcp_env(
 /// stderr, and it can relay none of it for a container that exits within
 /// milliseconds. `ctr_log` is where that text still is: see
 /// [`restore_lost_stderr`].
+///
+/// A transport without a log -- `podman exec`, which keeps none -- cannot
+/// recover that text, and cannot tell the loss from a server that wrote
+/// nothing either. Its empty tail is marked as possibly lost rather than
+/// reported as silence: see [`McpStartupFailure::stderr_may_be_lost`].
+///
+/// [`McpStartupFailure::stderr_may_be_lost`]: crate::error::McpStartupFailure::stderr_may_be_lost
 #[allow(clippy::too_many_arguments)]
 async fn enrich_startup_error(
     name: &str,
@@ -1042,15 +1057,26 @@ async fn enrich_startup_error(
     };
     // Not before the client has exited: until then it may still be writing the
     // file, and what is in it is not yet what it will hold.
-    if let (Some(ctr_log), Some(_)) = (ctr_log, exit_status) {
-        restore_lost_stderr(name, stderr_path, ctr_log).await;
-    }
+    let lookup = match (ctr_log, exit_status) {
+        (Some(ctr_log), Some(_)) => restore_lost_stderr(name, stderr_path, ctr_log).await,
+        // A transport with no log to read, or a client still running: neither
+        // has anything to say about a file that came back empty.
+        _ => LogLookup::Inconclusive,
+    };
     // A client that has exited wrote all it ever will: read once.
     let settle = match exit_status {
         Some(_) => Duration::ZERO,
         None => within(STDERR_SETTLE_CEILING),
     };
-    let stderr_tail = read_stderr_tail_settling_for(stderr_path, settle).await;
+    let stderr = read_stderr_tail_settling_for(stderr_path, settle).await;
+    // An empty file is the server's silence only where something can vouch for
+    // it. Where nothing can, it may instead be output podman dropped on its
+    // way here (#422), and the error says so rather than leave the reader to
+    // conclude the server said nothing (#727). A client that has not exited is
+    // excluded by its own clause: it has not finished writing, so no output of
+    // its server has been dropped yet.
+    let stderr_may_be_lost =
+        exit_status.is_some() && stderr.empty && matches!(lookup, LogLookup::Inconclusive);
 
     let what = match exit_status {
         Some(status) if status.success() => None,
@@ -1078,7 +1104,8 @@ async fn enrich_startup_error(
         command,
         exit_status,
         stderr_path,
-        stderr_tail,
+        stderr.text,
+        stderr_may_be_lost,
         failed,
     )
 }
@@ -1117,6 +1144,8 @@ impl Handshake {
 /// The startup failure of server `name`, which ran `command` and ended with
 /// `exit_status` -- `None` when it was still running -- having written
 /// `stderr_tail` to `stderr_path`, its handshake having `failed`.
+/// `stderr_may_be_lost` marks an empty tail nothing could vouch for.
+#[allow(clippy::too_many_arguments)]
 fn startup_failure(
     name: &str,
     declaration_source: Option<&str>,
@@ -1124,6 +1153,7 @@ fn startup_failure(
     exit_status: Option<std::process::ExitStatus>,
     stderr_path: &Path,
     stderr_tail: String,
+    stderr_may_be_lost: bool,
     failed: Handshake,
 ) -> OutrigError {
     let Handshake {
@@ -1138,6 +1168,7 @@ fn startup_failure(
         exit: format_exit(exit_status),
         stderr_path: stderr_path.to_path_buf(),
         stderr_tail,
+        stderr_may_be_lost,
         kind: classified.kind,
         class: by_exit(class, classified.kind, exit_status),
         classified,
@@ -1220,12 +1251,24 @@ fn init_error_class(
 /// error agree. The client has exited, so nothing else writes the file and the
 /// log is complete: one look is enough, which is why this is not part of the
 /// settle that follows. A file that holds anything is left as it is.
-async fn restore_lost_stderr(name: &str, stderr_path: &Path, ctr_log: &Path) {
+///
+/// What comes back says what the look settled, which is what tells a still-empty
+/// file apart from one the reader may trust: see [`LogLookup`].
+async fn restore_lost_stderr(name: &str, stderr_path: &Path, ctr_log: &Path) -> LogLookup {
     if !matches!(tokio::fs::metadata(stderr_path).await, Ok(metadata) if metadata.len() == 0) {
-        return;
+        return LogLookup::NotNeeded;
     }
     let text = match crate::container::ctr_log::stderr_text(ctr_log).await {
-        Ok(text) if !text.is_empty() => text,
+        Ok(read) if !read.text.is_empty() => read.text,
+        Ok(read) if read.truncated => {
+            tracing::debug!(
+                target: "outrig::mcp",
+                server = name,
+                "mcp server {name:?}: no stderr in the container log's last 64 KiB; earlier \
+                 stderr may have been skipped"
+            );
+            return LogLookup::Inconclusive;
+        }
         Ok(_) => {
             tracing::info!(
                 target: "outrig::mcp",
@@ -1233,7 +1276,7 @@ async fn restore_lost_stderr(name: &str, stderr_path: &Path, ctr_log: &Path) {
                 "mcp server {name:?}: neither podman's attach stream nor the container's log \
                  holds any stderr"
             );
-            return;
+            return LogLookup::ConfirmedSilent;
         }
         Err(e) => {
             tracing::debug!(
@@ -1242,25 +1285,52 @@ async fn restore_lost_stderr(name: &str, stderr_path: &Path, ctr_log: &Path) {
                 "mcp server {name:?}: could not read the container's log {}: {e}",
                 ctr_log.display()
             );
-            return;
+            return LogLookup::Inconclusive;
         }
     };
     match tokio::fs::write(stderr_path, &text).await {
-        Ok(()) => tracing::warn!(
-            target: "outrig::mcp",
-            server = name,
-            "mcp server {name:?}: podman's attach stream carried none of its stderr; restored \
-             {} bytes of it from the container's log into {}",
-            text.len(),
-            stderr_path.display()
-        ),
-        Err(e) => tracing::warn!(
-            target: "outrig::mcp",
-            server = name,
-            "mcp server {name:?}: could not restore its stderr into {}: {e}",
-            stderr_path.display()
-        ),
+        Ok(()) => {
+            tracing::warn!(
+                target: "outrig::mcp",
+                server = name,
+                "mcp server {name:?}: podman's attach stream carried none of its stderr; restored \
+                 {} bytes of it from the container's log into {}",
+                text.len(),
+                stderr_path.display()
+            );
+            LogLookup::Restored
+        }
+        Err(e) => {
+            tracing::warn!(
+                target: "outrig::mcp",
+                server = name,
+                "mcp server {name:?}: could not restore its stderr into {}: {e}",
+                stderr_path.display()
+            );
+            // The text exists and the file still does not hold it, which is
+            // the one thing the empty tail must not be read as silence for.
+            LogLookup::Inconclusive
+        }
     }
+}
+
+/// What a look in the container's log settled about an empty `<server>.stderr`
+/// -- the question [`enrich_startup_error`] has to answer before it reports
+/// one as the server's silence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogLookup {
+    /// Nothing was missing: the file already held what the client relayed.
+    NotNeeded,
+    /// The log held stderr the client did not relay, and the file holds it now.
+    Restored,
+    /// The entire log is readable and carries no stderr of its own. conmon logs
+    /// everything the container writes, so the server wrote nothing and the
+    /// empty file is the whole story.
+    ConfirmedSilent,
+    /// Nothing was settled: there is no log for this transport, the log could
+    /// not be read, or what it held could not be written into the file. An
+    /// empty file here is not evidence of anything.
+    Inconclusive,
 }
 
 /// How long [`enrich_startup_error`] gives the child to exit.
@@ -1331,10 +1401,23 @@ fn render_stderr_tail(read: std::io::Result<Vec<u8>>) -> String {
     }
 }
 
+/// A stderr tail as it will be shown, beside what only the read it came from
+/// knows.
+///
+/// `empty` is carried rather than recovered from `text`: `(empty)` is what the
+/// rendering shows for a file holding nothing, and it is also something a
+/// server can write to its stderr, so the text cannot be asked which of the
+/// two it is. A read that failed is neither -- it renders as its own sentinel
+/// and is not empty, because nothing was seen.
+struct StderrTail {
+    text: String,
+    empty: bool,
+}
+
 /// The tail of `path`, giving a writer that has not caught up `ceiling` to
 /// land: [`STDERR_SETTLE_CEILING`] at most, and nothing for a writer that has
 /// exited. See that constant for why one read is not always enough.
-async fn read_stderr_tail_settling_for(path: &Path, ceiling: Duration) -> String {
+async fn read_stderr_tail_settling_for(path: &Path, ceiling: Duration) -> StderrTail {
     let deadline = tokio::time::Instant::now() + ceiling;
     loop {
         let read = read_stderr_bytes(path).await;
@@ -1343,7 +1426,10 @@ async fn read_stderr_tail_settling_for(path: &Path, ceiling: Duration) -> String
         // already the answer -- so neither spins.
         let still_empty = matches!(&read, Ok(bytes) if bytes.is_empty());
         if !still_empty || tokio::time::Instant::now() >= deadline {
-            return render_stderr_tail(read);
+            return StderrTail {
+                text: render_stderr_tail(read),
+                empty: still_empty,
+            };
         }
         tokio::time::sleep(STDERR_SETTLE_POLL).await;
     }
@@ -2301,31 +2387,38 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         let missing = dir.path().join("nope.stderr");
-        assert_eq!(
-            read_stderr_tail_settling_for(&missing, Duration::ZERO).await,
-            "(could not read stderr file)"
-        );
+        let tail = read_stderr_tail_settling_for(&missing, Duration::ZERO).await;
+        assert_eq!(tail.text, "(could not read stderr file)");
+        // Nothing was seen, which is not the same as seeing nothing.
+        assert!(!tail.empty);
 
         let empty = dir.path().join("empty.stderr");
         tokio::fs::write(&empty, b"").await.unwrap();
-        assert_eq!(
-            read_stderr_tail_settling_for(&empty, Duration::ZERO).await,
-            "(empty)"
-        );
+        let tail = read_stderr_tail_settling_for(&empty, Duration::ZERO).await;
+        assert_eq!(tail.text, "(empty)");
+        assert!(tail.empty);
 
         let normal = dir.path().join("normal.stderr");
         tokio::fs::write(&normal, b"line one\nline two\n")
             .await
             .unwrap();
-        assert_eq!(
-            read_stderr_tail_settling_for(&normal, Duration::ZERO).await,
-            "line one\nline two"
-        );
+        let tail = read_stderr_tail_settling_for(&normal, Duration::ZERO).await;
+        assert_eq!(tail.text, "line one\nline two");
+        assert!(!tail.empty);
+
+        // A server may write the rendering of an empty file itself, and that is output.
+        let sentinel = dir.path().join("sentinel.stderr");
+        tokio::fs::write(&sentinel, b"(empty)\n").await.unwrap();
+        let tail = read_stderr_tail_settling_for(&sentinel, Duration::ZERO).await;
+        assert_eq!(tail.text, "(empty)");
+        assert!(!tail.empty);
 
         let big = dir.path().join("big.stderr");
         let payload: Vec<u8> = (0..10_000).map(|i| b'A' + (i % 26) as u8).collect();
         tokio::fs::write(&big, &payload).await.unwrap();
-        let tail = read_stderr_tail_settling_for(&big, Duration::ZERO).await;
+        let tail = read_stderr_tail_settling_for(&big, Duration::ZERO)
+            .await
+            .text;
         assert!(tail.len() <= 2048, "tail was {} bytes", tail.len());
         assert!(payload.ends_with(tail.trim_end().as_bytes()));
     }
@@ -2391,7 +2484,9 @@ pub(crate) mod tests {
             }
         });
 
-        let tail = read_stderr_tail_settling_for(&path, Duration::from_secs(5)).await;
+        let tail = read_stderr_tail_settling_for(&path, Duration::from_secs(5))
+            .await
+            .text;
         assert!(
             tail.contains("executable file not found"),
             "a late write must still reach the tail, got: {tail:?}"
@@ -2409,7 +2504,8 @@ pub(crate) mod tests {
 
         let started = std::time::Instant::now();
         let tail = read_stderr_tail_settling_for(&path, Duration::from_millis(50)).await;
-        assert_eq!(tail, "(empty)");
+        assert_eq!(tail.text, "(empty)");
+        assert!(tail.empty);
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "giving up took {:?}",
@@ -2466,6 +2562,9 @@ pub(crate) mod tests {
             "stderr_tail={:?}",
             payload.stderr_tail
         );
+        // Stderr that arrived is never qualified: the note is for the file
+        // that came back empty.
+        assert!(!payload.stderr_may_be_lost);
 
         let display = err.to_string();
         assert!(display.contains("svc"));
@@ -2592,8 +2691,29 @@ pub(crate) mod tests {
         std::fs::write(&stderr_path, b"").unwrap();
         let log = log_holding(&entry("stdout", "F", "protocol only"));
 
-        restore_lost_stderr("svc", &stderr_path, log.path()).await;
+        let lookup = restore_lost_stderr("svc", &stderr_path, log.path()).await;
 
+        // Which is the answer that lets the empty file be reported as the server's silence.
+        assert_eq!(lookup, LogLookup::ConfirmedSilent);
+        assert_eq!(std::fs::read_to_string(&stderr_path).unwrap(), "");
+    }
+
+    /// An empty tail of the log does not prove the container was silent: stderr may have
+    /// scrolled out of the window behind a large stdout stream.
+    #[tokio::test]
+    async fn stderr_before_the_log_window_is_not_reported_as_silence() {
+        let dir = tempfile::tempdir().unwrap();
+        let stderr_path = dir.path().join("svc.stderr");
+        std::fs::write(&stderr_path, b"").unwrap();
+        let log = log_holding(&format!(
+            "{}{}",
+            entry("stderr", "F", "early diagnostic"),
+            entry("stdout", "F", &"x".repeat(64 * 1024)),
+        ));
+
+        let lookup = restore_lost_stderr("svc", &stderr_path, log.path()).await;
+
+        assert_eq!(lookup, LogLookup::Inconclusive);
         assert_eq!(std::fs::read_to_string(&stderr_path).unwrap(), "");
     }
 
@@ -2624,6 +2744,138 @@ pub(crate) mod tests {
         assert_eq!(failure.exit, "still running (wait timed out)");
         assert_eq!(failure.stderr_tail, "(empty)");
         assert_eq!(std::fs::read_to_string(&stderr_path).unwrap(), "");
+        // Nothing has been dropped: the client is alive and the file is still
+        // its to fill, so the empty tail gets no note about lost output.
+        assert!(!failure.stderr_may_be_lost);
+        assert!(!err.to_string().contains("note:"), "{err}");
+    }
+
+    /// #727: an exec-stdio server has no container log behind it, so an empty `<server>.stderr`
+    /// is either a server that said nothing or stderr podman dropped on the way (#422), and
+    /// nothing here can tell which. The error says as much, so the exit status beside `(empty)`
+    /// is not read as proof the server was silent.
+    #[tokio::test(start_paused = true)]
+    async fn an_exec_whose_stderr_file_came_back_empty_says_it_may_have_been_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, stderr_path, argv) =
+            silent_child_with_stderr_file(dir.path(), "exit 0").await;
+        // Reaped on the real clock, before the paused one can run the wait out: this is about
+        // the client that exited, which is the only one whose file is final.
+        child.wait().await.unwrap();
+
+        let err = enrich_startup_error(
+            "probe",
+            Some("config.toml"),
+            &argv,
+            &stderr_path,
+            // An exec'd server's output is not in the container's log.
+            None,
+            &mut child,
+            connection_closed(),
+            None,
+        )
+        .await;
+
+        let OutrigError::McpStartupFailed(failure) = &err else {
+            panic!("expected McpStartupFailed, got {err:?}");
+        };
+        assert_eq!(failure.exit, "code 0");
+        assert_eq!(failure.stderr_tail, "(empty)");
+        assert!(failure.stderr_may_be_lost);
+        let rendered = err.to_string();
+        assert!(rendered.contains("(empty)"), "{rendered}");
+        let note = "note: podman can report the exit status of a server that exits at once \
+                    without the stderr it wrote";
+        assert!(rendered.contains(note), "{rendered}");
+    }
+
+    /// `(empty)` is how an empty file is shown, and it is also something a server can write.
+    /// A server that writes it has written stderr: the tail is its output, and the note that
+    /// qualifies a *missing* one would deny what is right there.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_wrote_the_empty_sentinel_keeps_it_unqualified() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, stderr_path, argv) =
+            silent_child_with_stderr_file(dir.path(), "printf '(empty)\\n' >&2; exit 0").await;
+        child.wait().await.unwrap();
+
+        let err = enrich_startup_error(
+            "probe",
+            None,
+            &argv,
+            &stderr_path,
+            None,
+            &mut child,
+            connection_closed(),
+            None,
+        )
+        .await;
+
+        let OutrigError::McpStartupFailed(failure) = &err else {
+            panic!("expected McpStartupFailed, got {err:?}");
+        };
+        assert_eq!(failure.stderr_tail, "(empty)");
+        assert!(!failure.stderr_may_be_lost);
+        assert!(!err.to_string().contains("note:"), "{err}");
+    }
+
+    /// And a transport that does have a log keeps its silence silence: conmon logged everything
+    /// the container wrote, so a log without stderr settles the empty file rather than leaving
+    /// it open to #422's doubt.
+    #[tokio::test(start_paused = true)]
+    async fn a_log_that_carries_no_stderr_leaves_the_empty_file_unqualified() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, stderr_path, argv) =
+            silent_child_with_stderr_file(dir.path(), "exit 0").await;
+        child.wait().await.unwrap();
+        let log = log_holding(&entry("stdout", "F", r#"{"jsonrpc":"2.0","id":0}"#));
+
+        let err = enrich_startup_error(
+            "svc",
+            None,
+            &argv,
+            &stderr_path,
+            Some(log.path()),
+            &mut child,
+            connection_closed(),
+            None,
+        )
+        .await;
+
+        let OutrigError::McpStartupFailed(failure) = &err else {
+            panic!("expected McpStartupFailed, got {err:?}");
+        };
+        assert_eq!(failure.stderr_tail, "(empty)");
+        assert!(!failure.stderr_may_be_lost);
+        assert!(!err.to_string().contains("note:"), "{err}");
+    }
+
+    /// A log that cannot be read settles nothing, so the doubt stands -- the same answer the
+    /// transport without a log gets, for the same reason.
+    #[tokio::test(start_paused = true)]
+    async fn a_log_that_cannot_be_read_leaves_the_doubt_standing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, stderr_path, argv) =
+            silent_child_with_stderr_file(dir.path(), "exit 0").await;
+        child.wait().await.unwrap();
+
+        let err = enrich_startup_error(
+            "svc",
+            None,
+            &argv,
+            &stderr_path,
+            Some(&dir.path().join("no-such-container.log")),
+            &mut child,
+            connection_closed(),
+            None,
+        )
+        .await;
+
+        let OutrigError::McpStartupFailed(failure) = &err else {
+            panic!("expected McpStartupFailed, got {err:?}");
+        };
+        assert_eq!(failure.stderr_tail, "(empty)");
+        assert!(failure.stderr_may_be_lost);
     }
 
     /// The whole path inside `McpClient`: a transport that exits at once with nothing on its

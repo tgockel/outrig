@@ -31,22 +31,23 @@ use std::path::PathBuf;
 use crate::error::{OutrigError, Result};
 use crate::session::{DanglingLink, Session, SessionId, SessionStore, SkippedSession};
 
+/// Write a diagnostic to stderr, dropping write errors rather than panicking.
+/// A closed reader or a full device must not abort startup, skip teardown, or
+/// replace a command's exit status over output the user cannot receive.
+///
+/// Include any newline in `args`. Like an ordinary stderr write, this can
+/// block on a full pipe with a live reader; it does not impose a timeout.
+/// Writers that can overlap a REPL prompt must use `crate::notice` instead.
+pub(crate) fn eprint_best_effort(args: std::fmt::Arguments<'_>) {
+    let _ = std::io::stderr().write_fmt(args);
+}
+
 /// What a `<session>` argument names: a readable session, a `--session-dir`
 /// link whose directory is gone, or an entry whose record cannot be read.
 pub enum Found {
     Session(PathBuf, Box<Session>),
     Dangling(DanglingLink),
     Unreadable(Box<SkippedSession>),
-}
-
-/// Write `text` to stderr, and let it go if the write fails.
-///
-/// For what a command says as it ends, where `eprint!` is wrong: it panics when
-/// stderr's reader has gone, so what comes after it never runs and the process
-/// exits with a panic's 101 instead of the status the command decided. A
-/// diagnostic nobody can read is no reason for either.
-pub(crate) fn eprint_best_effort(text: &str) {
-    let _ = std::io::stderr().write_all(text.as_bytes());
 }
 
 /// How long [`eprint_bounded`] waits for the write to `stderr`.
@@ -117,7 +118,16 @@ pub fn resolve_found(store: &SessionStore, query: &str) -> Result<Found> {
         .collect();
     match matches.len() {
         0 => Err(OutrigError::Configuration(format!("no session matching {query:?}")).into()),
-        1 => Ok(matches.pop().expect("len == 1")),
+        1 => match matches.pop().expect("len == 1") {
+            Found::Session(_, session) => {
+                // `list` returns the persisted record, whose session_dir may be
+                // relative to a different cwd. Resolve the selected id through
+                // the store just as the exact-id path does.
+                let (dir, session) = store.get_by_id(&session.id)?;
+                Ok(Found::Session(dir, Box::new(session)))
+            }
+            other => Ok(other),
+        },
         _ => {
             let mut msg = format!("ambiguous session {query:?}; candidates:");
             for m in &matches {

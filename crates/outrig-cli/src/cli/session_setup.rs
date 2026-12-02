@@ -26,11 +26,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::cli::eprint_best_effort;
 use crate::builtin_image;
 use crate::cli::env_arg::CliEnvEntries;
 use crate::cli::run_new_only_keys;
@@ -40,9 +40,10 @@ use crate::cli::watcher::{LABEL_INSTANCE, SessionWatcher, SidecarRef};
 use crate::error::{CliError, OutrigError, Result};
 use crate::llm;
 use crate::paths::{
-    RepoConfig, default_session_root, refuse_home_workspace, refuse_mount_field_separators,
-    pin_repo_declared_mounts, recheck_pinned_mounts, refuse_workspace_covering_global_config,
-    refuse_workspace_field_separator, repo_config_path,
+    PinnedMount, RepoConfig, default_session_root, pin_default_workspace,
+    pin_repo_declared_mounts, pinned_mounts_for_sidecar, warn_if_global_config_is_hard_linked,
+    recheck_pinned_mounts, refuse_mount_field_separators, refuse_workspace_field_separator,
+    repo_config_path,
 };
 use crate::session::{self, Session, SessionId, SessionLock, SessionStore};
 use outrig::config::{
@@ -101,18 +102,9 @@ impl ProgressSpan {
     fn line(&self, line: std::fmt::Arguments<'_>) {
         match &self.say {
             Some(say) => say(&line.to_string()),
-            None => progress_line(line),
+            None => eprint_best_effort(format_args!("{line}\n")),
         }
     }
-}
-
-/// One progress line on stderr, dropped if stderr cannot take it. `eprintln!`
-/// panics on a failed write, and a reader that closes its end of the pipe
-/// mid-startup would then end the command partway -- before a `show-merged`
-/// table is printed or the session is finalized -- over lines it chose not to
-/// read.
-fn progress_line(line: std::fmt::Arguments<'_>) {
-    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 pub(crate) fn plural<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
@@ -320,6 +312,12 @@ pub struct SessionSetup {
     /// The repo the session runs against; mid-session sidecar starts resolve
     /// mount paths without a declaring file against it.
     pub repo_root: PathBuf,
+    /// What the guards pinned, kept past setup for `/sidecar add`: a sidecar
+    /// started mid-session binds its own entries minutes after the primary's
+    /// were checked, and looks at them again then (#732). `pub(crate)` because
+    /// [`PinnedMount`] is the CLI's own and nothing outside assembles a
+    /// [`SessionSetup`].
+    pub(crate) pinned_mounts: Vec<PinnedMount>,
     pub attached: bool,
     /// The session fell through to outrig's built-in default image-config.
     /// Drives the banner's `(built-in default)` marker and, for `outrig run`,
@@ -373,7 +371,7 @@ pub async fn setup(args: SessionSetupArgs<'_>) -> Result<SessionSetup> {
 
     let session_root =
         session::resolve_session_root(args.session_root_flag, &cfg, &default_session_root());
-    let store = SessionStore::new(session_root);
+    let store = SessionStore::new(session_root.clone());
     let attach = match args.attach_target {
         Some(target) if args.llm_session => {
             return Err(OutrigError::Configuration(format!(
@@ -389,6 +387,9 @@ pub async fn setup(args: SessionSetupArgs<'_>) -> Result<SessionSetup> {
     // config. An attached session mounts nothing.
     let mut pinned_mounts = Vec::new();
     if attach.is_none() {
+        // The guards below compare pathnames, which a hard link to the global
+        // config inside the workspace slips past (#622).
+        warn_if_global_config_is_hard_linked(args.global_cfg_path);
         // Spelled without the default `.` it joins to the root.
         let workspace: PathBuf = cfg
             .workspace
@@ -396,31 +397,47 @@ pub async fn setup(args: SessionSetupArgs<'_>) -> Result<SessionSetup> {
             .components()
             .collect();
         let declared = cfg.workspace.declared_host_path().is_some();
-        if !declared {
-            refuse_home_workspace(&workspace, &repo_root)?;
-            refuse_workspace_covering_global_config(&workspace, &repo_root, args.global_cfg_path)?;
-        }
+        // The guards judge the canonical path, and that path is what gets
+        // mounted: Podman would resolve the spelled one again at start, after
+        // image work that can take minutes (#621).
+        let pinned_default = if declared {
+            None
+        } else {
+            Some(pin_default_workspace(
+                &workspace,
+                &repo_root,
+                args.global_cfg_path,
+            )?)
+        };
         // A `:` in a path *as written* is a config error, refused when the
         // config was read. These two ask the other question, which only a
         // launch that mounts can answer: whether what a clean path resolves
         // through carries one. Attaching is excluded above -- it borrows a
         // container and serializes no `-v` -- so a session started from a
         // directory with a `:` in its name can still be attached to (#365).
-        refuse_workspace_field_separator(&workspace, &cfg.workspace, &repo_root)?;
+        refuse_workspace_field_separator(
+            pinned_default.as_ref().map_or(&workspace, |p| p.host()),
+            &cfg.workspace,
+            &repo_root,
+        )?;
         refuse_mount_field_separators(&cfg, &repo_root)?;
         // `run` and `mcp` start no bindings.
         pinned_mounts =
             pin_repo_declared_mounts(&mut cfg, &repo_root, args.global_cfg_path, false)?;
+        if let Some(pinned) = pinned_default {
+            cfg.workspace.set_host_path(pinned.host());
+            pinned_mounts.push(pinned);
+        }
         // No config of its own at the root, and no declared host path, means
         // the working directory by default, whether or not `--config`
         // supplied the settings.
         if declared || own_config {
-            eprintln!("[outrig] workspace: {}", workspace.display());
+            eprint_best_effort(format_args!("[outrig] workspace: {}\n", workspace.display()));
         } else {
-            eprintln!(
-                "[outrig] no repo config found; using current directory as workspace ({})",
+            eprint_best_effort(format_args!(
+                "[outrig] no repo config found; using current directory as workspace ({})\n",
                 workspace.display()
-            );
+            ));
         }
     }
     let network_mode = args.network_mode_override.unwrap_or(cfg.network.mode());
@@ -502,13 +519,13 @@ pub async fn setup(args: SessionSetupArgs<'_>) -> Result<SessionSetup> {
         let injection = builtin_image::inject(cfg);
         used_builtin_default = injection.applied;
         if injection.applied && announce {
-            eprintln!(
+            eprint_best_effort(format_args!(
                 "[outrig] no --image, agent image, or default-image configured; \
-                 using outrig's built-in default"
-            );
+                 using outrig's built-in default\n"
+            ));
         }
         for note in &injection.notes {
-            eprintln!("[outrig] {note}");
+            eprint_best_effort(format_args!("[outrig] {note}\n"));
         }
         injection.resolved
     };
@@ -579,35 +596,6 @@ pub async fn setup(args: SessionSetupArgs<'_>) -> Result<SessionSetup> {
         span.done(format!("container resolved: {image_cfg_name}"));
     }
 
-    let image_tag = if let Some(attach) = &attach {
-        let span = ProgressSpan::start(format!(
-            "inspecting attached container {}",
-            attach.container_name
-        ));
-        let inspect = Container::inspect_existing(&attach.container_name, None).await?;
-        if !inspect.running {
-            return Err(OutrigError::Configuration(format!(
-                "attached container {:?} is not running",
-                attach.container_name
-            ))
-            .into());
-        }
-        span.done(format!(
-            "attached container ready: {}",
-            attach.container_name
-        ));
-        inspect.image_tag
-    } else {
-        let span = ProgressSpan::start("computing image tag");
-        let image_tag = if raw_local_image {
-            ImageTag::new(image_cfg_name.clone())
-        } else {
-            image::compute_tag_for(&image_cfg_name, &image_cfg, &repo_root).await?
-        };
-        span.done(format!("image tag computed: {image_tag}"));
-        image_tag
-    };
-
     let host_workspace = cfg.workspace.resolved_host_path(&repo_root);
     let container_workspace = cfg.workspace.container_path().to_path_buf();
     let mut launch =
@@ -629,8 +617,130 @@ pub async fn setup(args: SessionSetupArgs<'_>) -> Result<SessionSetup> {
     // the image is built and started below -- minutes, for a cold build
     // (#366). An id already taken under the root is drawn again, and the
     // record rebuilt for the new one (#382).
-    let (mut session, session_dir, session_lock) =
-        store.create_fresh(SessionId::new, args.explicit_session_dir, |sid| Session {
+    //
+    // This inlines `SessionStore::create_fresh`'s own draw-and-retry loop
+    // rather than calling it, so each draw's exact directory -- not the
+    // session root above it -- can be checked before `store.create` claims
+    // it: a fresh session writes `session.json`, `logs/`, and (with `-v`) a
+    // live transcript into its directory, and a build whose context holds
+    // that directory unignored is refused only after it finishes, every
+    // time, once those writes land in what gets hashed (#909). The root
+    // itself is not necessarily that directory -- an ignore rule can exclude
+    // every `<sid>` under it without excluding the root, e.g. `sessions/*`
+    // -- so only the draw's own directory answers the question. Attaching
+    // builds nothing, so it is not asked. The check itself shells out to
+    // `git`, so it is raced against `signals` like every other step below
+    // that can stall: unraced, a `git` that hung would leave a `SIGTERM` or
+    // `SIGHUP` queued (`Signals::install` has already turned the default
+    // disposition off) rather than ending the wait.
+    //
+    // An explicit directory is held to the store's rules before any of that:
+    // one at or inside the root, or one containing it, is refused (#429,
+    // #910), and refused here rather than once the image is keyed, so the
+    // preparation below never makes a directory for a launch that cannot
+    // start.
+    if attach.is_none()
+        && let Some(explicit) = args.explicit_session_dir
+    {
+        store.check_explicit_dir(explicit)?;
+    }
+    let mut draws = 1;
+    let (mut session, session_dir, session_lock, image_tag) = loop {
+        let sid = SessionId::new();
+        if attach.is_none() {
+            let candidate = args
+                .explicit_session_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| session_root.join(&sid.0));
+            let (candidate_logical, _) = session::canonicalize_prefix(&candidate)?;
+            signals
+                .race(image::refuse_session_dir_in_build_context(
+                    &image_cfg_name,
+                    &image_cfg,
+                    &repo_root,
+                    &candidate,
+                    &candidate_logical,
+                ))
+                .await?;
+            if args.explicit_session_dir.is_some() {
+                // The explicit directory is also registered by a symlink under
+                // the root. Check the entry itself, not its external target or
+                // the root (whose ignore status can differ from a child's).
+                let entry = session_root.join(&sid.0);
+                let (root_logical, _) = session::canonicalize_prefix(&session_root)?;
+                signals
+                    .race(image::refuse_session_registry_entry_in_build_context(
+                        &image_cfg_name,
+                        &image_cfg,
+                        &repo_root,
+                        &entry,
+                        &root_logical.join(&sid.0),
+                    ))
+                    .await?;
+            }
+            // `store.create` makes the explicit directory and the registry
+            // root after keying. An ignored explicit child can have an absent,
+            // unignored parent: make that parent now, but leave the child for
+            // the store's emptiness and exclusive-claim checks.
+            if let Some(parent) = args
+                .explicit_session_dir
+                .and_then(Path::parent)
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                signals
+                    .race(async {
+                        tokio::fs::create_dir_all(parent)
+                            .await
+                            .path_ctx("create directory", parent)
+                    })
+                    .await?;
+            }
+            // The root (or an ancestor) can also be an unignored input, so it
+            // must exist before keying. It is never inside an explicit
+            // directory, which was refused above if it held it.
+            signals
+                .race(async {
+                    tokio::fs::create_dir_all(&session_root)
+                        .await
+                        .path_ctx("create directory", &session_root)
+                })
+                .await?;
+        }
+        // All session writes must be checked before even keying the build.
+        let image_tag = signals
+            .race(async {
+                let image_tag = if let Some(attach) = &attach {
+                    let span = ProgressSpan::start(format!(
+                        "inspecting attached container {}",
+                        attach.container_name
+                    ));
+                    let inspect = Container::inspect_existing(&attach.container_name, None).await?;
+                    if !inspect.running {
+                        return Err(OutrigError::Configuration(format!(
+                            "attached container {:?} is not running",
+                            attach.container_name
+                        ))
+                        .into());
+                    }
+                    span.done(format!(
+                        "attached container ready: {}",
+                        attach.container_name
+                    ));
+                    inspect.image_tag
+                } else {
+                    let span = ProgressSpan::start("computing image tag");
+                    let image_tag = if raw_local_image {
+                        ImageTag::new(image_cfg_name.clone())
+                    } else {
+                        image::compute_tag_for(&image_cfg_name, &image_cfg, &repo_root).await?
+                    };
+                    span.done(format!("image tag computed: {image_tag}"));
+                    image_tag
+                };
+                Ok::<_, CliError>(image_tag)
+            })
+            .await?;
+        let mut session = Session {
             id: sid.clone(),
             started_at: SystemTime::now(),
             ended_at: None,
@@ -646,7 +756,14 @@ pub async fn setup(args: SessionSetupArgs<'_>) -> Result<SessionSetup> {
             session_dir: PathBuf::new(), // set by `create`
             exit_code: None,
             link_target: None,
-        })?;
+        };
+        match store.create(&sid, args.explicit_session_dir, &mut session) {
+            Err(CliError::SessionIdTaken(_)) if draws < session::SESSION_ID_DRAWS => {
+                draws += 1;
+            }
+            created => break created.map(|(dir, lock)| (session, dir, lock, image_tag))?,
+        }
+    };
     // Set after the claim, so the label carries the id the record has.
     let sid = session.id.clone();
     let container_name = session.container_name.clone();
@@ -809,6 +926,7 @@ pub async fn setup(args: SessionSetupArgs<'_>) -> Result<SessionSetup> {
         instance_salt: &instance_salt,
         cfg: &cfg,
         repo_root: &repo_root,
+        pinned_mounts: &pinned_mounts,
         image_cfg_name: &image_cfg_name,
         image_cfg: &image_cfg,
         sid: &sid,
@@ -861,6 +979,7 @@ pub async fn setup(args: SessionSetupArgs<'_>) -> Result<SessionSetup> {
         log_dir,
         store,
         repo_root,
+        pinned_mounts,
         attached: attach.is_some(),
         used_builtin_default,
         network,
@@ -876,6 +995,8 @@ pub async fn setup(args: SessionSetupArgs<'_>) -> Result<SessionSetup> {
 struct SidecarPhaseArgs<'a> {
     cfg: &'a Config,
     repo_root: &'a Path,
+    /// See [`SidecarStartCtx::pinned_mounts`].
+    pinned_mounts: &'a [PinnedMount],
     /// See [`SessionContainers::instance_salt`].
     instance_salt: &'a str,
     image_cfg_name: &'a str,
@@ -901,6 +1022,7 @@ impl<'a> SidecarPhaseArgs<'a> {
         SidecarStartCtx {
             cfg: self.cfg,
             repo_root: self.repo_root,
+            pinned_mounts: self.pinned_mounts,
             sid: self.sid.as_str(),
             instance_salt: self.instance_salt,
             host_workspace: self.host_workspace,
@@ -916,6 +1038,9 @@ impl<'a> SidecarPhaseArgs<'a> {
 pub(crate) struct SidecarStartCtx<'a> {
     pub cfg: &'a Config,
     pub repo_root: &'a Path,
+    /// The mounts the guards pinned at setup, rechecked for this sidecar
+    /// right before its container is created (#732).
+    pub pinned_mounts: &'a [PinnedMount],
     /// Container-name suffix: sidecars are named `outrig-<sid>-<sc>`.
     pub sid: &'a str,
     /// This session's half of every sidecar's `org.outrig.instance` label.
@@ -1032,9 +1157,9 @@ async fn setup_sidecars(
 
         if !args.start_sidecars || sc.start != SidecarStart::Auto {
             if args.start_sidecars && plan.servers_in(&name).next().is_some() {
-                eprintln!(
-                    "[outrig] sidecar {name} is start = \"manual\"; skipping its MCP servers"
-                );
+                eprint_best_effort(format_args!(
+                    "[outrig] sidecar {name} is start = \"manual\"; skipping its MCP servers\n"
+                ));
             }
             continue;
         }
@@ -1415,11 +1540,11 @@ fn warn_or_bail(plan: &SessionMcpPlan, sc: &SidecarPlan, e: crate::error::CliErr
     }
     let server_count = plan.servers_in(&sc.name).count();
     let server_word = plural(server_count, "server", "servers");
-    eprintln!(
+    eprint_best_effort(format_args!(
         "[outrig] warning: sidecar {}: {e}; skipping the sidecar and its \
-         {server_count} MCP {server_word}",
+         {server_count} MCP {server_word}\n",
         sc.name
-    );
+    ));
     Ok(())
 }
 
@@ -1547,6 +1672,22 @@ fn sidecar_container_name(ctx: &SidecarStartCtx<'_>, sc: &SidecarPlan) -> String
     outrig::container::sidecar_container_name(ctx.sid, &sc.name)
 }
 
+/// Look again at the pinned mounts this sidecar is about to bind: the entries
+/// its own block declared, and the workspace when it has a view onto it.
+///
+/// The primary's recheck ran before the primary started, and every sidecar
+/// binds later than that -- an automatic one after its own image work, which
+/// is a cold build's worth of minutes, and one from `/sidecar add` whenever
+/// the session asks for it. A source directory replaced in between is caught
+/// here rather than mounted unchecked (#732, #903).
+fn recheck_sidecar_mounts(ctx: &SidecarStartCtx<'_>, sc: &SidecarPlan) -> Result<()> {
+    Ok(recheck_pinned_mounts(pinned_mounts_for_sidecar(
+        ctx.pinned_mounts,
+        &sc.name,
+        sc.workspace.mount_access().is_some(),
+    ))?)
+}
+
 /// Start one sidecar container (`outrig-<sid>-<sc>`, session + sidecar
 /// labels, keep-id) and bootstrap its user when identity matters.
 async fn start_one_sidecar(
@@ -1560,6 +1701,7 @@ async fn start_one_sidecar(
 ) -> Result<Container> {
     let launch = sidecar_launch_base(ctx, sc);
     let container_name = sidecar_container_name(ctx, sc);
+    recheck_sidecar_mounts(ctx, sc)?;
     let span = ProgressSpan::start(format!("starting sidecar {}", sc.name));
     let mut container =
         Container::start_named(tag, launch, container_name, ctx.transcript.cloned()).await?;
@@ -1648,6 +1790,7 @@ async fn create_one_entrypoint_sidecar(
     );
 
     let container_name = sidecar_container_name(&ctx, sc);
+    recheck_sidecar_mounts(&ctx, sc)?;
     let span = ProgressSpan::start(format!("creating sidecar {} (entrypoint held)", sc.name));
     let options = ContainerCreateOptions::new(tag.clone(), launch, container_name)
         .with_transcript(args.transcript.cloned())
@@ -1831,10 +1974,10 @@ pub async fn connect_mcp_clients(
                     return Err(e.into());
                 }
                 let sc = sidecar_name.expect("warn on-failure implies a sidecar placement");
-                eprintln!(
+                eprint_best_effort(format_args!(
                     "[outrig] warning: sidecar {sc}: MCP server {mcp_name} failed to \
-                     start: {e}; skipping the sidecar and its servers"
-                );
+                     start: {e}; skipping the sidecar and its servers\n"
+                ));
                 let mut kept = Vec::with_capacity(connected.len());
                 for (tag, arc) in connected.drain(..) {
                     if tag.as_deref() == Some(sc.as_str()) {
@@ -2162,6 +2305,274 @@ lint = { command = ["mcp-lint"], sidecar = "lint" }
         check_env(&["fs:A=1", "lint:B=2"]).expect("a manual sidecar's server is declared");
         check_env(&["GLOBAL=1"]).expect("a global entry names no server");
         check_env(&[]).expect("an empty overlay names no server");
+    }
+
+    /// A repo under a tempdir declaring `[sidecars.tools]` with one mount of
+    /// `<root>/tools`, loaded and pinned the way `setup` pins it. Returns the
+    /// repo root, the config, and the pinned list the start sequence carries.
+    fn pinned_sidecar_repo(root: &Path) -> (PathBuf, Config, Vec<PinnedMount>) {
+        let repo = root.join("repo");
+        let file = crate::paths::repo_config_path(&repo);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            format!(
+                "[images.x]\ndockerfile = \"D\"\ncontext = \".\"\n\n\
+                 [images.x.mcp]\nfs = {{ command = [\"mcp-fs\"], sidecar = \"tools\" }}\n\n\
+                 [sidecars.tools]\nimage = \"img\"\n\n\
+                 [[sidecars.tools.mounts]]\nhost-path = \"{tools}\"\ncontainer-path = \"/t\"\n",
+                tools = root.join("tools").display(),
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("tools")).unwrap();
+        let mut cfg = Config::load_unvalidated(&repo, None).unwrap();
+        let pinned = pin_repo_declared_mounts(&mut cfg, &repo, None, false).unwrap();
+        assert_eq!(pinned.len(), 1, "the sidecar's mount is pinned");
+        (repo, cfg, pinned)
+    }
+
+    /// The sidecar's pinned source, replaced by a link elsewhere after the
+    /// guard validated it, the way a concurrent session's agent with the repo
+    /// could.
+    fn replace_with_a_link_elsewhere(root: &Path) -> PathBuf {
+        let (tools, other) = (root.join("tools"), root.join("other"));
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::remove_dir(&tools).unwrap();
+        std::os::unix::fs::symlink(&other, &tools).unwrap();
+        other
+    }
+
+    /// A sidecar binds minutes after the primary's mounts were rechecked --
+    /// after its own image work, or, through `/sidecar add`
+    /// ([`launch_declared_sidecar`], which ends here), whenever the session
+    /// asks. A pinned source replaced in that window refuses the sidecar, and
+    /// refuses it before anything is handed to podman, which is what lets
+    /// this run without one (#732).
+    #[tokio::test]
+    async fn a_sidecar_whose_pinned_mount_was_replaced_is_refused_before_it_starts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (repo, cfg, pinned) = pinned_sidecar_repo(&root);
+        let plan = sidecar::plan_from_config(&cfg, &cfg.images["x"]);
+        let sc = plan.sidecars["tools"].clone();
+        let other = replace_with_a_link_elsewhere(&root);
+        let ctx = SidecarStartCtx {
+            cfg: &cfg,
+            repo_root: &repo,
+            pinned_mounts: &pinned,
+            sid: "test",
+            instance_salt: "salt",
+            host_workspace: &root.join("ws"),
+            container_workspace: Path::new("/workspace"),
+            transcript: None,
+        };
+
+        let mut abandoned = Vec::new();
+        let err = start_one_sidecar(&ctx, &ImageTag::new("img"), &sc, false, &mut abandoned)
+            .await
+            .expect_err("a replaced mount refuses the sidecar");
+
+        let text = err.to_string();
+        assert!(text.contains("sidecar \"tools\" mount"), "{text}");
+        assert!(text.contains(&other.display().to_string()), "{text}");
+        assert!(abandoned.is_empty(), "no container was created: {text}");
+    }
+
+    /// The entrypoint-stdio path creates its container instead of running
+    /// one, and reaches it by another route; the mounts it is about to bind
+    /// are rechecked there too (#732).
+    #[tokio::test]
+    async fn an_entrypoint_sidecar_whose_pinned_mount_was_replaced_is_refused_before_create() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (repo, cfg, pinned) = pinned_sidecar_repo(&root);
+        let plan = sidecar::plan_from_config(&cfg, &cfg.images["x"]);
+        let sc = plan.sidecars["tools"].clone();
+        let other = replace_with_a_link_elsewhere(&root);
+        let sid = SessionId::from("test".to_string());
+        let cli_env = CliEnvEntries::parse(&[]).unwrap();
+        let args = SidecarPhaseArgs {
+            cfg: &cfg,
+            repo_root: &repo,
+            pinned_mounts: &pinned,
+            instance_salt: "salt",
+            image_cfg_name: "x",
+            image_cfg: &cfg.images["x"],
+            sid: &sid,
+            host_workspace: &root.join("ws"),
+            container_workspace: Path::new("/workspace"),
+            session_dir: &root.join("session"),
+            intercept_dns: false,
+            start_sidecars: true,
+            proxy_urls: false,
+            cli_env: &cli_env,
+            transcript: None,
+        };
+
+        let err = create_one_entrypoint_sidecar(
+            &args,
+            &ImageTag::new("img"),
+            &sc,
+            "fs",
+            &McpServerSpec::entrypoint_in_sidecar("tools"),
+            None,
+            None,
+        )
+        .await
+        .expect_err("a replaced mount refuses the sidecar");
+
+        let text = err.to_string();
+        assert!(text.contains("sidecar \"tools\" mount"), "{text}");
+        assert!(text.contains(&other.display().to_string()), "{text}");
+    }
+
+    /// Pin a workspace as setup does, then simulate a replacement after the
+    /// primary's successful recheck. No sidecar-specific mount is involved:
+    /// the workspace pin alone must protect both sidecar creation paths (#903).
+    fn replaced_sidecar_workspace(
+        root: &Path,
+        declared: bool,
+        access: &str,
+    ) -> (PathBuf, PathBuf, Config, Vec<PinnedMount>) {
+        let repo = root.join("repo");
+        let file = crate::paths::repo_config_path(&repo);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let workspace = if declared { root.join("ws") } else { repo.clone() };
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace_config = if declared {
+            format!("[workspace]\nhost-path = {:?}\n", workspace)
+        } else {
+            String::new()
+        };
+        std::fs::write(
+            &file,
+            format!(
+                "{workspace_config}\n[images.x]\ndockerfile = \"D\"\ncontext = \".\"\n\n\
+                 [images.x.mcp]\nfs = {{ command = [\"mcp-fs\"], sidecar = \"tools\" }}\n\n\
+                 [sidecars.tools]\nimage = \"img\"\nworkspace = {access:?}\n"
+            ),
+        )
+        .unwrap();
+        let mut cfg = Config::load_unvalidated(&repo, None).unwrap();
+        let mut pinned = pin_repo_declared_mounts(&mut cfg, &repo, None, false).unwrap();
+        if !declared {
+            pinned.push(pin_default_workspace(&workspace, &repo, None).unwrap());
+        }
+        assert_eq!(pinned.len(), 1, "only the workspace is pinned");
+        recheck_pinned_mounts(&pinned).expect("the primary's check passes");
+
+        let conf = root.join("conf");
+        std::fs::create_dir_all(&conf).unwrap();
+        std::fs::write(conf.join("config.toml"), "# operator config\n").unwrap();
+        std::fs::rename(&workspace, root.join("workspace.moved")).unwrap();
+        std::os::unix::fs::symlink(&conf, &workspace).unwrap();
+        (repo, workspace, cfg, pinned)
+    }
+
+    /// `start_one_sidecar` is shared by automatic exec sidecars and
+    /// `launch_declared_sidecar` (the `/sidecar add` path). A workspace swap
+    /// must fail here before either caller can hand the bind to Podman.
+    #[tokio::test]
+    async fn a_sidecar_whose_workspace_was_replaced_is_refused_before_run() {
+        for declared in [false, true] {
+            for access in ["ro", "rw"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let root = std::fs::canonicalize(tmp.path()).unwrap();
+                let (repo, workspace, cfg, pinned) =
+                    replaced_sidecar_workspace(&root, declared, access);
+                let plan = sidecar::plan_from_config(&cfg, &cfg.images["x"]);
+                let sc = &plan.sidecars["tools"];
+                let ctx = SidecarStartCtx {
+                    cfg: &cfg,
+                    repo_root: &repo,
+                    pinned_mounts: &pinned,
+                    sid: "test",
+                    instance_salt: "salt",
+                    host_workspace: &workspace,
+                    container_workspace: Path::new("/workspace"),
+                    transcript: None,
+                };
+                let mut abandoned = Vec::new();
+                let err = start_one_sidecar(&ctx, &ImageTag::new("img"), sc, false, &mut abandoned)
+                    .await
+                    .expect_err("a replaced workspace refuses the sidecar");
+                let text = err.to_string();
+                assert!(text.contains("refusing workspace"), "{text}");
+                assert!(text.contains(&root.join("conf").display().to_string()), "{text}");
+                assert!(abandoned.is_empty(), "no container was created: {text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_entrypoint_sidecar_whose_workspace_was_replaced_is_refused_before_create() {
+        for declared in [false, true] {
+            for access in ["ro", "rw"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let root = std::fs::canonicalize(tmp.path()).unwrap();
+                let (repo, workspace, cfg, pinned) =
+                    replaced_sidecar_workspace(&root, declared, access);
+                let plan = sidecar::plan_from_config(&cfg, &cfg.images["x"]);
+                let sid = SessionId::from("test".to_string());
+                let cli_env = CliEnvEntries::parse(&[]).unwrap();
+                let args = SidecarPhaseArgs {
+                    cfg: &cfg,
+                    repo_root: &repo,
+                    pinned_mounts: &pinned,
+                    instance_salt: "salt",
+                    image_cfg_name: "x",
+                    image_cfg: &cfg.images["x"],
+                    sid: &sid,
+                    host_workspace: &workspace,
+                    container_workspace: Path::new("/workspace"),
+                    session_dir: &root.join("session"),
+                    intercept_dns: false,
+                    start_sidecars: true,
+                    proxy_urls: false,
+                    cli_env: &cli_env,
+                    transcript: None,
+                };
+                let err = create_one_entrypoint_sidecar(
+                    &args,
+                    &ImageTag::new("img"),
+                    &plan.sidecars["tools"],
+                    "fs",
+                    &McpServerSpec::entrypoint_in_sidecar("tools"),
+                    None,
+                    None,
+                )
+                .await
+                .expect_err("a replaced workspace refuses the sidecar");
+                let text = err.to_string();
+                assert!(text.contains("refusing workspace"), "{text}");
+                assert!(text.contains(&root.join("conf").display().to_string()), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_sidecar_without_a_workspace_view_ignores_a_replaced_workspace() {
+        for declared in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(tmp.path()).unwrap();
+            let (repo, workspace, cfg, pinned) =
+                replaced_sidecar_workspace(&root, declared, "none");
+            let plan = sidecar::plan_from_config(&cfg, &cfg.images["x"]);
+            let sc = &plan.sidecars["tools"];
+            let ctx = SidecarStartCtx {
+                cfg: &cfg,
+                repo_root: &repo,
+                pinned_mounts: &pinned,
+                sid: "test",
+                instance_salt: "salt",
+                host_workspace: &workspace,
+                container_workspace: Path::new("/workspace"),
+                transcript: None,
+            };
+            recheck_sidecar_mounts(&ctx, sc).expect("this sidecar does not bind the workspace");
+            assert!(sidecar_launch_base(&ctx, sc).workspace.is_none());
+        }
     }
 
     /// A plan of `[images.x]` over `config`, as `setup_sidecars`

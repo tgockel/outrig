@@ -762,6 +762,93 @@ fn remove_by_path_through_the_link_removes_the_record_it_names() {
     );
 }
 
+/// Relative registrations resolve against their link's parent even when the
+/// store root and the path supplied to discard are relative to the cwd.
+#[test]
+fn remove_by_path_sweeps_relative_targets_with_a_relative_root() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("sessions");
+    let explicit = tmp.path().join("explicit");
+    let other = tmp.path().join("other");
+    std::fs::create_dir(&root).expect("root");
+    std::fs::create_dir(&explicit).expect("explicit");
+    std::fs::create_dir(&other).expect("other");
+    let relative_root = relative_to_cwd(&root);
+    let store = SessionStore::new(relative_root.clone());
+    let link = root.join("relative");
+    let extra = root.join("second");
+    let unrelated = root.join("unrelated");
+    std::os::unix::fs::symlink("../explicit", &link).expect("link");
+    std::os::unix::fs::symlink("../explicit", &extra).expect("extra link");
+    std::os::unix::fs::symlink("../other", &unrelated).expect("other link");
+    std::fs::write(explicit.join("session.json"), b"record").expect("record");
+
+    // Passing a link as the path must remove its target's record, not just
+    // the link itself; all aliases to that directory go with it.
+    store
+        .remove_by_path(&relative_root.join("relative"))
+        .expect("discard link");
+    assert!(!explicit.exists());
+    for path in [&link, &extra] {
+        assert!(
+            std::fs::symlink_metadata(path).is_err(),
+            "{path:?} left behind"
+        );
+    }
+    assert!(std::fs::symlink_metadata(&unrelated).is_ok());
+    assert!(other.is_dir());
+}
+
+#[test]
+fn remove_by_path_sweeps_relative_target_given_directory_path() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("sessions");
+    let explicit = tmp.path().join("explicit");
+    std::fs::create_dir(&root).expect("root");
+    std::fs::create_dir(&explicit).expect("explicit");
+    let link = root.join("relative");
+    std::os::unix::fs::symlink("../explicit", &link).expect("link");
+    std::fs::write(explicit.join("session.json"), b"record").expect("record");
+    let store = SessionStore::new(relative_to_cwd(&root));
+    store
+        .remove_by_path(&relative_to_cwd(&explicit))
+        .expect("discard dir");
+    assert!(!explicit.exists());
+    assert!(std::fs::symlink_metadata(link).is_err());
+}
+
+#[test]
+fn remove_by_path_error_keeps_all_registrations() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("sessions");
+    std::fs::create_dir(&root).expect("root");
+    // A file is not a removable session directory. remove_record fails at
+    // read_dir; the sweep must not unlink either registration first.
+    let explicit = tmp.path().join("not-a-directory");
+    std::fs::write(&explicit, b"not a session").expect("file");
+    let links = [root.join("first"), root.join("second")];
+    for link in &links {
+        std::os::unix::fs::symlink("../not-a-directory", link).expect("link");
+    }
+    let store = SessionStore::new(root);
+    assert!(store.remove_by_path(&explicit).is_err());
+    for link in &links {
+        assert!(
+            std::fs::symlink_metadata(link).is_ok(),
+            "{link:?} was unlinked"
+        );
+    }
+}
+
+fn relative_to_cwd(path: &std::path::Path) -> std::path::PathBuf {
+    let cwd = std::env::current_dir().expect("cwd");
+    let mut out = std::path::PathBuf::new();
+    for _ in 1..cwd.components().count() {
+        out.push("..");
+    }
+    out.join(path.strip_prefix("/").expect("absolute path"))
+}
+
 #[test]
 fn remove_by_path_cleans_dangling_symlink() {
     let root = tempfile::tempdir().expect("tempdir root");
@@ -1192,6 +1279,143 @@ fn claims_are_per_directory() {
     assert!(
         session::owner_is_live(&dir_b),
         "one launch ending does not release another's claim"
+    );
+}
+
+#[test]
+/// #655: the record used to be published before the claim was taken, so a
+/// `discard` or `clean` reading the directory in between found a record with
+/// no live owner and no container, and removed a session that was starting.
+/// Stopped where the record is about to be written, the directory is
+/// already claimed.
+fn an_auto_directory_is_claimed_before_its_record_is_published() {
+    let root = tempfile::tempdir().expect("tempdir root");
+    let store = SessionStore::new(root.path().to_path_buf());
+    let sid = SessionId("20261112T220000-6550aaaa".into());
+    let mut paused_in = None;
+    let (dir, _lock) = store
+        .create_pausing_before_publish(&sid, None, &mut sample_session(&sid), |dir| {
+            assert!(
+                !dir.join("session.json").exists(),
+                "the pause is before the record is written"
+            );
+            assert!(
+                session::owner_is_live(dir),
+                "a discard here sees a live owner and keeps the session"
+            );
+            paused_in = Some(dir.to_path_buf());
+        })
+        .expect("create");
+
+    assert_eq!(paused_in.as_deref(), Some(dir.as_path()));
+    assert!(store.get_by_path(&dir).is_ok(), "the record is published");
+    assert!(session::owner_is_live(&dir), "and still claimed");
+}
+
+#[test]
+/// The same for a `--session-dir` session, whose record is the claim on the
+/// directory against other launches: it too is never visible unclaimed.
+fn an_explicit_directory_is_claimed_before_its_record_is_published() {
+    let root = tempfile::tempdir().expect("tempdir root");
+    let explicit = tempfile::tempdir().expect("tempdir explicit");
+    let store = SessionStore::new(root.path().to_path_buf());
+    let sid = SessionId("20261112T220001-6550bbbb".into());
+    let mut paused_in = None;
+    let (dir, _lock) = store
+        .create_pausing_before_publish(
+            &sid,
+            Some(explicit.path()),
+            &mut sample_session(&sid),
+            |dir| {
+                assert!(!dir.join("session.json").exists());
+                assert!(session::owner_is_live(dir));
+                paused_in = Some(dir.to_path_buf());
+            },
+        )
+        .expect("create");
+
+    assert_eq!(paused_in.as_deref(), Some(dir.as_path()));
+    assert!(store.get_by_path(&dir).is_ok(), "the record is published");
+    assert!(session::owner_is_live(&dir), "and still claimed");
+}
+
+#[test]
+/// Claiming before the write means a write that fails has a claim to give
+/// back: here another launch's record lands in the directory between the
+/// claim and this one's write, which is refused, and the refused launch
+/// leaves no claim that would read as the other session's live owner.
+fn a_refused_publish_drops_the_claim() {
+    let root = tempfile::tempdir().expect("tempdir root");
+    let explicit = tempfile::tempdir().expect("tempdir explicit");
+    let store = SessionStore::new(root.path().to_path_buf());
+    let sid = SessionId("20261112T220002-6550cccc".into());
+    let err = store
+        .create_pausing_before_publish(
+            &sid,
+            Some(explicit.path()),
+            &mut sample_session(&sid),
+            |dir| {
+                std::fs::write(dir.join("session.json"), b"{}").expect("racing record");
+            },
+        )
+        .expect_err("the directory was claimed by the other launch first");
+
+    assert!(
+        err.to_string().contains("claimed by another session"),
+        "got: {err}"
+    );
+    assert!(
+        !session::owner_is_live(explicit.path()),
+        "the refused launch's claim went with it"
+    );
+}
+
+#[test]
+/// A `--session-dir` removed and recreated after the claim leaves the claim on
+/// the old inode. The record is published through the claimed directory, so it
+/// does not land in the replacement, where nothing protects it.
+fn a_replaced_explicit_directory_refuses_the_launch() {
+    let root = tempfile::tempdir().expect("tempdir root");
+    let parent = tempfile::tempdir().expect("tempdir parent");
+    let explicit = parent.path().join("s");
+    std::fs::create_dir(&explicit).expect("explicit dir");
+    let store = SessionStore::new(root.path().to_path_buf());
+    let sid = SessionId("20261112T220004-6550eeee".into());
+    let err = store
+        .create_pausing_before_publish(&sid, Some(&explicit), &mut sample_session(&sid), |dir| {
+            std::fs::remove_dir(dir).expect("discard removes the empty dir");
+            std::fs::create_dir(dir).expect("another launch recreates it");
+        })
+        .expect_err("the claim no longer covers the directory");
+
+    drop(err);
+    assert!(
+        !explicit.join("session.json").exists(),
+        "nothing in the replacement"
+    );
+}
+
+#[test]
+/// A launch whose record was written but could not be linked under the root
+/// undoes the write (#431), and the claim goes with it.
+fn an_unregistered_explicit_launch_drops_the_claim() {
+    let root = tempfile::tempdir().expect("tempdir root");
+    let explicit = tempfile::tempdir().expect("tempdir explicit");
+    let store = SessionStore::new(root.path().to_path_buf());
+    let sid = SessionId("20261112T220003-6550dddd".into());
+    std::fs::write(root.path().join(sid.as_str()), b"").expect("hold the link name");
+
+    store
+        .create(&sid, Some(explicit.path()), &mut sample_session(&sid))
+        .expect_err("the link name is taken");
+
+    assert!(
+        !explicit.path().join("session.json").exists(),
+        "the write is undone"
+    );
+    assert!(
+        !session::owner_is_live(explicit.path()),
+        "and the claim dropped"
     );
 }
 

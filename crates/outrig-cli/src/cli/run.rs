@@ -22,6 +22,7 @@ use clap::builder::{OsStringValueParser, TypedValueParser as _};
 use clap::{ArgAction, Parser};
 use rig::completion::Message;
 
+use crate::cli::eprint_best_effort;
 use crate::builtin_tool;
 use crate::cli::env_arg::CliEnvEntries;
 use crate::cli::session_setup::{
@@ -32,7 +33,7 @@ use crate::cli::signals::{self, Signals};
 use crate::cli::volume_arg::{CliVolume, parse_volume};
 use crate::error::{OutrigError, Result};
 use crate::llm;
-use crate::paths::RepoConfig;
+use crate::paths::{PinnedMount, RepoConfig};
 use crate::repl::{HelpEntry, Repl};
 use crate::rig_tool::McpToolAdapter;
 use crate::session::{SessionId, SessionStore};
@@ -159,6 +160,7 @@ pub async fn execute(
         log_dir,
         store,
         repo_root,
+        pinned_mounts,
         network,
         mcp_plan,
         watcher,
@@ -186,6 +188,7 @@ pub async fn execute(
         log_dir: &log_dir,
         sid: &sid,
         repo_root: &repo_root,
+        pinned_mounts: &pinned_mounts,
         max_tool_calls: args.max_tool_calls,
         max_tool_result_bytes: args.max_tool_result_bytes,
         model_override: args.model.as_deref(),
@@ -222,6 +225,9 @@ struct RunInnerArgs<'a> {
     log_dir: &'a Path,
     sid: &'a SessionId,
     repo_root: &'a Path,
+    /// The mounts the guards pinned at setup, rechecked against the host
+    /// again when `/sidecar add` starts a sidecar (#732).
+    pinned_mounts: &'a [PinnedMount],
     max_tool_calls: Option<u32>,
     max_tool_result_bytes: Option<u32>,
     model_override: Option<&'a str>,
@@ -244,6 +250,7 @@ async fn run_inner(args: RunInnerArgs<'_>) -> Result<i32> {
         log_dir,
         sid,
         repo_root,
+        pinned_mounts,
         max_tool_calls,
         max_tool_result_bytes,
         model_override,
@@ -370,12 +377,13 @@ async fn run_inner(args: RunInnerArgs<'_>) -> Result<i32> {
         sid,
         cfg: &cfg,
         repo_root,
+        pinned_mounts,
         log_dir,
         cli_env,
         mcp_plan,
     };
 
-    eprintln!("[outrig] entering REPL");
+    eprint_best_effort(format_args!("[outrig] entering REPL\n"));
     // When a watcher is armed, external death of the primary ends the REPL
     // with an error instead of leaving the agent talking to dead tools.
     let primary_died = async {
@@ -421,6 +429,7 @@ struct ReplSession<'a> {
     sid: &'a SessionId,
     cfg: &'a Config,
     repo_root: &'a Path,
+    pinned_mounts: &'a [PinnedMount],
     log_dir: &'a Path,
     cli_env: &'a CliEnvEntries,
     mcp_plan: &'a SessionMcpPlan,
@@ -477,7 +486,7 @@ async fn run_repl(session: ReplSession<'_>) -> Result<i32> {
             // reach the user as pure silence.
             result.map(|end| {
                 if end.is_silent() {
-                    eprintln!("{}", end.silent_report());
+                    eprint_best_effort(format_args!("{}\n", end.silent_report()));
                     // A turn with reasoning is in the history for "continue" to
                     // pick up from, but the reasoning itself may not reach the
                     // model: providers commonly leave an earlier turn's
@@ -492,10 +501,10 @@ async fn run_repl(session: ReplSession<'_>) -> Result<i32> {
                         "but say what you need again rather than referring back, as the \
                          model may not see this turn"
                     };
-                    eprintln!(
+                    eprint_best_effort(format_args!(
                         "[outrig] send another prompt (e.g. \"continue\") to keep going, \
-                         or \"/reset\" to start over -- {caveat}."
-                    );
+                         or \"/reset\" to start over -- {caveat}.\n"
+                    ));
                     // Whitespace is exact-non-empty, so returning it would
                     // put a stray blank line on stdout directly under the
                     // report that just said the turn produced nothing. A turn
@@ -794,6 +803,7 @@ async fn try_sidecar_add(
     let ctx = SidecarStartCtx {
         cfg: state.cfg,
         repo_root: state.repo_root,
+        pinned_mounts: state.pinned_mounts,
         sid: state.sid.as_str(),
         instance_salt: &instance_salt,
         host_workspace: &host_workspace,
@@ -1060,7 +1070,7 @@ struct StartupBanner<'a> {
 }
 
 fn print_banner(banner: StartupBanner<'_>) {
-    eprint!("{}", render_banner(banner));
+    eprint_best_effort(format_args!("{}", render_banner(banner)));
 }
 
 /// Split from `print_banner` so the lines it claims can be asserted on. Every
@@ -1534,6 +1544,9 @@ mod tests {
             log_dir: PathBuf,
             cli_env: CliEnvEntries,
             mcp_plan: SessionMcpPlan,
+            /// No repo config declared a mount here, so the sidecar starts
+            /// these tests drive have nothing to recheck.
+            pinned_mounts: Vec<PinnedMount>,
         }
 
         impl Fixture {
@@ -1580,6 +1593,7 @@ mod tests {
                     log_dir: PathBuf::from("logs"),
                     cli_env: CliEnvEntries::parse(&[]).expect("empty env parses"),
                     mcp_plan: plan_from_config(&cfg, &image_cfg),
+                    pinned_mounts: Vec::new(),
                 }
             }
 
@@ -1591,6 +1605,7 @@ mod tests {
                     sid: &self.sid,
                     cfg: &self.cfg,
                     repo_root: &self.repo_root,
+                    pinned_mounts: &self.pinned_mounts,
                     log_dir: &self.log_dir,
                     cli_env: &self.cli_env,
                     mcp_plan: &self.mcp_plan,

@@ -3,8 +3,8 @@
 //! Walks the user through providers, models, and `default-model`, then writes
 //! a parseable + validated TOML file to the resolved global-config path. The
 //! file refuses to clobber an existing one without `--force`. Atomic writes go
-//! through `tempfile::NamedTempFile::persist` so an interrupted prompt never
-//! leaves a half-written config behind.
+//! through staged temp files so an interrupted prompt never leaves a half-written
+//! config behind; non-forced writes publish without replacing an existing file.
 //!
 //! `run` constructs real terminal I/O; `run_with` is the test seam that takes
 //! an arbitrary `PromptSource` and target path.
@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use crate::error::{OutrigError, Result};
 use crate::init::prompt::{self, Field, PromptSource};
-use crate::paths::{global_config_path, write_atomic};
+use crate::paths::{global_config_path, lock_config_write, write_atomic, write_atomic_noclobber};
 use outrig::config::{
     MessagesOptions, ApiKeyRef, ChatCompletionsOptions, Config, LlmProvider, Model, ResponsesOptions,
 };
@@ -58,7 +58,13 @@ pub async fn run_with(force: bool, path: &Path, prompt: &mut impl PromptSource) 
     // fails this -- each answer a load would refuse is asked for again where it
     // was given -- so it keeps the module doc true rather than catching a typo.
     Config::load_from_str(&toml_text)?.validate(None)?;
-    write_atomic(path, &toml_text)?;
+    // Also coordinate when --global-config explicitly names a repo config.
+    let _lock = lock_config_write(path)?;
+    if force {
+        write_atomic(path, &toml_text)?;
+    } else {
+        write_atomic_noclobber(path, &toml_text)?;
+    }
     Ok(())
 }
 

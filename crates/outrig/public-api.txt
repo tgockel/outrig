@@ -1271,6 +1271,24 @@ pub outrig::error::OutrigError::Process::argv: alloc::vec::Vec<std::ffi::os_str:
 pub outrig::error::OutrigError::Process::exit_code: core::option::Option<i32>
 pub outrig::error::OutrigError::Process::program: &'static str
 pub outrig::error::OutrigError::Process::stderr_tail: alloc::string::String
+#[non_exhaustive] pub outrig::error::OutrigError::SessionDirInBuildContext
+pub outrig::error::OutrigError::SessionDirInBuildContext::context: std::path::PathBuf
+pub outrig::error::OutrigError::SessionDirInBuildContext::context_root: bool
+pub outrig::error::OutrigError::SessionDirInBuildContext::dir: std::path::PathBuf
+pub outrig::error::OutrigError::SessionDirInBuildContext::git_context: bool
+pub outrig::error::OutrigError::SessionDirInBuildContext::image: alloc::string::String
+pub outrig::error::OutrigError::SessionDirInBuildContext::whole_tree: bool
+#[non_exhaustive] pub outrig::error::OutrigError::SessionPathViaSymlinkInBuildContext
+pub outrig::error::OutrigError::SessionPathViaSymlinkInBuildContext::context: std::path::PathBuf
+pub outrig::error::OutrigError::SessionPathViaSymlinkInBuildContext::image: alloc::string::String
+pub outrig::error::OutrigError::SessionPathViaSymlinkInBuildContext::link: std::path::PathBuf
+pub outrig::error::OutrigError::SessionPathViaSymlinkInBuildContext::path: std::path::PathBuf
+#[non_exhaustive] pub outrig::error::OutrigError::SessionRegistryEntryInBuildContext
+pub outrig::error::OutrigError::SessionRegistryEntryInBuildContext::context: std::path::PathBuf
+pub outrig::error::OutrigError::SessionRegistryEntryInBuildContext::entry: std::path::PathBuf
+pub outrig::error::OutrigError::SessionRegistryEntryInBuildContext::git_context: bool
+pub outrig::error::OutrigError::SessionRegistryEntryInBuildContext::image: alloc::string::String
+pub outrig::error::OutrigError::SessionRegistryEntryInBuildContext::whole_tree: bool
 pub outrig::error::OutrigError::SidecarNotUnwound(alloc::boxed::Box<outrig::error::SidecarUnwindFailure>)
 #[non_exhaustive] pub outrig::error::OutrigError::Spawn
 pub outrig::error::OutrigError::Spawn::command: alloc::string::String
@@ -1289,6 +1307,7 @@ pub outrig::error::McpStartupFailure::exit: alloc::string::String
 pub outrig::error::McpStartupFailure::kind: outrig::error::McpFailureKind
 pub outrig::error::McpStartupFailure::name: alloc::string::String
 pub outrig::error::McpStartupFailure::source: alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync)>
+pub outrig::error::McpStartupFailure::stderr_may_be_lost: bool
 pub outrig::error::McpStartupFailure::stderr_path: std::path::PathBuf
 pub outrig::error::McpStartupFailure::stderr_tail: alloc::string::String
 #[non_exhaustive] pub struct outrig::error::NetworkAttachFailure
@@ -3551,6 +3570,9 @@ pub async fn outrig::image::read_image_entrypoint_cmd(&outrig::image::ImageTag, 
 pub async fn outrig::image::read_image_env(&outrig::image::ImageTag, core::option::Option<&outrig::Transcript>) -> outrig::error::Result<alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>>
 pub async fn outrig::image::read_image_labels(&outrig::image::ImageTag, core::option::Option<&outrig::Transcript>) -> outrig::error::Result<alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>>
 pub async fn outrig::image::read_remote_image_labels(&str) -> outrig::error::Result<alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>>
+pub async fn outrig::image::refuse_session_dir_in_build_context(&str, &outrig::config::ImageConfig, &std::path::Path, &std::path::Path, &std::path::Path) -> outrig::error::Result<()>
+pub async fn outrig::image::refuse_session_registry_entry_in_build_context(&str, &outrig::config::ImageConfig, &std::path::Path, &std::path::Path, &std::path::Path) -> outrig::error::Result<()>
+pub async fn outrig::image::with_build_cleanup<F: core::future::future::Future>(F) -> <F as core::future::future::Future>::Output
 pub mod outrig::mcp_proxy
 pub struct outrig::mcp_proxy::ProxyServer<C>
 impl<C: outrig::mcp_proxy::BackingClient> outrig::mcp_proxy::ProxyServer<C>

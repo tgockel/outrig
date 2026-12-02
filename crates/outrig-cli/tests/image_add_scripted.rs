@@ -41,12 +41,13 @@ fn coding_dockerfile(root: &Path) -> PathBuf {
     root.join(".agents/outrig/images/coding/Dockerfile")
 }
 
-/// The names in `dir`, sorted.
+/// The user-file names in `dir`, sorted, excluding the persistent config lock.
 fn entries(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
+    names.retain(|name| name != ".config.toml.outrig.lock" && name != ".gitignore");
     names.sort();
     names
 }
@@ -351,6 +352,87 @@ async fn fallback_yes_with_a_name_writes_it_as_default_image() {
     let cfg = Config::load(&cwd, Some(&global)).expect("merged config must load");
     assert_eq!(cfg.default_image.as_deref(), Some("coding"));
     assert_eq!(entries(&cwd.join(".agents/outrig/images")), ["coding"]);
+}
+
+/// #1098: a stopped bootstrap leaves a repo config but no image. Resuming
+/// via `image add` must select the first successful image just as an
+/// uninterrupted bootstrap does.
+#[tokio::test]
+async fn interrupted_bootstrap_selects_image_on_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("myproj");
+    std::fs::create_dir_all(cwd.join(".git")).unwrap();
+    let global = tmp.path().join("global.toml");
+    std::fs::write(&global, GLOBAL).unwrap();
+
+    // Supply only the repo-config answers, ending at the base-image prompt.
+    let err = add_from(&cwd, &global, Some("coding"), b"\nn\n\n\n\n\n\n")
+        .await
+        .expect_err("image prompts should hit EOF after config was written");
+    assert!(format!("{err}").contains("end of file"), "{err}");
+    assert!(!read_config(&cwd).contains("default-image"));
+    assert!(!coding_dockerfile(&cwd).exists());
+
+    add_from(&cwd, &global, Some("coding"), b"\n\n\n")
+        .await
+        .expect("retry must succeed");
+    let cfg = Config::load_from_str(&read_config(&cwd)).unwrap();
+    assert_eq!(cfg.default_image.as_deref(), Some("coding"));
+    assert!(cfg.images.contains_key("coding"));
+}
+
+/// A Dockerfile collision after the bootstrap config is written must not
+/// prevent a later forced retry from selecting the image.
+#[tokio::test]
+async fn refused_bootstrap_selects_image_on_forced_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("myproj");
+    std::fs::create_dir_all(cwd.join(".git")).unwrap();
+    let dockerfile = coding_dockerfile(&cwd);
+    std::fs::create_dir_all(dockerfile.parent().unwrap()).unwrap();
+    std::fs::write(&dockerfile, "# existing\n").unwrap();
+    let global = tmp.path().join("global.toml");
+    std::fs::write(&global, GLOBAL).unwrap();
+
+    let err = add_from(&cwd, &global, Some("coding"), b"\nn\n\n\n\n\n\n")
+        .await
+        .expect_err("Dockerfile collision must refuse the first attempt");
+    assert!(format!("{err}").contains("--force"), "{err}");
+    assert!(!read_config(&cwd).contains("default-image"));
+
+    let (mut prompt, _stderr) = scripted_prompt(b"\n\n\n").await;
+    run_with(&cwd, Some("coding".into()), true, &mut prompt)
+        .await
+        .expect("forced retry must succeed");
+    let cfg = Config::load_from_str(&read_config(&cwd)).unwrap();
+    assert_eq!(cfg.default_image.as_deref(), Some("coding"));
+    assert!(
+        !std::fs::read_to_string(dockerfile)
+            .unwrap()
+            .contains("# existing")
+    );
+}
+
+/// Existing images and explicit defaults still keep their image selection.
+#[tokio::test]
+async fn adding_to_configured_repos_does_not_select_a_new_default() {
+    for seed in [STANDARD_SEED, "default-image = \"external\"\n"] {
+        let tmp = tempfile::tempdir().unwrap();
+        seed_repo(tmp.path(), seed);
+        let (mut prompt, _stderr) = scripted_prompt(b"\n\n\n").await;
+        run_with(tmp.path(), Some("coding".into()), false, &mut prompt)
+            .await
+            .unwrap();
+        let cfg = Config::load_from_str(&read_config(tmp.path())).unwrap();
+        assert_eq!(
+            cfg.default_image.as_deref(),
+            if seed == STANDARD_SEED {
+                None
+            } else {
+                Some("external")
+            }
+        );
+    }
 }
 
 /// #195: a repo that has a config isn't bootstrapped, whatever name `image
@@ -699,6 +781,84 @@ async fn an_images_that_is_not_a_table_is_refused_before_any_prompt() {
     }
 }
 
+/// Replace the config during the first image-add prompt, after it was read.
+struct DirectoryOnSelect<'a, P> {
+    inner: P,
+    path: &'a Path,
+}
+
+impl<P: PromptSource> PromptSource for DirectoryOnSelect<'_, P> {
+    async fn ask_string(&mut self, field: &Field, default: &str) -> Result<String> {
+        self.inner.ask_string(field, default).await
+    }
+
+    async fn ask_bool(&mut self, field: &Field, default: bool) -> Result<bool> {
+        self.inner.ask_bool(field, default).await
+    }
+
+    async fn ask_select(&mut self, field: &Field, default_idx: usize) -> Result<usize> {
+        std::fs::remove_file(self.path).unwrap();
+        std::fs::create_dir(self.path).unwrap();
+        self.inner.ask_select(field, default_idx).await
+    }
+
+    async fn ask_multiselect(
+        &mut self,
+        field: &Field,
+        default_indices: &[usize],
+    ) -> Result<Vec<usize>> {
+        self.inner.ask_multiselect(field, default_indices).await
+    }
+}
+
+/// #1097: a config replaced by a directory during the prompts must be
+/// refused at staging, before publishing either the new or forced Dockerfile.
+#[tokio::test]
+async fn a_config_replaced_by_a_directory_leaves_dockerfile_untouched() {
+    for force in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        seed_repo(tmp.path(), STANDARD_SEED);
+        let cfg = tmp.path().join(".agents/outrig/config.toml");
+        let dockerfile = coding_dockerfile(tmp.path());
+        if force {
+            std::fs::create_dir_all(dockerfile.parent().unwrap()).unwrap();
+            std::fs::write(&dockerfile, "# mine\n").unwrap();
+        }
+        let (inner, _stderr) = scripted_prompt(b"\n\n\n").await;
+        let mut prompt = DirectoryOnSelect { inner, path: &cfg };
+        let err = timeout(
+            TEST_TIMEOUT,
+            run_with(tmp.path(), Some("coding".to_string()), force, &mut prompt),
+        )
+        .await
+        .expect("run_with must not hang")
+        .expect_err("a directory cannot be replaced by config.toml");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&cfg.display().to_string()) && msg.contains("directory"),
+            "{msg}"
+        );
+        if force {
+            assert_eq!(std::fs::read_to_string(&dockerfile).unwrap(), "# mine\n");
+        } else {
+            assert!(!dockerfile.exists());
+        }
+        std::fs::remove_dir(&cfg).unwrap();
+        std::fs::write(&cfg, STANDARD_SEED).unwrap();
+        if !force {
+            let (mut retry, _stderr) = scripted_prompt(b"\n\n\n").await;
+            timeout(
+                TEST_TIMEOUT,
+                run_with(tmp.path(), Some("coding".to_string()), false, &mut retry),
+            )
+            .await
+            .expect("retry must not hang")
+            .expect("retry without --force must succeed");
+            assert!(dockerfile.is_file());
+        }
+    }
+}
+
 /// Runs `image add coding` with `.agents/outrig` read-only, so the config
 /// can't be written while the Dockerfile's directory, made up front, can.
 /// `None` when this user isn't held to the mode bits, as root isn't: the
@@ -921,4 +1081,174 @@ fn the_binary_refuses_a_name_before_bootstrapping() {
     );
     assert!(!stderr.contains("Configure outrig"), "{stderr}");
     assert!(entries(tmp.path()).is_empty(), "{:?}", entries(tmp.path()));
+}
+
+/// The image-add bootstrap shares init's create-only repo-config contract.
+#[tokio::test]
+async fn bootstrap_keeps_a_repo_config_created_during_prompts() {
+    use outrig_cli::init::prompt::TerminalPrompt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, duplex};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    std::fs::create_dir(&cwd).unwrap();
+    let global = tmp.path().join("global.toml");
+    std::fs::write(&global, GLOBAL).unwrap();
+    let target = cwd.join(".agents/outrig/config.toml");
+    let (mut stdin_w, stdin_r) = duplex(4096);
+    let (stderr_w, mut stderr_r) = duplex(4096);
+    let mut prompt = TerminalPrompt::new(BufReader::new(stdin_r), stderr_w);
+    let competing_writer = async {
+        stderr_r.read_u8().await.unwrap();
+        seed_repo(&cwd, "# created during bootstrap prompts\n");
+        // Configure now, then the repo phase's default answers.
+        stdin_w
+            .write_all(b"y\n\n\n\n\n\n\n\n\n\n\n\n")
+            .await
+            .unwrap();
+    };
+    let (result, ()) = timeout(TEST_TIMEOUT, async {
+        tokio::join!(
+            resolve_or_bootstrap(&cwd, Some(&global), None, &mut prompt),
+            competing_writer
+        )
+    })
+    .await
+    .expect("bootstrap must not hang");
+    let err = result.expect_err("bootstrap must not replace the competing repo config");
+    let msg = err.to_string();
+    assert!(msg.contains(&target.display().to_string()), "{msg}");
+    assert!(msg.contains("already exists"), "{msg}");
+    assert!(!msg.contains("--force"), "{msg}");
+    assert_eq!(read_config(&cwd), "# created during bootstrap prompts\n");
+    assert_eq!(entries(target.parent().unwrap()), ["config.toml"]);
+}
+
+/// #1086: the pre-prompt absence check is not a reservation. Publication
+/// must keep a Dockerfile another writer creates while we ask for answers.
+#[tokio::test]
+async fn dockerfile_created_during_prompts_is_only_replaced_with_force() {
+    use outrig_cli::init::prompt::TerminalPrompt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, duplex};
+
+    for force in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        seed_repo(tmp.path(), STANDARD_SEED);
+        let target = coding_dockerfile(tmp.path());
+        let (mut stdin_w, stdin_r) = duplex(4096);
+        let (stderr_w, mut stderr_r) = duplex(4096);
+        let mut prompt = TerminalPrompt::new(BufReader::new(stdin_r), stderr_w);
+        let competing_writer = async {
+            // The first prompt is emitted only after the conflict probe.
+            stderr_r.read_u8().await.unwrap();
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(&target, "# created during prompts\n").unwrap();
+            stdin_w.write_all(b"\n\n\n").await.unwrap();
+        };
+        let (result, ()) = timeout(TEST_TIMEOUT, async {
+            tokio::join!(
+                run_with(tmp.path(), Some("coding".to_string()), force, &mut prompt),
+                competing_writer
+            )
+        })
+        .await
+        .expect("image add must not hang");
+
+        if force {
+            result.expect("--force must replace the competing Dockerfile");
+            assert!(
+                std::fs::read_to_string(&target)
+                    .unwrap()
+                    .starts_with("FROM ")
+            );
+            assert!(read_config(tmp.path()).contains("[images.coding]"));
+        } else {
+            let msg = result
+                .expect_err("must preserve the competing Dockerfile")
+                .to_string();
+            assert!(msg.contains(&target.display().to_string()), "{msg}");
+            assert!(
+                msg.contains("already exists") && msg.contains("--force"),
+                "{msg}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&target).unwrap(),
+                "# created during prompts\n"
+            );
+            assert_eq!(read_config(tmp.path()), STANDARD_SEED);
+        }
+        assert_eq!(entries(target.parent().unwrap()), ["Dockerfile"]);
+        assert_eq!(
+            entries(&tmp.path().join(".agents/outrig")),
+            ["config.toml", "images"]
+        );
+    }
+}
+
+/// #1087: neither --force nor a new image name permits publishing an old
+/// config over edits made while the wizard is asking for answers.
+#[tokio::test]
+async fn config_changed_during_prompts_keeps_both_files() {
+    use outrig_cli::init::prompt::TerminalPrompt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, duplex};
+
+    for force in [false, true] {
+        for edit in [
+            Some("# concurrent edit\n"),
+            Some("[images.coding]\nimage-name = \"alpine\"\n"),
+            None,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            seed_repo(tmp.path(), STANDARD_SEED);
+            let target = coding_dockerfile(tmp.path());
+            if force {
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                std::fs::write(&target, "# existing Dockerfile\n").unwrap();
+            }
+            let config = tmp.path().join(".agents/outrig/config.toml");
+            let (mut stdin_w, stdin_r) = duplex(4096);
+            let (stderr_w, mut stderr_r) = duplex(4096);
+            let mut prompt = TerminalPrompt::new(BufReader::new(stdin_r), stderr_w);
+            let competing_writer = async {
+                stderr_r.read_u8().await.unwrap();
+                match edit {
+                    Some(text) => std::fs::write(&config, text).unwrap(),
+                    None => std::fs::remove_file(&config).unwrap(),
+                }
+                stdin_w.write_all(b"\n\n\n").await.unwrap();
+            };
+            let (result, ()) = timeout(TEST_TIMEOUT, async {
+                tokio::join!(
+                    run_with(tmp.path(), Some("coding".to_string()), force, &mut prompt),
+                    competing_writer
+                )
+            })
+            .await
+            .expect("image add must not hang");
+
+            let msg = result
+                .expect_err("must not publish over a changed config")
+                .to_string();
+            assert!(msg.contains(&config.display().to_string()), "{msg}");
+            assert!(msg.contains("changed") && msg.contains("retry"), "{msg}");
+            assert!(!msg.contains("--force"), "{msg}");
+            assert_eq!(std::fs::read_to_string(&config).ok().as_deref(), edit);
+            if force {
+                assert_eq!(
+                    std::fs::read_to_string(&target).unwrap(),
+                    "# existing Dockerfile\n"
+                );
+                assert_eq!(entries(target.parent().unwrap()), ["Dockerfile"]);
+            } else {
+                assert!(!target.exists());
+                assert!(entries(target.parent().unwrap()).is_empty());
+            }
+            let expected = if edit.is_some() {
+                vec!["config.toml", "images"]
+            } else {
+                vec!["images"]
+            };
+            assert_eq!(entries(config.parent().unwrap()), expected);
+        }
+    }
 }

@@ -116,6 +116,34 @@ async fn interrupted_before_the_first_image_leaves_no_default_image() {
     assert!(!repo_text.contains("[images."), "{repo_text}");
 }
 
+/// #1098: an `init` re-run after interruption should select the newly
+/// scaffolded image even though the repo config already exists.
+#[tokio::test]
+async fn interrupted_init_selects_first_image_on_rerun() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let global = tmp.path().join("global.toml");
+
+    let (mut prompt, _stderr) = scripted_prompt(&ALL_DEFAULTS[..22]).await;
+    run_with(false, Some(&global), &cwd, &mut prompt)
+        .await
+        .expect_err("EOF at the base-image prompt");
+
+    // Existing global and repo configs: add-first, image name, base,
+    // toolchains, MCPs, add-another.
+    let (mut prompt, _stderr) = scripted_prompt(b"\n\n\n\n\n\n").await;
+    run_with(false, Some(&global), &cwd, &mut prompt)
+        .await
+        .expect("re-run must complete the interrupted bootstrap");
+    let cfg = Config::load(&cwd, Some(&global)).unwrap();
+    assert_eq!(cfg.default_image.as_deref(), Some("repo-standard"));
+    assert!(
+        cwd.join(".agents/outrig/images/repo-standard/Dockerfile")
+            .is_file()
+    );
+}
+
 #[tokio::test]
 async fn idempotent_rerun_leaves_files_untouched() {
     let tmp = tempfile::tempdir().unwrap();
@@ -538,4 +566,221 @@ async fn the_repo_phase_refuses_a_reference_to_an_image_nothing_declares() {
     let msg = err.to_string();
     assert!(msg.contains("image=\"elsewhere\""), "{msg}");
     assert!(!cwd.join(".agents").exists(), "nothing may be written");
+}
+
+/// Publish only after the repo phase has passed its absence check and is
+/// waiting for an answer. No sleeps or scheduler-dependent creation races.
+#[tokio::test]
+async fn repo_config_created_during_prompts_is_kept_even_with_force() {
+    use outrig_cli::init::prompt::TerminalPrompt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, duplex};
+
+    for (force, dangling) in [(false, false), (true, false), (false, true), (true, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("repo");
+        std::fs::create_dir(&cwd).unwrap();
+        let global = tmp.path().join("global.toml");
+        let target = cwd.join(".agents/outrig/config.toml");
+        let (mut stdin_w, stdin_r) = duplex(4096);
+        let (stderr_w, mut stderr_r) = duplex(4096);
+        let mut prompt = TerminalPrompt::new(BufReader::new(stdin_r), stderr_w);
+
+        let competing_writer = async {
+            // Complete the global phase, but withhold all repo answers.
+            stdin_w.write_all(&ALL_DEFAULTS[..11]).await.unwrap();
+            let mut output = Vec::new();
+            while !output
+                .ends_with(b"Would you like to configure LLM models specific to this repo?")
+            {
+                output.push(stderr_r.read_u8().await.unwrap());
+            }
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            if dangling {
+                std::os::unix::fs::symlink("missing-config.toml", &target).unwrap();
+            } else {
+                std::fs::write(&target, "# created during repo prompts\n").unwrap();
+            }
+            stdin_w.write_all(&ALL_DEFAULTS[11..]).await.unwrap();
+        };
+        let (result, ()) = timeout(TEST_TIMEOUT, async {
+            tokio::join!(
+                run_with(force, Some(&global), &cwd, &mut prompt),
+                competing_writer
+            )
+        })
+        .await
+        .expect("init must not hang");
+
+        let err = result.expect_err("must not replace the competing repo config");
+        let msg = err.to_string();
+        assert!(msg.contains(&target.display().to_string()), "{msg}");
+        assert!(msg.contains("already exists"), "{msg}");
+        assert!(
+            !msg.contains("--force"),
+            "force cannot rewrite a repo config: {msg}"
+        );
+        if dangling {
+            assert_eq!(
+                std::fs::read_link(&target).unwrap(),
+                Path::new("missing-config.toml")
+            );
+            assert!(!target.exists(), "the dangling link must remain dangling");
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(&target).unwrap(),
+                "# created during repo prompts\n"
+            );
+        }
+        assert!(
+            !cwd.join(".agents/outrig/images").exists(),
+            "stop before image setup"
+        );
+        assert_eq!(
+            std::fs::read_dir(target.parent().unwrap())
+                .unwrap()
+                .filter(
+                    |e| e.as_ref().unwrap().file_name() != ".global.toml.outrig.lock"
+                        && e.as_ref().unwrap().file_name() != ".config.toml.outrig.lock"
+                        && e.as_ref().unwrap().file_name() != ".gitignore"
+                )
+                .count(),
+            1,
+            "no staged temp file should be left behind"
+        );
+    }
+}
+
+#[tokio::test]
+async fn generated_lock_is_not_committed_and_a_clone_can_add_an_image() {
+    use std::process::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let global = tmp.path().join("global.toml");
+    let (mut prompt, _stderr) = scripted_prompt(ALL_DEFAULTS).await;
+    timeout(
+        TEST_TIMEOUT,
+        run_with(false, Some(&global), &repo, &mut prompt),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let git = |cwd: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", ".agents/"]);
+    let files = git(&repo, &["ls-files"]);
+    assert!(files.contains(".agents/outrig/.gitignore"), "{files}");
+    assert!(!files.contains(".outrig.lock"), "{files}");
+    assert!(
+        repo.join(".agents/outrig/.config.toml.outrig.lock")
+            .is_file()
+    );
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "config",
+        ],
+    );
+    let clone = tmp.path().join("clone");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            repo.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !clone
+            .join(".agents/outrig/.config.toml.outrig.lock")
+            .exists()
+    );
+    let (mut prompt, _stderr) = scripted_prompt(b"\n\n\n").await;
+    timeout(
+        TEST_TIMEOUT,
+        outrig_cli::image_setup::add::run_with(
+            &clone,
+            Some("another".to_string()),
+            false,
+            &mut prompt,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        clone
+            .join(".agents/outrig/images/another/Dockerfile")
+            .is_file()
+    );
+    assert!(
+        git(
+            &clone,
+            &["check-ignore", ".agents/outrig/.config.toml.outrig.lock"]
+        )
+        .contains(".config.toml.outrig.lock")
+    );
+}
+
+#[tokio::test]
+async fn read_only_correct_ignore_allows_init_and_image_add() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let parent = repo.join(".agents/outrig");
+    std::fs::create_dir_all(&parent).unwrap();
+    let ignore = parent.join(".gitignore");
+    let original = b"# hand-maintained\n.*.outrig.lock\ncache/\n";
+    std::fs::write(&ignore, original).unwrap();
+    std::fs::set_permissions(&ignore, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let global = tmp.path().join("global.toml");
+    let (mut prompt, _stderr) = scripted_prompt(ALL_DEFAULTS).await;
+    timeout(
+        TEST_TIMEOUT,
+        run_with(false, Some(&global), &repo, &mut prompt),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (mut prompt, _stderr) = scripted_prompt(b"\n\n\n").await;
+    timeout(
+        TEST_TIMEOUT,
+        outrig_cli::image_setup::add::run_with(
+            &repo,
+            Some("another".to_string()),
+            false,
+            &mut prompt,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(std::fs::read(&ignore).unwrap(), original);
+    assert_eq!(
+        std::fs::metadata(ignore).unwrap().permissions().mode() & 0o7777,
+        0o444
+    );
+    Config::load(&repo, Some(&global)).unwrap();
 }

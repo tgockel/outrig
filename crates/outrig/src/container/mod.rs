@@ -34,7 +34,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use std::time::Duration;
 use tokio::sync::OnceCell;
@@ -45,11 +45,12 @@ use tokio::process::Child;
 
 use crate::config::{
     CapabilityProfile, MountAccess, PRIMARY_VIEW_ADDED_CAPS, ResolvedEnvValue,
-    canonical_capability_name,
+    canonical_capability_name, fold_container_path,
 };
 use crate::engine_env;
 use crate::error::{OutrigError, Result};
 use crate::image::{ImageId, ImageTag, image_id};
+use crate::proc_pin::ProcPin;
 use crate::process::{self, Cmd, Transcript};
 use crate::supervise::Reissue;
 
@@ -131,9 +132,11 @@ pub struct Container {
     ///
     /// [`NetworkInterceptor::attach`]: crate::network::NetworkInterceptor::attach
     net_admin: bool,
-    /// Init PID, cached by [`Container::pid`] after the first `podman
-    /// inspect`.
-    pid: OnceCell<u32>,
+    /// A hold on the init process, cached by [`Container::pinned`] after the
+    /// first `podman inspect`. The number alone would not do: it is handed out
+    /// again once the container is gone, and this refers to the process that
+    /// held it when the engine named it, and to nothing after that.
+    pid: OnceCell<Arc<ProcPin>>,
     /// The engine's id for the image this container is running, cached by
     /// [`Container::image_id`] after the first `podman inspect`.
     ///
@@ -702,6 +705,7 @@ impl Container {
         reject_reserved_labels(&launch.labels)?;
         reject_malformed_capabilities(&launch.capabilities)?;
         reject_bind_mount_separators(&launch)?;
+        reject_init_mount_conflicts(&launch)?;
         let reserved = NameGuard::reserve(&name);
 
         let build = if held {
@@ -982,18 +986,23 @@ impl Container {
         container
     }
 
-    /// A *borrowed* handle wired to answer `podman inspect --format
-    /// {{.EffectiveCaps}}` with `caps` -- e.g. `"[CAP_CHOWN CAP_NET_ADMIN]"`
-    /// -- for tests of [`NetworkInterceptor::attach`](crate::network::NetworkInterceptor::attach)'s
-    /// #549 refusal, which a borrowed handle's `net_admin` field cannot carry
-    /// (there is no launch to have set it from).
+    /// A borrowed handle reporting both capability sets, for interceptor tests.
+    /// Match the requested format so a check that reads only EffectiveCaps
+    /// cannot accidentally see the bounding set in the stand-in's answer.
     #[cfg(test)]
-    pub(crate) fn attached_reporting_effective_caps(caps: &str) -> Self {
+    pub(crate) fn attached_reporting_caps(effective: &str, bounding: &str) -> Self {
         let mut container = Self::stops_cleanly();
-        container.engine_override = vec![(
-            "inspect",
-            Cmd::new("/bin/echo").arg(format!("the-container {caps}")),
-        )];
+        container.engine_override = vec![
+            (
+                "{{.EffectiveCaps}} {{.BoundingCaps}}",
+                Cmd::new("/bin/echo").arg(format!("the-container {effective} {bounding}")),
+            ),
+            (
+                "{{.EffectiveCaps}}",
+                Cmd::new("/bin/echo").arg(format!("the-container {effective}")),
+            ),
+            ("inspect", Cmd::new("/bin/echo").arg("the-container []")),
+        ];
         container
     }
 
@@ -1009,21 +1018,18 @@ impl Container {
         parse_container_inspect(name, &output.stdout)
     }
 
-    /// Lightweight running-state probe used by attach-mode monitoring.
-    /// A missing container is reported as `Ok(false)`; I/O failures still
-    /// propagate because the caller cannot distinguish them from a broken
-    /// podman environment.
+    /// Lightweight running-state probe used by attach-mode monitoring and discard.
+    /// A missing container is reported as `Ok(false)`; I/O and engine-query
+    /// failures propagate because a failed query does not establish that the
+    /// container is stopped.
     pub async fn is_running(name: &str) -> Result<bool> {
-        let output = process::try_capture(
-            Cmd::new("podman")
-                .args(["inspect", "--format", "{{.State.Running}}"])
-                .arg(name),
-        )
-        .await?;
-        if !output.status.success() {
-            return Ok(false);
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).trim() == "true")
+        // Inspect only containers: the generic inspect command tries other
+        // object types after a container-query error and can hide that error.
+        let cmd = Cmd::new("podman")
+            .args(["container", "inspect", "--format", "{{.State.Running}}"])
+            .arg(name);
+        let output = process::try_capture(cmd.clone()).await?;
+        parse_running_state(name, &cmd, &output)
     }
 
     pub fn name(&self) -> &str {
@@ -1055,18 +1061,43 @@ impl Container {
     /// Errors when the container is not running (`State.Pid == 0`): a created
     /// but unstarted container has no namespaces to join or intercept. Shared
     /// by the user bootstrap, the network interceptor, and `view = "primary"`
-    /// sidecars, which each want it during startup -- so the answer is cached
-    /// after the first success. It cannot go stale: a running container keeps
-    /// its init PID until it stops, and a stopped one is not restarted.
+    /// sidecars, which each want it during startup -- so the process is pinned
+    /// after the first success.
+    ///
+    /// The number is only as good as the moment it is read: a container that
+    /// exits gives it back to the kernel, which can hand it to any later
+    /// process. So the cached answer is not returned on faith. It is returned
+    /// only while the process pinned for it is still there, and an error says
+    /// the container has exited once it is not. Code that goes on to open
+    /// `/proc/<pid>/...` by path should expect the number to be only as good as
+    /// the moment it was checked; outrig's own users of it open through the
+    /// pinned process instead, which cannot be redirected in between.
     pub async fn pid(&self) -> Result<u32> {
-        if let Some(known) = self.pid.get() {
-            return Ok(*known);
-        }
-        let pid = self.inspect_pid().await?;
-        Ok(*self.pid.get_or_init(|| async { pid }).await)
+        Ok(self.pinned().await?.pid())
     }
 
-    async fn inspect_pid(&self) -> Result<u32> {
+    /// The init process, pinned (see [`ProcPin`]) when the engine first named
+    /// it, and checked to still be there now.
+    pub(crate) async fn pinned(&self) -> Result<Arc<ProcPin>> {
+        if let Some(pin) = self.pid.get() {
+            return self.still_there(pin);
+        }
+        let pin = Arc::new(self.inspect_pid().await?);
+        self.still_there(self.pid.get_or_init(|| async { pin }).await)
+    }
+
+    fn still_there(&self, pin: &Arc<ProcPin>) -> Result<Arc<ProcPin>> {
+        pin.ensure_live().map_err(|e| {
+            OutrigError::Configuration(format!(
+                "container {:?} has exited: its init process (pid {}) is gone ({e})",
+                self.name,
+                pin.pid()
+            ))
+        })?;
+        Ok(Arc::clone(pin))
+    }
+
+    async fn inspect_pid(&self) -> Result<ProcPin> {
         let text = self
             .inspect_format("{{.State.Pid}} {{.State.ConmonPid}}")
             .await?;
@@ -1099,16 +1130,19 @@ impl Container {
         // its conmon, so that parentage -- not `ServiceIsRemote`, which is true
         // of a working same-host socket too -- says the number means the same
         // process on both sides.
-        let parent = std::fs::read(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| parent_pid_from_stat(&stat));
+        //
+        // Read through a pin rather than by path, so that what is checked is
+        // what is kept: a number looked up twice can be two processes.
+        let not_local = || OutrigError::ContainerPidNotLocal {
+            container: self.name.clone(),
+            pid,
+        };
+        let pin = ProcPin::open(pid).map_err(|_| not_local())?;
+        let parent = pin.parent_pid().ok().flatten();
         if conmon == 0 || parent != Some(conmon) {
-            return Err(OutrigError::ContainerPidNotLocal {
-                container: self.name.clone(),
-                pid,
-            });
+            return Err(not_local());
         }
-        Ok(pid)
+        Ok(pin)
     }
 
     /// Whether podman networks the container with pasta, rootless podman 5's
@@ -1158,27 +1192,24 @@ impl Container {
         self.net_admin
     }
 
-    /// Whether a *borrowed* container (`Container::attach`) currently holds
-    /// `CAP_NET_ADMIN`, read from the engine rather than a launch outrig had
-    /// no part in. Always `Ok(false)` for an owned container: its launch is
-    /// known exactly through [`holds_net_admin`](Self::holds_net_admin), so
-    /// nothing here is worth an extra round trip.
+    /// Whether a *borrowed* container (`Container::attach`) holds or could
+    /// acquire `CAP_NET_ADMIN`, read from the engine rather than a launch
+    /// outrig had no part in. Always `Ok(false)` for an owned container: its
+    /// launch is known through [`holds_net_admin`](Self::holds_net_admin).
     ///
-    /// `podman inspect --format {{.EffectiveCaps}}` is what it asks: unlike
-    /// the launch-derived flag, it is exact for a borrowed container
-    /// whichever way its capabilities arrived -- an explicit `--cap-add`,
-    /// `--privileged`, or a `containers.conf` `default_capabilities` entry
-    /// outrig never saw. See
-    /// [`NetworkInterceptor::attach`](crate::network::NetworkInterceptor::attach),
-    /// the only caller: a borrowed container used to bypass the #363 refusal
-    /// entirely, because `Container::attach` records no launch and so no
-    /// `LaunchFacts` to read it from (#549).
+    /// Read both EffectiveCaps and BoundingCaps in one inspect. Checking only
+    /// the effective set misses a non-root process that could regain the
+    /// capability via a setuid-root helper (#887). Refuse either set, regardless
+    /// of how the capability arrived: `--cap-add`, `--privileged`, or an engine
+    /// default outrig never saw (#549).
     pub(crate) async fn attached_holds_net_admin(&self) -> Result<bool> {
         if self.ownership != ContainerOwnership::Attached {
             return Ok(false);
         }
-        let caps = self.inspect_format("{{.EffectiveCaps}}").await?;
-        Ok(effective_caps_grant_net_admin(&caps))
+        let caps = self
+            .inspect_format("{{.EffectiveCaps}} {{.BoundingCaps}}")
+            .await?;
+        Ok(caps_grant_net_admin(&caps))
     }
 
     /// The image this container was asked for.
@@ -1329,11 +1360,12 @@ impl Container {
             &format!("g{}", self.gid),
         );
 
-        let pid = self.pid().await?;
+        let pin = self.pinned().await?;
+        let pid = pin.pid();
         // Asked before the databases are opened: `passwd_changed` says why. Only
         // root's home comes from the entry, so only there can it be podman's.
         let planted = self.uid == 0 && self.passwd_changed().await;
-        let db = namespace::open_user_db(pid)
+        let db = namespace::open_user_db(&pin)
             .map_err(|e| self.bootstrap_failed(e.step.label_for(pid), e.source))?;
 
         let group_name = self.resolve_or_append(&db, namespace::Db::Group, &host_group)?;
@@ -1367,7 +1399,7 @@ impl Container {
             &user_name,
             &self.container_workspace,
         );
-        namespace::create_home(pid, Path::new(&home), self.uid, self.gid).map_err(|e| {
+        namespace::create_home(&pin, Path::new(&home), self.uid, self.gid).map_err(|e| {
             self.bootstrap_failed(format!("{} ({home})", e.step.label_for(pid)), e.source)
         })?;
         self.reconcile_home(&db, &raw, &home).await?;
@@ -1603,9 +1635,9 @@ impl Container {
     /// Stops the container, waiting up to `grace` for its PID 1 to exit on
     /// SIGTERM before podman kills it.
     ///
-    /// A container from [`Self::start`] runs `sleep infinity` as PID 1 and
-    /// is created with `--stop-signal=SIGKILL`, so it is killed at once and
-    /// `grace` is never spent on it.
+    /// A container from [`Self::start`] runs `sleep infinity` under podman's
+    /// reaping init (PID 1). It is created with `--stop-signal=SIGKILL`, so it
+    /// is killed at once and `grace` is never spent on it.
     pub async fn stop(mut self, grace: Duration) -> Result<()> {
         self.stop_inner(grace).await
     }
@@ -2230,6 +2262,37 @@ fn reject_bind_mount_separators(launch: &ContainerLaunchSpec) -> Result<()> {
     Ok(())
 }
 
+/// Podman's `--init` executes a host binary mounted at `/run/podman-init`.
+/// A bind over `/run` hides it and prevents startup. Check only idle starts:
+/// entrypoint-stdio containers do not use `--init` and may still bind `/run`.
+/// Treat `/var/run` as `/run` conservatively: common images symlink it there.
+fn reject_init_mount_conflicts(launch: &ContainerLaunchSpec) -> Result<()> {
+    let workspace = launch
+        .workspace
+        .as_ref()
+        .map(|ws| ("workspace", ws.host.as_path(), ws.container.as_path()));
+    let mounts = launch
+        .mounts
+        .iter()
+        .map(|mount| ("mount", mount.host.as_path(), mount.container.as_path()));
+    let init = Path::new("/run/podman-init");
+    for (what, host, container) in workspace.into_iter().chain(mounts) {
+        let mut destination = fold_container_path(container);
+        if let Ok(suffix) = destination.strip_prefix("/var/run") {
+            destination = Path::new("/run").join(suffix);
+        }
+        if init.starts_with(&destination) || destination.starts_with(init) {
+            return Err(OutrigError::Configuration(format!(
+                "{what} bind {host:?} -> {container:?} conflicts with podman's --init binary \
+                 at /run/podman-init: mount only the needed subdirectory (for example \
+                 /run/user) instead of /run or its common alias /var/run, and leave \
+                 /run/podman-init unobstructed"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Reject a `cap-add` or `cap-drop` entry that is not one capability name.
 ///
 /// podman reads each `--cap-add`/`--cap-drop` value as a CSV list: it would
@@ -2319,9 +2382,10 @@ fn build_podman_held_cmd(
 }
 
 /// What the two builders above share: a container whose command is `sleep
-/// infinity`. `held` makes it a `podman create` that [`Container::release`]
-/// starts later, and with that the resolver is baked in: nothing can install
-/// it in a container that has not started.
+/// infinity`, under podman's reaping init as PID 1. `held` makes it a
+/// `podman create` that [`Container::release`] starts later, and with that
+/// the resolver is baked in: nothing can install it in a container that has
+/// not started.
 fn build_idle_cmd(
     held: bool,
     image: &ImageTag,
@@ -2337,10 +2401,12 @@ fn build_idle_cmd(
     };
     let cmd = Cmd::new("podman")
         .args(verb)
-        // PID 1 is `sleep infinity`, which installs no SIGTERM handler, so the
-        // kernel discards the default stop signal and every stop would wait
-        // out its whole grace (and `rm -f` podman's 10 s) before the SIGKILL
-        // that ends it regardless.
+        // `sleep` cannot reap orphaned exec workloads. Let podman's init be
+        // PID 1 for both run and held-create, or zombies consume pids.max.
+        .arg("--init")
+        // Preserve immediate teardown of idle containers, even if an image's
+        // ENTRYPOINT ignores signals. Entrypoint-stdio servers keep their own
+        // stop policy in build_podman_create_cmd.
         .arg("--stop-signal=SIGKILL")
         .args(["--name"])
         .arg(name);
@@ -2794,7 +2860,7 @@ pub(crate) fn mint_session_id() -> String {
 }
 
 /// Whether `caps`, the trimmed output of `podman inspect --format
-/// {{.EffectiveCaps}}`, lists `CAP_NET_ADMIN`.
+/// {{.EffectiveCaps}} {{.BoundingCaps}}`, lists `CAP_NET_ADMIN` in either set.
 ///
 /// Podman prints a `[]string` as a Go template renders one: bracketed and
 /// space-separated, e.g. `[CAP_CHOWN CAP_NET_ADMIN CAP_SYS_CHROOT]`. Tokenized
@@ -2802,7 +2868,7 @@ pub(crate) fn mint_session_id() -> String {
 /// substring, so a name this never sees cannot coincide with one that
 /// contains `NET_ADMIN` as a piece of something longer -- there is none today,
 /// but the parse does not depend on that staying true.
-fn effective_caps_grant_net_admin(caps: &str) -> bool {
+fn caps_grant_net_admin(caps: &str) -> bool {
     caps.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .any(|token| token == "CAP_NET_ADMIN")
 }
@@ -2880,18 +2946,29 @@ fn diff_lists_passwd(diff: &[u8]) -> bool {
     !text.trim_start().starts_with('{') || text.contains("\"/etc/passwd\"")
 }
 
-/// The parent PID in the bytes of a `/proc/<pid>/stat`. `comm`, the second
-/// field, is the kernel's raw task name -- free bytes that may hold spaces,
-/// `)`, or a multibyte character cut mid-sequence by the 15-byte limit -- so
-/// the fields after it are found from the last `)` without decoding it.
-fn parent_pid_from_stat(stat: &[u8]) -> Option<u32> {
-    let after_comm = &stat[stat.iter().rposition(|&b| b == b')')? + 1..];
-    std::str::from_utf8(after_comm)
-        .ok()?
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()
+/// Fail closed: only Podman's specific missing-container diagnostic establishes
+/// absence. Unknown diagnostics (including new engine versions) remain errors.
+fn parse_running_state(name: &str, cmd: &Cmd, output: &Output) -> Result<bool> {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        // Podman 4.x prints the name bare; newer versions quote it.
+        let missing = [
+            format!("Error: no such container {name}"),
+            format!("Error: no such container {name:?}"),
+        ];
+        if output.status.code() == Some(125) && missing.iter().any(|msg| stderr.trim() == msg) {
+            return Ok(false);
+        }
+        return Err(cmd.process_error(output.status.code(), stderr.into_owned()));
+    }
+    match output.stdout.trim_ascii() {
+        b"true" => Ok(true),
+        b"false" => Ok(false),
+        _ => Err(OutrigError::Configuration(format!(
+            "podman returned an invalid running state for container {name:?}: {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -2900,25 +2977,63 @@ mod tests {
     use crate::config::EnvValue;
 
     #[test]
-    fn parent_pid_is_read_past_a_comm_with_parens_and_spaces() {
-        assert_eq!(
-            parent_pid_from_stat(b"1775180 (sleep) S 1775165 1 1 0"),
-            Some(1775165)
-        );
-        assert_eq!(parent_pid_from_stat(b"42 (a b) c) S 7 1 1 0"), Some(7));
-        assert_eq!(parent_pid_from_stat(b"42 (x) S"), None);
-        assert_eq!(parent_pid_from_stat(b"no parens"), None);
-    }
+    fn running_probe_distinguishes_absence_from_failed_queries() {
+        use std::os::unix::process::ExitStatusExt;
 
-    #[test]
-    fn parent_pid_is_read_past_a_comm_that_is_not_utf8() {
-        // A multibyte name truncated to the kernel's 15 bytes ends mid-character.
-        let mut stat = b"42 (".to_vec();
-        stat.extend_from_slice(&[b'a'; 13]);
-        stat.extend_from_slice(&"é".as_bytes()[..1]);
-        stat.extend_from_slice(b") S 7 1 1 0");
-        assert!(std::str::from_utf8(&stat).is_err());
-        assert_eq!(parent_pid_from_stat(&stat), Some(7));
+        let cmd = Cmd::new("podman").args([
+            "container",
+            "inspect",
+            "--format",
+            "{{.State.Running}}",
+            "borrowed-db",
+        ]);
+        let missing = "Error: no such container \"borrowed-db\"\n";
+        let probe = |code, stdout: &str, stderr: &str| {
+            parse_running_state(
+                "borrowed-db",
+                &cmd,
+                &Output {
+                    status: std::process::ExitStatus::from_raw(code << 8),
+                    stdout: stdout.as_bytes().to_vec(),
+                    stderr: stderr.as_bytes().to_vec(),
+                },
+            )
+        };
+        assert!(probe(0, "true\n", "").unwrap());
+        assert!(!probe(0, "false\n", "").unwrap());
+        assert!(!probe(125, "", missing).unwrap());
+        assert!(!probe(125, "", "Error: no such container borrowed-db\n").unwrap());
+        for (code, stderr) in [
+            (
+                125,
+                "Error: unable to connect to Podman socket: connection refused",
+            ),
+            (125, "Error: permission denied"),
+            (125, "Error: context deadline exceeded"),
+            (1, missing),
+            (125, ""),
+            (125, "Error: no such container \"other-db\""),
+        ] {
+            let err = probe(code, "false\n", stderr).unwrap_err();
+            match err {
+                OutrigError::Process {
+                    program,
+                    argv,
+                    exit_code,
+                    stderr_tail,
+                } => {
+                    assert_eq!(program, "podman");
+                    assert!(argv.contains(&"borrowed-db".into()));
+                    assert_eq!(exit_code, Some(code));
+                    assert_eq!(stderr_tail, stderr);
+                }
+                other => panic!("expected process error, got {other}"),
+            }
+        }
+        // A successful but malformed response is not proof of a stopped container.
+        for stdout in ["", "<no value>\n", "TRUE\n"] {
+            assert!(probe(0, stdout, "").is_err());
+        }
     }
 
     /// The release, like the stop, names the container the engine made: a
@@ -3741,6 +3856,7 @@ mod tests {
                 "run",
                 "-d",
                 "--rm",
+                "--init",
                 "--stop-signal=SIGKILL",
                 "--name",
                 "outrig-test",
@@ -3767,9 +3883,9 @@ mod tests {
     }
 
     /// A held primary is the run argv as a `podman create`, and nothing else
-    /// but the resolver: the same stop signal (so a stop is not spent waiting
-    /// out `sleep`'s ignored SIGTERM), the same flags in the same order, the
-    /// same command, and no `--interactive` or log driver, which would change
+    /// but the resolver: the same reaping init and immediate stop signal,
+    /// the same flags in the same order, the same command, and no
+    /// `--interactive` or log driver, which would change
     /// what the image's process is handed. The resolver sits before the
     /// attempt label, where `build_podman_create_cmd` puts it.
     #[test]
@@ -3797,6 +3913,7 @@ mod tests {
                 "podman",
                 "create",
                 "--rm",
+                "--init",
                 "--stop-signal=SIGKILL",
                 "--name",
                 "outrig-test",
@@ -3857,6 +3974,7 @@ mod tests {
                 "run",
                 "-d",
                 "--rm",
+                "--init",
                 "--stop-signal=SIGKILL",
                 "--name",
                 "outrig-20260711T000000-abcd-tools",
@@ -3912,6 +4030,7 @@ mod tests {
                 "run",
                 "-d",
                 "--rm",
+                "--init",
                 "--stop-signal=SIGKILL",
                 "--name",
                 "outrig-test",
@@ -4347,6 +4466,7 @@ mod tests {
                 "run",
                 "-d",
                 "--rm",
+                "--init",
                 "--stop-signal=SIGKILL",
                 "--name",
                 "outrig-test",
@@ -4420,25 +4540,21 @@ mod tests {
     }
 
     /// What podman's Go template prints for a `[]string`, bracketed and
-    /// space-separated, is what `effective_caps_grant_net_admin` tokenizes --
+    /// space-separated, is what `caps_grant_net_admin` tokenizes --
     /// not a substring search, so a name it has never seen cannot false-match
     /// by containing `NET_ADMIN` as a piece of something longer (#549).
     #[test]
-    fn effective_caps_grant_net_admin_reads_podmans_bracketed_list() {
-        assert!(effective_caps_grant_net_admin(
+    fn caps_grant_net_admin_reads_podmans_bracketed_list() {
+        assert!(caps_grant_net_admin(
             "[CAP_CHOWN CAP_NET_ADMIN CAP_SYS_CHROOT]"
         ));
-        assert!(effective_caps_grant_net_admin("[CAP_NET_ADMIN]"));
-        assert!(!effective_caps_grant_net_admin(
-            "[CAP_CHOWN CAP_SYS_CHROOT]"
-        ));
-        assert!(!effective_caps_grant_net_admin("[]"));
-        assert!(!effective_caps_grant_net_admin(""));
+        assert!(caps_grant_net_admin("[CAP_NET_ADMIN]"));
+        assert!(!caps_grant_net_admin("[CAP_CHOWN CAP_SYS_CHROOT]"));
+        assert!(!caps_grant_net_admin("[]"));
+        assert!(!caps_grant_net_admin(""));
         // Not a substring match: a name that merely contains the text is not
         // the capability itself.
-        assert!(!effective_caps_grant_net_admin(
-            "[CAP_NET_ADMIN_SOMETHING_ELSE]"
-        ));
+        assert!(!caps_grant_net_admin("[CAP_NET_ADMIN_SOMETHING_ELSE]"));
     }
 
     /// An owned container answers from the launch-derived flag alone: no
@@ -4459,47 +4575,38 @@ mod tests {
         assert!(!holds, "an owned container's launch said no NET_ADMIN");
     }
 
-    /// A borrowed container with no launch of its own is asked directly:
-    /// `podman inspect --format {{.EffectiveCaps}}`, and a `CAP_NET_ADMIN` in
-    /// the answer is what `NetworkInterceptor::attach` refuses on (#549).
+    /// Both sets matter: a bounding-only capability can be regained even
+    /// when the effective set is empty (#887). The stand-in only returns these
+    /// sets when the engine query requests both.
     #[tokio::test]
-    async fn a_borrowed_container_asks_the_engine_for_its_effective_capabilities() {
+    async fn a_borrowed_container_checks_effective_and_bounding_capabilities() {
         let _emitting = crate::process::process_tests::emitting().await;
-        let mut container = Container::stops_cleanly();
-        // `inspect_format` prefixes the id podman would answer with; a
-        // borrowed handle has none of its own to check it against, so
-        // whatever comes first is discarded and the rest is read.
-        container.engine_override = vec![(
-            "inspect",
-            Cmd::new("/bin/echo").arg("the-container [CAP_CHOWN CAP_NET_ADMIN]"),
-        )];
-
-        let holds = container
-            .attached_holds_net_admin()
-            .await
-            .expect("the stand-in engine answered");
-
-        assert!(holds, "CAP_NET_ADMIN was in the engine's answer");
+        for (effective, bounding, expected) in [
+            ("[CAP_CHOWN CAP_NET_ADMIN]", "[]", true),
+            ("[]", "[CAP_CHOWN CAP_NET_ADMIN]", true),
+            ("[CAP_NET_ADMIN]", "[CAP_NET_ADMIN]", true),
+            ("[CAP_CHOWN]", "[CAP_CHOWN CAP_SYS_CHROOT]", false),
+            ("[]", "[]", false),
+            ("[]", "[CAP_NET_ADMIN_SOMETHING_ELSE]", false),
+        ] {
+            let container = Container::attached_reporting_caps(effective, bounding);
+            let holds = container
+                .attached_holds_net_admin()
+                .await
+                .expect("the stand-in engine answered");
+            assert_eq!(
+                holds, expected,
+                "effective={effective}, bounding={bounding}"
+            );
+        }
     }
 
-    /// The same borrowed container, asked when the engine reports no
-    /// `CAP_NET_ADMIN`: attaches, as a borrowed container with nothing
-    /// outrig need refuse always could before #549.
     #[tokio::test]
-    async fn a_borrowed_container_without_net_admin_is_not_flagged() {
+    async fn a_borrowed_container_propagates_capability_inspect_failure() {
         let _emitting = crate::process::process_tests::emitting().await;
         let mut container = Container::stops_cleanly();
-        container.engine_override = vec![(
-            "inspect",
-            Cmd::new("/bin/echo").arg("the-container [CAP_CHOWN CAP_SYS_CHROOT]"),
-        )];
-
-        let holds = container
-            .attached_holds_net_admin()
-            .await
-            .expect("the stand-in engine answered");
-
-        assert!(!holds);
+        container.engine_override = vec![("inspect", Cmd::new("/bin/false"))];
+        assert!(container.attached_holds_net_admin().await.is_err());
     }
 
     /// Podman reads a capability flag value as CSV -- measured against 5.7,
@@ -4635,6 +4742,82 @@ mod tests {
         reject_bind_mount_separators(&ContainerLaunchSpec::default()).unwrap();
     }
 
+    #[test]
+    fn idle_mounts_must_leave_podmans_init_unobstructed() {
+        for destination in [
+            "/",
+            "/run",
+            "/run/",
+            "//run/./",
+            "/other/../run",
+            "/run/user/..",
+            "/run/podman-init",
+            "/run/podman-init/child",
+            "/var/run",
+            "/var/run/",
+            "/var/./run",
+            "/var/run/user/..",
+            "/var/run/podman-init",
+            "/var/run/podman-init/child",
+        ] {
+            for workspace in [true, false] {
+                let launch = if workspace {
+                    ContainerLaunchSpec::workspace("/host/runtime", destination)
+                } else {
+                    ContainerLaunchSpec {
+                        mounts: vec![ContainerMount::new(
+                            "/host/runtime",
+                            destination,
+                            MountAccess::ReadOnly,
+                        )],
+                        ..Default::default()
+                    }
+                };
+                let error = reject_init_mount_conflicts(&launch)
+                    .expect_err("a bind overlapping the init must be refused");
+                let OutrigError::Configuration(message) = error else {
+                    panic!("expected Configuration, got {error:?}");
+                };
+                for expected in [
+                    if workspace { "workspace" } else { "mount" },
+                    "/host/runtime",
+                    destination,
+                    "--init",
+                    "/run/podman-init",
+                    "needed subdirectory",
+                ] {
+                    assert!(
+                        message.contains(expected),
+                        "missing {expected:?}: {message}"
+                    );
+                }
+            }
+        }
+
+        for destination in [
+            "/workspace",
+            "/run/user",
+            "/run/user/1000",
+            "/run/podman",
+            "/run/podman-init.d",
+            "/runtime",
+            "/run/../workspace",
+            "/var",
+            "/var/run/user",
+            "/var/run/podman-init.d",
+            "/var/runtime",
+        ] {
+            let mut launch = ContainerLaunchSpec::workspace("/host", destination);
+            launch.mounts.push(ContainerMount::new(
+                "/extra",
+                destination,
+                MountAccess::ReadOnly,
+            ));
+            reject_init_mount_conflicts(&launch).expect("unrelated destinations are allowed");
+        }
+        reject_init_mount_conflicts(&ContainerLaunchSpec::default()).unwrap();
+    }
+
     /// The classifier and the flags are two readings of the same entry, so
     /// they must not drift: whatever spelling is accepted, podman is handed
     /// the one name the classifier compares. `podman_reads` is how podman
@@ -4748,6 +4931,7 @@ mod tests {
                 "run",
                 "-d",
                 "--rm",
+                "--init",
                 "--stop-signal=SIGKILL",
                 "--name",
                 "outrig-test",
@@ -4790,6 +4974,7 @@ mod tests {
                 "run",
                 "-d",
                 "--rm",
+                "--init",
                 "--stop-signal=SIGKILL",
                 "--name",
                 "outrig-test",
@@ -4833,6 +5018,7 @@ mod tests {
                 "run",
                 "-d",
                 "--rm",
+                "--init",
                 "--stop-signal=SIGKILL",
                 "--name",
                 "outrig-test",
@@ -4884,6 +5070,7 @@ mod tests {
                 "run",
                 "-d",
                 "--rm",
+                "--init",
                 "--stop-signal=SIGKILL",
                 "--name",
                 "outrig-test",
@@ -4930,6 +5117,7 @@ mod tests {
                 "run",
                 "-d",
                 "--rm",
+                "--init",
                 "--stop-signal=SIGKILL",
                 "--name",
                 "outrig-test",
@@ -4974,6 +5162,7 @@ mod tests {
                 "run",
                 "-d",
                 "--rm",
+                "--init",
                 "--stop-signal=SIGKILL",
                 "--name",
                 "outrig-test",

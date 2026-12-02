@@ -48,7 +48,7 @@ flowchart LR
         outrig --> rig
     end
 
-    subgraph container["podman container"]
+    subgraph container["podman container - init + sleep infinity"]
         direction TB
         mcp["MCP servers<br/>(run)"]
         python["Python interpreter<br/>(run-new)"]

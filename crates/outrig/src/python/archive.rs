@@ -81,7 +81,8 @@ fn member_head(archive: &[u8], path: &str) -> Result<Vec<u8>, String> {
 /// A statically linked ELF64 for `e_machine`: no `PT_INTERP`, so it runs in an
 /// image with no loader and no libc. A static PIE qualifies.
 fn static_elf64(head: &[u8], e_machine: u16) -> Result<(), String> {
-    match elf_interp(head).map_err(|e| e.to_string())? {
+    // Only the head is read: a payload whose headers lie past it is refused.
+    match elf_interp(head, |_, _| Vec::new()).map_err(|e| e.to_string())? {
         ElfKind::Dynamic(interp) => Err(format!("dynamically linked, against {interp}")),
         ElfKind::Static => match u16::from_le_bytes([head[18], head[19]]) {
             machine if machine == e_machine => Ok(()),

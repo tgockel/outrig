@@ -8,15 +8,16 @@
 //! still helps speed up the build itself when we miss; the project-level tag
 //! cache exists so a *hit* skips buildah entirely.
 //!
-//! A finished build is hashed again, and discarded rather than tagged if the
-//! key moved ([`OutrigError::BuildContextChanged`]).
+//! A build's inputs are hashed again just before buildah starts and once it
+//! finishes, and the build is discarded rather than tagged if the key moved or
+//! anything it read was touched in between ([`OutrigError::BuildContextChanged`]).
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
 use std::io::ErrorKind;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -55,9 +56,10 @@ const UNSUPPORTED_REMOTE_TRANSPORTS: &[&str] = &[
 /// stage container and escalated there; the build then fails and unwinds
 /// through its own stage cleanup. So the grace has to cover buildah's
 /// escalation *plus* the removal of every working container the build made,
-/// not merely the time to deliver a signal. Nothing waits on it -- the grace
-/// is paid by a detached task, and the drop that started it returns at once
-/// -- so erring long costs a process that lingers, and erring short costs the
+/// not merely the time to deliver a signal. The drop returns at once and a
+/// reap task pays the grace; [`with_build_cleanup`] waits for that task when
+/// the caller must keep its runtime alive. Erring long costs a process that
+/// lingers, and erring short costs the
 /// leak this exists to prevent. Measured on buildah 1.33.7, the whole unwind
 /// takes about 200 ms.
 pub(crate) const BUILD_TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
@@ -95,6 +97,19 @@ fn build_termination() -> process::Termination {
         return process::Termination::Kill;
     }
     process::Termination::TermThenKill(BUILD_TERM_GRACE)
+}
+
+/// Run a future and wait for graceful build-process stops it initiates before
+/// returning its result. Wrap the cancellation race, not just the build: the
+/// race must drop the build while this scope is still active.
+///
+/// This lets a command shut its Tokio runtime down without cutting short the
+/// bounded grace given to buildah. Only builds polled directly in this task
+/// are covered, not builds in spawned tasks. Dropping this future itself
+/// retains the usual detached cleanup behavior; temporary-tag removal is
+/// detached independently and need not finish before this function returns.
+pub async fn with_build_cleanup<F: std::future::Future>(future: F) -> F::Output {
+    process::with_graceful_cleanup(future).await
 }
 
 /// Run `build` with a cancellation killing buildah outright, as it did before
@@ -242,48 +257,166 @@ impl CacheKey {
     /// concrete values. Caller passes absolute paths; `ensure_image` resolves
     /// relative-to-repo-root before calling. Repo-local builds use
     /// [`CacheKey::compute_with_labels`] instead.
+    #[cfg(test)]
     pub(crate) async fn compute(
         dockerfile: &Path,
         build_args: &BTreeMap<String, String>,
         context: &Path,
     ) -> Result<String> {
-        let mut hasher = blake3::Hasher::new();
-
-        hash_dockerfile(dockerfile, &mut hasher).await?;
-
-        hash_pairs(build_args, &mut hasher);
-
-        hash_context(context, &mut hasher).await?;
-
-        let hex = hasher.finalize().to_hex();
-        Ok(hex.as_str()[..KEY_HEX_LEN].to_string())
+        Self::compute_with_labels(dockerfile, build_args, context, &BTreeMap::new()).await
     }
 
     /// Hash the same build inputs as [`CacheKey::compute`], plus the labels
     /// OutRig will stamp onto repo-local build images. Label changes therefore
-    /// produce new tags instead of stale `org.outrig.mcp` metadata.
+    /// produce new tags instead of stale `org.outrig.mcp` metadata. No labels
+    /// key the same as [`CacheKey::compute`]. Builds use [`CacheKey::stamped`].
+    #[cfg(test)]
     pub(crate) async fn compute_with_labels(
         dockerfile: &Path,
         build_args: &BTreeMap<String, String>,
         context: &Path,
         labels: &BTreeMap<String, String>,
     ) -> Result<String> {
-        if labels.is_empty() {
-            return Self::compute(dockerfile, build_args, context).await;
-        }
+        Ok(Self::stamped(dockerfile, build_args, context, labels)
+            .await?
+            .0)
+    }
 
+    /// [`CacheKey::compute_with_labels`], with the [`Stamps`] of every path the
+    /// key read.
+    pub(crate) async fn stamped(
+        dockerfile: &Path,
+        build_args: &BTreeMap<String, String>,
+        context: &Path,
+        labels: &BTreeMap<String, String>,
+    ) -> Result<(String, Stamps)> {
         let mut hasher = blake3::Hasher::new();
+        let mut stamps = Stamps::default();
 
-        hash_dockerfile(dockerfile, &mut hasher).await?;
+        hash_dockerfile(dockerfile, &mut hasher, &mut stamps).await?;
 
         hash_pairs(build_args, &mut hasher);
-        hasher.update(b"\n[outrig-labels]\n");
-        hash_pairs(labels, &mut hasher);
+        if !labels.is_empty() {
+            hasher.update(b"\n[outrig-labels]\n");
+            hash_pairs(labels, &mut hasher);
+        }
 
-        hash_context(context, &mut hasher).await?;
+        hash_context(context, &mut hasher, &mut stamps).await?;
+        // buildah is handed the context's path, and follows any link in it.
+        stamps.record_followed(context)?;
 
         let hex = hasher.finalize().to_hex();
-        Ok(hex.as_str()[..KEY_HEX_LEN].to_string())
+        Ok((hex.as_str()[..KEY_HEX_LEN].to_string(), stamps))
+    }
+}
+
+/// How each path a cache key read looked when it was read: by absolute path,
+/// its device and inode, mode, size, and modification and change times.
+///
+/// A key compares content at the moment it is hashed, and buildah reads the
+/// context at each `COPY`, in between two such moments. An edit made after
+/// one hash and undone before the next is invisible to both, yet a `COPY`
+/// between them may have taken it (#734). Stamps see it: a write, a rename
+/// over a file, or an entry added to or removed from a directory advances
+/// `ctime`, which nothing but the kernel's clock sets, so the undo cannot
+/// put it back. Comparing the stamps taken before a build with those after
+/// refuses any such change -- including one that left the content as it
+/// was, like a `git stash` and `git stash pop`, or an ignored file created
+/// in a keyed directory. Those cost a rebuild; a stale key costs a wrong
+/// image.
+///
+/// Paths reached by following symlinks -- the Dockerfile and the context
+/// directory, which buildah opens through any link -- are kept apart from the
+/// context walk's own, which stats a link rather than what it points to: a
+/// Dockerfile in the context that links elsewhere is stamped both ways.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Stamps {
+    walked: BTreeMap<PathBuf, Stamp>,
+    followed: BTreeMap<PathBuf, Stamp>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl Stamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mode: meta.mode(),
+            size: meta.size(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+impl Stamps {
+    /// `path` as the context walk met it, `meta` from a `stat` that does not
+    /// follow a link.
+    fn record(&mut self, path: &Path, meta: &std::fs::Metadata) {
+        self.walked.insert(path.to_path_buf(), Stamp::of(meta));
+    }
+
+    fn extend(&mut self, other: Stamps) {
+        self.walked.extend(other.walked);
+        self.followed.extend(other.followed);
+    }
+
+    /// Stamp `path` as opening it reaches it: each symlink resolved on the way,
+    /// in any component, and what it ends at. A link re-pointed and put back
+    /// is a new link, so the undo shows here even where the file it ends at
+    /// never changed.
+    fn record_followed(&mut self, path: &Path) -> Result<()> {
+        // The kernel's own limit on links followed in one lookup.
+        const MAX_LINKS: usize = 40;
+        let start = std::path::absolute(path).path_ctx("resolve", path)?;
+        let mut resolved = PathBuf::new();
+        // Still to walk, next component last.
+        let mut pending: Vec<PathBuf> = Vec::new();
+        let push = |pending: &mut Vec<PathBuf>, path: &Path| {
+            pending.extend(path.components().rev().map(|c| c.as_os_str().into()));
+        };
+        push(&mut pending, &start);
+        let mut links = 0;
+        while let Some(component) = pending.pop() {
+            match component.components().next() {
+                Some(Component::CurDir) | None => continue,
+                // `resolved` holds no links, so this is the directory above.
+                Some(Component::ParentDir) => {
+                    resolved.pop();
+                    continue;
+                }
+                _ => {}
+            }
+            // An absolute component (a link's target) replaces `resolved`.
+            let next = resolved.join(&component);
+            let meta = std::fs::symlink_metadata(&next).path_ctx("stat", &next)?;
+            if !meta.file_type().is_symlink() {
+                resolved = next;
+                continue;
+            }
+            links += 1;
+            if links > MAX_LINKS {
+                // A loop: the kernel's own refusal names it.
+                std::fs::metadata(path).path_ctx("stat", path)?;
+                return Ok(());
+            }
+            self.followed.insert(next.clone(), Stamp::of(&meta));
+            let target = std::fs::read_link(&next).path_ctx("read", &next)?;
+            // Relative to the link's directory, which `resolved` still is.
+            push(&mut pending, &target);
+        }
+        let meta = std::fs::metadata(&resolved).path_ctx("stat", &resolved)?;
+        self.followed.insert(resolved, Stamp::of(&meta));
+        Ok(())
     }
 }
 
@@ -318,7 +451,12 @@ fn pairs_block(pairs: &BTreeMap<String, String>) -> String {
 /// raw bytes left no boundary between the two: a Dockerfile ending `# A=1\n`, built with no
 /// build args, fed the hasher the same bytes as one ending `# ` with no trailing newline, built
 /// with `A=1`, and the second build reused the first's image with `ARG A` unset. See #583.
-async fn hash_dockerfile(dockerfile: &Path, hasher: &mut blake3::Hasher) -> Result<()> {
+async fn hash_dockerfile(
+    dockerfile: &Path,
+    hasher: &mut blake3::Hasher,
+    stamps: &mut Stamps,
+) -> Result<()> {
+    stamps.record_followed(dockerfile)?;
     let dockerfile_bytes = tokio::fs::read(dockerfile)
         .await
         .path_ctx("read", dockerfile)?;
@@ -394,6 +532,16 @@ async fn compute_tag_with_build_args(
     repo_root: &Path,
     build_args: &BTreeMap<String, ResolvedEnvValue>,
 ) -> Result<ImageTag> {
+    Ok(stamped_tag(repo, cfg, repo_root, build_args).await?.0)
+}
+
+/// [`compute_tag_with_build_args`], with the [`Stamps`] of what it read.
+async fn stamped_tag(
+    repo: &str,
+    cfg: &ImageConfig,
+    repo_root: &Path,
+    build_args: &BTreeMap<String, ResolvedEnvValue>,
+) -> Result<(ImageTag, Stamps)> {
     let (dockerfile, context) = cfg.resolved_build_paths(repo_root);
     let labels = repo_build_cache_labels(cfg)?;
     // The key covers the values buildah receives, however each is passed.
@@ -401,34 +549,804 @@ async fn compute_tag_with_build_args(
         .iter()
         .map(|(key, value)| (key.clone(), value.value().to_owned()))
         .collect();
-    let key = CacheKey::compute_with_labels(&dockerfile, &values, &context, &labels).await?;
-    Ok(ImageTag::new(format!("{repo}:{key}")))
+    let (key, stamps) = CacheKey::stamped(&dockerfile, &values, &context, &labels).await?;
+    Ok((ImageTag::new(format!("{repo}:{key}")), stamps))
 }
 
-/// Refuse to name a finished build `tag` if its inputs no longer hash to it.
+/// The [`Stamps`] of `cfg`'s inputs as `buildah build` is about to read them, refusing if they
+/// no longer hash to `tag`.
 ///
-/// `tag` was computed before buildah started, and buildah reads the context as each `COPY` runs
-/// rather than when the build starts. A file saved while an earlier `RUN` was still going is
-/// one the image holds and the key does not hash, and under that key the image would be served
-/// the next time the old content came back. Called after `buildah build` and before anything
-/// is named `tag`, so the temporary image [`into_temp_tag`] removes on the error is all that
-/// exists. The same check also trips on an edit after the last `COPY`, which no key can tell
-/// from one before it.
+/// `tag` may have been computed long before -- a caller prints it, probes the cache, and only
+/// then builds -- so it is checked here, against the same walk the stamps come from. Hand the
+/// result to [`ensure_key_still_holds`] once buildah finishes.
+async fn key_before_build(
+    image: &str,
+    cfg: &ImageConfig,
+    repo_root: &Path,
+    build_args: &BTreeMap<String, ResolvedEnvValue>,
+    tag: &ImageTag,
+) -> Result<Stamps> {
+    let (now, stamps) = stamped_tag(tag_repo(image), cfg, repo_root, build_args).await?;
+    if now == *tag {
+        return Ok(stamps);
+    }
+    Err(context_changed(image, tag))
+}
+
+/// Refuse to name a finished build `tag` if its inputs changed while buildah ran.
+///
+/// buildah reads the context as each `COPY` runs rather than when the build starts. A file
+/// saved while an earlier `RUN` was still going is one the image holds and the key does not
+/// hash, and under that key the image would be served the next time the old content came back
+/// (#392). Hashing again catches an edit that lasts to the end of the build; comparing the
+/// [`Stamps`] [`key_before_build`] took with this walk's also catches one undone before the end,
+/// which a `COPY` in between may still have taken (#734). Called after `buildah build` and
+/// before anything is named `tag`, so the temporary image [`into_temp_tag`] removes on the
+/// error is all that exists. The same check also trips on an edit after the last `COPY`, which
+/// no key can tell from one before it.
 async fn ensure_key_still_holds(
     image: &str,
     cfg: &ImageConfig,
     repo_root: &Path,
     build_args: &BTreeMap<String, ResolvedEnvValue>,
     tag: &ImageTag,
+    before: &Stamps,
 ) -> Result<()> {
-    let now = compute_tag_with_build_args(tag_repo(image), cfg, repo_root, build_args).await?;
-    if now == *tag {
+    let after = key_before_build(image, cfg, repo_root, build_args, tag).await?;
+    if after == *before {
         return Ok(());
     }
-    Err(OutrigError::BuildContextChanged {
+    Err(context_changed(image, tag))
+}
+
+fn context_changed(image: &str, tag: &ImageTag) -> OutrigError {
+    OutrigError::BuildContextChanged {
         image: image.to_string(),
         tag: tag.to_string(),
+    }
+}
+
+/// Refuse before any build work starts if `session_dir` -- the directory a
+/// fresh session is about to write `session.json`, `logs/`, and (with `-v`) a
+/// live transcript into -- lies inside `cfg`'s build context and nothing
+/// excludes it there. Keying the build and writing the session before the
+/// build runs (`ensure_key_still_holds`) catches an edit the hash missed
+/// only after the whole build is thrown away; this runs earlier, before
+/// [`compute_tag_for`] hashes anything, so the directory's own future writes
+/// never reach a hash or a `buildah build` invocation at all (#909).
+///
+/// `session_dir` is passed already resolved to its *logical* path -- existing
+/// components canonicalized, a not-yet-created tail appended as written --
+/// because the caller checks this before the directory (or, for an
+/// auto-allocated session, its final `<sid>` component) necessarily exists.
+/// It is the caller's job to pass the directory that will actually be
+/// created: an auto-allocated session's own `<root>/<sid>`, not the session
+/// root above it, whose own ignore status can differ from a child's (a
+/// `sessions/*` rule excludes every child without excluding `sessions`
+/// itself).
+///
+/// `Ok(())` for an `image-name` source, which builds nothing and so has no
+/// context to collide with; for a context that does not resolve (the build
+/// that follows reports that with a clearer error); and for a directory
+/// outside the context, or inside it but excluded by an ignore rule a git
+/// context honors -- including a nested repository's own rule over a
+/// directory under it, as `hash_git_tree` honors. A non-git context has no
+/// ignore mechanism at all, so there every directory inside it conflicts.
+/// An ignored path also conflicts when the hasher falls back to the whole
+/// tree because every file is ignored, at any repository boundary (#920),
+/// tracked entries expose directory creation or session-output shape changes, or
+/// an admitted symlink reaches it through a whole-referent walk (#921).
+pub async fn refuse_session_dir_in_build_context(
+    image: &str,
+    cfg: &ImageConfig,
+    repo_root: &Path,
+    session_dir: &Path,
+    session_dir_logical: &Path,
+) -> Result<()> {
+    refuse_session_path_in_build_context(
+        image,
+        cfg,
+        repo_root,
+        session_dir,
+        session_dir_logical,
+        true,
+    )
+    .await
+}
+
+/// Refuse a fresh session's registry symlink inside an unignored build context.
+///
+/// Like [`refuse_session_dir_in_build_context`], but probes a file-shaped entry:
+/// directory-only ignore rules for the final component do not exclude a symlink.
+/// `entry_logical` must resolve the entry's parent, not follow an existing entry
+/// to its target. Missing parents are temporarily created to query their owning
+/// repository's ignore rules and removed even if the future is canceled.
+/// Call before [`compute_tag_for`] and before creating the session record.
+pub async fn refuse_session_registry_entry_in_build_context(
+    image: &str,
+    cfg: &ImageConfig,
+    repo_root: &Path,
+    entry: &Path,
+    entry_logical: &Path,
+) -> Result<()> {
+    refuse_session_path_in_build_context(image, cfg, repo_root, entry, entry_logical, false).await
+}
+
+async fn refuse_session_path_in_build_context(
+    image: &str,
+    cfg: &ImageConfig,
+    repo_root: &Path,
+    session_path: &Path,
+    session_path_logical: &Path,
+    directory: bool,
+) -> Result<()> {
+    let ImageSourceRef::Build { .. } = cfg.source() else {
+        return Ok(());
+    };
+    let (_, context) = cfg.resolved_build_paths(repo_root);
+    let Ok(context_canon) = tokio::fs::canonicalize(&context).await else {
+        return Ok(());
+    };
+    if session_path_logical != context_canon && !session_path_logical.starts_with(&context_canon) {
+        return Ok(());
+    }
+    // The context root itself: nothing excludes a context from its own
+    // build, so there is no rule to even ask about.
+    let probe = if session_path_logical == context_canon {
+        SessionPathIgnore::default()
+    } else if directory {
+        directory_is_ignored(&context_canon, session_path_logical).await?
+    } else {
+        registry_entry_is_ignored(&context_canon, session_path_logical).await?
+    };
+    let ignored = probe.ignored;
+    if ignored
+        && probe.honors_ignore
+        && context_honors_ignore_at(&context_canon, session_path_logical).await?
+    {
+        if let Some(link) =
+            session_path_via_symlink(&context_canon, session_path_logical, directory).await?
+        {
+            return Err(OutrigError::SessionPathViaSymlinkInBuildContext {
+                image: image.to_string(),
+                path: session_path.to_path_buf(),
+                link: context_canon.join(link),
+                context,
+            });
+        }
+        return Ok(());
+    }
+    let git_context = is_git_context(&context_canon).await?;
+    Err(if directory {
+        OutrigError::SessionDirInBuildContext {
+            image: image.to_string(),
+            dir: session_path.to_path_buf(),
+            context,
+            git_context,
+            context_root: session_path_logical == context_canon,
+            whole_tree: ignored,
+        }
+    } else {
+        OutrigError::SessionRegistryEntryInBuildContext {
+            image: image.to_string(),
+            entry: session_path.to_path_buf(),
+            context,
+            git_context,
+            whole_tree: ignored,
+        }
     })
+}
+
+/// An ignore match is an exemption only if every tree the hasher enters on
+/// the way to `path` uses ignore rules. An all-ignored tree (including a nested
+/// repository) or a plain-tree submodule is hashed whole instead (#920).
+async fn context_honors_ignore_at(context: &Path, path: &Path) -> Result<bool> {
+    Ok(context_git_trees_at(context, path)
+        .await?
+        .is_some_and(|views| views.honors_ignore))
+}
+
+/// Every containing Git view the hasher independently visits, including
+/// overlapping directory entries from an unmerged index. Leaves need their
+/// own ignore answer; a sibling route's ignore rule cannot exempt them.
+struct ContextGitTrees {
+    entered: Vec<PathBuf>,
+    leaves: Vec<PathBuf>,
+    honors_ignore: bool,
+}
+
+async fn context_git_trees_at(context: &Path, path: &Path) -> Result<Option<ContextGitTrees>> {
+    if !is_git_context(context).await? {
+        return Ok(None);
+    }
+    let mut views = ContextGitTrees {
+        entered: Vec::new(),
+        leaves: Vec::new(),
+        honors_ignore: true,
+    };
+    let mut pending = vec![context.to_path_buf()];
+    let mut seen = HashSet::new();
+    while let Some(tree) = pending.pop() {
+        if !seen.insert(tree.clone()) {
+            continue;
+        }
+        views.entered.push(tree.clone());
+        let listing = git_tree_listing(&tree).await?;
+        if listing.whole_tree {
+            views.honors_ignore = false;
+            views.leaves.push(tree);
+            continue;
+        }
+        let containing: Vec<_> = listing
+            .entries
+            .into_iter()
+            .filter_map(|(rel, meta)| {
+                let candidate = tree.join(OsStr::from_bytes(&rel));
+                (meta.is_dir() && path.starts_with(&candidate)).then_some(candidate)
+            })
+            .collect();
+        if containing.is_empty() {
+            views.leaves.push(tree);
+            continue;
+        }
+        let mut plain_tree = false;
+        for nested in containing {
+            if is_worktree_root(&nested).await? {
+                pending.push(nested);
+            } else {
+                plain_tree = true;
+            }
+        }
+        if plain_tree {
+            views.honors_ignore = false;
+            views.leaves.push(tree);
+        }
+    }
+    Ok(Some(views))
+}
+
+/// Find an admitted link whose referent walk can include session writes.
+/// Use the hasher's repository boundaries and resolver, not host canonicalize:
+/// COPY resolves absolute targets and `..` against the context root. Referents
+/// are walked whole, including ignored paths and further links. No file content
+/// is read, and a dangling target can still name a future session directory.
+async fn session_path_via_symlink(
+    context: &Path,
+    session_path: &Path,
+    directory: bool,
+) -> Result<Option<PathBuf>> {
+    let mut trees = vec![PathBuf::new()];
+    #[derive(Default)]
+    struct Probe {
+        rel: PathBuf,
+        via: Option<PathBuf>,
+        // Referent roots may fail stat, unlike entries of a traversed tree.
+        referent: bool,
+        route: Option<PathBuf>,
+        // Optional intermediate walks can stop at inaccessible inputs.
+        optional: bool,
+    }
+    let mut seeds = Vec::new();
+    while let Some(dir) = trees.pop() {
+        let listing = git_tree_listing(&context.join(&dir)).await?;
+        if listing.whole_tree {
+            // The root fallback was already refused by context_honors_ignore_at.
+            // A nested fallback follows links just like TreeHasher::new.
+            seeds.push(Probe {
+                rel: dir,
+                ..Probe::default()
+            });
+            continue;
+        }
+        for (rel, meta) in listing.entries {
+            let rel = dir.join(OsStr::from_bytes(&rel));
+            if meta.is_dir() {
+                if is_worktree_root(&context.join(&rel)).await? {
+                    trees.push(rel);
+                } else {
+                    seeds.push(Probe {
+                        rel,
+                        ..Probe::default()
+                    });
+                }
+            } else if meta.file_type().is_symlink() {
+                seeds.push(Probe {
+                    rel,
+                    ..Probe::default()
+                });
+            }
+        }
+    }
+    let (context, session_path) = (context.to_path_buf(), session_path.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        let mut seen = HashSet::new();
+        let mut probed_directories = HashSet::new();
+        let mut extra_directory_routes = 0;
+        let mut stamps = Stamps::default();
+        let mut sensitivity = TreeHasher::new(&context);
+        while let Some(Probe {
+            rel,
+            via,
+            referent,
+            mut route,
+            optional,
+        }) = seeds.pop()
+        {
+            let path = context.join(&rel);
+            if let Some(link) = &via
+                && session_path_is_written(&session_path, &path, directory)
+            {
+                return Ok(Some(link.clone()));
+            }
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(_) if referent => continue,
+                Err(err) if optional && err.kind() == ErrorKind::PermissionDenied => continue,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => return Err(err).path_ctx("stat", &path),
+            };
+            if meta.is_dir() && route.is_some() && !sensitivity.is_route_sensitive(&rel)? {
+                route = None;
+            }
+            if !seen.insert((rel.clone(), route.clone())) {
+                continue;
+            }
+            if meta.is_dir() && route.is_some() && !probed_directories.insert(rel.clone()) {
+                extra_directory_routes += 1;
+                if extra_directory_routes > 512 {
+                    return Err(std::io::Error::other("too many symlink directory routes"))
+                        .path_ctx("probe", &path);
+                }
+            }
+            if meta.file_type().is_symlink() {
+                let written = route.as_deref().unwrap_or(&rel);
+                let target = match std::fs::read_link(&path) {
+                    Err(err) if optional && err.kind() == ErrorKind::PermissionDenied => continue,
+                    result => result.path_ctx("read", &path)?,
+                };
+                let source = via.unwrap_or_else(|| written.to_path_buf());
+                let lexical = if route.is_some() {
+                    resolve_written_target(&context, written, &target, &mut stamps)
+                } else {
+                    resolve_in_context(&context, &rel, &mut stamps)
+                };
+                if let Some(lexical) = &lexical {
+                    seeds.push(Probe {
+                        rel: lexical.clone(),
+                        via: Some(source.clone()),
+                        referent: true,
+                        route: Some(written.to_path_buf()),
+                        optional,
+                    });
+                }
+                // Match the hasher's intermediate-directory slot under the
+                // written route. Include missing directories too: session
+                // creation can make them newly hashable after this probe.
+                if let Some(intermediate) = resolve_context_path(&context, &rel, &mut stamps, false)
+                    && lexical.as_ref().is_none_or(|path| *path != intermediate)
+                    && std::fs::symlink_metadata(context.join(&intermediate))
+                        .map(|meta| meta.is_dir())
+                        .unwrap_or(true)
+                {
+                    seeds.push(Probe {
+                        rel: intermediate,
+                        via: Some(source.clone()),
+                        referent: true,
+                        route: Some(written.to_path_buf()),
+                        optional: true,
+                    });
+                }
+                if route.is_some()
+                    && let Some(physical) = resolve_in_context(&context, &rel, &mut stamps)
+                {
+                    seeds.push(Probe {
+                        rel: physical,
+                        via: Some(source),
+                        referent: true,
+                        route: None,
+                        optional,
+                    });
+                }
+            } else if meta.is_dir() {
+                let entries = match std::fs::read_dir(&path) {
+                    Err(err) if optional && err.kind() == ErrorKind::PermissionDenied => continue,
+                    result => result.path_ctx("read", &path)?,
+                };
+                for entry in entries {
+                    let entry = match entry {
+                        Err(err) if optional && err.kind() == ErrorKind::PermissionDenied => {
+                            continue;
+                        }
+                        result => result.path_ctx("read", &path)?,
+                    };
+                    let name = entry.file_name();
+                    seeds.push(Probe {
+                        rel: rel.join(&name),
+                        via: via.clone(),
+                        referent: false,
+                        route: route.as_ref().map(|r| r.join(name)),
+                        optional,
+                    });
+                }
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .expect("session symlink probe panicked")
+}
+
+/// A referent at or above the session path includes its future writes. Below
+/// a session directory, only session-owned entries can change: arbitrary
+/// dangling children remain absent. Registry entries are file-shaped, so have
+/// no writable descendants. Keep these names in sync with the CLI session store.
+fn session_path_is_written(session: &Path, referent: &Path, directory: bool) -> bool {
+    if session.starts_with(referent) {
+        return true;
+    }
+    let Ok(child) = referent.strip_prefix(session) else {
+        return false;
+    };
+    if !directory {
+        return false;
+    }
+    if child == Path::new("session.json") || child == Path::new("outrig-enter") {
+        return true;
+    }
+    let Ok(log_path) = child.strip_prefix("logs") else {
+        return false;
+    };
+    // Log outputs are files, not directories. Their own paths can change,
+    // but descendants remain absent both before and after the files exist.
+    // Subagent ancestry directories (subagent-<name>, with no dot) still count.
+    let mut parents = log_path.components();
+    parents.next_back();
+    !parents.any(|component| {
+        let name = component.as_os_str().as_bytes();
+        name == b"container.log"
+            || name == b"network.jsonl"
+            || name.ends_with(b".stderr")
+            || (name.starts_with(b"subagent-") && name.ends_with(b".log"))
+    })
+}
+
+/// Keep the ignore answer separate from whether the probe-time hasher tree
+/// honors it. Removing temporary directories can change that tree selection;
+/// a later post-cleanup check must never erase a veto observed by the probe.
+#[derive(Default)]
+struct SessionPathIgnore {
+    ignored: bool,
+    honors_ignore: bool,
+}
+
+/// Whether `dir` -- a path inside a build context, possibly not created yet
+/// -- is excluded by a `.gitignore`, `core.excludesFile`, or
+/// `.git/info/exclude` rule, in whichever repository actually owns it: the
+/// build context's own, or a nested one under it, exactly as
+/// [`hash_git_tree`]'s own boundary-crossing honors a nested repository's
+/// rules over its own tree. `false` for a `dir` no repository at all owns,
+/// which [`hash_non_git_context`] hashes whole with no ignore mechanism to
+/// ask about.
+///
+/// `git check-ignore` needs `dir` to exist to answer a directory-only rule
+/// (`/sessions/`) correctly -- asked about a path that is not there yet, it
+/// cannot tell that path would have been a directory. Run the probe from
+/// the containing hasher tree, including nested repositories, so relative
+/// Git routing and rule lookup agree with hashing. `dir` (and any missing
+/// parent) is created first, asked about by
+/// [`check_ignore_at`], and removed back down to whatever already existed,
+/// win or lose: this is a read of the context, not a write to it.
+async fn directory_is_ignored(context: &Path, dir: &Path) -> Result<SessionPathIgnore> {
+    let boundary = deepest_existing_ancestor(dir);
+    // Holds the directories this creates for the rest of the function, and
+    // removes them on the way out whichever way that happens -- including a
+    // caller that races this against a signal and drops the future mid-`await`
+    // in `check_ignore_at`, which runs no code of its own after that point for
+    // an ordinary return to reach.
+    let _guard = if boundary != dir {
+        std::fs::create_dir_all(dir).path_ctx("create directory", dir)?;
+        Some(CreatedDirGuard {
+            dir: dir.to_path_buf(),
+            boundary,
+        })
+    } else {
+        None
+    };
+    check_ignore_at(context, dir, true, _guard.is_some()).await
+}
+
+// Only the parent needs to exist: creating the leaf as a directory would
+// wrongly let a directory-only ignore rule hide the future registry symlink.
+async fn registry_entry_is_ignored(context: &Path, entry: &Path) -> Result<SessionPathIgnore> {
+    let Some(parent) = entry.parent() else {
+        return Ok(SessionPathIgnore::default());
+    };
+    let boundary = deepest_existing_ancestor(parent);
+    let _guard = if boundary != parent {
+        std::fs::create_dir_all(parent).path_ctx("create directory", parent)?;
+        Some(CreatedDirGuard {
+            dir: parent.to_path_buf(),
+            boundary,
+        })
+    } else {
+        None
+    };
+    check_ignore_at(context, entry, false, false).await
+}
+
+/// `dir` itself, or the nearest ancestor already on disk. Always returns
+/// something: the walk ends at a root component, which exists whenever `dir`
+/// does, and `dir` is always absolute here -- it is `session_dir_logical`,
+/// already anchored against the current directory by its caller.
+fn deepest_existing_ancestor(dir: &Path) -> PathBuf {
+    let mut cur = dir;
+    loop {
+        if cur.exists() {
+            return cur.to_path_buf();
+        }
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => return cur.to_path_buf(),
+        }
+    }
+}
+
+/// Undoes what [`directory_is_ignored`] created -- `dir` and each empty
+/// parent above it, stopping the moment `boundary` (what was already there)
+/// is reached -- whenever it drops, ordinary return or an `await` abandoned
+/// mid-probe alike. Best-effort: a directory this cannot remove (another
+/// process raced in under it, say) is left rather than failing or panicking
+/// out of a `Drop`.
+struct CreatedDirGuard {
+    dir: PathBuf,
+    boundary: PathBuf,
+}
+
+impl Drop for CreatedDirGuard {
+    fn drop(&mut self) {
+        let mut cur = self.dir.as_path();
+        while cur != self.boundary {
+            if std::fs::remove_dir(cur).is_err() {
+                break;
+            }
+            match cur.parent() {
+                Some(parent) => cur = parent,
+                None => break,
+            }
+        }
+    }
+}
+
+/// Query a literal tree-relative session path from the containing hasher
+/// tree. Never ask about `.` from inside the candidate: a children-only
+/// wildcard rule can match that spelling. Keep discovery, ignore sources,
+/// and cached paths in the same effective worktree/index view as hashing,
+/// including inherited relative Git routing variables and nested trees.
+///
+/// `--no-index` avoids tracked glob matches suppressing a literal answer.
+/// Missing indexed rules are supplied through a disposable worktree with no
+/// tracked-path gate. The four ambient pathspec modes are pinned off, and
+/// `./` prevents leading-colon magic even after `--`.
+///
+/// A directory-shaped leaf must exist so directory-only rules can match;
+/// future file/symlink leaves remain absent. `created_directory` records
+/// whether the probe created the leaf, for index-safety checks.
+async fn check_ignore_at(
+    context: &Path,
+    dir: &Path,
+    directory: bool,
+    created_directory: bool,
+) -> Result<SessionPathIgnore> {
+    let Some(views) = context_git_trees_at(context, dir).await? else {
+        return Ok(SessionPathIgnore::default());
+    };
+    // An entered tree root is itself a visible build input, not an ignored
+    // descendant. This also avoids querying "." under relative routing.
+    if views.entered.iter().any(|tree| tree == dir) {
+        return Ok(SessionPathIgnore::default());
+    }
+    // A parent listing can retain cached ancestors even when a deeper
+    // tree uses a different effective Git worktree. Check every entered
+    // view, not just the final one. Whole-tree probes are already vetoed;
+    // keep their ignore match only to explain the refusal accurately.
+    if views.honors_ignore {
+        // Git's untracked listing treats real embedded repositories as
+        // opaque, even if the outer cached entry used to be a regular file.
+        // A root fabricated solely by GIT_WORK_TREE=. has no such marker:
+        // its parent view can still enumerate future session outputs.
+        let mut delegated = HashSet::new();
+        for nested in views.entered.iter().skip(1) {
+            let marker = process::try_capture(
+                Cmd::new("git")
+                    .arg("-C")
+                    .arg(context)
+                    .args(["rev-parse", "--resolve-git-dir"])
+                    .arg(nested.join(".git")),
+            )
+            .await?;
+            if marker.status.success() {
+                delegated.insert(nested.clone());
+            }
+        }
+        for cached_tree in &views.entered {
+            if session_path_has_tracked_conflict(
+                context,
+                cached_tree,
+                dir,
+                directory,
+                created_directory,
+                &delegated,
+                &views.entered,
+            )
+            .await?
+            {
+                return Ok(SessionPathIgnore::default());
+            }
+        }
+    }
+    for tree in &views.leaves {
+        if !session_path_is_ignored_in_tree(context, tree, dir, directory).await? {
+            return Ok(SessionPathIgnore::default());
+        }
+    }
+    Ok(SessionPathIgnore {
+        ignored: true,
+        honors_ignore: views.honors_ignore,
+    })
+}
+
+/// Ask each terminal route in its own effective worktree/index view.
+async fn session_path_is_ignored_in_tree(
+    context: &Path,
+    tree: &Path,
+    dir: &Path,
+    directory: bool,
+) -> Result<bool> {
+    let relative = dir.strip_prefix(tree).expect("containing hasher tree");
+    if let Some(mut sources) =
+        missing_ignore_sources(tree, &[relative.as_os_str().as_bytes().to_vec()]).await?
+    {
+        // ls-files loads on-disk ancestor rules above a subdirectory
+        // context, but not absent indexed ancestor ignore files. Do not
+        // synthesize rules that its file listing never applies.
+        let root = std::fs::canonicalize(&sources.root).path_ctx("resolve", &sources.root)?;
+        sources
+            .entries
+            .retain(|(rel, ..)| root.join(rel).starts_with(context));
+        if !sources.entries.is_empty() {
+            let ignored =
+                check_literal_path(tree, &sources, relative.as_os_str().as_bytes(), directory)
+                    .await?;
+            return Ok(ignored);
+        }
+    }
+    let cmd = check_ignore_cmd(tree, relative);
+    let output = process::try_capture(cmd).await?;
+    match output.status.code() {
+        // 0: matched, excluded. 1: no rule matched it. Anything else -- no
+        // repository owns `dir` at all (no ignore mechanism, so nothing is
+        // excluded), or a real git failure -- reads as "not excluded" too: a
+        // failure to answer is not itself an answer of "yes", so the probe
+        // falls through to the conflict this guards, the safe side for a
+        // check that runs before a build rather than blocking one on a `git`
+        // that cannot currently say.
+        Some(0) => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+/// Check the index separately from symlink-referent reachability. A missing
+/// session directory with any tracked descendant joins the hashed directory
+/// set when created, even if the tracked leaf stays deleted. Deleted tracked
+/// ancestors below the configured context become whole-tree inputs when
+/// recreated as directories. Cached entries at or above its root are never
+/// visited by the context listing. An existing
+/// directory can retain unrelated deleted entries, but tracked entries at or
+/// beneath file-shaped outputs can change content or fail stat with ENOTDIR.
+/// Session startup owns session.json, outrig-enter, and the entire logs tree;
+/// keep these names in sync with the CLI session store.
+/// The parent exists while check_ignore_at's caller holds its probe guard.
+async fn session_path_has_tracked_conflict(
+    context: &Path,
+    tree: &Path,
+    path: &Path,
+    directory: bool,
+    created_directory: bool,
+    delegated: &HashSet<PathBuf>,
+    checked: &[PathBuf],
+) -> Result<bool> {
+    // Keep both discovery and listing at the containing hasher tree so all
+    // inherited Git routing variables select the same worktree and index.
+    let root = process::run_capture(
+        Cmd::new("git")
+            .arg("-C")
+            .arg(tree)
+            .args(["rev-parse", "--show-toplevel"]),
+    )
+    .await?;
+    let root = PathBuf::from(OsString::from_vec(
+        root.stdout
+            .strip_suffix(b"\n")
+            .unwrap_or(&root.stdout)
+            .to_vec(),
+    ));
+    let root = std::fs::canonicalize(&root).path_ctx("resolve", &root)?;
+    let relative = path.strip_prefix(&root).map_err(|_| {
+        OutrigError::Configuration(format!(
+            "session path {} is outside its Git worktree {}",
+            path.display(),
+            root.display()
+        ))
+    })?;
+    // Selecting the topmost component includes both deleted indexed
+    // ancestors and the candidate subtree. Filter siblings out below.
+    // --full-name makes every result relative to this repository, never an
+    // enclosing repository that might also have tracked this nested tree.
+    let mut pathspec = OsString::from(":(top,literal)");
+    pathspec.push(
+        relative
+            .components()
+            .next()
+            .expect("nonempty session path")
+            .as_os_str(),
+    );
+    let output = process::run_capture(
+        Cmd::new("git")
+            .env_hidden("GIT_LITERAL_PATHSPECS", "0")
+            .env_hidden("GIT_GLOB_PATHSPECS", "0")
+            .env_hidden("GIT_NOGLOB_PATHSPECS", "0")
+            .env_hidden("GIT_ICASE_PATHSPECS", "0")
+            .arg("-C")
+            .arg(tree)
+            .args(["ls-files", "--cached", "--stage", "--full-name", "-z", "--"])
+            .arg(pathspec),
+    )
+    .await?;
+    let owned = ["session.json", "outrig-enter", "logs"].map(|name| relative.join(name));
+    Ok(output
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|rel| !rel.is_empty())
+        .any(|row| {
+            let Some(tab) = row.iter().position(|byte| *byte == b'\t') else {
+                return false;
+            };
+            let tracked = Path::new(OsStr::from_bytes(&row[tab + 1..]));
+            // A tracked ancestor is walked whole after it becomes a
+            // directory, exposing even otherwise ignored session writes,
+            // but only when the configured context's listing can visit it.
+            let tracked_path = root.join(tracked);
+            (relative.starts_with(tracked)
+                && tracked_path != context
+                && tracked_path.starts_with(context)
+                // Gitlinks and real embedded repositories delegate. A
+                // synthetic worktree root alone does not hide the parent's
+                // untracked inputs.
+                && !(row.starts_with(b"160000 ")
+                    && tracked != relative
+                    && checked.contains(&tracked_path))
+                && !delegated.contains(&tracked_path))
+                || (tracked.starts_with(relative)
+                    && (!directory
+                        || created_directory
+                        || owned.iter().any(|output| tracked.starts_with(output))))
+        }))
+}
+
+/// The literal-path command used by [`check_ignore_at`], split out so its
+/// argv and pathspec-mode overrides can be checked independently of Git.
+fn check_ignore_cmd(tree: &Path, relative: &Path) -> Cmd {
+    let mut literal_name = OsString::from("./");
+    literal_name.push(relative.as_os_str());
+    Cmd::new("git")
+        .env_hidden("GIT_LITERAL_PATHSPECS", "0")
+        .env_hidden("GIT_GLOB_PATHSPECS", "0")
+        .env_hidden("GIT_NOGLOB_PATHSPECS", "0")
+        .env_hidden("GIT_ICASE_PATHSPECS", "0")
+        .arg("-C")
+        .arg(tree)
+        .args(["check-ignore", "--quiet", "--no-index", "--"])
+        .arg(literal_name)
 }
 
 /// Returns `true` iff `tag` already exists in buildah's local image store.
@@ -615,35 +1533,29 @@ pub async fn build_image_for(
 /// The envelope every build path shares, held in one place because its
 /// ordering is the load-bearing part: the guard is armed before the tag can
 /// exist, so the store never holds it unowned, and released strictly *after*
-/// the awaited cleanup -- and only if that worked, per [`discharge`] --
+/// the awaited cleanup -- and only if that worked, per [`discharge_in_order`] --
 /// because a cancellation landing inside that cleanup is the case the guard is
 /// for. Three call sites got that right independently; one is easier to keep
 /// right.
 ///
-/// `build` is handed a list for removals it could not finish and that the
-/// tag's removal has to wait for: buildah will not remove an image a working
-/// container was made from. Those are retried here, awaited and in order, ahead
-/// of the tag's own, so they finish before this returns -- a CLI that exits on
-/// the build's error would take a background reaper, and the `rmi` queued
-/// behind the `rm`, with it. Only what the retries cannot clear is detached.
+/// `build` is handed the [`Owing`] the tag's removal is held in, and registers in it any
+/// working container it creates: buildah will not remove an image a working container was made
+/// from, so that container's removal has to come first. Registering it there -- before the
+/// command that creates it -- rather than in a guard of the build's own is what lets a
+/// *dropped* build future detach the two as one ordered chain; two guards dropping separately
+/// run side by side, and the tag's removal can spend its whole retry budget against a
+/// container whose own is still in flight. On the paths that do reach the end, the removals
+/// are retried here, awaited and in order, so they finish before this returns -- a CLI that
+/// exits on the build's error would take a background reaper, and the `rmi` queued behind the
+/// `rm`, with it. Only what the retries cannot clear is detached.
 async fn into_temp_tag<F>(tag: &ImageTag, transcript: Option<&Transcript>, build: F) -> Result<()>
 where
-    F: AsyncFnOnce(&ImageTag, &mut Vec<Owed>) -> Result<()>,
+    F: AsyncFnOnce(&ImageTag, &mut Owing) -> Result<()>,
 {
     let temp_tag = temporary_build_tag(tag);
-    let temp_owned = temp_tag_guard(&temp_tag);
-    let mut first = Vec::new();
-    let result = build(&temp_tag, &mut first).await;
-    if first.is_empty() {
-        discharge(temp_owned, "image not known", transcript).await;
-    } else {
-        // No lone `rmi` first: it would be refused as in use.
-        first.push(Owed {
-            guard: temp_owned,
-            absent: "image not known",
-        });
-        discharge_in_order(first, transcript).await;
-    }
+    let mut owing = Owing::new(temp_tag_guard(&temp_tag));
+    let result = build(&temp_tag, &mut owing).await;
+    discharge_in_order(owing, transcript).await;
     result
 }
 
@@ -655,15 +1567,16 @@ async fn build_image_with_build_args(
     no_cache: bool,
     build_args: &BTreeMap<String, ResolvedEnvValue>,
 ) -> Result<()> {
-    into_temp_tag(tag, None, async |temp_tag, owed_first| {
+    let before = key_before_build(image, cfg, repo_root, build_args, tag).await?;
+    into_temp_tag(tag, None, async |temp_tag, owing| {
         process::run_streamed_checked(
             build_image_cmd(cfg, repo_root, temp_tag, no_cache, build_args),
             "buildah",
             build_termination(),
         )
         .await?;
-        ensure_key_still_holds(image, cfg, repo_root, build_args, tag).await?;
-        stamp_repo_image_labels(image, temp_tag, tag, cfg.mcp(), no_cache, None, owed_first).await
+        ensure_key_still_holds(image, cfg, repo_root, build_args, tag, &before).await?;
+        stamp_repo_image_labels(image, temp_tag, tag, cfg.mcp(), no_cache, None, owing).await
     })
     .await
 }
@@ -679,7 +1592,8 @@ async fn build_image_logged_with_build_args(
     build_args: &BTreeMap<String, ResolvedEnvValue>,
     output: BuildOutput,
 ) -> Result<()> {
-    into_temp_tag(tag, transcript, async |temp_tag, owed_first| {
+    let before = key_before_build(image, cfg, repo_root, build_args, tag).await?;
+    into_temp_tag(tag, transcript, async |temp_tag, owing| {
         run_shown_or_captured(
             build_image_cmd(cfg, repo_root, temp_tag, no_cache, build_args),
             "buildah",
@@ -688,17 +1602,8 @@ async fn build_image_logged_with_build_args(
             output,
         )
         .await?;
-        ensure_key_still_holds(image, cfg, repo_root, build_args, tag).await?;
-        stamp_repo_image_labels(
-            image,
-            temp_tag,
-            tag,
-            cfg.mcp(),
-            no_cache,
-            transcript,
-            owed_first,
-        )
-        .await
+        ensure_key_still_holds(image, cfg, repo_root, build_args, tag, &before).await?;
+        stamp_repo_image_labels(image, temp_tag, tag, cfg.mcp(), no_cache, transcript, owing).await
     })
     .await
 }
@@ -905,7 +1810,7 @@ pub async fn build_standalone(
     // removing the temporary one leaves the image under the caller's. On the
     // path where the build never reached the tag, it is a real delete --
     // which is what the guard is for.
-    into_temp_tag(tag, None, async |temp_tag, _owed_first| {
+    into_temp_tag(tag, None, async |temp_tag, _owing| {
         // `--label` stays on the build. The cached path commits its labels
         // afterwards because it has to merge the Dockerfile's own against the
         // config's; a standalone project has its whole label set up front.
@@ -1139,7 +2044,7 @@ struct SkopeoInspect {
 
 /// Arm the removal of a build's temporary tag.
 ///
-/// The [`discharge`] after each build is what runs on every path that reaches
+/// The [`discharge_in_order`] after each build is what runs on every path that reaches
 /// it; this covers the paths on which that does not remove the tag. A dropped
 /// future never gets there, since the cleanup is a statement after an
 /// `.await`, and buildah can refuse a removal it does reach. The tag is named
@@ -1260,14 +2165,11 @@ async fn stamp_repo_image_labels(
     config_mcp: &BTreeMap<String, McpServerSpec>,
     no_cache: bool,
     transcript: Option<&Transcript>,
-    owed_first: &mut Vec<Owed>,
+    owing: &mut Owing,
 ) -> Result<()> {
     let inherited = read_image_labels(source_tag, transcript).await?;
     let labels = merged_mcp_config_to_labels(image, &inherited, config_mcp)?;
-    commit_image_with_labels(
-        source_tag, final_tag, &labels, no_cache, transcript, owed_first,
-    )
-    .await
+    commit_image_with_labels(source_tag, final_tag, &labels, no_cache, transcript, owing).await
 }
 
 async fn commit_image_with_labels(
@@ -1276,18 +2178,23 @@ async fn commit_image_with_labels(
     labels: &BTreeMap<String, String>,
     no_cache: bool,
     transcript: Option<&Transcript>,
-    owed_first: &mut Vec<Owed>,
+    owing: &mut Owing,
 ) -> Result<()> {
     let builder = temporary_builder_name();
-    // `outrig-label-<pid>-<nonce>`, so likewise this build's alone.
+    // `outrig-label-<pid>-<nonce>`, so likewise this build's alone. Registered
+    // with the tag's removal rather than held here, ahead of it: a future
+    // dropped anywhere from here on detaches `rm` then `rmi` as one chain.
     // A build cancelled before `buildah from` made the builder removes
     // nothing, which is not a cleanup that failed.
-    let builder_owned = CleanupGuard::arm(
-        Cmd::new("buildah")
-            .arg("rm")
-            .arg(&builder)
-            .absent_is_done("container not known"),
-        Reissue::Safe,
+    owing.owe_before_tag(
+        CleanupGuard::arm(
+            Cmd::new("buildah")
+                .arg("rm")
+                .arg(&builder)
+                .absent_is_done("container not known"),
+            Reissue::Safe,
+        ),
+        "container not known",
     );
     // Whether this call committed `final_tag` itself (`true`) or found another
     // session had already won the race for it (`false`): the two leave the
@@ -1312,65 +2219,132 @@ async fn commit_image_with_labels(
         config = config.arg(&builder);
         run_buildah_capture(config, transcript).await?;
 
-        // Issue #393: two sessions that miss the content-addressed cache for
-        // the same tag at once both reach this commit, and `buildah commit`
-        // over an existing tag re-points it rather than refusing -- so the
-        // loser would overwrite the winner's image with its own
-        // (same-content, later-metadata) copy, leaving the winner's former
-        // image dangling with nothing left pointing at it. Re-probing `final_tag`
-        // immediately before committing to it cannot close the race outright
-        // (the two commits can still interleave), but it does close the far
-        // more common case: one build finished first and is already sitting
-        // there to be seen. Losing this probe means skipping the commit, not
-        // failing the build -- the caller asked for an image at `final_tag`,
-        // and one is there.
-        //
-        // A forced rebuild (`no_cache`) skips the probe and always commits: the
-        // caller asked to replace whatever is at `final_tag`, stale copied
-        // gitignored files and all, and treating another session's unrelated
-        // win as this one's own would silently keep it stale. `no_cache`
-        // callers are rarer and already pay for a full rebuild, so losing the
-        // ordinary race's protection here costs them only the same
-        // re-point-over-an-existing-tag outcome `buildah commit` always had.
-        if !no_cache && probe_cached_logged(final_tag, transcript).await? {
-            return Ok(false);
-        }
-
-        run_buildah_capture(
-            Cmd::new("buildah")
-                .arg("commit")
-                .arg("--rm")
-                .arg("--quiet")
-                .arg(&builder)
-                .arg(final_tag.as_str()),
-            transcript,
-        )
-        .await?;
-        Ok(true)
+        commit_builder(&builder, final_tag, no_cache, transcript).await
     }
     .await;
 
     // `commit --rm` takes the working container on the success path. On
     // every other path -- the race lost above, or a buildah failure -- it is
-    // still there, and the awaited removal reaches it. One buildah refuses is
-    // handed to the caller still armed rather than reissued here: the
-    // caller's `rmi` of the image this container was made from is refused as
-    // in use until the container is gone, so the two are detached as one
-    // chain, `rm` first, and the `rmi` gets its whole retry budget after the
-    // `rm` is done.
-    match result {
-        Ok(true) => builder_owned.release(),
-        Ok(false) | Err(_) => owed_first.extend(
-            try_remove(builder_owned, "container not known", transcript)
-                .await
-                .map(|(guard, _)| Owed {
-                    guard,
-                    absent: "container not known",
-                }),
-        ),
+    // still there, and stays owed: the caller removes it, awaited, ahead of
+    // the `rmi` of the image it was made from, which is refused as in use
+    // until the container is gone.
+    if let Ok(true) = result {
+        owing.release_latest();
     }
     result.map(|_| ())
 }
+
+/// Commit `builder` to `final_tag` unless another build got there first,
+/// retrying a commit that lost a layer under it (#728).
+///
+/// `Ok(true)` means this call committed, `Ok(false)` that it found `final_tag`
+/// already there and left its working container alone for the caller to
+/// remove.
+///
+/// Issue #393: two sessions that miss the content-addressed cache for the same
+/// tag at once both reach this commit, and `buildah commit` over an existing
+/// tag re-points it rather than refusing -- so the loser would overwrite the
+/// winner's image with its own (same-content, later-metadata) copy, leaving the
+/// winner's former image dangling with nothing left pointing at it. Re-probing
+/// `final_tag` immediately before committing to it cannot close the race
+/// outright (the two commits can still interleave), but it does close the far
+/// more common case: one build finished first and is already sitting there to
+/// be seen. Losing this probe means skipping the commit, not failing the build
+/// -- the caller asked for an image at `final_tag`, and one is there.
+///
+/// A forced rebuild (`no_cache`) skips the probe and always commits: the caller
+/// asked to replace whatever is at `final_tag`, stale copied gitignored files
+/// and all, and treating another session's unrelated win as this one's own
+/// would silently keep it stale. `no_cache` callers are rarer and already pay
+/// for a full rebuild, so losing the ordinary race's protection here costs them
+/// only the same re-point-over-an-existing-tag outcome `buildah commit` always
+/// had.
+///
+/// The probe is the loop's own first statement rather than something done once
+/// before it, so every attempt is the probe-then-commit pair #393 asked for:
+/// the backoff below is a window a winner can land in, and a retry that did not
+/// look again would re-point the tag it had just been told to leave alone.
+///
+/// Issue #728, which the retry is for: containers/storage reuses an existing
+/// layer when a commit produces one that is already in the store -- two builds
+/// of the same content, each committing an identical empty top layer, is the
+/// ordinary way to reach that -- and the image record naming it is created
+/// afterwards, not under the same lock. A concurrent removal of the image that
+/// layer belonged to can land in between, and the record is then refused
+/// against a layer that no longer exists. The removals outrig itself issues are
+/// of exactly that shape: every build ends by removing its temporary tag, so
+/// two `outrig build`s on one store can do this to each other, and so can six
+/// e2e tests sharing one.
+///
+/// A retry clears it rather than hitting it again: the layer the commit tried
+/// to reuse is gone from the store now, so the next one creates its own. The
+/// working container survives a failed commit -- `--rm` takes it only once the
+/// commit has worked -- so the retry is the same command again, against the
+/// same container, and is as safe to reissue as the first attempt was. Nothing
+/// else is retried: every other failure is one the caller has to see.
+async fn commit_builder(
+    builder: &str,
+    final_tag: &ImageTag,
+    no_cache: bool,
+    transcript: Option<&Transcript>,
+) -> Result<bool> {
+    let mut backoff = RETRY_BACKOFF;
+    let mut retries_left = COMMIT_RETRIES;
+    loop {
+        if !no_cache && probe_cached_logged(final_tag, transcript).await? {
+            return Ok(false);
+        }
+
+        let commit = Cmd::new("buildah")
+            .arg("commit")
+            .arg("--rm")
+            .arg("--quiet")
+            .arg(builder)
+            .arg(final_tag.as_str());
+        match run_buildah_capture(commit, transcript).await {
+            Ok(()) => return Ok(true),
+            Err(failure) if retries_left > 0 && lost_a_layer(&failure) => {
+                retries_left -= 1;
+                tracing::warn!(
+                    target: "outrig::image",
+                    "a concurrent removal took the layer this commit reused; trying again: \
+                     {failure}"
+                );
+                tokio::time::sleep(backoff).await;
+                backoff *= 2;
+            }
+            Err(failure) => return Err(failure),
+        }
+    }
+}
+
+/// Retries a commit gets against the layer race in [`commit_builder`].
+///
+/// The same shape, and the same reasoning, as [`CLEANUP_RETRIES`]: a transient
+/// loss clears on the attempt after it, and a third failure says the answer is
+/// not going to change -- a store that lost the layer for some other reason is
+/// not one more commits will fix. Separate from it because this is a build's
+/// own work rather than a cleanup it owes, and the two are free to diverge.
+const COMMIT_RETRIES: u8 = 2;
+
+/// Whether `failure` is buildah refusing to record an image because the layer
+/// it would point at went away (measured against buildah 1.33.7, whose wording
+/// is `creating image "<id>": layer not known`).
+///
+/// Matched on the storage layer's sentinel rather than on the whole message:
+/// what precedes it names the container and two ids, none of which are known
+/// here. Should a later buildah reword it, the retry is skipped and the build
+/// fails as it did before this -- never a retry of something else.
+fn lost_a_layer(failure: &OutrigError) -> bool {
+    matches!(
+        failure,
+        OutrigError::Process { stderr_tail, .. } if stderr_tail.contains(LAYER_LOST)
+    )
+}
+
+/// The storage layer's words for an image record that names a layer the store
+/// does not have.
+const LAYER_LOST: &str = "layer not known";
 
 async fn run_buildah_capture(cmd: Cmd, transcript: Option<&Transcript>) -> Result<()> {
     if transcript.is_some() {
@@ -1381,62 +2355,124 @@ async fn run_buildah_capture(cmd: Cmd, transcript: Option<&Transcript>) -> Resul
     Ok(())
 }
 
-/// Run `guard`'s removal now, awaited, and release the guard only if that
-/// left nothing behind; `absent` is the removal's stderr for a target that was
-/// never there.
+/// A removal that is owed, and the stderr [`left_nothing`] reads as its target
+/// already being gone.
+type Owed = (CleanupGuard, &'static str);
+
+/// Every removal a build owes: its working containers, then its temporary tag.
 ///
-/// Otherwise the guard drops armed, and its drop reissues the removal. The
-/// failure is warned about rather than returned: the caller is holding the
-/// build's own result, which a cleanup failure must not replace.
-async fn discharge(guard: CleanupGuard, absent: &str, transcript: Option<&Transcript>) {
-    if let Some((guard, failure)) = try_remove(guard, absent, transcript).await {
-        warn_left_behind(&failure);
-        drop(guard);
+/// One owner for all of them, because they are one obligation with an order --
+/// buildah refuses to remove the tag of an image while a working container made
+/// from it exists. Held separately they drop separately, and a dropped (canceled)
+/// build would reissue each on its own schedule, the `rmi` spending its retries
+/// against a container whose `rm` has not finished. Dropped together, they are
+/// detached as one chain, in order.
+///
+/// A removal leaves this only through [`Owing::release_latest`] or
+/// [`Owing::settle_front`], both after the removal is known to have worked.
+struct Owing {
+    /// Working containers, in the order they were made.
+    before: Vec<Owed>,
+    /// The temporary tag, last. `None` once it is settled.
+    tag: Option<Owed>,
+}
+
+impl Owing {
+    fn new(tag: CleanupGuard) -> Self {
+        Self {
+            before: Vec::new(),
+            tag: Some((tag, "image not known")),
+        }
+    }
+
+    /// Owe `guard`'s removal ahead of the tag's.
+    fn owe_before_tag(&mut self, guard: CleanupGuard, absent: &'static str) {
+        self.before.push((guard, absent));
+    }
+
+    /// The most recent [`Owing::owe_before_tag`] was taken by other means.
+    fn release_latest(&mut self) {
+        if let Some((guard, _)) = self.before.pop() {
+            guard.release();
+        }
+    }
+
+    /// The next removal owed, and whether it is the tag's.
+    fn front(&self) -> Option<(&CleanupGuard, &'static str, bool)> {
+        match self.before.first() {
+            Some((guard, absent)) => Some((guard, absent, false)),
+            None => self
+                .tag
+                .as_ref()
+                .map(|(guard, absent)| (guard, *absent, true)),
+        }
+    }
+
+    /// [`Owing::front`] is gone: stop owing it.
+    fn settle_front(&mut self) {
+        let settled = if self.before.is_empty() {
+            self.tag.take()
+        } else {
+            Some(self.before.remove(0))
+        };
+        if let Some((guard, _)) = settled {
+            guard.release();
+        }
     }
 }
 
-/// A removal that is owed, and the stderr [`left_nothing`] reads as its target
-/// already being gone.
-///
-/// A struct, not a `(CleanupGuard, &'static str)` tuple: [`into_temp_tag`]'s
-/// async closure takes a `&mut Vec<Owed>`, and a lifetime in that argument
-/// type -- even `'static` -- fails the `Send` a spawned session start asks of
-/// every build future, which the compiler checks for any lifetime in its
-/// place. A named type carries none.
-struct Owed {
-    guard: CleanupGuard,
-    absent: &'static str,
+impl Drop for Owing {
+    fn drop(&mut self) {
+        let guards = self.before.drain(..).chain(self.tag.take()).collect();
+        CleanupGuard::detach_chain(guards);
+    }
 }
 
-/// Run each removal in `owed` awaited, in order, retrying a refused one on the
-/// schedule [`supervise`](crate::supervise) gives a detached cleanup, and only
-/// then move on to the next.
+/// Run each removal in `owing` awaited, in order, and only then move on to the
+/// next. A removal buildah refuses is retried on the schedule
+/// [`supervise`](crate::supervise) gives a detached cleanup, except for the
+/// tag's own when nothing ahead of it was refused: a lone `rmi` that fails is
+/// handed to the reaper, which retries it.
 ///
-/// What still will not go after its retries is detached, still in order, so a
-/// later one is not raced against an earlier one that is still owed.
-async fn discharge_in_order(owed: Vec<Owed>, transcript: Option<&Transcript>) {
-    let mut left = Vec::new();
-    for Owed { guard, absent } in owed {
-        let mut guard = Some(guard);
+/// Each stays in `owing` across its awaits, so a cancellation landing in any of
+/// them still detaches what is left as one ordered chain; so does a removal
+/// that will not go after its retries, which stops this so that a later one is
+/// not raced against an earlier one that is still owed. A cleanup failure is
+/// warned about rather than returned: the caller is holding the build's own
+/// result, which it must not replace.
+async fn discharge_in_order(mut owing: Owing, transcript: Option<&Transcript>) {
+    let mut refused = false;
+    while let Some((guard, absent, is_tag)) = owing.front() {
+        let retries = if is_tag && !refused {
+            0
+        } else {
+            CLEANUP_RETRIES
+        };
         let mut backoff = RETRY_BACKOFF;
-        for attempt in 0..=CLEANUP_RETRIES {
-            let Some(owed) = guard.take() else { break };
-            match try_remove(owed, absent, transcript).await {
-                None => {}
-                Some((still_owed, failure)) => {
-                    if attempt == CLEANUP_RETRIES {
+        let mut gone = false;
+        for attempt in 0..=retries {
+            match try_remove(guard, absent, transcript).await {
+                Ok(()) => {
+                    gone = true;
+                    break;
+                }
+                Err(failure) => {
+                    refused = true;
+                    if attempt == retries {
                         warn_left_behind(&failure);
                     } else {
                         tokio::time::sleep(backoff).await;
                         backoff *= 2;
                     }
-                    guard = Some(still_owed);
                 }
             }
         }
-        left.extend(guard);
+        if !gone {
+            // Dropping `owing` detaches this and everything after it, in order.
+            return;
+        }
+        owing.settle_front();
     }
-    CleanupGuard::detach_chain(left);
 }
 
 fn warn_left_behind(failure: &OutrigError) {
@@ -1446,26 +2482,22 @@ fn warn_left_behind(failure: &OutrigError) {
     );
 }
 
-/// One awaited attempt at `guard`'s removal: `None` once it left nothing
-/// behind, otherwise the guard still armed, with why it did.
+/// One awaited attempt at `guard`'s removal: `Ok` once it left nothing
+/// behind, otherwise why it did. The guard is the caller's to release.
 async fn try_remove(
-    guard: CleanupGuard,
+    guard: &CleanupGuard,
     absent: &str,
     transcript: Option<&Transcript>,
-) -> Option<(CleanupGuard, OutrigError)> {
+) -> Result<()> {
     let cmd = guard.removal().clone();
-    let failure = match process::try_capture_logged(cmd.clone(), "buildah", transcript).await {
-        Ok(output) if left_nothing(&output, absent) => {
-            guard.release();
-            return None;
-        }
-        Ok(output) => cmd.process_error(
+    match process::try_capture_logged(cmd.clone(), "buildah", transcript).await {
+        Ok(output) if left_nothing(&output, absent) => Ok(()),
+        Ok(output) => Err(cmd.process_error(
             output.status.code(),
             process::tail_string(&output.stderr, process::STDERR_TAIL_LIMIT),
-        ),
-        Err(e) => e,
-    };
-    Some((guard, failure))
+        )),
+        Err(e) => Err(e),
+    }
 }
 
 /// Whether a removal's output shows its target gone: removed now, or never
@@ -1541,11 +2573,12 @@ fn buildah_build_cmd(
 
 /// Key the build context `ctx`: by [`hash_git_context`] in a git worktree, or
 /// by [`hash_non_git_context`], the same in-process walk, outside one.
-async fn hash_context(ctx: &Path, hasher: &mut blake3::Hasher) -> Result<()> {
+/// Each path read is recorded in `stamps`.
+async fn hash_context(ctx: &Path, hasher: &mut blake3::Hasher, stamps: &mut Stamps) -> Result<()> {
     if is_git_context(ctx).await? {
-        hash_git_context(ctx, hasher).await
+        hash_git_context(ctx, hasher, stamps).await
     } else {
-        hash_non_git_context(ctx, hasher).await
+        hash_non_git_context(ctx, hasher, stamps).await
     }
 }
 
@@ -1589,49 +2622,54 @@ async fn is_worktree_root(dir: &Path) -> Result<bool> {
 /// in it is ignored -- they say nothing about which are build inputs, and the
 /// whole tree counts. A file tracked although a rule matches it, force-added
 /// or committed before the rule, is excluded all the same.
-async fn hash_git_context(ctx: &Path, hasher: &mut blake3::Hasher) -> Result<()> {
-    hash_git_tree(ctx, Path::new(""), hasher).await
+async fn hash_git_context(
+    ctx: &Path,
+    hasher: &mut blake3::Hasher,
+    stamps: &mut Stamps,
+) -> Result<()> {
+    hash_git_tree(ctx, Path::new(""), hasher, stamps, &mut HashMap::new()).await
 }
 
 /// [`hash_git_context`] for `ctx/dir`, a directory git lists from its own
 /// repository: the context itself, or a nested repository in it. Paths are
 /// keyed relative to `ctx/dir`, but symlinks resolve against `ctx`, as buildah
-/// resolves every `COPY` source.
-async fn hash_git_tree(ctx: &Path, dir: &Path, hasher: &mut blake3::Hasher) -> Result<()> {
+/// resolves every `COPY` source. `links` spans the entire context: sorted
+/// listings and recursive walks give each admitted file a deterministic first
+/// path, even when its partner is owned by a different repository.
+async fn hash_git_tree(
+    ctx: &Path,
+    dir: &Path,
+    hasher: &mut blake3::Hasher,
+    stamps: &mut Stamps,
+    links: &mut HardLinks,
+) -> Result<()> {
     let tree = ctx.join(dir);
-    // What the rules admit, tracked or not, and what is tracked although a
-    // rule matches it.
-    let (paths, excluded) = tokio::try_join!(
-        ls_files(&tree, &["--cached", "--others", "--exclude-standard"]),
-        ls_files(&tree, &["--cached", "--ignored", "--exclude-standard"]),
-    )?;
+    let listing = git_tree_listing(&tree).await?;
 
-    // One blocking pass rather than an async round-trip per stat and read:
-    // a context can be a whole checkout.
+    // Read all listed content in one blocking pass rather than an async
+    // round-trip per file: a context can be a whole checkout.
     let (root, base) = (ctx.to_path_buf(), dir.to_path_buf());
-    let entries = tokio::task::spawn_blocking(move || {
+    let (entries, listed_stamps) = tokio::task::spawn_blocking(move || {
         let mut tree = TreeHasher::new(&root);
-        let mut entries = Vec::with_capacity(paths.len());
-        for rel in paths {
-            if let Some((mode, entry)) = tree.listed(&base.join(OsStr::from_bytes(&rel)))? {
-                entries.push((rel, mode, entry));
-            }
+        let mut entries = Vec::with_capacity(listing.entries.len());
+        for (rel, meta) in listing.entries {
+            let entry = tree.listed_with_metadata(&base.join(OsStr::from_bytes(&rel)), &meta)?;
+            entries.push((rel, meta.mode(), entry));
         }
-        Ok::<_, OutrigError>(entries)
+        Ok::<_, OutrigError>((entries, tree.stamps))
     })
     .await
     .expect("context hashing task panicked")?;
+    stamps.extend(listed_stamps);
 
     // Nothing left, or only what a rule excludes: the whole tree counts, and
     // so does its own mode, which `TreeHasher::dir` leaves to a parent.
-    if entries
-        .iter()
-        .all(|(rel, ..)| excluded.binary_search(rel).is_ok())
-    {
+    if listing.whole_tree {
         let root = tokio::fs::symlink_metadata(&tree)
             .await
             .path_ctx("stat", &tree)?;
-        update_record(hasher, b"", root.mode(), &hash_whole_tree(ctx, dir).await?);
+        let digest = hash_whole_tree(ctx, dir, stamps, links).await?;
+        update_record(hasher, b"", root.mode(), &digest);
         return Ok(());
     }
 
@@ -1642,25 +2680,33 @@ async fn hash_git_tree(ctx: &Path, dir: &Path, hasher: &mut blake3::Hasher) -> R
         &["--others", "--ignored", "--exclude-standard", "--directory"],
     )
     .await?;
+    // `ls-files --directory` can report a directory whose *children* are all
+    // ignored as `dir/`, even if `dir` itself is not ignored. Ask Git about
+    // the directories, not their contents, from the same worktree location
+    // used for the listing. A single NUL-delimited query also avoids a Git
+    // process per ignored session from earlier launches.
+    let mut skip = ignored_directories(&tree, &ignored).await?;
     // A nested repository is walked by its own call, under its own rules.
-    let skip: HashSet<Vec<u8>> = ignored
-        .iter()
-        .filter_map(|rel| rel.strip_suffix(b"/"))
-        .chain(
-            entries
-                .iter()
-                .filter(|(.., entry)| matches!(entry, ContextEntry::Dir))
-                .map(|(rel, ..)| rel.strip_suffix(b"/").unwrap_or(rel)),
-        )
-        .map(<[u8]>::to_vec)
-        .collect();
-    let dirs = tokio::task::spawn_blocking(move || context_dirs(&tree, &skip))
-        .await
-        .expect("context hashing task panicked")?;
+    skip.extend(
+        entries
+            .iter()
+            .filter(|(.., entry)| matches!(entry, ContextEntry::Dir))
+            .map(|(rel, ..)| rel.strip_suffix(b"/").unwrap_or(rel).to_vec()),
+    );
+    let (dirs, dir_stamps) = tokio::task::spawn_blocking(move || {
+        let mut stamps = Stamps::default();
+        context_dirs(&tree, &skip, &mut stamps).map(|dirs| (dirs, stamps))
+    })
+    .await
+    .expect("context hashing task panicked")?;
+    stamps.extend(dir_stamps);
 
     for (rel, mode, entry) in entries {
         let digest = match entry {
             ContextEntry::Leaf(digest) => digest,
+            ContextEntry::File(digest, identity) => identity
+                .and_then(|id| earlier_link(links, &dir.join(OsStr::from_bytes(&rel)), id))
+                .map_or(digest, |first| hard_link_digest(&first)),
             ContextEntry::Dir => {
                 let sub_dir = dir.join(OsStr::from_bytes(&rel));
                 // A nested repository or initialized submodule is hashed by
@@ -1671,10 +2717,10 @@ async fn hash_git_tree(ctx: &Path, dir: &Path, hasher: &mut blake3::Hasher) -> R
                 // recursing would never end.
                 if is_worktree_root(&ctx.join(&sub_dir)).await? {
                     let mut sub = blake3::Hasher::new();
-                    Box::pin(hash_git_tree(ctx, &sub_dir, &mut sub)).await?;
+                    Box::pin(hash_git_tree(ctx, &sub_dir, &mut sub, stamps, links)).await?;
                     sub.finalize()
                 } else {
-                    hash_whole_tree(ctx, &sub_dir).await?
+                    hash_whole_tree(ctx, &sub_dir, stamps, links).await?
                 }
             }
         };
@@ -1684,6 +2730,489 @@ async fn hash_git_tree(ctx: &Path, dir: &Path, hasher: &mut blake3::Hasher) -> R
         update_record(hasher, &rel, mode, &NO_CONTENT);
     }
     Ok(())
+}
+
+/// Git's admitted paths, with vanished index entries removed before deciding
+/// whether there are any non-ignored inputs. Both hashing and the session
+/// guard must make this decision over the same set, including tracked files
+/// that now match ignore rules and directories naming nested repositories.
+struct GitTreeListing {
+    entries: Vec<(Vec<u8>, std::fs::Metadata)>,
+    whole_tree: bool,
+}
+
+async fn git_tree_listing(tree: &Path) -> Result<GitTreeListing> {
+    let (paths, excluded) = tokio::try_join!(
+        ls_files(tree, &["--cached", "--others", "--exclude-standard"]),
+        ls_files(tree, &["--cached", "--ignored", "--exclude-standard"]),
+    )?;
+    let tree = tree.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut entries = Vec::with_capacity(paths.len());
+        for rel in paths {
+            let path = tree.join(OsStr::from_bytes(&rel));
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) => entries.push((rel, meta)),
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => return Err(err).path_ctx("stat", path),
+            }
+        }
+        let whole_tree = entries
+            .iter()
+            .all(|(rel, _)| excluded.binary_search(rel).is_ok());
+        Ok(GitTreeListing {
+            entries,
+            whole_tree,
+        })
+    })
+    .await
+    .expect("context listing task panicked")
+}
+
+/// Git's collapsed directory listing also includes unignored parents of
+/// ignored children. Ask about the directories themselves, using one bulk
+/// NUL-delimited query regardless of the number of old session directories.
+///
+/// Normally `--no-index` avoids the tracked-path glob gate: `./cache*` can
+/// name a *literal* directory while also matching a tracked `cache-one`.
+/// When an absent skip-worktree `.gitignore` supplies rules from the index,
+/// use a temporary index containing only those missing ignore sources. That
+/// supplies the complete rule precedence alongside on-disk ignore files and
+/// excludes unrelated tracked files from pathspec matching. An index scan to
+/// discover missing sources is paid once per tree, not once per directory.
+async fn ignored_directories(tree: &Path, listing: &[Vec<u8>]) -> Result<HashSet<Vec<u8>>> {
+    let candidates: Vec<Vec<u8>> = listing
+        .iter()
+        .filter_map(|rel| rel.strip_suffix(b"/"))
+        .map(<[u8]>::to_vec)
+        .collect();
+    if candidates.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let Some(sources) = missing_ignore_sources(tree, &candidates).await? else {
+        return check_ignored_directories(tree, &candidates, None).await;
+    };
+    // A literal wildcard-looking name can match even the retained .gitignore
+    // entry as an indexed pathspec. Query those rare names from a disposable
+    // worktree with all their ancestor rules instead of using any index.
+    let (ordinary, unusual): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .partition(|rel| !rel.iter().any(|b| matches!(b, b'*' | b'?' | b'[')));
+    let mut ignored = if ordinary.is_empty() {
+        HashSet::new()
+    } else {
+        let sparse_index = make_sparse_ignore_index(tree, &sources).await?;
+        let index = sparse_index.path().join("index");
+        check_ignored_directories(tree, &ordinary, Some(&index)).await?
+    };
+    for rel in unusual {
+        if check_literal_path(tree, &sources, &rel, true).await? {
+            ignored.insert(rel);
+        }
+    }
+    Ok(ignored)
+}
+
+/// Missing skip-worktree ignore sources, discovered with one scan of the
+/// repository index no matter how many directory candidates need checking.
+struct MissingIgnoreSources {
+    root: PathBuf,
+    git_dir: OsString,
+    /// (repository-relative path, index-info record, NUL-terminated path).
+    entries: Vec<(PathBuf, Vec<u8>, Vec<u8>)>,
+}
+
+async fn missing_ignore_sources(
+    tree: &Path,
+    candidates: &[Vec<u8>],
+) -> Result<Option<MissingIgnoreSources>> {
+    let root = process::run_capture(
+        Cmd::new("git")
+            .arg("-C")
+            .arg(tree)
+            .args(["rev-parse", "--show-toplevel"]),
+    )
+    .await?;
+    let root = PathBuf::from(OsString::from_vec(
+        root.stdout
+            .strip_suffix(b"\n")
+            .unwrap_or(&root.stdout)
+            .to_vec(),
+    ));
+    // Only ancestor ignore files can affect these exact directory paths.
+    // Filter the index listing *before* statting anything: an inaccessible
+    // skip-worktree source elsewhere in the repository is not a build input.
+    let root_canon = std::fs::canonicalize(&root).path_ctx("resolve", &root)?;
+    let tree_canon = std::fs::canonicalize(tree).path_ctx("resolve", tree)?;
+    let prefix = tree_canon.strip_prefix(&root_canon).map_err(|_| {
+        OutrigError::Configuration(format!(
+            "build context {} is outside its Git worktree {}",
+            tree.display(),
+            root.display()
+        ))
+    })?;
+    let candidate_paths: Vec<_> = candidates
+        .iter()
+        .map(|rel| prefix.join(OsStr::from_bytes(rel)))
+        .collect();
+    // Keep Git anchored at the same context as its original listing:
+    // GIT_DIR can be relative to that cwd. The top-anchored pathspec still
+    // discovers ignore sources above a subdirectory build context.
+    let rows = process::run_capture(
+        Cmd::new("git")
+            .env_hidden("GIT_LITERAL_PATHSPECS", "0")
+            .env_hidden("GIT_GLOB_PATHSPECS", "0")
+            .env_hidden("GIT_NOGLOB_PATHSPECS", "0")
+            .env_hidden("GIT_ICASE_PATHSPECS", "0")
+            .arg("-C")
+            .arg(tree)
+            .args([
+                "ls-files",
+                "--cached",
+                "--full-name",
+                "-t",
+                "--stage",
+                "-z",
+                "--",
+                ":(top,glob)**/.gitignore",
+            ]),
+    )
+    .await?;
+    let mut entries = Vec::new();
+    for row in rows.stdout.split(|b| *b == 0).filter(|row| !row.is_empty()) {
+        let Some(entry) = row.strip_prefix(b"S ") else {
+            continue;
+        };
+        let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let path = &entry[tab + 1..];
+        if !entry[..tab].ends_with(b" 0")
+            || path.rsplit(|b| *b == b'/').next() != Some(b".gitignore")
+        {
+            continue;
+        }
+        let source_rel = Path::new(OsStr::from_bytes(path));
+        if !source_rel.parent().is_some_and(|parent| {
+            candidate_paths
+                .iter()
+                .any(|candidate| candidate.starts_with(parent) && candidate != parent)
+        }) {
+            continue;
+        }
+        let source = root.join(OsStr::from_bytes(path));
+        match std::fs::symlink_metadata(&source) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                // Git does not follow ignore-file symlinks; a skip-worktree
+                // entry can still supply its indexed rules instead.
+            }
+            Ok(_) => continue,
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err).path_ctx("stat", &source),
+        }
+        let mut stage = entry.to_vec();
+        stage.push(0);
+        let mut name = path.to_vec();
+        name.push(0);
+        entries.push((PathBuf::from(OsStr::from_bytes(path)), stage, name));
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    // Index-info paths are repository-root relative. Pin the effective Git
+    // directory before switching cwd: an inherited relative GIT_DIR was
+    // resolved against `tree` by the listings above, not against `root`.
+    let git_dir = process::run_capture(
+        Cmd::new("git")
+            .arg("-C")
+            .arg(tree)
+            .args(["rev-parse", "--absolute-git-dir"]),
+    )
+    .await?;
+    let git_dir = OsString::from_vec(
+        git_dir
+            .stdout
+            .strip_suffix(b"\n")
+            .unwrap_or(&git_dir.stdout)
+            .to_vec(),
+    );
+    Ok(Some(MissingIgnoreSources {
+        root,
+        git_dir,
+        entries,
+    }))
+}
+
+/// Create an index containing only missing ignore files, not tracked build
+/// inputs. Scratch writers cannot use Git's split-index setting: its shared
+/// base expiry could otherwise delete the active repository index's base.
+async fn make_sparse_ignore_index(
+    tree: &Path,
+    sources: &MissingIgnoreSources,
+) -> Result<tempfile::TempDir> {
+    let mut stage = Vec::new();
+    let mut paths = Vec::new();
+    for (_, entry, name) in &sources.entries {
+        stage.extend_from_slice(entry);
+        paths.extend_from_slice(name);
+    }
+    let dir = tempfile::tempdir()?;
+    let index = dir.path().join("index");
+    let mut base = Cmd::new("git")
+        .arg("-C")
+        .arg(&sources.root)
+        .args(["-c", "core.splitIndex=false"])
+        .env_hidden("GIT_DIR", &sources.git_dir)
+        .env_hidden("GIT_WORK_TREE", &sources.root)
+        .env_hidden("GIT_INDEX_FILE", &index);
+    if let Some(common) = std::env::var_os("GIT_COMMON_DIR")
+        && Path::new(&common).is_relative()
+    {
+        base = base.env_hidden("GIT_COMMON_DIR", tree.join(common));
+    }
+    run_git_with_input(
+        base.clone().args(["update-index", "-z", "--index-info"]),
+        &stage,
+        &sources.root,
+    )
+    .await?;
+    run_git_with_input(
+        base.args(["update-index", "-z", "--skip-worktree", "--stdin"]),
+        &paths,
+        &sources.root,
+    )
+    .await?;
+    Ok(dir)
+}
+
+/// Run a Git command with a NUL-delimited input without blocking its output
+/// reader while writing. Nonzero statuses are errors, not ignore nonmatches.
+async fn run_git_with_input(cmd: Cmd, input: &[u8], tree: &Path) -> Result<std::process::Output> {
+    let mut child = process::spawn_stdio(cmd.clone()).await?;
+    let mut stdin = child.stdin.take().expect("piped git stdin");
+    let send = async move {
+        use tokio::io::AsyncWriteExt as _;
+        stdin.write_all(input).await
+    };
+    let (written, output) = tokio::join!(send, child.wait_with_output());
+    let output = output.path_ctx("wait", tree)?;
+    if !output.status.success() {
+        return Err(cmd.process_error(
+            output.status.code(),
+            process::tail_string(&output.stderr, 4096),
+        ));
+    }
+    written.path_ctx("write", tree)?;
+    Ok(output)
+}
+
+/// For a wildcard-looking *literal* name, even the ignore-only index can
+/// match its own `.gitignore` as a tracked glob path and suppress the answer.
+/// Reproduce the candidate's ancestor ignore files in a disposable worktree
+/// and ask Git with `--no-index`: the full rule precedence is retained, but
+/// there are no indexed paths to match the name. This rare route never writes
+/// the real worktree or its index. Session admission also uses this for its
+/// single candidate, which can be directory-shaped or a future file/symlink.
+async fn check_literal_path(
+    tree: &Path,
+    sources: &MissingIgnoreSources,
+    rel: &[u8],
+    directory: bool,
+) -> Result<bool> {
+    let original_root = std::fs::canonicalize(&sources.root).path_ctx("resolve", &sources.root)?;
+    let original_tree = std::fs::canonicalize(tree).path_ctx("resolve", tree)?;
+    let target = original_tree.join(OsStr::from_bytes(rel));
+    let relative = target.strip_prefix(&original_root).map_err(|_| {
+        OutrigError::Configuration(format!(
+            "build context {} is outside its Git worktree {}",
+            tree.display(),
+            sources.root.display()
+        ))
+    })?;
+    let temp = tempfile::tempdir()?;
+    let parent = relative.parent().unwrap_or(Path::new(""));
+    for ancestor in parent.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let dest = temp.path().join(ancestor);
+        std::fs::create_dir_all(&dest).path_ctx("create directory", &dest)?;
+        let source = original_root.join(ancestor).join(".gitignore");
+        let meta = match std::fs::symlink_metadata(&source) {
+            Ok(meta) => Some(meta),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(err).path_ctx("stat", &source),
+        };
+        let bytes = if meta.as_ref().is_some_and(|meta| meta.is_file()) {
+            match std::fs::read(&source) {
+                Ok(bytes) => Some(bytes),
+                // Git warns and proceeds without a rule when it cannot open
+                // an ancestor ignore file; it does not refuse the build key.
+                Err(err) if err.kind() == ErrorKind::PermissionDenied => None,
+                Err(err) => return Err(err).path_ctx("read", &source),
+            }
+        } else if meta.is_none()
+            || meta
+                .as_ref()
+                .is_some_and(|meta| meta.file_type().is_symlink())
+        {
+            let name = ancestor.join(".gitignore");
+            if let Some((_, stage, _)) = sources.entries.iter().find(|(path, ..)| path == &name) {
+                let oid = stage
+                    .split(|b| *b == b' ')
+                    .nth(1)
+                    .expect("index stage has object id");
+                Some(
+                    process::run_capture(
+                        Cmd::new("git")
+                            .arg("-C")
+                            .arg(tree)
+                            .args(["cat-file", "blob"])
+                            .arg(OsStr::from_bytes(oid)),
+                    )
+                    .await?
+                    .stdout,
+                )
+            } else {
+                None
+            }
+        } else {
+            // Git does not read a directory or another nonregular ignore
+            // source as a file. In particular, never follow a symlink to a
+            // FIFO (or try to read a directory).
+            None
+        };
+        if let Some(bytes) = bytes {
+            let file = dest.join(".gitignore");
+            std::fs::write(&file, bytes).path_ctx("write", &file)?;
+        }
+    }
+    // A relative core.excludesFile is resolved against the original worktree
+    // by Git. Preserve its effective path before pointing Git at `temp`.
+    let exclude_cmd = Cmd::new("git")
+        // GIT_CONFIG applies only to `git config`, not the ls-files and
+        // check-ignore invocations whose effective rules we are mirroring.
+        .env_remove_hidden("GIT_CONFIG")
+        .arg("-C")
+        .arg(tree)
+        .args(["config", "--path", "--get", "core.excludesFile"]);
+    let exclude = process::try_capture(exclude_cmd.clone()).await?;
+    let exclude_path = match exclude.status.code() {
+        Some(0) => {
+            let path = PathBuf::from(OsString::from_vec(
+                exclude
+                    .stdout
+                    .strip_suffix(b"\n")
+                    .unwrap_or(&exclude.stdout)
+                    .to_vec(),
+            ));
+            Some(if path.is_relative() {
+                sources.root.join(path)
+            } else {
+                path
+            })
+        }
+        Some(1) => None,
+        _ => {
+            return Err(exclude_cmd.process_error(
+                exclude.status.code(),
+                process::tail_string(&exclude.stderr, 4096),
+            ));
+        }
+    };
+    let mut cmd = Cmd::new("git")
+        .env_hidden("GIT_DIR", &sources.git_dir)
+        .env_hidden("GIT_WORK_TREE", temp.path())
+        .env_hidden("GIT_LITERAL_PATHSPECS", "0")
+        .env_hidden("GIT_GLOB_PATHSPECS", "0")
+        .env_hidden("GIT_NOGLOB_PATHSPECS", "0")
+        .env_hidden("GIT_ICASE_PATHSPECS", "0")
+        .arg("-C")
+        .arg(temp.path());
+    if let Some(common) = std::env::var_os("GIT_COMMON_DIR")
+        && Path::new(&common).is_relative()
+    {
+        cmd = cmd.env_hidden("GIT_COMMON_DIR", tree.join(common));
+    }
+    if let Some(path) = exclude_path {
+        let mut override_arg = OsString::from("core.excludesFile=");
+        override_arg.push(path);
+        cmd = cmd.arg("-c").arg(override_arg);
+    }
+    for variable in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"] {
+        if let Some(path) = std::env::var_os(variable)
+            && Path::new(&path).is_relative()
+        {
+            cmd = cmd.env_hidden(variable, sources.root.join(path));
+        }
+    }
+    cmd = cmd.args(["check-ignore", "--no-index", "-z", "--stdin"]);
+    // Directory-only rules need a directory-shaped candidate on disk. For
+    // a future registry symlink, leave the leaf absent (file-shaped).
+    if directory {
+        let candidate = temp.path().join(relative);
+        std::fs::create_dir_all(&candidate).path_ctx("create directory", &candidate)?;
+    }
+    let path = relative.as_os_str().as_bytes().to_vec();
+    Ok(
+        query_ignored_paths(cmd, std::slice::from_ref(&path), temp.path())
+            .await?
+            .contains(&path),
+    )
+}
+
+async fn check_ignored_directories(
+    tree: &Path,
+    candidates: &[Vec<u8>],
+    index: Option<&Path>,
+) -> Result<HashSet<Vec<u8>>> {
+    let mut cmd = Cmd::new("git")
+        .env_hidden("GIT_LITERAL_PATHSPECS", "0")
+        .env_hidden("GIT_GLOB_PATHSPECS", "0")
+        .env_hidden("GIT_NOGLOB_PATHSPECS", "0")
+        .env_hidden("GIT_ICASE_PATHSPECS", "0")
+        .arg("-C")
+        .arg(tree)
+        .arg("check-ignore");
+    if let Some(index) = index {
+        cmd = cmd.env_hidden("GIT_INDEX_FILE", index);
+    } else {
+        cmd = cmd.arg("--no-index");
+    }
+    cmd = cmd.args(["-z", "--stdin"]);
+    query_ignored_paths(cmd, candidates, tree).await
+}
+
+/// Run `check-ignore` with literal directory spellings. Exit code 1 is an
+/// ordinary nonmatch; every other failure propagates.
+async fn query_ignored_paths(
+    cmd: Cmd,
+    candidates: &[Vec<u8>],
+    tree: &Path,
+) -> Result<HashSet<Vec<u8>>> {
+    let mut child = process::spawn_stdio(cmd.clone()).await?;
+    let mut stdin = child.stdin.take().expect("piped git stdin");
+    let input = async move {
+        use tokio::io::AsyncWriteExt as _;
+        for rel in candidates {
+            stdin.write_all(b"./").await?;
+            stdin.write_all(rel).await?;
+            stdin.write_all(b"\0").await?;
+        }
+        Ok::<_, std::io::Error>(())
+    };
+    let (written, output) = tokio::join!(input, child.wait_with_output());
+    let output = output.path_ctx("wait", tree)?;
+    if !matches!(output.status.code(), Some(0 | 1)) {
+        return Err(cmd.process_error(
+            output.status.code(),
+            process::tail_string(&output.stderr, 4096),
+        ));
+    }
+    written.path_ctx("write", tree)?;
+    Ok(output
+        .stdout
+        .split(|b| *b == 0)
+        .filter_map(|rel| rel.strip_prefix(b"./"))
+        .map(<[u8]>::to_vec)
+        .collect())
 }
 
 /// One entry of the context stream. Everything after the NUL-terminated path is
@@ -1706,8 +3235,13 @@ const NO_CONTENT: blake3::Hash = blake3::Hash::from_bytes([0; 32]);
 ///
 /// `skip` holds the paths, relative to `tree`, that are not walked: directories
 /// the rules exclude, and those a nested repository or submodule owns. `.git`
-/// and symlinks are not walked either.
-fn context_dirs(tree: &Path, skip: &HashSet<Vec<u8>>) -> Result<Vec<(Vec<u8>, u32)>> {
+/// and symlinks are not walked either. Each directory listed is recorded in
+/// `stamps`.
+fn context_dirs(
+    tree: &Path,
+    skip: &HashSet<Vec<u8>>,
+    stamps: &mut Stamps,
+) -> Result<Vec<(Vec<u8>, u32)>> {
     let mut dirs = Vec::new();
     // Next to visit last, so names come out sorted.
     let mut pending = vec![Vec::new()];
@@ -1718,6 +3252,7 @@ fn context_dirs(tree: &Path, skip: &HashSet<Vec<u8>>) -> Result<Vec<(Vec<u8>, u3
         let Some(meta) = unless_denied(std::fs::symlink_metadata(&path), "stat", &path)? else {
             continue;
         };
+        stamps.record(&path, &meta);
         dirs.push((rel.clone(), meta.mode()));
 
         // Keyed but not opened, as `git ls-files` does.
@@ -1796,23 +3331,41 @@ async fn ls_files(tree: &Path, flags: &[&str]) -> Result<Vec<Vec<u8>>> {
 
 /// `ctx/dir` whole, ignored files and all, by [`TreeHasher::dir`]. From the
 /// context's own root (an empty `dir`) the walk is [`TreeHasher::whole`].
-async fn hash_whole_tree(ctx: &Path, dir: &Path) -> Result<blake3::Hash> {
+/// `ctx/dir` and everything the walk meets are recorded in `stamps`.
+async fn hash_whole_tree(
+    ctx: &Path,
+    dir: &Path,
+    stamps: &mut Stamps,
+    links: &mut HardLinks,
+) -> Result<blake3::Hash> {
     let (root, dir) = (ctx.to_path_buf(), dir.to_path_buf());
-    tokio::task::spawn_blocking(move || {
+    let first_links = std::mem::take(links);
+    let (digest, walked, first_links) = tokio::task::spawn_blocking(move || {
         let mut tree = if dir.as_os_str().is_empty() {
             TreeHasher::whole(&root)
         } else {
             TreeHasher::new(&root)
         };
-        tree.dir(&dir)
+        tree.hard_links = Some(first_links);
+        let top = root.join(&dir);
+        let meta = std::fs::symlink_metadata(&top).path_ctx("stat", &top)?;
+        tree.stamps.record(&top, &meta);
+        Ok::<_, OutrigError>((tree.dir(&dir)?, tree.stamps, tree.hard_links.unwrap()))
     })
     .await
-    .expect("context hashing task panicked")
+    .expect("context hashing task panicked")?;
+    stamps.extend(walked);
+    *links = first_links;
+    Ok(digest)
 }
 
 /// What one listed path contributes to [`hash_git_context`].
 enum ContextEntry {
-    /// Anything but a directory, hashed in the blocking pass.
+    /// A regular file's content and, if multiply linked, its device and inode.
+    /// Topology is applied only when the caller admits the entry, not during
+    /// speculative hashing or symlink resolution.
+    File(blake3::Hash, Option<(u64, u64)>),
+    /// Anything but a regular file or directory, hashed in the blocking pass.
     Leaf(blake3::Hash),
     /// A directory git lists as one entry: a submodule or nested repository.
     Dir,
@@ -1824,26 +3377,41 @@ enum ContextEntry {
 ///
 /// `COPY <link>` copies a link's referent, which git may never list (ignored,
 /// or under `.git`) and which may hold more links, so every link is followed
-/// wherever it is met. A referent is hashed once; a link back into one still
-/// being hashed is a loop, and counts by its text alone.
+/// wherever it is met. Content is hashed once whether reached through a link
+/// or ordinary descent; a link back into a directory still being hashed is a
+/// loop, and counts by its text alone. Ordinary descent closing a cycle
+/// contributes only the directory's mode.
 ///
 /// A walk of the whole context, [`Self::whole`], follows no link: it meets the
 /// referent in its own place anyway, and following into it from every link
 /// that points at an ancestor would hash a subtree again for each.
 struct TreeHasher<'a> {
     ctx: &'a Path,
-    /// Mode and digest of each referent hashed so far, by context-relative
-    /// path.
-    done: HashMap<PathBuf, (u32, blake3::Hash)>,
-    /// Referents being hashed now.
+    /// Metadata and content digest of each entry hashed so far, by
+    /// context-relative path. Never stores hard-link topology digests.
+    done: HashMap<PathBuf, (Stamp, blake3::Hash)>,
+    /// Multiply linked regular files under each referent directory, in walk
+    /// order. Metadata-only summaries can be reused across overlapping
+    /// referents; topology digests cannot, since each needs its own first links.
+    referent_files: HashMap<PathBuf, LinkedFiles>,
+    /// Completed directory digests indexed by physical identity and written route.
+    routed_done: HashMap<(PathBuf, PathBuf), blake3::Hash>,
+    routed_physical: HashSet<PathBuf>,
+    extra_directory_routes: usize,
+    route_sensitive: HashMap<PathBuf, bool>,
+    /// Directories and other referents being hashed now, by either route.
     active: HashSet<PathBuf>,
-    /// Set for a walk of the whole context: the first path each file with more
-    /// than one link was met at, by device and inode. buildah keeps a `COPY
-    /// .`'s hard links, so a later link to a file is keyed as such, not by
-    /// bytes a pair of copies would share. Only the one walk, in name order,
-    /// makes "first" mean something; a referent hashed from the middle of
-    /// another walk would not.
-    whole: Option<HashMap<(u64, u64), PathBuf>>,
+    /// First admitted path per multiply linked regular file. Shared across
+    /// git recursion and whole-subtree walks; never used for symlink referents.
+    hard_links: Option<HardLinks>,
+    /// Whole-context walks meet referents in place, so need not follow links.
+    follow_links: bool,
+    /// Every path met, as [`Self::entry`] met it.
+    stamps: Stamps,
+    #[cfg(test)]
+    file_reads: HashMap<PathBuf, usize>,
+    #[cfg(test)]
+    dir_reads: HashMap<PathBuf, usize>,
 }
 
 impl<'a> TreeHasher<'a> {
@@ -1851,8 +3419,19 @@ impl<'a> TreeHasher<'a> {
         Self {
             ctx,
             done: HashMap::new(),
+            referent_files: HashMap::new(),
+            routed_done: HashMap::new(),
+            routed_physical: HashSet::new(),
+            extra_directory_routes: 0,
+            route_sensitive: HashMap::new(),
             active: HashSet::new(),
-            whole: None,
+            hard_links: None,
+            follow_links: true,
+            stamps: Stamps::default(),
+            #[cfg(test)]
+            file_reads: HashMap::new(),
+            #[cfg(test)]
+            dir_reads: HashMap::new(),
         }
     }
 
@@ -1860,7 +3439,8 @@ impl<'a> TreeHasher<'a> {
     /// is met once, in name order.
     fn whole(ctx: &'a Path) -> Self {
         Self {
-            whole: Some(HashMap::new()),
+            hard_links: Some(HashMap::new()),
+            follow_links: false,
             ..Self::new(ctx)
         }
     }
@@ -1869,6 +3449,7 @@ impl<'a> TreeHasher<'a> {
     /// longer has: a tracked file deleted without `git rm`, which buildah does
     /// not see either. A directory is left to the caller, which asks git
     /// whether it is a repository of its own.
+    #[cfg(test)]
     fn listed(&mut self, rel: &Path) -> Result<Option<(u32, ContextEntry)>> {
         let path = self.ctx.join(rel);
         let meta = match std::fs::symlink_metadata(&path) {
@@ -1876,12 +3457,25 @@ impl<'a> TreeHasher<'a> {
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err).path_ctx("stat", path),
         };
+        Ok(Some((meta.mode(), self.listed_with_metadata(rel, &meta)?)))
+    }
+
+    fn listed_with_metadata(
+        &mut self,
+        rel: &Path,
+        meta: &std::fs::Metadata,
+    ) -> Result<ContextEntry> {
         let entry = if meta.is_dir() {
             ContextEntry::Dir
+        } else if meta.is_file() {
+            ContextEntry::File(
+                self.entry(rel, meta)?,
+                (meta.nlink() > 1).then(|| (meta.dev(), meta.ino())),
+            )
         } else {
-            ContextEntry::Leaf(self.entry(rel, &meta)?)
+            ContextEntry::Leaf(self.entry(rel, meta)?)
         };
-        Ok(Some((meta.mode(), entry)))
+        Ok(entry)
     }
 
     /// `ctx/rel` by what it is: a file by its content, a symlink by
@@ -1889,11 +3483,32 @@ impl<'a> TreeHasher<'a> {
     /// device by nothing -- its mode says which, and opening a FIFO would
     /// block.
     fn entry(&mut self, rel: &Path, meta: &std::fs::Metadata) -> Result<blake3::Hash> {
+        self.stamps.record(&self.ctx.join(rel), meta);
         let file_type = meta.file_type();
         if file_type.is_file() {
             match self.earlier_link(rel, meta) {
                 Some(first) => Ok(hard_link_digest(&first)),
-                None => hash_file(&self.ctx.join(rel)),
+                None => {
+                    // A listed file can also be met under a directory referent.
+                    // Only content digests are reusable, not topology records.
+                    // A newer stamp must not be paired with older content.
+                    if self.hard_links.is_none()
+                        && let Some((stamp, digest)) = self.done.get(rel)
+                        && *stamp == Stamp::of(meta)
+                    {
+                        return Ok(*digest);
+                    }
+                    #[cfg(test)]
+                    {
+                        *self.file_reads.entry(rel.to_path_buf()).or_default() += 1;
+                    }
+                    let digest = hash_file(&self.ctx.join(rel))?;
+                    if self.hard_links.is_none() {
+                        self.done
+                            .insert(rel.to_path_buf(), (Stamp::of(meta), digest));
+                    }
+                    Ok(digest)
+                }
             }
         } else if file_type.is_symlink() {
             self.link(rel)
@@ -1904,27 +3519,179 @@ impl<'a> TreeHasher<'a> {
         }
     }
 
-    /// Where a whole-context walk first met the regular file `meta` describes,
+    /// Where the context walk first met the regular file `meta` describes,
     /// when `rel` is a later link to it. A file whose other links are outside
     /// the context, or that has none, has no earlier one: nothing `COPY` sees
     /// tells it from a plain file.
     fn earlier_link(&mut self, rel: &Path, meta: &std::fs::Metadata) -> Option<PathBuf> {
-        let first_links = self.whole.as_mut()?;
         if meta.nlink() < 2 {
             return None;
         }
-        match first_links.entry((meta.dev(), meta.ino())) {
-            Entry::Occupied(first) => Some(first.get().clone()),
-            Entry::Vacant(slot) => {
-                slot.insert(rel.to_path_buf());
-                None
-            }
-        }
+        earlier_link(self.hard_links.as_mut()?, rel, (meta.dev(), meta.ino()))
     }
 
     /// Each entry of the directory `ctx/rel`, by name, mode, and digest.
     fn dir(&mut self, rel: &Path) -> Result<blake3::Hash> {
-        let path = self.ctx.join(rel);
+        if !self.follow_links {
+            return self.dir_entries(rel, None);
+        }
+        if self.hard_links.is_none()
+            && let Some((_, digest)) = self.done.get(rel)
+        {
+            return Ok(*digest);
+        }
+        // A link can enter an ancestor that ordinary descent has not met yet.
+        // Its walk back down then closes the cycle at an active directory;
+        // that entry contributes its mode alone, not another subtree walk.
+        if !self.active.insert(rel.to_path_buf()) {
+            return Ok(NO_CONTENT);
+        }
+        let result = self.dir_entries(rel, None);
+        self.active.remove(rel);
+        let digest = result?;
+        if self.hard_links.is_none() {
+            let path = self.ctx.join(rel);
+            let meta = std::fs::symlink_metadata(&path).path_ctx("stat", &path)?;
+            self.done
+                .insert(rel.to_path_buf(), (Stamp::of(&meta), digest));
+        }
+        Ok(digest)
+    }
+
+    /// An alias cannot affect a tree with no reachable relative links.
+    /// Include absolute directory-link referents in the scan: relative links
+    /// beneath them still resolve from COPY's route. A physical visited set
+    /// bounds cycles and shared absolute-link DAGs without expanding routes.
+    fn is_route_sensitive(&mut self, rel: &Path) -> Result<bool> {
+        match self.scan_route_sensitivity(rel) {
+            // An inaccessible optional referent might contain relative links.
+            // Do not let this optimization fail before the actual walk can
+            // encode it as inaccessible (or report a required input's error).
+            Err(OutrigError::Path { source, .. })
+                if source.kind() == ErrorKind::PermissionDenied =>
+            {
+                self.route_sensitive.insert(rel.to_path_buf(), true);
+                Ok(true)
+            }
+            result => result,
+        }
+    }
+
+    fn scan_route_sensitivity(&mut self, rel: &Path) -> Result<bool> {
+        let mut pending = vec![rel.to_path_buf()];
+        let mut visited = HashSet::new();
+        let mut parents: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+        while let Some(dir) = pending.pop() {
+            if let Some(sensitive) = self.route_sensitive.get(&dir) {
+                if *sensitive {
+                    self.cache_sensitive_routes(dir, &parents);
+                    return Ok(true);
+                }
+                continue;
+            }
+            if !visited.insert(dir.clone()) {
+                continue;
+            }
+            let path = self.ctx.join(&dir);
+            for entry in std::fs::read_dir(&path).path_ctx("read", &path)? {
+                let entry = entry.path_ctx("read", &path)?;
+                let child = dir.join(entry.file_name());
+                let path = self.ctx.join(&child);
+                let meta = std::fs::symlink_metadata(&path).path_ctx("stat", &path)?;
+                if meta.is_dir() {
+                    parents.entry(child.clone()).or_default().push(dir.clone());
+                    pending.push(child);
+                } else if meta.file_type().is_symlink() {
+                    let target = std::fs::read_link(&path).path_ctx("read", &path)?;
+                    if !target.is_absolute() {
+                        self.cache_sensitive_routes(dir, &parents);
+                        return Ok(true);
+                    }
+                    for terminal in [true, false] {
+                        if let Some(referent) =
+                            resolve_context_path(self.ctx, &child, &mut self.stamps, terminal)
+                            && std::fs::symlink_metadata(self.ctx.join(&referent))
+                                .is_ok_and(|meta| meta.is_dir())
+                        {
+                            parents
+                                .entry(referent.clone())
+                                .or_default()
+                                .push(dir.clone());
+                            pending.push(referent);
+                        }
+                    }
+                }
+            }
+        }
+        // No node in this reachable graph can reach a relative link. Cache
+        // all of them, but never cache a partial negative result from a cycle.
+        for dir in visited {
+            self.route_sensitive.insert(dir, false);
+        }
+        Ok(false)
+    }
+
+    /// Every reverse-reachable parent has a proven path to a relative link.
+    /// Cache the whole proof, not just the scan root, so routed descent does
+    /// not rescan each suffix of a deep directory chain.
+    fn cache_sensitive_routes(&mut self, dir: PathBuf, parents: &HashMap<PathBuf, Vec<PathBuf>>) {
+        let mut pending = vec![dir];
+        let mut visited = HashSet::new();
+        while let Some(dir) = pending.pop() {
+            if !visited.insert(dir.clone()) {
+                continue;
+            }
+            self.route_sensitive.insert(dir.clone(), true);
+            if let Some(parents) = parents.get(&dir) {
+                pending.extend(parents.iter().cloned());
+            }
+        }
+    }
+
+    /// Walk a directory by the name COPY used, retaining that route for nested
+    /// relative links. `physical` tracks the corresponding directory without
+    /// aliases so both interpretations of a nested link are keyed.
+    fn dir_routed(&mut self, rel: &Path, physical: &Path) -> Result<blake3::Hash> {
+        if !self.is_route_sensitive(physical)? {
+            return Ok(self
+                .referent(physical.to_path_buf())?
+                .map(|(_, digest)| digest)
+                .unwrap_or(NO_CONTENT));
+        }
+        let key = (rel.to_path_buf(), physical.to_path_buf());
+        if let Some(digest) = self.routed_done.get(&key) {
+            return Ok(*digest);
+        }
+        // Different written routes can select different relative referents.
+        // A branching symlink DAG can therefore have exponentially many
+        // semantic routes. Refuse it rather than hang or silently omit inputs.
+        const MAX_ROUTES: usize = 512;
+        if self.routed_physical.contains(physical) && self.extra_directory_routes >= MAX_ROUTES {
+            let path = self.ctx.join(physical);
+            return Err(std::io::Error::other("too many symlink directory routes"))
+                .path_ctx("hash", &path);
+        }
+        if !self.active.insert(physical.to_path_buf()) {
+            return Ok(NO_CONTENT);
+        }
+        // Always read through the context-rooted physical path. The lexical
+        // name is only for resolving relative targets inside the directory.
+        let result = self.dir_entries(rel, Some(physical));
+        self.active.remove(physical);
+        let digest = result?;
+        if !self.routed_physical.insert(physical.to_path_buf()) {
+            self.extra_directory_routes += 1;
+        }
+        self.routed_done.insert(key, digest);
+        Ok(digest)
+    }
+
+    fn dir_entries(&mut self, rel: &Path, physical: Option<&Path>) -> Result<blake3::Hash> {
+        #[cfg(test)]
+        {
+            *self.dir_reads.entry(rel.to_path_buf()).or_default() += 1;
+        }
+        let path = self.ctx.join(physical.unwrap_or(rel));
         let mut names = std::fs::read_dir(&path)
             .and_then(|entries| {
                 entries
@@ -1936,10 +3703,11 @@ impl<'a> TreeHasher<'a> {
 
         let mut hasher = blake3::Hasher::new();
         for name in names {
-            let rel = rel.join(&name);
-            let path = self.ctx.join(&rel);
+            let child = rel.join(&name);
+            let physical_child = physical.map(|p| p.join(&name));
+            let path = self.ctx.join(physical_child.as_deref().unwrap_or(&child));
             let meta = std::fs::symlink_metadata(&path).path_ctx("stat", &path)?;
-            let digest = self.entry(&rel, &meta)?;
+            let digest = self.entry_routed(&child, &meta, physical_child.as_deref())?;
             update_record(&mut hasher, name.as_bytes(), meta.mode(), &digest);
         }
         Ok(hasher.finalize())
@@ -1948,38 +3716,307 @@ impl<'a> TreeHasher<'a> {
     /// The symlink `ctx/rel`: its text, as `COPY .` keeps it, then the mode
     /// and digest of what `COPY <link>` copies in its place, if anything.
     fn link(&mut self, rel: &Path) -> Result<blake3::Hash> {
-        let path = self.ctx.join(rel);
+        self.link_routed(rel, None)
+    }
+
+    fn entry_routed(
+        &mut self,
+        rel: &Path,
+        meta: &std::fs::Metadata,
+        physical: Option<&Path>,
+    ) -> Result<blake3::Hash> {
+        let Some(physical) = physical else {
+            return self.entry(rel, meta);
+        };
+        self.stamps.record(&self.ctx.join(physical), meta);
+        if meta.is_dir() {
+            self.dir_routed(rel, physical)
+        } else if meta.file_type().is_symlink() {
+            self.link_routed(rel, Some(physical))
+        } else if meta.is_file() {
+            // A referent does not participate in admitted hard-link topology.
+            if let Some((stamp, digest)) = self.done.get(physical)
+                && *stamp == Stamp::of(meta)
+            {
+                return Ok(*digest);
+            }
+            #[cfg(test)]
+            {
+                *self.file_reads.entry(physical.to_path_buf()).or_default() += 1;
+            }
+            let digest = hash_file(&self.ctx.join(physical))?;
+            self.done
+                .insert(physical.to_path_buf(), (Stamp::of(meta), digest));
+            Ok(digest)
+        } else {
+            Ok(NO_CONTENT)
+        }
+    }
+
+    /// The symlink written as `rel`, read from `physical` when a directory alias
+    /// routed the walk there (`None` when `rel` is also where it lives).
+    ///
+    /// A routed link has two referents: the lexical one `COPY` reads, resolved
+    /// from the written route, and the physical one a walk without the alias
+    /// would read. Each is a slot of the digest, framed by its tag and whether
+    /// it exists, so equal referents in different places, or only one of them
+    /// existing, never produce the same bytes. A link met in place has one
+    /// terminal referent and nothing to confuse it with, so it keeps its
+    /// unframed record. If intermediate traversal selects another directory,
+    /// a domain-separated record also covers that directory under `rel`.
+    fn link_routed(&mut self, rel: &Path, physical: Option<&Path>) -> Result<blake3::Hash> {
+        let path = self.ctx.join(physical.unwrap_or(rel));
         let target = std::fs::read_link(&path).path_ctx("read", &path)?;
         let mut hasher = blake3::Hasher::new();
         hasher.update(target.as_os_str().as_bytes());
         hasher.update(b"\0");
-        if self.whole.is_none()
-            && let Some(referent) = resolve_in_context(self.ctx, rel)
-            && let Some((mode, digest)) = self.referent(referent)?
+        if !self.follow_links {
+            return Ok(hasher.finalize());
+        }
+        let lexical = 'slot: {
+            let resolved = if physical.is_some() {
+                resolve_written_target(self.ctx, rel, &target, &mut self.stamps)
+            } else {
+                resolve_in_context(self.ctx, rel, &mut self.stamps)
+            };
+            let Some(referent) = resolved else {
+                break 'slot None;
+            };
+            self.referent_routed(referent.clone(), rel)?
+                .map(|(mode, digest)| (referent, mode, digest))
+        };
+        if let Some(physical) = physical {
+            self.update_slot(&mut hasher, b'L', lexical.as_ref())?;
+            let physical = 'slot: {
+                // Where the alias leads nowhere new, the lexical slot is all there is.
+                if physical == rel {
+                    break 'slot None;
+                }
+                let Some(referent) = resolve_in_context(self.ctx, physical, &mut self.stamps)
+                else {
+                    break 'slot None;
+                };
+                self.referent(referent.clone())?
+                    .map(|(mode, digest)| (referent, mode, digest))
+            };
+            self.update_slot(&mut hasher, b'P', physical.as_ref())?;
+        } else if let Some(lexical) = &lexical {
+            self.update_referent(&mut hasher, lexical, false)?;
+        }
+
+        // COPY can also name a child beneath this link. In that case all
+        // links in its target are intermediate: follow them before `..`,
+        // rather than cleaning the terminal target. Read via the physical
+        // path (never a host alias), but retain COPY's route for nested links.
+        let intermediate =
+            resolve_context_path(self.ctx, physical.unwrap_or(rel), &mut self.stamps, false);
+        if let Some(referent) = intermediate
+            && lexical
+                .as_ref()
+                .is_none_or(|(path, _, _)| *path != referent)
+            && std::fs::symlink_metadata(self.ctx.join(&referent)).is_ok_and(|meta| meta.is_dir())
         {
-            hasher.update(&mode.to_le_bytes());
-            hasher.update(digest.as_bytes());
+            // Preserve ordinary-link keys; separate the expanded record's
+            // domain so it cannot be confused with an old unframed record.
+            let terminal = hasher.finalize();
+            let mut expanded = blake3::Hasher::new_derive_key("outrig intermediate directory link");
+            expanded.update(terminal.as_bytes());
+            let referent_path = self.ctx.join(&referent);
+            let result = (|| {
+                let Some((mode, digest)) = self.referent_routed(referent.clone(), rel)? else {
+                    return Ok(false);
+                };
+                self.update_slot(&mut expanded, b'I', Some(&(referent, mode, digest)))?;
+                Ok(true)
+            })();
+            match result {
+                Ok(true) => return Ok(expanded.finalize()),
+                Ok(false) => return Ok(terminal),
+                Err(OutrigError::Path { source, .. })
+                    if source.kind() == ErrorKind::PermissionDenied
+                        && std::fs::symlink_metadata(referent_path.join("."))
+                            .is_err_and(|err| err.kind() == ErrorKind::PermissionDenied) =>
+                {
+                    // A terminal-only COPY need not read this directory. Only
+                    // accommodate an unsearchable root: a searchable directory
+                    // can expose named children even when listing it (or walking
+                    // a descendant) fails. Its incomplete digest cannot be reused.
+                    // Looking up `.` tests search permission, including ACLs,
+                    // rather than inferring it from mode bits. The root is stamped,
+                    // and a separate domain distinguishes it from readable trees.
+                    let mut inaccessible = blake3::Hasher::new_derive_key(
+                        "outrig inaccessible intermediate directory link",
+                    );
+                    inaccessible.update(terminal.as_bytes());
+                    return Ok(inaccessible.finalize());
+                }
+                Err(err) => return Err(err),
+            }
         }
         Ok(hasher.finalize())
+    }
+
+    /// One slot of a routed link's digest: its `tag`, whether a referent was
+    /// found, and the referent. Every part has a fixed width or a flag
+    /// announcing it, so no two distinct slot contents share a byte string.
+    fn update_slot(
+        &mut self,
+        hasher: &mut blake3::Hasher,
+        tag: u8,
+        referent: Option<&Referent>,
+    ) -> Result<()> {
+        hasher.update(&[tag, u8::from(referent.is_some())]);
+        if let Some(referent) = referent {
+            self.update_referent(hasher, referent, true)?;
+        }
+        Ok(())
+    }
+
+    /// What a link's referent adds to its digest: mode, content digest, and the
+    /// hard-link topology under it, if any. `flagged` also says whether the
+    /// topology follows, for a record that something else is written after.
+    fn update_referent(
+        &mut self,
+        hasher: &mut blake3::Hasher,
+        (referent, mode, digest): &Referent,
+        flagged: bool,
+    ) -> Result<()> {
+        hasher.update(&mode.to_le_bytes());
+        hasher.update(digest.as_bytes());
+        let topology = self.referent_topology(referent)?;
+        if flagged {
+            hasher.update(&[u8::from(topology.is_some())]);
+        }
+        if let Some(topology) = topology {
+            hasher.update(topology.as_bytes());
+        }
+        Ok(())
+    }
+
+    /// Key hard links within a copied directory independently of both the
+    /// admitted context and other referents. A partner outside this directory
+    /// contributes nothing. Nested symlinks key their own referents in `link`.
+    fn referent_topology(&mut self, rel: &Path) -> Result<Option<blake3::Hash>> {
+        let mut links = HardLinks::new();
+        let mut hasher = blake3::Hasher::new_derive_key("outrig build context referent hard links");
+        let mut linked = false;
+        for (path, identity) in self.referent_files(rel)? {
+            if let Some(first) = earlier_link(&mut links, &path, identity) {
+                update_record(
+                    &mut hasher,
+                    path.as_os_str().as_bytes(),
+                    0,
+                    &hard_link_digest(&first),
+                );
+                linked = true;
+            }
+        }
+        Ok(linked.then(|| hasher.finalize()))
+    }
+
+    /// Collect only metadata: rereading file bytes would defeat `done`, and
+    /// reusing a subtree's topology digest would miss links across its boundary.
+    /// Cache summaries so overlapping ancestor referents stat each tree once.
+    fn referent_files(&mut self, rel: &Path) -> Result<LinkedFiles> {
+        if let Some(files) = self.referent_files.get(rel) {
+            return Ok(files.clone());
+        }
+        let path = self.ctx.join(rel);
+        let meta = std::fs::symlink_metadata(&path).path_ctx("stat", &path)?;
+        // Never replace the content walk's earlier stamp with a newer one.
+        self.stamps
+            .walked
+            .entry(path.clone())
+            .or_insert_with(|| Stamp::of(&meta));
+        let mut files = Vec::new();
+        if meta.is_file() && meta.nlink() > 1 {
+            files.push((rel.to_path_buf(), (meta.dev(), meta.ino())));
+        } else if meta.is_dir() {
+            let mut names = std::fs::read_dir(&path)
+                .and_then(|entries| {
+                    entries
+                        .map(|entry| entry.map(|entry| entry.file_name()))
+                        .collect::<std::io::Result<Vec<_>>>()
+                })
+                .path_ctx("read", &path)?;
+            names.sort_unstable();
+            for name in names {
+                files.extend(self.referent_files(&rel.join(name))?);
+            }
+        }
+        self.referent_files.insert(rel.to_path_buf(), files.clone());
+        Ok(files)
+    }
+
+    fn referent_routed(
+        &mut self,
+        rel: PathBuf,
+        route: &Path,
+    ) -> Result<Option<(u32, blake3::Hash)>> {
+        if rel == route {
+            return self.referent(rel);
+        }
+        let Ok(meta) = std::fs::symlink_metadata(self.ctx.join(&rel)) else {
+            return Ok(None);
+        };
+        if !meta.is_dir() {
+            return self.referent(rel);
+        }
+        self.stamps.record(&self.ctx.join(&rel), &meta);
+        // Referent walks must not consume slots from the admitted git walk.
+        let links = self.hard_links.take();
+        let digest = self.dir_routed(route, &rel);
+        self.hard_links = links;
+        Ok(Some((meta.mode(), digest?)))
     }
 
     /// Mode and digest of `ctx/rel`, which a link resolved to. `None` when
     /// nothing is there, or when it is still being hashed -- a loop.
     fn referent(&mut self, rel: PathBuf) -> Result<Option<(u32, blake3::Hash)>> {
-        if let Some(done) = self.done.get(&rel) {
-            return Ok(Some(*done));
+        if self.active.contains(&rel) {
+            return Ok(None);
         }
         let Ok(meta) = std::fs::symlink_metadata(self.ctx.join(&rel)) else {
             return Ok(None);
         };
-        if !self.active.insert(rel.clone()) {
-            return Ok(None);
+        if let Some((stamp, digest)) = self.done.get(&rel)
+            && *stamp == Stamp::of(&meta)
+        {
+            return Ok(Some((stamp.mode, *digest)));
         }
+        // Directories register themselves, including on ordinary descent.
+        if !meta.is_dir() {
+            self.active.insert(rel.clone());
+        }
+        // A referent is not another entry in COPY .; it must neither consume
+        // a first-link slot nor be keyed as a later link to itself.
+        let links = self.hard_links.take();
         let digest = self.entry(&rel, &meta);
+        self.hard_links = links;
         self.active.remove(&rel);
-        let done = (meta.mode(), digest?);
-        self.done.insert(rel, done);
-        Ok(Some(done))
+        let digest = digest?;
+        self.done.insert(rel, (Stamp::of(&meta), digest));
+        Ok(Some((meta.mode(), digest)))
+    }
+}
+
+/// Inodes are used only to recognize a pair, never hashed: independent
+/// checkouts with the same topology must have the same key.
+type HardLinks = HashMap<(u64, u64), PathBuf>;
+
+/// Paths and identities of multiply linked regular files in a referent tree.
+type LinkedFiles = Vec<(PathBuf, (u64, u64))>;
+
+/// What a link resolved to: its context-relative path, mode, and digest.
+type Referent = (PathBuf, u32, blake3::Hash);
+
+fn earlier_link(links: &mut HardLinks, rel: &Path, identity: (u64, u64)) -> Option<PathBuf> {
+    match links.entry(identity) {
+        Entry::Occupied(first) => Some(first.get().clone()),
+        Entry::Vacant(slot) => {
+            slot.insert(rel.to_path_buf());
+            None
+        }
     }
 }
 
@@ -2001,43 +4038,120 @@ fn hash_file(path: &Path) -> Result<blake3::Hash> {
 }
 
 /// Resolve the symlink at `ctx/rel` to a path relative to `ctx`, as buildah
-/// resolves a `COPY` source: with `ctx` as `/`, so an absolute target or a
-/// `..` past the top stays inside. A target -- a relative one joined to the
-/// link's directory first -- is cleaned before any of it is resolved, so
-/// `alias/..` cancels even where `alias` is itself a link, and a component
-/// that is not there is kept as written. `None` past buildah's limit on links
-/// followed -- a loop.
-fn resolve_in_context(ctx: &Path, rel: &Path) -> Option<PathBuf> {
+/// resolves a `COPY` source. Terminal link targets are cleaned lexically
+/// (with `ctx` as `/`); links encountered in intermediate components are
+/// followed before applying `..`, like kernel path traversal. Keep the
+/// textual path too: a terminal link's relative target is joined to its
+/// textual parent, not the physical parent reached through intermediate links.
+/// Each traversed link and real directory is recorded in `stamps`, even under
+/// ignored directories. `None` past a per-lookup link limit or a terminal
+/// link cycle limit.
+fn resolve_in_context(ctx: &Path, rel: &Path, stamps: &mut Stamps) -> Option<PathBuf> {
+    resolve_context_path(ctx, rel, stamps, true)
+}
+
+/// With `terminal_source` false, resolve a directory prefix of a COPY source:
+/// even its last link is intermediate, since a child component follows it.
+fn resolve_context_path(
+    ctx: &Path,
+    rel: &Path,
+    stamps: &mut Stamps,
+    terminal_source: bool,
+) -> Option<PathBuf> {
     // buildah's maxLoopsFollowed.
     const MAX_LINKS: usize = 64;
-    // Cleaned paths hold only names, so the walk below never meets `..`.
-    let names = |path: &Path| -> Vec<OsString> {
-        clean_lexically(path)
-            .components()
-            .rev()
-            .map(|c| c.as_os_str().to_owned())
-            .collect()
+    // Still to walk, next component last. Intermediate link targets keep
+    // their parents until they have been physically resolved.
+    let push = |pending: &mut Vec<OsString>, path: &Path| {
+        pending.extend(path.components().rev().map(|c| c.as_os_str().to_owned()));
     };
 
-    // Still to walk, next name last.
-    let mut pending = names(rel);
+    let mut pending = Vec::new();
+    let mut textual = clean_lexically(rel);
+    push(&mut pending, &textual);
     let mut resolved = PathBuf::new();
-    let mut links = 0;
+    let mut first_source = true;
+    // Each Get lookup starts a fresh intermediate-link budget. Terminal
+    // dereferences can restart that lookup, but need their own cycle bound.
+    let mut lookup_links = 0;
+    let mut terminal_links = 0;
     while let Some(name) = pending.pop() {
+        match Path::new(&name).components().next() {
+            Some(Component::CurDir) | None => continue,
+            Some(Component::ParentDir) => {
+                resolved.pop();
+                continue;
+            }
+            // An absolute link target starts again at the context root.
+            Some(Component::RootDir) => {
+                resolved.clear();
+                continue;
+            }
+            _ => {}
+        }
         let next = resolved.join(&name);
-        let Ok(target) = std::fs::read_link(ctx.join(&next)) else {
+        let path = ctx.join(&next);
+        let Ok(target) = std::fs::read_link(&path) else {
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                stamps.record(&path, &meta);
+            }
             resolved = next;
             continue;
         };
-        links += 1;
-        if links > MAX_LINKS {
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            stamps.record(&path, &meta);
+        }
+        lookup_links += 1;
+        if lookup_links > MAX_LINKS {
             return None;
         }
-        // Joining an absolute target replaces `resolved` outright.
-        pending.extend(names(&resolved.join(target)));
-        resolved = PathBuf::new();
+        if terminal_source && first_source && pending.is_empty() {
+            first_source = false;
+            terminal_links += 1;
+            if terminal_links > MAX_LINKS {
+                return None;
+            }
+            lookup_links = 0;
+            // Clean the source link relative to its written parent, even when
+            // an intermediate directory link changed its physical parent.
+            // Keep that textual route separate from the physical traversal.
+            let target = clean_lexically(&textual.parent().unwrap_or(Path::new("")).join(target));
+            textual = target.clone();
+            for suffix in pending.iter().rev() {
+                textual.push(suffix);
+            }
+            push(&mut pending, &target);
+            resolved.clear();
+        } else if terminal_source && pending.is_empty() {
+            terminal_links += 1;
+            if terminal_links > MAX_LINKS {
+                return None;
+            }
+            lookup_links = 0;
+            // Get cleans terminal targets relative to the *textual* parent,
+            // even if an earlier intermediate link changed the physical one.
+            textual = clean_lexically(&textual.parent().unwrap_or(Path::new("")).join(target));
+            push(&mut pending, &textual);
+            resolved.clear();
+        } else {
+            // An intermediate link is followed before the next component;
+            // its physical parent changes, but the written route does not.
+            push(&mut pending, &target);
+        }
     }
     Some(resolved)
+}
+
+/// Resolve a link whose bytes were read through a physical directory route.
+/// Clean relative to the written parent before any further context lookup.
+fn resolve_written_target(
+    ctx: &Path,
+    rel: &Path,
+    target: &Path,
+    stamps: &mut Stamps,
+) -> Option<PathBuf> {
+    let written = clean_lexically(&rel.parent().unwrap_or(Path::new("")).join(target));
+    resolve_in_context(ctx, &written, stamps)
 }
 
 /// `path`'s names alone, each `..` cancelling the one before it and none
@@ -2067,16 +4181,16 @@ fn clean_lexically(path: &Path) -> PathBuf {
 /// a minimal distro image's busybox `tar` does not implement -- and a read
 /// failure now comes back as the `OutrigError::Path` that named it, not a bare
 /// `tar` exit code with nothing in its stderr.
-async fn hash_non_git_context(ctx: &Path, hasher: &mut blake3::Hasher) -> Result<()> {
+async fn hash_non_git_context(
+    ctx: &Path,
+    hasher: &mut blake3::Hasher,
+    stamps: &mut Stamps,
+) -> Result<()> {
     let root = tokio::fs::symlink_metadata(ctx)
         .await
         .path_ctx("stat", ctx)?;
-    update_record(
-        hasher,
-        b"",
-        root.mode(),
-        &hash_whole_tree(ctx, Path::new("")).await?,
-    );
+    let digest = hash_whole_tree(ctx, Path::new(""), stamps, &mut HashMap::new()).await?;
+    update_record(hasher, b"", root.mode(), &digest);
     Ok(())
 }
 
@@ -2440,6 +4554,37 @@ mod tests {
             &output(125, "Error: container not known\n"),
             "image not known"
         ));
+    }
+
+    /// A commit is tried again only for the one failure another build can have
+    /// caused and the next attempt clears (#728). The text is buildah 1.33.7's,
+    /// as reported in that issue.
+    #[test]
+    fn only_a_lost_layer_is_worth_committing_again() {
+        let failed = |stderr: &str| OutrigError::Process {
+            program: "buildah",
+            argv: vec!["commit".into()],
+            exit_code: Some(125),
+            stderr_tail: stderr.to_string(),
+        };
+
+        assert!(lost_a_layer(&failed(
+            "Error: committing container \"outrig-label-35737-1324\" to \"coding:6712514987ad80b5\": \
+             copying layers and metadata for container \"73c77c04\": committing the finished \
+             image: creating image \"6c522665\": layer not known\n"
+        )));
+
+        // Anything else is the caller's to see on the first attempt.
+        assert!(!lost_a_layer(&failed(
+            "Error: committing container \"outrig-label-35737-1324\": no space left on device\n"
+        )));
+        assert!(!lost_a_layer(&failed(
+            "Error: 1 error occurred:\n\t* coding:671251: image not known\n\n"
+        )));
+        // A failure that never reached a process at all.
+        assert!(!lost_a_layer(&OutrigError::Configuration(
+            "layer not known".to_string()
+        )));
     }
 
     #[tokio::test(flavor = "current_thread")]

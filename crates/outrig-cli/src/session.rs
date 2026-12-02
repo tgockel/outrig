@@ -293,6 +293,10 @@ impl SessionStore {
     /// Every launch holds it until teardown has finalized the record; the
     /// tests that only want a record on disk drop it.
     ///
+    /// The claim is taken before the record is published, never after: a
+    /// record that is visible while unclaimed reads to a concurrent `discard`
+    /// or `clean` as a dead launch's leftovers, and goes (#655).
+    ///
     /// [`prepare_explicit_dir`]: Self::prepare_explicit_dir
     pub fn create(
         &self,
@@ -300,14 +304,64 @@ impl SessionStore {
         explicit_dir: Option<&Path>,
         session: &mut Session,
     ) -> Result<(PathBuf, Option<SessionLock>)> {
-        let actual_dir = match explicit_dir {
+        self.create_publishing_after(sid, explicit_dir, session, |_| {})
+    }
+
+    /// [`SessionStore::create`], calling `at_publish` with the session
+    /// directory once it is claimed and just before its record is written --
+    /// the window #655 was about, which a test cannot otherwise stop in.
+    #[cfg(feature = "internal-test-api")]
+    pub fn create_pausing_before_publish(
+        &self,
+        sid: &SessionId,
+        explicit_dir: Option<&Path>,
+        session: &mut Session,
+        at_publish: impl FnOnce(&Path),
+    ) -> Result<(PathBuf, Option<SessionLock>)> {
+        self.create_publishing_after(sid, explicit_dir, session, at_publish)
+    }
+
+    fn create_publishing_after(
+        &self,
+        sid: &SessionId,
+        explicit_dir: Option<&Path>,
+        session: &mut Session,
+        at_publish: impl FnOnce(&Path),
+    ) -> Result<(PathBuf, Option<SessionLock>)> {
+        // The claim on the directory as live is taken after the checks below
+        // and before the record is written. After the checks, so a launch they
+        // turn away never reads as the live owner of a directory it does not
+        // own; before the write, so the record is never visible unclaimed --
+        // a `discard` or `clean` reading the directory in that gap saw no
+        // owner and no container, and removed a session that was starting
+        // (#655). A write that fails returns with the claim, which drops it.
+        let (actual_dir, lock) = match explicit_dir {
             Some(dir) => {
                 let existing = self.prepare_explicit_dir(dir)?;
                 refuse_unless_empty(dir)?;
                 fs::create_dir_all(&self.root).path_ctx("create directory", &self.root)?;
                 let canon = fs::canonicalize(dir).path_ctx("resolve", dir)?;
                 session.session_dir = canon.clone();
-                claim_session_json(&canon, session)?;
+                // The claim is on an inode, so the record goes in -- and, on
+                // failure, comes back out -- through that inode rather than
+                // the path, which a concurrent `discard` and relaunch can
+                // point at a different directory (#655). Without a claim (no
+                // lock support) the path is all there is.
+                let lock = match try_claim_owner(&canon) {
+                    Ok(lock) => Some(lock),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(OutrigError::Configuration(format!(
+                            "--session-dir {} was removed while its session started; \
+                             try again",
+                            canon.display()
+                        ))
+                        .into());
+                    }
+                    Err(_) => None,
+                };
+                let pinned = lock.as_ref().map_or_else(|| canon.clone(), SessionLock::pinned_path);
+                at_publish(&canon);
+                claim_session_json(&pinned, session)?;
                 let link = self.symlink_path(sid);
                 std::os::unix::fs::symlink(&canon, &link)
                     .inspect_err(|_| {
@@ -316,11 +370,11 @@ impl SessionStore {
                         // leave a record `ls`, `clean`, and `discard <id>` cannot
                         // find -- one that then refuses a retry into the same
                         // directory because of it (#431).
-                        let _ = fs::remove_file(canon.join(SESSION_JSON));
+                        let _ = fs::remove_file(pinned.join(SESSION_JSON));
                         remove_created(&canon, &existing);
                     })
                     .path_ctx("symlink", &link)?;
-                canon
+                (canon, lock)
             }
             None => {
                 fs::create_dir_all(&self.root).path_ctx("create directory", &self.root)?;
@@ -337,17 +391,12 @@ impl SessionStore {
                     created => created.path_ctx("create directory", &dir)?,
                 }
                 session.session_dir = dir.clone();
+                let lock = claim_owner(&dir);
+                at_publish(&dir);
                 write_session_json_atomic(&dir, session)?;
-                dir
+                (dir, lock)
             }
         };
-
-        // After the record, so the claim covers a directory that is already
-        // the session's: taken before it, the explicit-directory checks above
-        // could still turn this launch away, and a claim outliving them by
-        // even a moment would read as a live owner of a directory this
-        // process does not own.
-        let lock = claim_owner(&actual_dir);
         Ok((actual_dir, lock))
     }
 
@@ -362,6 +411,12 @@ impl SessionStore {
     /// instead of reporting a taken id -- `create` undoes the write first, so
     /// the failure leaves the directory as it found it (#431). A launch draws
     /// with [`SessionId::new`]; a test can draw ids it has already taken.
+    ///
+    /// `setup` inlines this loop rather than calling it, so it can check each
+    /// draw's own directory against its image's build context before
+    /// `create` claims it (#909); only the integration tests under
+    /// `internal-test-api` still call this directly.
+    #[cfg_attr(not(feature = "internal-test-api"), allow(dead_code))]
     pub fn create_fresh(
         &self,
         mut draw: impl FnMut() -> SessionId,
@@ -394,6 +449,15 @@ impl SessionStore {
     /// containment is refused too: removing the session would otherwise delete
     /// the root and every session under it (#910).
     pub fn prepare_explicit_dir(&self, dir: &Path) -> Result<PathBuf> {
+        let existing = self.check_explicit_dir(dir)?;
+        fs::create_dir_all(dir).path_ctx("create directory", dir)?;
+        Ok(existing)
+    }
+
+    /// [`prepare_explicit_dir`](Self::prepare_explicit_dir)'s checks, creating
+    /// nothing: for a launch that has work to do before it may create `dir`,
+    /// and that is owed the refusal before that work starts.
+    pub fn check_explicit_dir(&self, dir: &Path) -> Result<PathBuf> {
         if dir.exists() && !dir.is_dir() {
             return Err(OutrigError::Configuration(format!(
                 "--session-dir {} exists and is not a directory",
@@ -422,7 +486,6 @@ impl SessionStore {
             ))
             .into());
         }
-        fs::create_dir_all(dir).path_ctx("create directory", dir)?;
         Ok(existing)
     }
 
@@ -638,34 +701,45 @@ impl SessionStore {
     /// sweep `<root>` for any symlink whose target was `<dir>` and remove it
     /// too. O(n) over root entries; fine for v0.
     pub fn remove_by_path(&self, dir: &Path) -> Result<()> {
-        // Resolve once *before* removing so we can match dangling symlinks
-        // even after the target is gone. The removal works on this path too:
-        // given a symlink, it is the directory the link names that holds the
-        // record.
-        let canon_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        // Resolve before removing: after the directory is gone, even a
+        // relative registration can no longer be canonicalized. The prefix
+        // resolver also handles a directory already gone (and a relative
+        // root), so previously dangling registrations can still be swept.
+        let canon_dir = canonicalize_prefix(dir)
+            .map(|(resolved, _)| resolved)
+            .unwrap_or_else(|_| dir.to_path_buf());
+        let entries = match fs::read_dir(&self.root) {
+            Ok(e) => Some(e),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).path_ctx("read directory", &self.root).map_err(CliError::from),
+        };
+        let mut links = Vec::new();
+        if let Some(entries) = entries {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.file_type().is_symlink() {
+                    continue;
+                }
+                let Ok(target) = fs::read_link(&path) else {
+                    continue;
+                };
+                // A relative symlink target is relative to the link's parent,
+                // not the process's working directory.
+                let target = path.parent().expect("root entry has parent").join(target);
+                if canonicalize_prefix(&target).is_ok_and(|(resolved, _)| resolved == canon_dir) {
+                    links.push(path);
+                }
+            }
+        }
         if canon_dir.exists() {
             remove_record(&canon_dir, &self.root)?;
         }
-        let entries = match fs::read_dir(&self.root) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e).path_ctx("read directory", &self.root).map_err(CliError::from),
-        };
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !meta.file_type().is_symlink() {
-                continue;
-            }
-            let Ok(target) = fs::read_link(&path) else {
-                continue;
-            };
-            if self.root.join(target) == canon_dir {
-                fs::remove_file(&path).path_ctx("remove", &path)?;
-            }
+        for path in links {
+            fs::remove_file(&path).path_ctx("remove", &path)?;
         }
         Ok(())
     }
@@ -776,7 +850,7 @@ fn dir_names(dir: &Path) -> Result<Vec<String>> {
 /// before applying a following `..`. Creating an earlier component can activate
 /// such a link, so treating its name as an ordinary missing directory predicts
 /// the wrong destination (#910). Loops and lookup errors fail closed.
-fn canonicalize_prefix(path: &Path) -> Result<(PathBuf, PathBuf)> {
+pub(crate) fn canonicalize_prefix(path: &Path) -> Result<(PathBuf, PathBuf)> {
     let logical = crate::paths::canonical_or_normalized(path)?;
     for ancestor in logical.ancestors() {
         match fs::canonicalize(ancestor) {
@@ -843,6 +917,16 @@ pub struct SessionLock {
     _dir: fs::File,
 }
 
+impl SessionLock {
+    /// A path to the claimed directory itself, which keeps naming that inode
+    /// if the directory is removed or replaced: operations through it fail
+    /// with `ENOENT` instead of landing in a successor (#655).
+    fn pinned_path(&self) -> PathBuf {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!("/proc/self/fd/{}", self._dir.as_raw_fd()))
+    }
+}
+
 /// Describe a whole-file lock of `kind`, as both the claim and the probe want
 /// it: `l_whence`/`l_start`/`l_len` of `SEEK_SET`/0/0 is "the entire file".
 fn whole_file_lock(kind: libc::c_short) -> libc::flock {
@@ -866,17 +950,7 @@ fn whole_file_lock(kind: libc::c_short) -> libc::flock {
 /// read-only, and `F_WRLCK` on such a descriptor is `EBADF`; the probe asks
 /// for a write lock, which a read lock is enough to block.
 pub fn claim_owner(dir: &Path) -> Option<SessionLock> {
-    let file = fs::File::open(dir)
-        .inspect_err(|e| {
-            tracing::debug!(
-                target: "outrig::cli::session",
-                "session directory {} could not be opened to claim: {e}",
-                dir.display()
-            );
-        })
-        .ok()?;
-    let lock = whole_file_lock(libc::F_RDLCK as libc::c_short);
-    fcntl(&file, FcntlArg::F_OFD_SETLK(&lock))
+    try_claim_owner(dir)
         .inspect_err(|e| {
             tracing::debug!(
                 target: "outrig::cli::session",
@@ -884,8 +958,15 @@ pub fn claim_owner(dir: &Path) -> Option<SessionLock> {
                 dir.display()
             );
         })
-        .ok()?;
-    Some(SessionLock { _dir: file })
+        .ok()
+}
+
+/// [`claim_owner`], with the reason it could not claim.
+fn try_claim_owner(dir: &Path) -> std::io::Result<SessionLock> {
+    let file = fs::File::open(dir)?;
+    let lock = whole_file_lock(libc::F_RDLCK as libc::c_short);
+    fcntl(&file, FcntlArg::F_OFD_SETLK(&lock)).map_err(std::io::Error::from)?;
+    Ok(SessionLock { _dir: file })
 }
 
 /// Whether a live process holds `dir` through [`claim_owner`] -- the session

@@ -1572,6 +1572,255 @@ without touching each other, from one ensured image. [The container facade besid
   tenth of the 8 KiB `help` bound, and of no use to the agent -- off the page, so all three fit
   whole as `0003-10` decided `help(runtime)` should. (#686)
 
+## [0.2.4](https://github.com/tgockel/outrig/releases/tag/outrig-v0.2.4) - 2026-12-02
+
+The fourth patch release since 0.2.0, nearly all fixes. Every change to the public surface is
+additive, and no requirement moves: `image::with_build_cleanup` (#990),
+`image::refuse_session_dir_in_build_context` and
+`image::refuse_session_registry_entry_in_build_context` with three new
+`OutrigError::Session*InBuildContext` variants (#909, #919, #921), and
+`McpStartupFailure::stderr_may_be_lost` (#727). Several fixes change what a consumer sees without
+asking. Session containers now run under podman's `--init`, so the engine host needs a working init
+binary, and a bind covering `/run/podman-init` is refused (#941). `NetworkInterceptor::attach`
+refuses a borrowed container whose bounding set holds `CAP_NET_ADMIN` (#887), and `Container::pid()`
+errors once its container has exited (#630). A running-state probe that cannot query podman returns
+the error rather than reporting the container stopped (#877). A build whose context was edited and
+put back while it ran is refused as `BuildContextChanged` (#734). Build cache keys now cover hard
+links and the routes `COPY` takes through symlinked directories, so some contexts rebuild once after
+upgrading. The rest are fixes, each described below.
+
+### Added
+
+- `image::with_build_cleanup` lets a command wait for graceful build-process stops after
+  its cancellation race resolves, before shutting down its Tokio runtime. (#990)
+
+### Fixed
+
+- Build cache keys now refuse incomplete optional intermediate-directory walks when the root
+  remains searchable. Named children can still be copied through an unlistable directory, so a
+  fixed marker could reuse a stale image after edits. Unsearchable optional roots retain the
+  terminal-only COPY accommodation. (#1127)
+
+- Build cache keys and stamps now also walk the directory selected when a copied symlink is an
+  intermediate path component. Nested links retain the written COPY route even when physical
+  traversal before `..` selects a different directory than terminal resolution. Session admission
+  checks these routes too. Inaccessible optional referents are stamped without aborting a build,
+  and positive route-sensitivity scans are reused along the proven directory paths. (#1118)
+
+- Build cache keys and stamps now cover the file `COPY` reads through a symlinked directory.
+  A relative link inside the directory is resolved from the route `COPY` named as well as from
+  its physical location, so an edit to an ignored target of either route changes the key, and
+  so does which of the two targets exists. (#1102)
+
+- Git-listed symlinks to ignored directories now include the referent's hard-link topology in
+  build cache keys, preventing reuse of images built from independent file copies. Partners
+  outside the referent do not affect its topology, and keys remain stable across checkouts. (#956)
+
+- Intermediate symlinks in copied context paths now resolve before `..` is applied,
+  while terminal link targets are still cleaned against their textual parents. The cache key
+  and build stamps cover the file `COPY` actually reads under ignored directories, including
+  paths with repeated terminal-link lookups. (#1031)
+
+- Session directories equal to a build context root now offer only relocation, since ignore
+  rules cannot exclude the root even in a Git-owned context. (#1033)
+
+- Session paths excluded by missing skip-worktree `.gitignore` files are admitted inside
+  build contexts, matching the context hasher while preserving literal-path handling and
+  file-shaped registry-entry checks. Tracked entries that expose directory creation or
+  session-output shape changes, including deleted tracked ancestors, are refused before metadata
+  publication. Ancestors above a subdirectory context do not veto safe session writes. Both
+  on-disk and indexed ignore rules retain their owning repository's boundaries; indexed exemptions
+  use only ignore sources loaded by the context's Git file listing. Admission's cached, ignore,
+  and source probes use the entered hasher trees' effective Git routing, including relative
+  worktree, Git-directory, and index paths. Cached ancestor checks retain outer-tree inputs while
+  gitlinks and real embedded repositories delegate safely. Whole-tree vetoes observed while
+  temporary probe directories exist remain binding after cleanup. Overlapping directory routes
+  from unmerged indexes must each exclude session writes; unchecked gitlinks do not grant
+  exemptions. (#1026)
+
+- Session-path build-context refusals outside Git now offer only relocation, rather than
+  ineffective `.gitignore` advice. Git contexts retain their ignore remedies. (#1022)
+
+- Directory swaps on the path of a copied symlink are now detected even under ignored
+  directories or `.git`, preventing a restored context from caching the replacement image
+  under the original key. Adding or removing an entry directly in a traversed directory
+  also refuses the build; unrelated ignored descendants remain unstamped. (#1016)
+
+- An unignored `sessions/` directory stays in the build cache key when its new, ignored
+  children make Git report the directory as excluded; auto sessions no longer trigger a
+  false `BuildContextChanged` before building. The ignored-directory check also honors absent
+  skip-worktree ignore rules without scanning the full index per directory or modifying the
+  active split index. Literal wildcard-looking directories use a disposable worktree so
+  indexed ignore-source paths cannot suppress Git's exact-path answer. Nonregular ignore
+  sources, unreadable ancestor rules, and relative excludes/config paths retain Git's original
+  behavior; inaccessible ignore files outside the context's candidate ancestors are not probed.
+  (#1002)
+
+- Streamed engine tracing runs on blocking workers, preserving output backpressure without
+  blocking the async executor that must drive build cancellation. (#990)
+
+- Startup failures no longer claim an entrypoint-stdio MCP server was silent when its stderr
+  may have scrolled out of the container log's 64 KiB recovery window. (#945)
+
+- A rejected nft redirect transaction no longer reports an incomplete network attach rollback
+  when its table was never created. By-name cleanup accepts confirmed absence, while failed
+  listings and tables still present remain cleanup errors. Cancelling this shell-based cleanup
+  kills its entire process group rather than leaving an nft child running. (#925)
+
+- Ignored session paths reached through an admitted build-context symlink are now refused
+  before hashing or building. The error names both the session path and the symlink, including
+  links through nested repositories or ignored referents. Unwritten dangling children and
+  unrelated unresolvable referents remain allowed, including descendants of file-shaped log
+  outputs. (#921)
+
+- Session paths inside entirely ignored build contexts are now refused before building,
+  including nested repositories where the cache key falls back to hashing the whole tree.
+  These refusals explain why an existing ignore rule is ineffective and advise moving the path
+  outside the context or retaining a non-ignored input in the affected tree. (#920)
+
+- The session build-context guard now supports file-shaped registry entries, without treating
+  directory-only ignore rules as excluding symlinks. Its errors advise moving `--session-root` or
+  ignoring those entries, rather than suggesting the ineffective `--session-dir` remedy. (#919)
+
+- **Canceled builds retain their cleanup retries after the CLI exits.** The detached
+  working-container and temporary-tag removals retry in order in their own process,
+  with bounded per-removal budgets and no backoff for an already absent target.
+  Transient shell-spawn failures remain retryable, and each cleanup attempt gets
+  its own process-group watchdog deadline. (#916)
+
+- **Network interception now refuses borrowed containers with bounding-only `CAP_NET_ADMIN`.**
+  Both effective and bounding capabilities are inspected, preventing a non-root process from
+  regaining the capability through a setuid-root helper and removing the redirect rules. (#887)
+
+- **Oversized IPv6 DNS answers now give IPv4 clients a TCP-retry signal.** When a
+  resolver's UDP answer exceeds the client's IP-family datagram limit, the interceptor
+  returns a matching header and question with TC set instead of silently losing the
+  reply. The discarded answer installs no name bindings. (#885)
+
+- **Running-state probes now propagate Podman query failures.** Only an explicit missing
+  container is treated as absent; engine errors and malformed responses no longer report
+  a stopped container. (#877)
+
+- **A poisoned network audit log now warns owners with earlier recoverable write failures.**
+  If another owner's failed rollback poisons the shared writer, later refused records carry
+  the integrity warning alongside the original write error, without double-counting losses.
+  (#832)
+
+- **A failed transcript write no longer silences live build or pull output.** If the `-v`
+  transcript cannot be written (for example, because the disk is full), later lines still
+  reach stderr, including through the transcript's mirror. The warning remains once per
+  stream, and the command's own result is unchanged. (#787)
+
+- **Git build-context cache keys no longer rehash subtrees through ancestor symlinks.**
+  Ordinary directory descent shares cycle detection and content hashes with symlink
+  resolution, so nested links to parent directories read each file only once per listing
+  pass. Payload edits still invalidate the cache; contexts with directory cycles may rebuild
+  once because their keys change. Acyclic contexts retain their keys. (#747)
+
+- **Git build-context cache keys now distinguish hard links from independent copies.**
+  Replacing identical regular files with a hard-linked pair invalidates the image cache,
+  including pairs split across nested repositories, submodules, or subtrees hashed whole.
+  Breaking the pair restores the original key; links to paths outside the keyed context
+  have no effect, and inode numbers are not hashed. (#746)
+
+- **Session containers now reap orphaned exec workloads.** Primary containers (including
+  network-held startup) and exec-stdio sidecars use Podman's `--init`, normally catatonit, as
+  PID 1 instead of `sleep infinity` alone. Orphaned children are reaped rather than accumulating
+  as zombies until the container's PID limit prevents further work. The engine host must have
+  a working init binary; a missing or incompatible one fails startup with Podman's error.
+  Workspace and extra binds covering `/run/podman-init` (including all of `/run` and its
+  common `/var/run` alias) are refused before normal or network-held launch, with an error
+  naming the mount and directing users to mount only the needed subdirectory instead.
+  Immediate SIGKILL teardown and entrypoint-stdio sidecars are unchanged. (#941)
+
+- **A build whose label commit lost a reused layer to a concurrent build now tries the commit
+  again.** containers/storage reuses a layer already in the store rather than writing an identical
+  one -- two builds of the same content, each committing the same empty top layer, is the ordinary
+  way to reach that -- and creates the image record naming it afterwards, outside the same lock. A
+  removal landing in between leaves the record pointing at a layer the store no longer has, and
+  buildah fails the commit with `creating image "<id>": layer not known`. The removals outrig
+  issues are of exactly that shape: every build ends by removing its temporary tag, so two
+  `outrig build`s sharing a store can do this to each other, and six e2e tests sharing one did.
+  The commit is now reissued up to twice, 250 ms apart and doubling, when buildah refuses it that
+  way -- the layer it tried to reuse is gone by then, so the next attempt creates its own, and the
+  working container a failed `commit --rm` leaves where it was makes the retry the same command
+  against the same container. Every attempt re-probes the target tag first, so a build that loses
+  #393's race during a backoff skips its commit rather than re-pointing the tag over the winner's
+  image, and its working container is removed instead of committed; a forced rebuild (`no-cache`)
+  skips that probe on every attempt, as it already did on the first. Every other commit failure
+  still fails the build on the first attempt. (#728)
+
+- **An exec-stdio MCP server whose startup fails with an empty stderr file now says the output
+  may have been dropped.** podman can return the exit status of a process that exits within
+  milliseconds without the stderr it wrote (#422), and a `podman exec` session keeps no container
+  log, so #422's recovery -- which refills `<server>.stderr` from that log -- has nothing to read
+  for one of these. The failure arrived as an exit status beside `(empty)`, which reads as a
+  server that said nothing at all. `McpStartupFailure` now carries `stderr_may_be_lost`, set when
+  the transport exited, the tail is empty, and nothing could account for the silence, and its
+  `Display` adds a `note:` line saying the file may not be everything the server wrote. An
+  entrypoint-stdio server is unaffected: its container log is read first, and a log holding no
+  stderr confirms the silence, so no note is added. Where that log is missing -- an SELinux host,
+  a log path podman and conmon cannot be given -- the note is added for the same reason an exec'd
+  server gets it. (#727)
+
+- **A build whose context was edited and put back while buildah ran is no longer saved under
+  the original key.** buildah reads the context at each `COPY`, and the check after the build
+  compared only the key hashed before it with the one hashed after, so an edit made during an
+  early `RUN`, taken by the `COPY`, and undone before the end -- a `git stash` and `git stash
+  pop`, a branch switched away and back -- left an image holding the edit tagged as the original
+  content. The inputs are now hashed once more just before `buildah build` starts, recording the
+  inode, size, and modification and change times of every file and directory the key reads, and
+  the build is refused as `BuildContextChanged` if any of them differ afterward. Change times
+  cannot be set back, so the undo shows. The Dockerfile and the context directory are also stamped
+  through every symlink buildah follows to open them, and so is each link a context symlink is
+  resolved through, even one under an ignored directory. Touching a keyed file without changing
+  it, or adding and removing a file in a keyed directory, during a build is refused the same way;
+  writes under an ignored directory are not. (#734)
+
+- **The network interceptor's redirect table goes into the namespace its attach was armed
+  against, or nowhere.** The nft apply ran as `nsenter -t <pid> ... nft`, and `nsenter` resolves
+  the number when it execs, so an init that exited and had its PID handed to another container in
+  between put the redirect table in that container: the attach reported success, its TCP and DNS
+  went to ports nothing listened on there, and every rollback declined to remove the table because
+  the namespace was not the one recorded. The apply now reads `/proc/self/ns/net` in the process
+  that goes on to exec nft, as the by-handle undo already did, and refuses with nothing changed
+  when it is not the namespace read through the pinned init. (#912)
+
+- **`image::refuse_session_dir_in_build_context` catches a session directory inside its own
+  build context before anything is hashed.** A build whose context held the session's directory
+  unignored was keyed, then re-hashed after `buildah build` finished and refused as
+  `BuildContextChanged` once the session's own writes -- `session.json`, `logs/`, and under `-v`
+  a live transcript -- reached what got hashed, discarding a finished build every time. The new
+  check runs before `compute_tag_for` hashes anything and names the directory; an `image-name`
+  source, a directory outside the context, and one an ignore rule excludes are all left alone.
+  (#909)
+
+- **A canceled build no longer strands its temporary tag behind a slow working-container
+  removal.** The label commit's working container and the build's `outrig-tmp-*` tag were owed by
+  two guards that, dropped by a canceled future, reissued their removals side by side. buildah
+  refuses the tag's `rmi` while the container exists, so the `rmi` could spend its whole retry
+  budget before a slow or refused `rm` finished, leaving the built image behind. Both are now
+  held by one owner and detached as a single ordered chain, `rm` then `rmi`, run by one shell in
+  its own process group. It outlives the process, starts the `rmi` as soon as the `rm` answers,
+  and is killed whole, command included, if it wedges. (#633)
+
+- **A cached `Container::pid()` no longer outlives its container.** The init PID was read once and
+  then trusted for the life of the handle, so once the container exited and the kernel gave the
+  number to another process, `bootstrap_user` and the network interceptor would have opened that
+  process's namespaces and written its user databases and home directory. The process is now
+  pinned with a descriptor on `/proc/<pid>` when the engine names it, checked there against the
+  container's conmon, and the namespace files are opened through that descriptor. A handle whose
+  container has exited gets an error saying so. (#630)
+
+- **`outrig-enter` finds a payload's `PT_INTERP` wherever the file puts it.** The launcher
+  classified a `view = "primary"` payload from the first 64 KiB of the file and refused anything
+  whose program-header table or `PT_INTERP` string lay past that with `ELF header is truncated or
+  malformed`, though the binary was valid and ran on its own. `patchelf --add-needed` leaves a
+  binary that way: it moves the string to the end of the file. The launcher now reads both where
+  the headers place them, held to the kernel's own limits (a program-header table up to 64 KiB, an
+  interpreter path up to `PATH_MAX`). A file that really is cut short names the part that lies
+  past its end, and one the kernel would refuse says why. (#596)
+
 ## [0.2.3](https://github.com/tgockel/outrig/releases/tag/outrig-v0.2.3) - 2026-11-09
 
 The third patch release since 0.2.0. Every change to the public surface is additive, and no

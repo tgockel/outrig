@@ -26,6 +26,9 @@
 //! process will be gone -- but a graceful stop trades a bounded delay for the
 //! chance that the child cleans up after itself on the way out. It is for the
 //! one command that owns resources outrig cannot name; see [`Termination`].
+//! `KillGroup` instead starts an isolated process group and kills the group,
+//! for shell-based cleanup that waits on external commands rather than
+//! execing them. Ordinary commands still receive signals only by pid.
 //!
 //! A grace is worth something only while this runtime is alive. A runtime
 //! shutting down inside one drops the reap task, `kill_on_drop` escalates
@@ -33,11 +36,13 @@
 //! to exit keeps the grace by waiting it out: the reap is owed to whoever waits
 //! out the drop -- an [`Abandonable`](crate::Abandonable), or the engine's wait
 //! for a stopped start -- until the child is gone, and is not proven done if
-//! the grace ran out. Ctrl-C is not
-//! covered by this mechanism at all and does not need to be: the terminal
-//! delivers `SIGINT` to the whole foreground process group, so the child has
-//! a catchable signal from the kernel before outrig does anything -- unless
-//! it was spawned out of that group; see [Process groups](#process-groups).
+//! the grace ran out. A caller that cancels on a signal and then exits can
+//! instead wrap the work in [`crate::image::with_build_cleanup`], which waits
+//! for the graceful stops begun inside it before the runtime shuts down.
+//! Ctrl-C is not covered by this mechanism at all and does not need to be: the
+//! terminal delivers `SIGINT` to the whole foreground process group, so the
+//! child has a catchable signal from the kernel before outrig does anything --
+//! unless it was spawned out of that group; see [Process groups](#process-groups).
 //!
 //! So the bound a caller who never passes a stop signal gets is **terminated
 //! synchronously, reaped as soon as the runtime is next driven** -- measured
@@ -123,6 +128,9 @@ const TRUNCATED_MARKER: &str = "... (truncated) ...\n";
 pub(crate) enum Termination {
     /// `SIGKILL`, delivered synchronously as the drop returns.
     Kill,
+    /// `SIGKILL` to the child's isolated process group, including descendants.
+    /// Spawning under this policy always creates a fresh process group.
+    KillGroup,
     /// `SIGTERM`, then `SIGKILL` once the grace has passed without an exit.
     ///
     /// The grace rides in the variant rather than being read from a constant
@@ -149,6 +157,8 @@ pub(crate) struct Cmd {
     shown: Vec<(usize, OsString)>,
     /// Added to the environment the child inherits.
     env: Vec<(OsString, OsString)>,
+    /// Removed from the child's inherited environment (also hidden in diagnostics).
+    env_remove: Vec<OsString>,
     /// Whether the child leads a process group of its own rather than
     /// joining outrig's. See [`Cmd::in_own_process_group`].
     own_process_group: bool,
@@ -164,6 +174,7 @@ impl Cmd {
             args: Vec::new(),
             shown: Vec::new(),
             env: Vec::new(),
+            env_remove: Vec::new(),
             own_process_group: false,
             absent: None,
         }
@@ -196,6 +207,13 @@ impl Cmd {
     pub(crate) fn env_hidden(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
         self.env
             .push((key.as_ref().to_os_string(), value.as_ref().to_os_string()));
+        self
+    }
+
+    /// Remove an inherited variable from the child without exposing its name
+    /// or value in command diagnostics.
+    pub(crate) fn env_remove_hidden(mut self, key: impl AsRef<OsStr>) -> Self {
+        self.env_remove.push(key.as_ref().to_os_string());
         self
     }
 
@@ -235,6 +253,12 @@ impl Cmd {
         self.absent
     }
 
+    /// Whether the child leads a process group of its own; see
+    /// [`Cmd::in_own_process_group`].
+    pub(crate) fn leads_process_group(&self) -> bool {
+        self.own_process_group
+    }
+
     /// The argv as executed. For deciding what runs, never for display.
     pub(crate) fn exec_args(&self) -> &[OsString] {
         &self.args
@@ -253,7 +277,7 @@ impl Cmd {
     /// Whether running or showing this command needs more than `program`
     /// and [`Cmd::exec_args`].
     pub(crate) fn carries_hidden(&self) -> bool {
-        !self.shown.is_empty() || !self.env.is_empty()
+        !self.shown.is_empty() || !self.env.is_empty() || !self.env_remove.is_empty()
     }
 
     /// Build a fresh `std::process::Command` from this argv, environment, and
@@ -263,6 +287,9 @@ impl Cmd {
 
         let mut c = std::process::Command::new(self.program);
         c.args(&self.args);
+        for key in &self.env_remove {
+            c.env_remove(key);
+        }
         c.envs(self.env.iter().map(|(k, v)| (k, v)));
         if self.own_process_group {
             c.process_group(0);
@@ -325,6 +352,9 @@ impl Cmd {
         let handle = Handle::current();
 
         let mut command = self.to_tokio_command();
+        if termination == Termination::KillGroup {
+            command.process_group(0);
+        }
         command
             .stdin(stdio.stdin)
             .stdout(stdio.stdout)
@@ -336,7 +366,7 @@ impl Cmd {
         // invariant is "a graceful child keeps its write ends usable until
         // the reap" and not "... if somebody took its readers".
         let keepalive = match termination {
-            Termination::Kill => Vec::new(),
+            Termination::Kill | Termination::KillGroup => Vec::new(),
             Termination::TermThenKill(_) => keep_pipes_open(&mut child),
         };
         Ok(Owned {
@@ -522,6 +552,21 @@ fn request_stop(child: &Child) -> bool {
     .is_ok()
 }
 
+/// Signal before waiting/reaping, while the child's pid (and thus its group
+/// number) cannot have been reused. `KillGroup` created this group at spawn;
+/// ordinary commands share our group and must only be signalled by pid.
+fn kill_child(child: &mut Child, termination: Termination) {
+    if termination == Termination::KillGroup
+        && let Some(pid) = child.id()
+    {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    let _ = child.start_kill();
+}
+
 /// A stream-draining task that is **aborted** when dropped, rather than
 /// detached.
 ///
@@ -656,7 +701,8 @@ impl Owned {
         }
         // The only `start_kill` failure is "already exited", which is the
         // state this is trying to reach.
-        let _ = self.child_mut().start_kill();
+        let termination = self.termination;
+        kill_child(self.child_mut(), termination);
         self.child_mut().wait().await?;
         Ok(())
     }
@@ -668,6 +714,25 @@ impl Owned {
             .take()
             .expect("the child is present until it is reaped or released")
     }
+}
+
+tokio::task_local! {
+    static GRACEFUL_REAPS: std::cell::RefCell<Vec<tokio::task::JoinHandle<()>>>;
+}
+
+/// Keep graceful child stops alive after `future` resolves (for example after
+/// a signal race has dropped a build), without imposing a fixed sleep.
+pub(crate) async fn with_graceful_cleanup<F: Future>(future: F) -> F::Output {
+    GRACEFUL_REAPS
+        .scope(std::cell::RefCell::new(Vec::new()), async {
+            let result = future.await;
+            let reaps = GRACEFUL_REAPS.with(|reaps| reaps.take());
+            for reap in reaps {
+                let _ = reap.await;
+            }
+            result
+        })
+        .await
 }
 
 impl Drop for Owned {
@@ -698,7 +763,7 @@ impl Drop for Owned {
         } else {
             // The only `start_kill` failure is "already exited", which is the
             // state this is trying to reach.
-            let _ = child.start_kill();
+            kill_child(&mut child, self.termination);
             None
         };
         // Spawning on a runtime that has already shut down does not panic;
@@ -721,7 +786,7 @@ impl Drop for Owned {
         let keepalive = std::mem::take(&mut self.keepalive);
         let owed = Debt::new();
         let program = self.program;
-        self.handle.spawn(async move {
+        let reap = self.handle.spawn(async move {
             if let Some(grace) = grace
                 && tokio::time::timeout(grace, child.wait()).await.is_err()
             {
@@ -734,6 +799,11 @@ impl Drop for Owned {
             drop(keepalive);
             drop(owed);
         });
+        if grace.is_some() {
+            // Outside a scope, dropping the handle keeps the existing detached
+            // behavior. Inside one, the caller waits before shutting down tokio.
+            let _ = GRACEFUL_REAPS.try_with(|reaps| reaps.borrow_mut().push(reap));
+        }
     }
 }
 
@@ -1072,10 +1142,11 @@ pub(crate) async fn run_capture_logged(
 /// [`run_capture_logged`] for a caller that owns the termination claim.
 ///
 /// Separate rather than a fourth parameter on the common helper: `Kill` is
-/// right for every one of its callers but the build, and a parameter on all
-/// of them would bury the single exception in a column of identical
-/// arguments instead of naming it. [`run_capture_shown`] is the same shape
-/// for the other exception a session's build makes.
+/// right for ordinary commands, while the build needs a grace period and
+/// shell-based network cleanup owns descendants. A parameter on every caller
+/// would bury these exceptions in a column of identical arguments.
+/// [`run_capture_shown`] is the same shape for the other exception a session's
+/// build makes.
 ///
 /// `keep_stdout` is false for the build and the pull, whose stdout is not read
 /// and can run to the length of a build log.
@@ -1156,6 +1227,7 @@ pub(crate) async fn run_streamed(
     let mut child = cmd.spawn_owned(StdioSpec::streamed(), termination)?;
     let stderr = child.take_stderr();
 
+    let dispatcher = tracing::dispatcher::get_default(Clone::clone);
     let log_task = Drain::spawn(async move {
         // Bytes then lossy, rather than `lines()`, because a drain that
         // stops early while the child is still writing is a hang. Nothing
@@ -1177,11 +1249,22 @@ pub(crate) async fn run_streamed(
                 Ok(_) => {}
             }
             let rendered = String::from_utf8_lossy(&line);
-            tracing::info!(
-                target: "outrig::process",
-                "[{prefix}] {}",
-                rendered.trim_end_matches(['\r', '\n'])
-            );
+            // A tracing subscriber may synchronously write to a full stderr
+            // pipe. Preserve per-line backpressure, but pay it on the blocking
+            // pool so cancellation can still drop this drain and its child.
+            // Carry a scoped subscriber explicitly across the thread boundary.
+            let dispatcher = dispatcher.clone();
+            let rendered = rendered.into_owned();
+            let _ = tokio::task::spawn_blocking(move || {
+                tracing::dispatcher::with_default(&dispatcher, || {
+                    tracing::info!(
+                        target: "outrig::process",
+                        "[{prefix}] {}",
+                        rendered.trim_end_matches(['\r', '\n'])
+                    );
+                });
+            })
+            .await;
         }
     });
 
@@ -1348,7 +1431,7 @@ where
     // -- see the drain in [`run_streamed`]. Nor is it this function's error:
     // the captured bytes are the command's, and a record that came up short
     // does not take them back; see [`warn_transcript_failed`].
-    let mut tee_failed = false;
+    let mut transcript_warned = false;
     loop {
         line.clear();
         let n = reader.read_until(b'\n', &mut line).await?;
@@ -1361,13 +1444,15 @@ where
                 captured.drain(..captured.len() - limit);
             }
         }
-        if !tee_failed {
-            let rendered = String::from_utf8_lossy(&line);
-            let rendered = rendered.trim_end_matches(['\r', '\n']);
-            if let Err(e) = tee.line(prefix, rendered).await {
-                warn_transcript_failed(prefix, &e);
-                tee_failed = true;
-            }
+        // Keep calling the tee after a transcript error: the live sink (or
+        // the transcript's stderr mirror) still needs every line.
+        let rendered = String::from_utf8_lossy(&line);
+        let rendered = rendered.trim_end_matches(['\r', '\n']);
+        if let Err(e) = tee.line(prefix, rendered).await
+            && !transcript_warned
+        {
+            warn_transcript_failed(prefix, &e);
+            transcript_warned = true;
         }
     }
     if let Some(limit) = retain.filter(|limit| captured.len() > *limit) {

@@ -76,6 +76,7 @@ pub(crate) async fn connect_proxy_url(
                     exit: "(no process)".to_string(),
                     stderr_path: PathBuf::new(),
                     stderr_tail: "(none: OutRig runs no process of this server)".to_string(),
+                    stderr_may_be_lost: false,
                     kind: failed.source.kind,
                     source: Box::new(McpSessionError::new(
                         failed.source.kind,

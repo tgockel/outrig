@@ -6,7 +6,9 @@ pub(crate) const THREAD_STACK: u64 = 8 << 20;
 /// Locate the eight-byte p_memsz field in a static, little-endian ELF64 head.
 /// A changed pin must still have exactly one complete GNU_STACK header.
 pub(crate) fn stack_field(head: &[u8]) -> Result<usize, String> {
-    if elf_interp(head).map_err(|e| e.to_string())? != ElfKind::Static || head[5] != 1 {
+    // Only the head is read: a payload whose headers lie past it is refused.
+    let kind = elf_interp(head, |_, _| Vec::new()).map_err(|e| e.to_string())?;
+    if kind != ElfKind::Static || head[5] != 1 {
         return Err("thread-stack patch requires a static little-endian ELF64".into());
     }
     let phoff = u64::from_le_bytes(head[32..40].try_into().unwrap());

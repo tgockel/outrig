@@ -40,6 +40,12 @@ Answering `y` walks the same repo-config prompts that
 preamble, image-config name, workspace), then continues with the `image add` flow for the
 image-config you named. Given a `<name>`, it skips the image-config name prompt: `<name>` is
 both the image-config `image add` scaffolds and the new config's `default-image`.
+
+If bootstrap stops after writing the repo config but before adding the image, re-run
+`outrig image add` (or `outrig init`). The first image added to a repo with no images and
+no `default-image` becomes its default, including on a re-run. A repo with existing images
+or an explicit `default-image` keeps its current selection.
+
 Answering `n` exits with the same error a strict `find` would have produced -- run
 `outrig init` later when you're ready.
 
@@ -242,8 +248,25 @@ error: .agents/outrig/images/hello-outrig-standard/Dockerfile
 With `--force`, the Dockerfile is replaced and the `[images.<name>]` block is rewritten in
 place (preserving surrounding TOML).
 
-Nothing is written until every prompt is answered, and a config that can't be written leaves the
-Dockerfile unwritten too, new or replaced, so a retry isn't refused over it.
+Nothing is written until every prompt is answered. Both files are staged before either is
+published, so a staging failure (including a config path replaced by a directory) leaves the
+Dockerfile untouched. If publishing the config fails after the Dockerfile lands, it may remain
+without a config block; a retry may need `--force` to replace it.
+
+If the repo config changed during the prompts, `image add` aborts before publishing either file,
+even with `--force`. Retry to use the updated config. Outrig config writers coordinate the final
+comparison and publication with an advisory sibling-file lock. External editors do not honor that
+lock: their edits are detected by the final comparison, but an edit racing after it can still be
+lost.
+
+Config writers keep a private `.<filename>.outrig.lock` file beside each config. Leave it in place
+so writers coordinate on the same inode. Repo setup adds `.*.outrig.lock` to
+`.agents/outrig/.gitignore` before creating a repo lock, so commits and clones do not carry it.
+Contention reports a retry error instead of waiting indefinitely. The lock file requires no
+directory read permission. Lock publication falls back to exclusive hard links on filesystems
+that do not support no-replace rename flags. The lock record permits recovery of a verified
+orphan staging alias after a publisher exits, without replacing the final lock inode. Unrelated
+hard links and invalid lock records are refused.
 
 ## outrig image init
 

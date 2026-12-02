@@ -393,10 +393,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Host-program sessions receive skills.** `run-new <script.py>` serves repository skills
   before user skills, just like interactive `run-new`, and reports shadowed copies. (#698)
 
-- **Generated Debian images use Node 24 for the filesystem MCP server.** Even without a
-  selected Node toolchain, the recipe installs and checks Node 24 rather than the distro's
-  Node 18, which cannot run the current server. (#1009)
-
 - **One startup warning for settings only `run-new` reads.** `outrig run` lists all applicable
   settings in one warning, including model context windows, rather than warning once per key.
   (#767)
@@ -442,6 +438,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still shows it where the config put it, so a binding handed that path names files the agent can
   open. A `:` that the workspace or a mount resolves through is refused before podman would split
   on it (#365).
+- **`outrig run-new` takes the workspace fixes 0.2.4 made to `outrig run`.** A workspace no
+  config declared is mounted from the canonical path the home and global-config guards checked,
+  and checked again once the image is ready, so a symlink swapped in after the guards cannot move
+  it (#621). A global config with more than one hard link is warned about, since the guards
+  compare pathnames and a link inside the workspace would slip past them (#622). Its startup
+  notes no longer panic on a stderr whose reader has gone (#907).
 - **A signal during a cold image build no longer leaves buildah's working containers behind.**
   0.2.2's signal teardown for `outrig run` and `outrig mcp` dropped a build in progress, which asks
   buildah to stop and gives it ten seconds to remove the working containers its `RUN` stages made;
@@ -501,6 +503,198 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the spelling.
 - **`style = "anthropic"`** loads as `messages` with a warning, on a provider and on a model
   alike. A later release will remove the spelling.
+
+## [0.2.4](https://github.com/tgockel/outrig/releases/tag/outrig-cli-v0.2.4) - 2026-12-02
+
+The fourth patch release since 0.2.0, all fixes. Several refuse what used to go ahead. `run` and
+`mcp` refuse a session directory, a session registry entry, or a session path reached through a
+symlink that lies in an image's build context, before anything is built (#909, #919, #920, #921).
+Session containers now run under podman's `--init`, so the host needs a working init binary, and a
+workspace or mount covering `/run/podman-init` is refused (#941). `init`, `image init` and
+`image add` keep a file that appears while they prompt and report the conflict instead of replacing
+it (#793, #966, #1085, #1086), and `image add` aborts if the repo config changed meanwhile, even
+with `--force` (#1087). `discard` keeps a session whose state podman cannot report (#877).
+`outrig build` now cancels on SIGINT, SIGTERM and SIGHUP and removes its temporary tag (#990).
+`mcp --listen unix:<path>` takes a `<path>.lock` beside the socket (#928), and a global config with
+a hard link draws a warning (#622). Build cache keys now cover hard links and the routes `COPY`
+takes through symlinked directories, so some images rebuild once after upgrading. One known issue
+remains: at the line editor, a byte that is not UTF-8 ends the session (#516). Piped and redirected
+input is unaffected.
+
+### Fixed
+
+- `image add` now aborts without publishing either file if the repo config changed during its
+  prompts, even with `--force`. Config writers coordinate comparison and publication with a
+  private per-config sibling lock; contention reports a retry error instead of blocking. Bare
+  config filenames, filesystem-equivalent spellings, and write/search-only directories are
+  supported. External editors are checked but do not honor the lock. Locks support exclusive
+  hard-link publication where no-replace rename flags are unavailable, recover verified orphan
+  staging aliases after a publisher exits, and preserve correct read-only ignore files. Generated
+  repo ignore rules keep locks out of commits. (#1087)
+
+- `image add` without `--force` now preserves a Dockerfile created during its prompts
+  and reports the conflict without changing the repo config. (#1086)
+
+- `init` and the `image add` bootstrap now preserve a repo config created during their
+  prompts and report the conflict without suggesting `--force`, which never rewrites a
+  repo config. (#1085)
+
+- `init` create-only writes now report the already-exists conflict when a file appears at
+  the destination, even if its metadata cannot be adopted. (#962)
+
+- `image init` without `--force` now preserves a `Dockerfile` or `image.toml` created
+  after its initial conflict check, reporting the conflict instead of replacing the entry. (#966)
+
+- Path-based `discard` now recognizes relative session registrations whose target directory
+  is already missing, while preserving the original link target for removal revalidation. (#1012)
+
+- Remaining direct cleanup queries in the `run` and `mcp` smoke tests now use the checked
+  Podman helper, so failed queries cannot pass as successful container cleanup. (#1008)
+
+- Session startup prepares absent, unignored session-root and explicit-session parent directories
+  before computing a build tag, without making an explicit directory nonempty by creating its
+  registry prematurely. Logical external prefixes traversed through `..` are also prepared
+  before keying without creating contents inside the explicit directory.
+  First launches no longer reject their own cache misses. (#1002)
+
+- Direct `outrig build`, including `--all`, now cancels on SIGINT, SIGTERM, and SIGHUP
+  through the build cleanup path, allowing buildah to unwind and removing the temporary
+  tag instead of exiting without running destructors. Runtime shutdown no longer waits
+  for abandoned blocking hashing reads after cancellation. A live stderr reader that stops
+  draining no longer blocks signal cancellation, child cleanup, or exit. (#990)
+
+- `build` now drops failed stderr diagnostics instead of panicking before an image build or pull.
+  Headers, cache-hit notices, and completion lines are written best-effort. (#986)
+
+- Substring `logs` and `discard` lookups now use the store-resolved session directory, so
+  stale relative paths in records cannot misdirect logs or bypass the live-owner check. (#976)
+
+- Path-based `discard` now removes relative session registrations that point to the discarded
+  directory, without unlinking registrations when removal fails or is refused. (#972)
+
+- E2e container-cleanup checks now fail with Podman stderr when `podman ps` cannot query the
+  container store, rather than mistaking a failed query for an empty store. (#970)
+
+- Generated Debian images with the filesystem MCP server but no Node toolchain now install
+  checked Node 24 rather than the distro's Node 18, which cannot run the current server. (#1001)
+
+- Registry-entry build-context errors now advise moving `--session-root` or ignoring
+  its file-shaped entries, rather than suggesting the ineffective `--session-dir` remedy. (#919)
+
+- `run` and `mcp` refuse an unignored session registry entry inside the build
+  context, even when `--session-dir` points outside it. The error names the entry
+  before the image is keyed or built and before a session record is created. (#919)
+
+- `run` and `mcp` no longer panic when stderr rejects a workspace note, startup
+  banner, warning, or final error (for example, a broken pipe or `/dev/full`).
+  Failed diagnostics are dropped without changing the command's exit status. (#907)
+
+- **`discard` now preserves sessions when Podman cannot determine their running state.**
+  Engine-query failures abort before removal instead of deleting the record, logs, and launcher
+  of a potentially running session. (#877)
+
+- `clean` now checks the store-resolved session directory for a live launch, both
+  before the preview and before removal. Records with a stale relative `session_dir`
+  no longer lose their files when cleaned from another working directory. (#876)
+
+- `image init` now refuses dangling `Dockerfile` and `image.toml` symlinks unless
+  `--force` is set, and reports existence-probe errors instead of treating the paths
+  as absent. (#812)
+
+- `image init` now exclusively creates its optional README, preserving a README that appears
+  after the existence check, even with `--force`. This also works on shared filesystems without
+  no-replace rename or hard links. (#811)
+
+- Non-forced global config initialization now refuses a config created while the wizard
+  is prompting instead of silently replacing it. `--force` still permits overwrites. (#793)
+
+- Concurrent `mcp --listen unix:<path>` starts now serialize socket startup with a
+  persistent `<path>.lock` advisory lock. A start can no longer mistake another
+  start's bound-but-not-listening socket for a stale entry, or clear its fresh
+  socket while both replace a stale one. Contention waits asynchronously for up
+  to five seconds and is interrupted by session-ending signals; timeout or
+  unsupported locking refuses startup. New lock files receive owner read/write
+  permissions before atomic publication, so restrictive umasks and crashes during
+  initialization do not prevent restarts. Existing lock-file collisions are
+  refused without changing their permissions. (#928)
+
+- **A sidecar's repo-declared mounts and workspace view are checked again right before its
+  container is created.** The guards pin each repo-declared mount to the canonical path they
+  validated (#604), and re-resolve the pinned paths just before the primary container starts --
+  but a sidecar binds later than that: an automatic one after its own image work, which is a
+  cold build's worth of minutes, and a `/sidecar add` one whenever the session asks. A
+  concurrent session's agent with the repo could replace a pinned source directory with a link
+  to the operator's home (or to a directory covering the global config) in that window and have
+  the sidecar bind it. Each sidecar now rechecks what it is about to bind -- the mounts its own
+  block declared, plus the workspace when it has a view onto it -- and a source replaced since
+  the check refuses the sidecar instead of mounting it. (#732, #903)
+
+- **An MCP server that crashes at startup with an empty stderr log is no longer reported as a
+  server that said nothing.** Fixed in `outrig` (#727). `mcp server "probe" ... stderr
+  (<session_dir>/logs/probe.stderr): (empty)` for a server started with `podman exec -i` could
+  mean either that the server printed nothing or that podman dropped what it printed on its way
+  out (#422), and nothing in the error told the two apart. Such an error now carries a `note:`
+  line saying the stderr may not be everything the server wrote, so the empty log is not read as
+  a silent server. Entrypoint-stdio servers, whose container log is read for exactly that text,
+  are unchanged.
+
+- **`discard` and `clean` no longer remove a session in the moment its launch publishes its
+  record.** A launch wrote `session.json` before taking the claim that marks its directory as
+  live, so a `discard --yes` or `clean` that read the directory in between found a record with no
+  owner and no container, and removed the record and logs of a session that was starting. The
+  claim is now taken after the `--session-dir` checks and before the record is written, and a
+  write that fails gives it back. (#655)
+
+- **A stopping `outrig mcp` no longer unlinks the socket of the server that replaced it.** A
+  Unix-socket server stopped accepting at once but removed its socket only after its open requests
+  drained, up to 5 s later. A second `outrig mcp` started for the same path in that window cleared
+  the refusing socket as stale and bound its own, which the first then unlinked on exit, leaving
+  the new server running and unreachable. The socket's name now goes with the listener, before the
+  drain, and is removed only while it still names the socket this server bound. (#911)
+
+- **A cold `outrig run` no longer builds, discards, and refuses a session whose directory lies
+  in its own build context.** An explicit `--session-dir`, or an auto-allocated one under
+  `--session-root`, left unignored inside an `[images.<name>]` build's context meant the session's
+  own writes (`session.json`, `logs/`, and under `-v` a live transcript) landed in what the image's
+  cache key hashes, so the build was discarded as changed every time and the retry failed the same
+  way. `setup` now refuses the run before anything is hashed or built, naming the directory. (#909)
+
+- **A steer a failed round could not deliver now reaches the subagent transcript.** A round that
+  fails folds every steer no tool result carried into the subagent's history, so the round the
+  parent starts next sends them to the model -- but nothing wrote them to `subagent-<name>.log`,
+  and #386's `--- steer ---` block covers only the ones a round delivered. Reading the transcript
+  afterwards showed the next round act on a parent message no line named, the symptom #386
+  reported, and a `outrig__subagent_send` the parent never followed up on appeared nowhere at all.
+  Each one is now a `--- pending steer ---` block, in the order the parent sent them, between the
+  failed round's outcome and the next round's prompt -- the order the model reads them in, and a
+  kind of its own so they are not read as having been delivered. A round that does not fail writes
+  the transcript it did before. (#708)
+
+- **A global config with a hard link now gets a warning.** The global-config guards compare
+  pathnames, so a second name for the file inside a read-write workspace or mount is invisible to
+  them, and a write through it (`>>`) rewrites the global config. Finding the aliases would take a
+  filesystem walk and refusing would have to apply to every session, so a session that mounts
+  now warns on stderr when the file's link count is above 1, and the config reference and workspace
+  page say the file must be single-link. (#622)
+
+- **A default workspace is mounted as the path the guards checked.** The home-directory and
+  global-config guards canonicalized an undeclared workspace and threw the result away; Podman was
+  later handed the spelled path (`<root>/.`) and resolved it again at start, after image work that
+  can take minutes. A concurrent session's agent that could write a parent of the workspace could
+  swap in a symlink to the global config's directory (or `$HOME`) in between and have it mounted
+  read-write. The canonical path is now what is bound, and is checked again right before the
+  container starts: a component replaced after the check refuses the launch. (#621)
+
+- **The global-config guard now sees the directories a symlink's target passes through.** The
+  #605 rule resolved each name of the global config's path with one `canonicalize`, so a link that
+  pointed at another link was seen as a single hop: with `links/cfg -> mid/hop -> real`, a
+  read-write repo mount of `mid` was accepted, and an agent could replace `hop` to redirect the
+  path. A link whose target did not exist yet (`dang/cfg -> future/dir`) was kept as written, so a
+  mount of `future` was accepted and an agent could create the config there. The path is now
+  walked one name at a time, a link's target spliced in front of the names still to come and each
+  name looked up like one the path spells. A path that passes through more than 40 links (the
+  kernel's limit) is refused rather than guessed at. `outrig discard --session-dir` shares the
+  walk. (#608)
 
 ## [0.2.3](https://github.com/tgockel/outrig/releases/tag/outrig-cli-v0.2.3) - 2026-11-09
 

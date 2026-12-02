@@ -127,8 +127,11 @@ struct McpRun {
 }
 
 async fn run_mcp_client(args: &[String], repo: &Path) -> McpRun {
+    let global = common::EmptyGlobalConfig::new();
     let bin = env!("CARGO_BIN_EXE_outrig");
     let mut child = Command::new(bin)
+        .arg("--global-config")
+        .arg(global.path())
         .args(args)
         .current_dir(repo)
         .env("OUTRIG_LOG", "info")
@@ -354,8 +357,11 @@ async fn mcp_subcommand_serves_namespaced_tools_and_exits_clean() {
     std::fs::write(repo_dir.path().join("HELLO.txt"), "hi\n").expect("write HELLO.txt");
 
     // 2. Spawn `outrig mcp` with all three pipes piped.
+    let global = common::EmptyGlobalConfig::new();
     let bin = env!("CARGO_BIN_EXE_outrig");
     let mut child = Command::new(bin)
+        .arg("--global-config")
+        .arg(global.path())
         .arg("mcp")
         .current_dir(repo_dir.path())
         .env("OUTRIG_LOG", "info")
@@ -487,17 +493,10 @@ async fn mcp_subcommand_serves_namespaced_tools_and_exits_clean() {
         .nth(1)
         .expect("container name after `started:`")
         .trim();
-    let ps = Command::new("podman")
-        .args(["ps", "-a", "--filter"])
-        .arg(format!("name={our_container}"))
-        .args(["--format", "{{.Names}}"])
-        .output()
-        .await
-        .expect("podman ps");
-    let leftovers = String::from_utf8_lossy(&ps.stdout);
+    let leftovers = podman_names(&format!("name={our_container}")).await;
     assert!(
-        leftovers.trim().is_empty(),
-        "this run's container `{our_container}` is still alive: {leftovers}"
+        leftovers.is_empty(),
+        "this run's container `{our_container}` is still alive: {leftovers:?}"
     );
 }
 
@@ -513,8 +512,11 @@ async fn mcp_listen_http_serves_multiple_independent_sessions() {
     write_mcp_config(repo_dir.path());
     std::fs::write(repo_dir.path().join("HELLO.txt"), "hi\n").expect("write HELLO.txt");
 
+    let global = common::EmptyGlobalConfig::new();
     let bin = env!("CARGO_BIN_EXE_outrig");
     let mut child = Command::new(bin)
+        .arg("--global-config")
+        .arg(global.path())
         .args(["mcp", "--listen", "127.0.0.1:0"])
         .current_dir(repo_dir.path())
         .env("OUTRIG_LOG", "info")
@@ -663,17 +665,10 @@ async fn mcp_listen_http_serves_multiple_independent_sessions() {
         .nth(1)
         .expect("container name after `started:`")
         .trim();
-    let ps = Command::new("podman")
-        .args(["ps", "-a", "--filter"])
-        .arg(format!("name={our_container}"))
-        .args(["--format", "{{.Names}}"])
-        .output()
-        .await
-        .expect("podman ps");
-    let leftovers = String::from_utf8_lossy(&ps.stdout);
+    let leftovers = podman_names(&format!("name={our_container}")).await;
     assert!(
-        leftovers.trim().is_empty(),
-        "this run's container `{our_container}` is still alive: {leftovers}"
+        leftovers.is_empty(),
+        "this run's container `{our_container}` is still alive: {leftovers:?}"
     );
 }
 
@@ -838,8 +833,11 @@ async fn mcp_attach_exits_when_host_stops_container() {
     let sessions = tempfile::tempdir().expect("tempdir sessions");
     let host_sid = create_host_session(sessions.path(), repo_dir.path(), &container, &image);
 
+    let global = common::EmptyGlobalConfig::new();
     let bin = env!("CARGO_BIN_EXE_outrig");
     let mut child = Command::new(bin)
+        .arg("--global-config")
+        .arg(global.path())
         .args([
             "--session-root",
             sessions.path().to_str().expect("session root utf-8"),
@@ -901,9 +899,12 @@ async fn run_mcp_expecting_failure(
     repo: &Path,
     args: &[&str],
 ) -> (String, Vec<Session>) {
+    let global = common::EmptyGlobalConfig::new();
     let output = timeout(
         E2E_TIMEOUT,
         Command::new(env!("CARGO_BIN_EXE_outrig"))
+            .arg("--global-config")
+            .arg(global.path())
             .arg("--session-root")
             .arg(session_root)
             .arg("mcp")
@@ -939,7 +940,10 @@ async fn mcp_show_merged_survives_stderr_closing_mid_startup() {
     write_mcp_config(repo_dir.path());
     let sessions = tempfile::tempdir().expect("tempdir sessions");
 
+    let global = common::EmptyGlobalConfig::new();
     let mut child = Command::new(env!("CARGO_BIN_EXE_outrig"))
+        .arg("--global-config")
+        .arg(global.path())
         .arg("--session-root")
         .arg(sessions.path())
         .args(["mcp", "show-merged"])
@@ -992,6 +996,74 @@ async fn mcp_show_merged_survives_stderr_closing_mid_startup() {
     );
 }
 
+/// Unlike the mid-startup test, the reader is gone before spawn, so the
+/// workspace note itself must tolerate EPIPE (#907). `/dev/full` covers ENOSPC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_show_merged_survives_stderr_failing_from_startup() {
+    let image = ensure_fixture_image().await;
+    for repo_config in [false, true] {
+        for full in [false, true] {
+            if full && !cfg!(target_os = "linux") {
+                continue;
+            }
+            let repo = tempfile::tempdir().expect("repo");
+            if repo_config {
+                let dir = repo.path().join(".agents/outrig");
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("config.toml"), "").unwrap();
+            }
+            let sessions = tempfile::tempdir().expect("sessions");
+            let global = common::EmptyGlobalConfig::new();
+            let stderr: Stdio = if full {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap()
+                    .into()
+            } else {
+                let (reader, writer) = std::io::pipe().unwrap();
+                drop(reader);
+                writer.into()
+            };
+            let child = Command::new(env!("CARGO_BIN_EXE_outrig"))
+                .arg("--global-config")
+                .arg(global.path())
+                .arg("--session-root")
+                .arg(sessions.path())
+                .args(["mcp", "show-merged", "--image", image.as_str()])
+                .current_dir(repo.path())
+                .env_remove("RUST_LOG")
+                .env_remove("RUST_BACKTRACE")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(stderr)
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn show-merged");
+            let output = timeout(E2E_TIMEOUT, child.wait_with_output())
+                .await
+                .expect("show-merged must exit")
+                .expect("wait for show-merged");
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(String::from_utf8_lossy(&output.stdout), "[mcp]\n");
+            let listed = SessionStore::new(sessions.path().to_path_buf())
+                .list()
+                .expect("list sessions")
+                .sessions;
+            assert_eq!(listed.len(), 1, "{listed:?}");
+            let session = &listed[0];
+            assert!(session.ended_at.is_some(), "{session:?}");
+            assert_eq!(session.exit_code, Some(0), "{session:?}");
+            assert!(
+                !podman_names(&format!("name={}", session.container_name))
+                    .await
+                    .contains(&session.container_name),
+                "container left behind"
+            );
+        }
+    }
+}
+
 /// Run `outrig mcp <args> --env no_such_server:DEBUG=1` with stdin closed and
 /// assert it fails with the undeclared-server error. Returns the session
 /// records left under `session_root`.
@@ -1041,17 +1113,10 @@ async fn mcp_env_for_undeclared_server_finalizes_session_and_stops_container() {
     assert_eq!(session.exit_code, Some(1), "{session:?}");
     assert!(session.ended_at.is_some(), "{session:?}");
 
-    let ps = Command::new("podman")
-        .args(["ps", "-a", "--filter"])
-        .arg(format!("name={}", session.container_name))
-        .args(["--format", "{{.Names}}"])
-        .output()
-        .await
-        .expect("podman ps");
-    let leftovers = String::from_utf8_lossy(&ps.stdout);
+    let leftovers = podman_names(&format!("name={}", session.container_name)).await;
     assert!(
-        leftovers.trim().is_empty(),
-        "container `{}` is still alive: {leftovers}",
+        leftovers.is_empty(),
+        "container `{}` is still alive: {leftovers:?}",
         session.container_name
     );
 }

@@ -3,3 +3,6 @@
 /.claude/settings.local.json
 /.claude/worktrees/
 __pycache__/
+
+# Persistent private coordination files created by config writers.
+.*.outrig.lock

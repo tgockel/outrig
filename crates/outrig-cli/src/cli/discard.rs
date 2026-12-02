@@ -161,14 +161,36 @@ where
         .into());
     }
 
-    if is_running(target.container_name.clone()).await? {
+    // A missing directory may have multiple registrations from different
+    // launches. Each names its own container; checking only the first would
+    // allow the other (possibly live) registrations to be unlinked.
+    if target.dangling.is_empty() {
+        refuse_running_container(&target.id, target.container_name.clone(), is_running).await?;
+    } else {
+        for link in &target.dangling {
+            refuse_running_container(&link.id(), link.container_name(), is_running).await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn refuse_running_container<F, Fut>(
+    id: &crate::session::SessionId,
+    container_name: String,
+    is_running: &mut F,
+) -> Result<()>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<bool>>,
+{
+    if is_running(container_name.clone()).await? {
         return Err(OutrigError::Configuration(format!(
             "session {} is still running (container {}); stop it before discarding",
-            target.id, target.container_name
+            id, container_name
         ))
         .into());
     }
-
     Ok(())
 }
 
@@ -210,7 +232,8 @@ struct Target {
     /// that were dangling when selected, so a directory recreated before
     /// the removal is never reached through them.
     dangling: Vec<DanglingLink>,
-    /// The container the discard would pull the record out from under.
+    /// The container for a single registration. For dangling links, each
+    /// link supplies its own container instead.
     container_name: String,
     /// Why the record could not be read, when it could not.
     unreadable: Option<String>,
@@ -225,12 +248,16 @@ fn resolve_target(args: &DiscardArgs, store: &SessionStore) -> Result<Target> {
         if !dir.exists() {
             // No record to read, so the container comes from the links that
             // name the directory. Nothing naming it is a mistyped path.
-            let dir = normalize_missing(dir)?;
+            let dir = crate::paths::canonical_or_normalized(dir)?;
             let links: Vec<_> = store
                 .list()?
                 .dangling
                 .into_iter()
-                .filter(|d| d.target == dir)
+                .filter(|d| {
+                    // Compare resolved paths, but keep the original target for
+                    // `unlink_dangling` to revalidate the link before removal.
+                    crate::paths::canonical_or_normalized(&d.target).is_ok_and(|target| target == dir)
+                })
                 .collect();
             let Some(first) = links.first() else {
                 return Err(OutrigError::Configuration(format!(
@@ -246,7 +273,7 @@ fn resolve_target(args: &DiscardArgs, store: &SessionStore) -> Result<Target> {
                 container_name: first.container_name(),
                 dangling: links,
                 unreadable: None,
-            container_unverified: false,
+                container_unverified: false,
             });
         }
         // Given a symlink, the record is in the directory it names, so that is
@@ -290,49 +317,6 @@ fn resolve_target(args: &DiscardArgs, store: &SessionStore) -> Result<Target> {
         },
         super::Found::Unreadable(skipped) => Target::from_unreadable(skipped.dir.clone(), *skipped),
     })
-}
-
-/// `dir` as `SessionStore::create` would have recorded it had it existed:
-/// absolute against the cwd, symlinks resolved as far as the path exists.
-/// A symlink whose destination is gone is followed too, so a path through
-/// one lands where the session's own link points; what is missing past that
-/// is appended as written.
-fn normalize_missing(dir: &Path) -> Result<PathBuf> {
-    use std::ffi::OsString;
-
-    const MAX_LINKS: usize = 40;
-    let abs = std::path::absolute(dir).path_ctx("resolve", dir)?;
-    let mut pending: std::collections::VecDeque<OsString> =
-        abs.iter().map(OsString::from).collect();
-    let mut resolved = PathBuf::new();
-    let mut links = 0;
-    while let Some(part) = pending.pop_front() {
-        if part == "/" {
-            resolved = PathBuf::from("/");
-        } else if part == "." {
-        } else if part == ".." {
-            resolved.pop();
-        } else {
-            let next = resolved.join(&part);
-            if std::fs::symlink_metadata(&next).is_ok_and(|m| m.is_symlink()) {
-                links += 1;
-                if links > MAX_LINKS {
-                    return Err(OutrigError::Configuration(format!(
-                        "--session-dir {} passes through too many symlinks",
-                        dir.display()
-                    ))
-                    .into());
-                }
-                let target = std::fs::read_link(&next).path_ctx("read symlink", &next)?;
-                for piece in target.iter().rev() {
-                    pending.push_front(piece.to_os_string());
-                }
-            } else {
-                resolved = next;
-            }
-        }
-    }
-    Ok(resolved)
 }
 
 impl Target {

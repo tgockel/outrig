@@ -255,6 +255,33 @@ fn run_streamed_forwards_stderr_to_tracing() {
     );
 }
 
+/// The thread handoff must carry a scoped subscriber and finish every record
+/// in order before returning; it is not a lossy fire-and-forget log queue.
+#[test]
+fn run_streamed_joins_all_transcript_writes_in_order() {
+    let (status, captured) = with_captured_tracing_at(tracing::Level::INFO, async {
+        super::run_streamed(
+            Cmd::new("/bin/sh").args([
+                "-c",
+                "i=0; while [ $i -lt 1024 ]; do echo line-$i >&2; i=$((i+1)); done",
+            ]),
+            "test",
+            Termination::Kill,
+        )
+        .await
+        .expect("streamed command")
+    });
+    assert!(status.success());
+    let lines: Vec<_> = captured
+        .lines()
+        .filter_map(|line| line.split_once("[test] ").map(|(_, line)| line))
+        .collect();
+    assert_eq!(lines.len(), 1024);
+    for (index, line) in lines.iter().enumerate() {
+        assert_eq!(*line, format!("line-{index}"));
+    }
+}
+
 #[test]
 fn try_capture_logged_traces_spawn_and_exit_at_debug() {
     let ((), captured) = with_captured_tracing_at(tracing::Level::DEBUG, async {
@@ -956,6 +983,41 @@ async fn a_dropped_try_capture_kills_and_reaps_its_child() {
     println!("try_capture drop: pid {pid} gone in {took:?} (ceiling {REAP_CEILING:?})");
 }
 
+/// Group termination must isolate the command itself, even without a Cmd
+/// group flag, and reach the external process a shell is waiting for. Cover
+/// both cooperative termination and cancellation's synchronous drop path.
+#[tokio::test(flavor = "current_thread")]
+async fn group_termination_kills_shell_descendants() {
+    for terminate in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = pid_file(&dir);
+        let cmd = Cmd::new("/bin/sh").args([
+            "-c".into(),
+            "/bin/sh -c 'echo $$ > \"$1\"; exec sleep 5' _ \"$1\"; :".into(),
+            "_".into(),
+            path.as_os_str().to_os_string(),
+        ]);
+        let mut child = cmd
+            .spawn_owned(super::StdioSpec::captured(), Termination::KillGroup)
+            .expect("spawn group");
+        let parent = child.child_mut().id().expect("shell pid");
+        let descendant = published_pid(&path).await;
+        assert_ne!(parent, descendant, "the shell must not exec the descendant");
+        if terminate {
+            child.terminate().await.expect("terminate group");
+        }
+        drop(child);
+        elapsed_until_gone(parent).await;
+        tokio::time::timeout(REAP_CEILING, async {
+            while !has_stopped(descendant) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("group termination left a shell descendant running");
+    }
+}
+
 /// `spawn_stdio` is the module's stated exception: the caller owns the child.
 /// It is still kill-on-drop, so dropping the handle terminates the process --
 /// the reap is what moves to the holder, not the kill.
@@ -1131,6 +1193,51 @@ async fn a_child_killed_at_its_grace_is_not_proven_stopped() {
         !occupies_a_process_slot(pid),
         "the wait ended with pid {pid} still in the process table"
     );
+}
+
+/// A command's cancellation race can finish before its buildah child does.
+/// The cleanup scope must hold the runtime open through either unwind or
+/// escalation, preserving the race's own result.
+#[tokio::test(flavor = "current_thread")]
+async fn a_cleanup_scope_waits_for_graceful_reaps() {
+    for ignores in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = pid_file(&dir);
+        let marker = dir.path().join("caught");
+        let grace = if ignores {
+            Duration::from_millis(150)
+        } else {
+            Duration::from_secs(2)
+        };
+        let (pid, dropped) = tokio::time::timeout(
+            REAP_CEILING,
+            super::with_graceful_cleanup(async {
+                let cmd = if ignores {
+                    stop_ignoring_sleeper(&path)
+                } else {
+                    stop_catching_sleeper(&path, &marker)
+                };
+                let child = cmd
+                    .spawn_owned(
+                        super::StdioSpec::captured(),
+                        Termination::TermThenKill(grace),
+                    )
+                    .expect("spawn");
+                let pid = published_pid(&path).await;
+                let dropped = Instant::now();
+                drop(child);
+                (pid, dropped)
+            }),
+        )
+        .await
+        .expect("bounded cleanup");
+        assert!(!occupies_a_process_slot(pid), "scope returned before reap");
+        if ignores {
+            assert!(dropped.elapsed() >= grace, "scope skipped grace");
+        } else {
+            assert!(marker.exists(), "scope killed the child before unwind");
+        }
+    }
 }
 
 /// The awaited path runs the same sequence and returns only once the child is
@@ -1431,6 +1538,82 @@ async fn a_tee_writes_live_only_when_the_transcript_does_not_already() {
     );
     assert!(!Tee::new(None, false).live_stderr);
     assert!(!Tee::new(Some(mirroring), false).live_stderr);
+}
+
+/// A failed transcript must not silence later lines, whether stderr is
+/// written by the live sink or by the transcript's mirror (#787). Re-run
+/// this test in a subprocess to observe tokio's real fd 2 without redirecting
+/// the test runner's shared stderr.
+#[test]
+fn a_failing_transcript_keeps_showing_output() {
+    const CHILD: &str = "OUTRIG_TEST_FAILING_TRANSCRIPT_MIRROR";
+
+    if let Ok(mirror) = std::env::var(CHILD) {
+        let (outcome, warned) = with_captured_tracing_at(tracing::Level::WARN, async {
+            let transcript = Transcript::create(Path::new("/dev/full"), mirror == "true")
+                .await
+                .expect("a transcript whose every write fails");
+            super::run_capture_shown(
+                Cmd::new("/bin/sh").args([
+                    "-c",
+                    "printf 'out-first\nout-next\nout-last'; \
+                     printf 'err-first\nerr-next\nerr-last' >&2; exit 3",
+                ]),
+                "test",
+                Some(&transcript),
+                Termination::Kill,
+            )
+            .await
+        });
+        let OutrigError::Process {
+            exit_code,
+            stderr_tail,
+            ..
+        } = outcome.expect_err("the command failed")
+        else {
+            panic!("expected the command's own failure");
+        };
+        assert_eq!(exit_code, Some(3));
+        assert_eq!(stderr_tail, "", "shown failures do not repeat their output");
+        assert_eq!(
+            warned
+                .matches("the transcript could not be written")
+                .count(),
+            3,
+            "warn once for the echo and once per stream: {warned}"
+        );
+        return;
+    }
+
+    for mirror in [false, true] {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .arg("a_failing_transcript_keeps_showing_output")
+            .env(CHILD, mirror.to_string())
+            .output()
+            .expect("run the test binary");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "mirror={mirror}: child failed ({:?}): {stdout}{stderr}",
+            out.status
+        );
+        for line in [
+            "out-first",
+            "out-next",
+            "out-last",
+            "err-first",
+            "err-next",
+            "err-last",
+        ] {
+            let expected = format!("[test] {line}");
+            assert_eq!(
+                stderr.lines().filter(|line| *line == expected).count(),
+                1,
+                "mirror={mirror}: expected {expected:?} exactly once: {stderr}"
+            );
+        }
+    }
 }
 
 /// A shown command's lines were on stderr as they arrived, so its failure

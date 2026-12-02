@@ -190,6 +190,8 @@ pub enum OutrigError {
     // The image was built, and discarded: buildah reads the context as each
     // `COPY` runs, so a build that read an edit holds content its key does not
     // hash, and naming it `tag` would serve it for the content the key does.
+    // Raised when the inputs no longer hash to `tag`, or when anything the key
+    // read was touched while buildah ran, even if put back before it finished.
     #[error(
         "image {image:?}: its Dockerfile or build context changed while it was building, so \
          the build was discarded rather than saved as {tag}\n\
@@ -197,6 +199,92 @@ pub enum OutrigError {
     )]
     #[non_exhaustive]
     BuildContextChanged { image: String, tag: String },
+
+    /// A fresh session's directory is included in the hashed build context.
+    /// Refused before hashing or creating the session record (#909, #920).
+    #[error(
+        "session directory {} is inside the build context {} for image-config {image:?}, and \
+         {reason}\n\
+         help: pass --session-dir or --session-root outside the build context{remedy}",
+        dir.display(),
+        context.display(),
+        reason = if *whole_tree {
+            "its ignore rule is overridden because the tree is hashed whole"
+        } else {
+            "nothing excludes it there"
+        },
+        remedy = if !*git_context || *context_root {
+            ""
+        } else if *whole_tree {
+            ", or retain a non-ignored input in the affected context tree so ignore rules apply"
+        } else {
+            ", or add it to .gitignore and retain a non-ignored input in the affected context tree \
+             so ignore rules apply"
+        }
+    )]
+    #[non_exhaustive]
+    SessionDirInBuildContext {
+        image: String,
+        dir: PathBuf,
+        context: PathBuf,
+        /// The build context has an owning Git repository; ignore rules can apply below its root.
+        git_context: bool,
+        /// The session directory is the build context root, which cannot be ignored.
+        context_root: bool,
+        /// An ignore match was overridden by whole-tree hashing.
+        whole_tree: bool,
+    },
+
+    /// An explicit session's registry symlink is included in the hashed build
+    /// context. Moving only `--session-dir` cannot avoid this write (#919, #920).
+    #[error(
+        "session registry entry {} is inside the build context {} for image-config {image:?}, \
+         and {reason}\n\
+         help: pass --session-root outside the build context{remedy}",
+        entry.display(),
+        context.display(),
+        reason = if *whole_tree {
+            "its ignore rule is overridden because the tree is hashed whole"
+        } else {
+            "nothing excludes it there"
+        },
+        remedy = if !*git_context {
+            ""
+        } else if *whole_tree {
+            ", or retain a non-ignored input in the affected context tree so ignore rules apply"
+        } else {
+            ", or ignore its file-shaped entries in .gitignore (a directory-only rule does not \
+             exclude registry symlinks) and retain a non-ignored input in the affected context \
+             tree so ignore rules apply"
+        }
+    )]
+    #[non_exhaustive]
+    SessionRegistryEntryInBuildContext {
+        image: String,
+        entry: PathBuf,
+        context: PathBuf,
+        /// The build context has an owning Git repository, so ignore rules can apply.
+        git_context: bool,
+        /// An ignore match was overridden by whole-tree hashing.
+        whole_tree: bool,
+    },
+
+    /// An ignored session path is reached by a symlink admitted to the cache key.
+    #[error(
+        "session path {} is reached by symlink {} in the build context {} for \
+         image-config {image:?}, despite its ignore rule\n\
+         help: move the session path outside the build context, or remove or ignore the symlink",
+        path.display(),
+        link.display(),
+        context.display()
+    )]
+    #[non_exhaustive]
+    SessionPathViaSymlinkInBuildContext {
+        image: String,
+        path: PathBuf,
+        link: PathBuf,
+        context: PathBuf,
+    },
 
     // Raised by the build merge, a runtime read of a raw or sidecar image, and
     // `image inspect`, so the `help:` cannot assume the reader owns the
@@ -485,9 +573,10 @@ impl McpSessionError {
     "mcp server {name:?}{declaration} failed to start: {source}\n  \
      exit: {exit}\n  \
      command: {command}\n  \
-     stderr ({stderr_path}):\n{stderr_tail}",
+     stderr ({stderr_path}):\n{stderr_tail}{note}",
     declaration = format_mcp_declaration_source(declaration_source),
     stderr_path = stderr_path.display(),
+    note = format_stderr_loss_note(*stderr_may_be_lost),
 )]
 #[non_exhaustive]
 pub struct McpStartupFailure {
@@ -508,6 +597,17 @@ pub struct McpStartupFailure {
     /// Rendered, it reads as [`classified`](Self::classified) does; its type
     /// is the SDK's and changes with it, so downcasting it is not a supported
     /// surface -- branch on [`kind`](Self::kind).
+    /// Set when the empty `stderr_tail` above is not evidence that the server
+    /// was silent: podman can report the exit status of a process that exits
+    /// within milliseconds without the output it wrote (#422), and nothing
+    /// here could confirm what it wrote. An exec-stdio server is the case
+    /// that reaches it -- a `podman exec` session has no container log to
+    /// recover the text from.
+    ///
+    /// Never set while the server wrote anything, which is read from the file
+    /// rather than from `stderr_tail`: an empty file renders as `(empty)`, and
+    /// a server can write that itself.
+    pub stderr_may_be_lost: bool,
     #[source]
     pub source: Box<dyn std::error::Error + Send + Sync>,
     /// What the failure means for trying again, which the session's MCP table
@@ -699,6 +799,19 @@ impl<T> IoPathExt<T> for std::result::Result<T, std::io::Error> {
             path: path.into(),
             source,
         })
+    }
+}
+
+/// The line [`McpStartupFailure`] adds under an empty stderr tail it cannot
+/// vouch for. Phrased as what may have happened to the output rather than as
+/// what the server did, because which of the two it was is exactly what is
+/// not known here.
+fn format_stderr_loss_note(may_be_lost: bool) -> &'static str {
+    if may_be_lost {
+        "\n  note: podman can report the exit status of a server that exits at once without \
+         the stderr it wrote, so this may not be everything the server said"
+    } else {
+        ""
     }
 }
 

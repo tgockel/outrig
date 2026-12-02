@@ -96,7 +96,7 @@ pub async fn execute(
         }
     };
     for left in exit.left_open() {
-        eprint_best_effort(&render_left_open(left));
+        eprint_best_effort(format_args!("{}", render_left_open(left)));
     }
     Ok(exit.code())
 }

@@ -20,7 +20,10 @@ use crate::error::{OutrigError, Result};
 use crate::image_setup::render::{self, BaseImage, McpServer, Toolchain};
 use crate::init::prompt::{self, Field, PromptSource};
 use crate::init::repo as init_repo;
-use crate::paths::{image_dir, image_dir_rel, repo_config_path, write_atomic_all};
+use crate::paths::{
+    WriteMode, ignore_repo_config_locks, image_dir, image_dir_rel, repo_config_path,
+    write_atomic_all_if_unchanged,
+};
 use outrig::config::{ConfigValidationError, check_build_image_name};
 use outrig::error::IoPathExt;
 
@@ -85,8 +88,14 @@ async fn run_inner(
     prompt: &mut impl PromptSource,
 ) -> Result<()> {
     let cfg_path = repo_config_path(repo_root);
-    let mut doc = load_doc(&cfg_path)?;
+    let (mut doc, source) = load_doc(&cfg_path)?;
+    // A bootstrap interrupted after writing its config has no image or
+    // default yet. Its first successful image add must finish the job, even
+    // when this is a later invocation (including a re-run of `init`).
+    // Existing repos with images, or an explicit default, keep their choice.
+    let no_default = doc.get("default-image").is_none();
     let images = images_table(&mut doc, &cfg_path)?;
+    let set_default = set_default || (no_default && images.is_empty());
 
     let name = match name_arg {
         Some(n) => {
@@ -136,13 +145,27 @@ async fn run_inner(
     if set_default {
         doc["default-image"] = value(name.as_str());
     }
-    // Staged together, so a config that can't be written doesn't leave a
-    // Dockerfile behind to refuse the retry. The Dockerfile lands first, so
-    // a config never names one that isn't there.
-    write_atomic_all(&[
-        (&dockerfile_path, &dockerfile),
-        (&cfg_path, &doc.to_string()),
-    ])?;
+    // Staging failures (including a config directory) leave the Dockerfile
+    // untouched. Publication can still fail after the Dockerfile lands; the
+    // config never names one that isn't there. Without --force, publication
+    // must refuse a Dockerfile created while the prompts were open.
+    ignore_repo_config_locks(repo_root)?;
+    write_atomic_all_if_unchanged(
+        &[
+            (
+                &dockerfile_path,
+                &dockerfile,
+                if force {
+                    WriteMode::Replace
+                } else {
+                    WriteMode::CreateOnly
+                },
+            ),
+            (&cfg_path, &doc.to_string(), WriteMode::Replace),
+        ],
+        &cfg_path,
+        source.as_deref(),
+    )?;
     eprintln!(
         "[outrig] wrote {}",
         display_rel(&dockerfile_path, repo_root)
@@ -295,15 +318,18 @@ fn display_rel<'a>(path: &'a Path, root: &Path) -> std::path::Display<'a> {
     path.strip_prefix(root).unwrap_or(path).display()
 }
 
-fn load_doc(cfg_path: &Path) -> Result<DocumentMut> {
-    let text = match std::fs::read_to_string(cfg_path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+fn load_doc(cfg_path: &Path) -> Result<(DocumentMut, Option<String>)> {
+    let source = match std::fs::read_to_string(cfg_path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).path_ctx("read", cfg_path).map_err(Into::into),
     };
-    text.parse::<DocumentMut>().map_err(|e| {
-        OutrigError::Configuration(format!("parsing {}: {e}", cfg_path.display())).into()
-    })
+    let doc = source
+        .as_deref()
+        .unwrap_or_default()
+        .parse::<DocumentMut>()
+        .map_err(|e| OutrigError::Configuration(format!("parsing {}: {e}", cfg_path.display())))?;
+    Ok((doc, source))
 }
 
 /// The `images` table both the duplicate check and [`insert_image_block`]

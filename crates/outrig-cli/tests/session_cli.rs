@@ -597,6 +597,61 @@ async fn logs_substring_resolves_uniquely() {
     );
 }
 
+/// A legacy record can hold a path relative to the launch cwd, not this
+/// process's cwd. Substring lookup must use the store's resolved directory
+/// for both logs and discard's live-owner check (#976).
+#[tokio::test]
+async fn substring_lookup_uses_resolved_dir_for_logs_and_live_discard() {
+    for linked in [false, true] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SessionStore::new(tmp.path().join("store"));
+        let sid = SessionId("20260501T134412-3f2a".into());
+        let mut session = sample_session(&sid);
+        let explicit = tmp.path().join("explicit");
+        let (dir, owner) = store
+            .create(&sid, linked.then_some(explicit.as_path()), &mut session)
+            .expect("create");
+        let _owner = owner.expect("live owner lock");
+        session.session_dir = PathBuf::from("missing-launch-cwd").join(sid.as_str());
+        assert!(!session.session_dir.exists());
+        std::fs::write(
+            dir.join("session.json"),
+            serde_json::to_vec(&session).expect("serialize"),
+        )
+        .expect("write stale record");
+        write_log(&dir, "fs.stderr", b"live log\n");
+
+        let (resolved, _) =
+            outrig_cli::cli::resolve_session_arg(&store, "1344").expect("substring logs lookup");
+        assert_eq!(resolved, dir);
+        let (mut sw, stdout_r) = duplex(4096);
+        let (mut ew, _stderr_r) = duplex(4096);
+        logs::execute_with(&mut sw, &mut ew, &resolved.join("logs"), Some("fs"), false)
+            .await
+            .expect("logs");
+        drop(sw);
+        assert_eq!(drain(stdout_r).await, "live log\n");
+
+        let (mut ew, _stderr_r) = duplex(4096);
+        let stdin = tokio::io::BufReader::new(tokio::io::empty());
+        let args = args_for_id("1344", true);
+        let err = discard::execute_with(&mut ew, stdin, &store, &args, |_| async { Ok(false) })
+            .await
+            .expect_err("live session must not be discarded via substring");
+        assert!(err.to_string().contains("still running"), "{err}");
+        assert!(
+            err.to_string().contains(&dir.display().to_string()),
+            "{err}"
+        );
+        assert!(dir.join("session.json").exists());
+        assert_eq!(
+            std::fs::read(dir.join("logs/fs.stderr")).unwrap(),
+            b"live log\n"
+        );
+        assert!(store.symlink_path(&sid).exists());
+    }
+}
+
 /// An entry that exists but can't be parsed must not be reported as absent --
 /// "no session matching" sends the user looking for a record that is right
 /// there on disk. Before the listing learned to skip, the parse error at least
@@ -1018,6 +1073,72 @@ async fn discard_refuses_when_running() {
     assert!(dir.exists(), "dir must remain after refusal");
 }
 
+/// #877: an engine error, at either check, must preserve all session data.
+#[tokio::test]
+async fn discard_preserves_session_when_running_probe_fails() {
+    for yes in [false, true] {
+        for by_dir in [false, true] {
+            for fail_at in [1, 2] {
+                let root = tempfile::tempdir().expect("tempdir root");
+                let explicit = tempfile::tempdir().expect("tempdir explicit");
+                let store = SessionStore::new(root.path().to_path_buf());
+                let sid = SessionId("20260501T134412-3f2a".into());
+                let dir = store
+                    .create(&sid, Some(explicit.path()), &mut sample_session(&sid))
+                    .expect("create")
+                    .0;
+                std::fs::create_dir_all(dir.join("logs")).unwrap();
+                let log = dir.join("logs/agent.log");
+                std::fs::write(&log, b"session log").unwrap();
+                let launcher = dir.join("outrig-enter");
+                std::fs::write(&launcher, b"session launcher").unwrap();
+                let record = std::fs::read(dir.join("session.json")).unwrap();
+                let relative_link = root.path().join("older-registration");
+                let relative_target = std::path::PathBuf::from("..")
+                    .join(explicit.path().file_name().expect("tempdir name"));
+                std::os::unix::fs::symlink(&relative_target, &relative_link).unwrap();
+
+                let (mut ew, stderr_r) = duplex(4096);
+                let stdin = tokio::io::BufReader::new(&b"y\n"[..]);
+                let args = if by_dir {
+                    args_for_dir(&dir, yes)
+                } else {
+                    args_for_id(sid.as_str(), yes)
+                };
+                let mut calls = 0;
+                let err = discard::execute_with(&mut ew, stdin, &store, &args, |_| {
+                    calls += 1;
+                    let fail = calls == fail_at;
+                    async move {
+                        if fail {
+                            Err(outrig::error::OutrigError::Configuration(
+                                "podman: connection refused".into(),
+                            )
+                            .into())
+                        } else {
+                            Ok(false)
+                        }
+                    }
+                })
+                .await
+                .expect_err("an unknown running state must prevent discard");
+                assert!(err.to_string().contains("connection refused"), "{err}");
+                assert_eq!(calls, fail_at);
+                assert_eq!(std::fs::read(dir.join("session.json")).unwrap(), record);
+                assert_eq!(std::fs::read(log).unwrap(), b"session log");
+                assert_eq!(std::fs::read(launcher).unwrap(), b"session launcher");
+                assert_eq!(std::fs::read_link(store.symlink_path(&sid)).unwrap(), dir);
+                assert_eq!(std::fs::read_link(&relative_link).unwrap(), relative_target);
+                drop(ew);
+                let stderr = drain(stderr_r).await;
+                if fail_at == 1 {
+                    assert!(!stderr.contains("Discard"), "no prompt on query failure");
+                }
+            }
+        }
+    }
+}
+
 /// #869: the container was stopped when `discard` made its first check --
 /// the one its own `[y/N]` prompt is answered for -- and is running by the
 /// time the removal would run. A closure that answers `false` once and
@@ -1062,16 +1183,35 @@ async fn discard_session_dir_path_works() {
         .expect("create")
         .0;
     assert!(target.exists());
+    let relative_link = root.path().join("legacy-relative");
+    let relative_target =
+        std::path::PathBuf::from("..").join(explicit.path().file_name().expect("tempdir name"));
+    std::os::unix::fs::symlink(&relative_target, &relative_link).expect("relative link");
 
     let (mut ew, _stderr_r) = duplex(4096);
     let stdin = tokio::io::BufReader::new(tokio::io::empty());
     let args = args_for_dir(&target, true);
+    let err = discard::execute_with(
+        &mut ew,
+        tokio::io::BufReader::new(tokio::io::empty()),
+        &store,
+        &args,
+        |_| async { Ok(true) },
+    )
+    .await
+    .expect_err("running session must be refused");
+    assert!(err.to_string().contains("still running"));
+    assert!(target.join("session.json").exists());
+    assert_eq!(std::fs::read_link(&relative_link).unwrap(), relative_target);
+    assert!(std::fs::symlink_metadata(store.symlink_path(&sid)).is_ok());
+
     discard::execute_with(&mut ew, stdin, &store, &args, |_| async { Ok(false) })
         .await
         .expect("discard");
     drop(ew);
 
     assert!(!target.exists(), "explicit dir should be removed");
+    assert!(std::fs::symlink_metadata(relative_link).is_err());
     let link = root.path().join(sid.as_str());
     assert!(
         std::fs::symlink_metadata(&link).is_err(),
@@ -1537,6 +1677,109 @@ async fn clean_skips_running_sessions() {
         err.contains("no stopped sessions or stray containers older than 30d"),
         "stderr:\n{err}"
     );
+}
+
+/// #876: old records can contain a session_dir relative to another cwd.
+/// Exercise ordinary entries and relative registry symlinks without changing
+/// the process cwd (the tests run in parallel).
+async fn clean_stale_session_dir(claim_before_preview: bool, claim_before_removal: bool) {
+    for linked in [false, true] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = SessionStore::new(tmp.path().join("store"));
+        let now = clean_now();
+        let sid = SessionId("20260501T134412-3f2a".into());
+        let mut session = session_with_age(&sid, now, days(40), None);
+        let (dir, _) = store.create(&sid, None, &mut session).expect("create");
+        let dir = if linked {
+            let external = tmp.path().join("external");
+            std::fs::rename(&dir, &external).expect("move session");
+            std::os::unix::fs::symlink("../external", &dir).expect("registry link");
+            external
+        } else {
+            dir
+        };
+        // Guaranteed not to exist from this cwd, like ./s/<id> recorded by a
+        // launch elsewhere. Leave the on-disk field stale throughout clean.
+        session.session_dir = PathBuf::from("missing-launch-cwd").join(sid.as_str());
+        assert!(!session.session_dir.exists());
+        std::fs::write(
+            dir.join("session.json"),
+            serde_json::to_vec(&session).expect("serialize"),
+        )
+        .expect("write stale record");
+        write_outrig_entries(&dir);
+        let resolved_dir = store.get_by_id(&sid).expect("resolve entry").0;
+        let mut owner = claim_before_preview
+            .then(|| outrig_cli::session::claim_owner(&dir).expect("claim before preview"));
+        let (mut ew, stderr_r) = duplex(8192);
+        let rc = clean::execute_with(
+            &mut ew,
+            tokio::io::BufReader::new(tokio::io::empty()),
+            &store,
+            &clean_args(clean::DEFAULT_OLDER_THAN, true),
+            now,
+            BTreeSet::new(),
+            Vec::new(),
+            Vec::new(),
+            no_removals,
+            no_build_removals,
+            || {
+                if claim_before_removal {
+                    owner =
+                        Some(outrig_cli::session::claim_owner(&dir).expect("claim before removal"));
+                }
+                std::future::ready(Ok(BTreeSet::new()))
+            },
+        )
+        .await
+        .expect("clean");
+        drop(ew);
+        let err = drain(stderr_r).await;
+        assert_eq!(rc, 0, "{err}");
+        if claim_before_preview || claim_before_removal {
+            assert!(dir.join("session.json").exists(), "live record lost: {err}");
+            assert_eq!(
+                std::fs::read(dir.join("logs/fs.stderr")).unwrap(),
+                b"server stderr\n"
+            );
+            assert_eq!(std::fs::read(dir.join("outrig-enter")).unwrap(), b"\x7fELF");
+            assert!(
+                store.symlink_path(&sid).exists(),
+                "registry entry lost: {err}"
+            );
+            assert!(!err.contains("[outrig] removed"), "{err}");
+            if claim_before_preview {
+                assert!(err.contains("skipped running sessions"), "{err}");
+            } else {
+                assert!(err.contains("kept (container is now running)"), "{err}");
+            }
+        } else {
+            assert!(
+                !dir.join("session.json").exists(),
+                "ownerless record retained: {err}"
+            );
+            assert!(
+                err.contains(&format!("[outrig] removed {}", resolved_dir.display())),
+                "{err}"
+            );
+        }
+        drop(owner);
+    }
+}
+
+#[tokio::test]
+async fn clean_stale_session_dir_skips_live_owner_at_preview() {
+    clean_stale_session_dir(true, false).await;
+}
+
+#[tokio::test]
+async fn clean_stale_session_dir_keeps_owner_claimed_before_removal() {
+    clean_stale_session_dir(false, true).await;
+}
+
+#[tokio::test]
+async fn clean_stale_session_dir_removes_ownerless_record() {
+    clean_stale_session_dir(false, false).await;
 }
 
 /// #869: a session whose container was stopped at the preview's listing but
@@ -2894,6 +3137,103 @@ async fn discard_session_dir_removes_links_to_a_gone_directory() {
         .expect("discard");
 
     assert!(!link_exists(&store, &sid));
+}
+
+/// #1029: every registration of a missing directory owns a distinct
+/// container, even when the newest (first) registration has stopped.
+#[tokio::test]
+async fn discard_session_dir_checks_all_dangling_containers_before_prompt() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (store, stopped, dir) = dangling_session(tmp.path());
+    let live = SessionId("20260430T141907-9b1c".into());
+    std::os::unix::fs::symlink(&dir, store.symlink_path(&live)).expect("second registration");
+
+    let (mut ew, stderr_r) = duplex(4096);
+    let stdin = tokio::io::BufReader::new(&b"y\n"[..]);
+    let args = args_for_dir(&dir, false);
+    let mut checked = Vec::new();
+    let err = discard::execute_with(&mut ew, stdin, &store, &args, |name| {
+        checked.push(name.clone());
+        async move { Ok(name == "outrig-20260430T141907-9b1c") }
+    })
+    .await
+    .expect_err("a live registration must prevent unlinking all registrations");
+    drop(ew);
+
+    assert!(err.to_string().contains(live.as_str()), "{err}");
+    assert_eq!(
+        checked,
+        [format!("outrig-{stopped}"), format!("outrig-{live}")]
+    );
+    assert!(
+        !drain(stderr_r).await.contains("Discard "),
+        "no prompt on refusal"
+    );
+    assert!(link_exists(&store, &stopped));
+    assert!(link_exists(&store, &live));
+}
+
+#[tokio::test]
+async fn discard_session_dir_rechecks_all_dangling_containers_after_prompt() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (store, stopped, dir) = dangling_session(tmp.path());
+    let live = SessionId("20260430T141907-9b1c".into());
+    std::os::unix::fs::symlink(&dir, store.symlink_path(&live)).expect("second registration");
+
+    let (mut ew, _stderr_r) = duplex(4096);
+    let stdin = tokio::io::BufReader::new(&b"y\n"[..]);
+    let args = args_for_dir(&dir, false);
+    let mut checked = Vec::new();
+    let err = discard::execute_with(&mut ew, stdin, &store, &args, |name| {
+        checked.push(name.clone());
+        let running = checked.len() == 4;
+        async move { Ok(running) }
+    })
+    .await
+    .expect_err("a registration started during confirmation must be preserved");
+
+    assert!(err.to_string().contains(live.as_str()), "{err}");
+    assert_eq!(
+        checked,
+        [
+            format!("outrig-{stopped}"),
+            format!("outrig-{live}"),
+            format!("outrig-{stopped}"),
+            format!("outrig-{live}"),
+        ]
+    );
+    assert!(link_exists(&store, &stopped));
+    assert!(link_exists(&store, &live));
+}
+
+/// #1012: the link retains `..` even though the missing argument is normalized.
+#[tokio::test]
+async fn discard_session_dir_removes_a_relative_link_to_a_gone_directory() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (store, sid, dir) = dangling_session(tmp.path());
+    let link = store.symlink_path(&sid);
+    std::fs::remove_file(&link).expect("remove absolute registration");
+    std::os::unix::fs::symlink("../scratch/run-x", &link).expect("relative registration");
+
+    let (mut ew, stderr_r) = duplex(4096);
+    let stdin = tokio::io::BufReader::new(tokio::io::empty());
+    let args = args_for_dir(&dir, true);
+    let rc = discard::execute_with(&mut ew, stdin, &store, &args, |name| async move {
+        assert_eq!(name, "outrig-20260501T141907-9b1c");
+        Ok(false)
+    })
+    .await
+    .expect("discard relative dangling registration");
+    drop(ew);
+
+    assert_eq!(rc, 0);
+    assert!(!link_exists(&store, &sid));
+    assert!(!dir.exists());
+    let err = drain(stderr_r).await;
+    assert!(
+        err.contains(&format!("removed {} (symlink to missing ", link.display())),
+        "{err}"
+    );
 }
 
 #[tokio::test]

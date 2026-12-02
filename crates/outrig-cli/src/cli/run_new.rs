@@ -57,10 +57,11 @@ use crate::cli::log_divert::LogWriter;
 use crate::cli::session_setup::{ProgressSpan, Say};
 use crate::cli::signals::{EndSignal, Signals, session_ending_line};
 use crate::error::{CliError, OutrigError, Result};
+use crate::cli::eprint_best_effort;
 use crate::paths::{
-    PinnedMount, RepoConfig, default_session_root, pin_repo_declared_mounts,
-    recheck_pinned_mounts, refuse_home_workspace, refuse_mount_field_separators,
-    refuse_workspace_covering_global_config, refuse_workspace_field_separator,
+    PinnedMount, RepoConfig, default_session_root, pin_default_workspace,
+    pin_repo_declared_mounts, recheck_pinned_mounts, refuse_mount_field_separators,
+    refuse_workspace_field_separator, warn_if_global_config_is_hard_linked,
 };
 use crate::session::{self, Session, SessionId, SessionLock, SessionStore, resolve_session_root};
 
@@ -157,30 +158,43 @@ pub async fn execute(
     let mut cfg = repo.load_for_run(global_cfg_path, args.agent.as_deref(), args.model.as_deref())?;
     span.done("config loaded");
     if !repo.config_path().exists() {
-        eprintln!(
-            "[outrig] no repo config found; using current directory as workspace ({})",
+        eprint_best_effort(format_args!(
+            "[outrig] no repo config found; using current directory as workspace ({})\n",
             repo_root.display()
-        );
+        ));
     }
     // A workspace no config declared is outrig's pick, and outrig never picks
     // the home directory or one above it, nor one that contains the global
-    // config; a repo config may not mount either, and what it mounts is bound
-    // at the path checked here; and a `:` that a clean path resolves through
-    // is refused before podman would split on it -- the rules `run` applies
-    // (#609, #445, #604, #365).
+    // config; a repo config may not mount either; whichever it is, what is
+    // mounted is bound at the path checked here; and a `:` that a clean path
+    // resolves through is refused before podman would split on it -- the
+    // rules `run` applies (#609, #445, #604, #621, #365). The guards compare
+    // pathnames, which a hard link to the global config inside the workspace
+    // slips past, so that is warned about (#622).
+    warn_if_global_config_is_hard_linked(global_cfg_path);
     let workspace: PathBuf = cfg
         .workspace
         .resolved_host_path(&repo_root)
         .components()
         .collect();
-    if cfg.workspace.declared_host_path().is_none() {
-        refuse_home_workspace(&workspace, &repo_root)?;
-        refuse_workspace_covering_global_config(&workspace, &repo_root, global_cfg_path)?;
-    }
-    refuse_workspace_field_separator(&workspace, &cfg.workspace, &repo_root)?;
+    let pinned_default = if cfg.workspace.declared_host_path().is_some() {
+        None
+    } else {
+        Some(pin_default_workspace(&workspace, &repo_root, global_cfg_path)?)
+    };
+    refuse_workspace_field_separator(
+        pinned_default.as_ref().map_or(&workspace, |p| p.host()),
+        &cfg.workspace,
+        &repo_root,
+    )?;
     refuse_mount_field_separators(&cfg, &repo_root)?;
     // `run-new` starts the config's bindings.
-    let pinned_mounts = pin_repo_declared_mounts(&mut cfg, &repo_root, global_cfg_path, true)?;
+    let mut pinned_mounts =
+        pin_repo_declared_mounts(&mut cfg, &repo_root, global_cfg_path, true)?;
+    if let Some(pinned) = pinned_default {
+        cfg.workspace.set_host_path(pinned.host());
+        pinned_mounts.push(pinned);
+    }
 
     // What the session needs from outside, given before it starts: the
     // terminal sees each submission through a subscription of its own, and
@@ -616,13 +630,13 @@ fn image_config_name(
         return Ok((chosen.expect("a block of the user's was chosen"), false));
     };
     if chosen.is_none() && injection.applied {
-        eprintln!(
+        eprint_best_effort(format_args!(
             "[outrig] no --image, agent image, or default-image configured; using outrig's \
-             built-in default"
-        );
+             built-in default\n"
+        ));
     }
     for note in &injection.notes {
-        eprintln!("[outrig] {note}");
+        eprint_best_effort(format_args!("[outrig] {note}\n"));
     }
     let name = match chosen {
         Some(name) => name,

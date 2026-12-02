@@ -16,8 +16,8 @@ use crate::error::{OutrigError, Result};
 use crate::image_setup::add as image_add;
 use crate::init::prompt::{Field, PromptSource};
 use crate::paths::{
-    find_repo_root_from, load_global_or_empty, repo_config_path, report_config_warnings,
-    resolve_global_config, write_atomic,
+    find_repo_root_from, ignore_repo_config_locks, load_global_or_empty, lock_config_write,
+    repo_config_path, report_config_warnings, resolve_global_config, write_atomic_if_absent,
 };
 use outrig::config::{Agent, Config, ImageConfig, LlmProvider, Model, Workspace, merge};
 
@@ -59,8 +59,9 @@ pub async fn ensure(
 /// Returns the resolved repo root paired with `name` (or, when that is
 /// `None` and the bootstrap ran, the name it asked for), and whether this
 /// call is the one that wrote the config: the caller's own signal for
-/// whether to set `default-image`, rather than a separate walk of its own
-/// that a `stat` between the two could answer differently from this one.
+/// whether to set `default-image` on a fresh bootstrap, rather than a
+/// separate walk whose `stat` could disagree with the root it resolved.
+/// An empty repo config can also recover on a later call.
 ///
 /// [`resolve_global_config`] is called twice around the "configure now?"
 /// prompt, not once before it: an explicit `--global-config` that is
@@ -131,7 +132,7 @@ fn in_git_repo(dir: &Path) -> bool {
 
 /// Walks the three repo-config sections (image / model / agent),
 /// builds a [`Config`], serializes to TOML, and writes atomically via
-/// [`write_atomic`] once [`check_loads`] finds the next load would take
+/// [`write_atomic_if_absent`] once [`check_loads`] finds the next load would take
 /// it; when that finds otherwise, nothing is written. Section headers
 /// signal each transition so the prompts don't bleed together. A given
 /// `image_name` is not asked for. Neither is written here: the `image add`
@@ -200,7 +201,16 @@ async fn write_repo_config(
             merged_with.display()
         ))
     })?;
-    write_atomic(&cfg_path, &toml_text)?;
+    ignore_repo_config_locks(repo_root)?;
+    let lock = lock_config_write(&cfg_path)?;
+    if !write_atomic_if_absent(&cfg_path, &toml_text)? {
+        return Err(OutrigError::Configuration(format!(
+            "{} already exists; leaving the repo config unchanged.",
+            cfg_path.display()
+        ))
+        .into());
+    }
+    drop(lock);
     eprintln!();
     eprintln!("[outrig] wrote {}", cfg_path.display());
     Ok(image_name)

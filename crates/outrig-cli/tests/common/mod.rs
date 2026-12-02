@@ -4,7 +4,7 @@
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -142,6 +142,18 @@ pub async fn podman_names(filter: &str) -> Vec<String> {
         .output()
         .await
         .expect("podman ps");
+    parse_podman_names(&out)
+}
+
+/// Interpret a `podman ps` result only when the query succeeded.
+#[allow(dead_code)]
+pub fn parse_podman_names(out: &Output) -> Vec<String> {
+    assert!(
+        out.status.success(),
+        "podman ps failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .map(str::to_string)
@@ -761,13 +773,25 @@ impl EmptyGlobalConfig {
 /// A `PATH` whose `podman` and `buildah` exit non-zero immediately, so image
 /// probes and pulls fail instantly instead of hitting the network. Each call
 /// is appended to `<dir>/runtime.log`, so a test can say none was made.
+/// Container inspect reports explicit absence, rather than an indeterminate
+/// engine error.
 #[allow(dead_code)]
 pub fn stub_runtime_path(dir: &Path) -> std::ffi::OsString {
     let log = dir.join("runtime.log");
     for name in ["podman", "buildah"] {
         let stub = dir.join(name);
+        let absent = if name == "podman" {
+            r#"if [ "$1" = container ] && [ "$2" = inspect ]; then
+    for arg do container=$arg; done
+    printf 'Error: no such container "%s"\n' "$container" >&2
+    exit 125
+fi
+"#
+        } else {
+            ""
+        };
         let script = format!(
-            "#!/bin/sh\necho \"{name} $*\" >> '{}'\nexit 1\n",
+            "#!/bin/sh\necho \"{name} $*\" >> '{}'\n{absent}exit 1\n",
             log.display()
         );
         std::fs::write(&stub, script).expect("write runtime stub");
