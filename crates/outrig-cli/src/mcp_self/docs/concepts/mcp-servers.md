@@ -581,11 +581,13 @@ calls, waits for those running, and freezes its container with `podman pause`; a
 call in flight to stop, closes the transport and stops the container, which stays under the
 session's network policy until its stop is proven. A pause or a stop runs to its end even when its
 caller stops waiting, and a resume asked after it waits for it and undoes what it did; one whose
-caller stopped waiting before it began does nothing. A URL server has no container: a pause holds
-its calls and waits for those running, with nothing to freeze, and a stop ends its HTTP session. A
-command placement cannot be frozen apart from the interpreter, and a stopped server is not paused;
-each says so. A container a configuration's block shares is paused or stopped for all of its servers
-at once.
+caller stopped waiting before it began does nothing. A freeze that fails may have taken all the
+same: the resume reads whether the container is paused, thaws it when it is or cannot be read, and
+lets its calls go on only once it is proven not frozen; until then they stay held, and a save that
+paused it keeps the session's rounds paused. A URL server has no container: a pause holds its calls
+and waits for those running, with nothing to freeze, and a stop ends its HTTP session. A command
+placement cannot be frozen apart from the interpreter, and a stopped server is not paused; each says
+so. A container a configuration's block shares is paused or stopped for all of its servers at once.
 
 **In agent Python.** The service is an `outrig.McpService`: each tool is a method, by its exact
 name where that is an identifier -- `-` read as `_`, and a trailing `_` for a keyword -- and

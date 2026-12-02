@@ -90,6 +90,7 @@ pub(crate) struct Request {
     pub(crate) mcp_policy: Option<McpPolicyRequest>,
     /// The program's identity headers, for the URL services it declares.
     pub(crate) mcp_identity: BTreeMap<String, String>,
+    pub(crate) storage: bool,
 }
 
 /// An MCP server a program declares: its bound name, where it runs, and what it is given. Each
@@ -436,6 +437,18 @@ pub(crate) enum Command {
         reply: Value,
         options: AssessOptions,
     },
+    Save {
+        reply: Value,
+        options: crate::harness::SaveOptions,
+    },
+    ReadPackage {
+        reply: Value,
+        identity: String,
+    },
+    Storage(Value),
+    CancelSave {
+        call: Value,
+    },
     /// Export an agent's conversation: see [`Session::export_history`].
     Export {
         reply: Value,
@@ -464,6 +477,7 @@ pub(crate) async fn run(
         mcp,
         mcp_policy,
         mcp_identity,
+        storage: has_storage,
     } = request;
     let prepared = prepare(
         &context,
@@ -518,6 +532,10 @@ pub(crate) async fn run(
         builder = builder.mcp_policy(policy);
     }
     builder = builder.mcp_identity(mcp_identity);
+    let storage = super::storage::Adapter::new(handle, out.clone());
+    if has_storage {
+        builder = builder.storage(storage.clone());
+    }
     let events = builder.subscribe();
     #[cfg(test)]
     let builder = context.testing.adjust(builder, handle, &id, &logs);
@@ -603,6 +621,7 @@ pub(crate) async fn run(
 
     let session = Arc::new(session);
     let mut assessments = JoinSet::new();
+    let mut saving = std::collections::HashMap::<String, crate::harness::SaveCancellation>::new();
     // Collection holds the session. Reply delivery does not: a blocked owner pipe must not
     // keep shutdown from taking the session and stopping its resources.
     let (assess_tx, mut assess_rx) = mpsc::unbounded_channel::<Value>();
@@ -673,16 +692,55 @@ pub(crate) async fn run(
                 }
                 Some(Command::Agent(line)) => children.owner_line(line),
                 Some(Command::Inject { reply, live }) => {
-                    let line = match session.inject(live.brief()).await {
-                        Ok(()) => json!({"t": "inject", "id": reply}),
-                        Err(why) => json!({"t": "error", "id": reply, "error": why}),
-                    };
-                    out.send(line).await;
+                    // Admitted here, in the program's order. Its bind waits on the interpreter,
+                    // which a save holds while this loop must carry that save's storage replies.
+                    let bound = session.inject(live.brief());
+                    let answers = assess_tx.clone();
+                    assessments.spawn(async move {
+                        let line = match bound.await {
+                            Ok(()) => json!({"t": "inject", "id": reply}),
+                            Err(why) => json!({"t": "error", "id": reply, "error": why}),
+                        };
+                        let _ = answers.send(line);
+                    });
                 }
                 Some(Command::Live(line)) => {
                     if let Some(relay) = &live {
                         relay.program_line(line);
                     }
+                }
+                Some(Command::Storage(line)) => storage.answer(line),
+                Some(Command::CancelSave { call }) => {
+                    if let Some(token) = saving.remove(&call.to_string()) { token.cancel(); }
+                }
+                Some(Command::Save { reply, options }) => {
+                    saving.retain(|_, token| !token.is_cancelled());
+                    saving.insert(reply.to_string(), options.cancellation.clone());
+                    let session = Arc::clone(&session);
+                    let answers = assess_tx.clone();
+                    assessments.spawn(async move {
+                        let token = options.cancellation.clone();
+                        let result = session.save(options).await;
+                        token.cancel();
+                        let _ = answers.send(json!({"t": "session.save", "id": reply, "outcome": {
+                            "status": result.status, "identity": result.identity, "staged": result.staged, "blockers": result.blockers, "effects": result.effects,
+                            "preparation": result.preparation.map(|prepared| json!({
+                                "designation": prepared.designation, "rounds": prepared.rounds.iter().map(|round|
+                                    json!({"agent": round.agent, "text": format!("{:?}", round.text)})).collect::<Vec<_>>() }))
+                        }}));
+                    });
+                }
+                Some(Command::ReadPackage { reply, identity }) => {
+                    let session = Arc::clone(&session);
+                    let answers = assess_tx.clone();
+                    assessments.spawn(async move {
+                        let result = session.read_package(&identity).await;
+                        let line = match result {
+                            Ok(package) => json!({"t": "storage.read", "id": reply, "package": package}),
+                            Err(error) => json!({"t": "error", "id": reply, "error": error}),
+                        };
+                        let _ = answers.send(line);
+                    });
                 }
                 Some(Command::Assess { reply, options }) => {
                     let session = Arc::clone(&session);
@@ -877,8 +935,10 @@ async fn refuse(command: Command, out: &Out) {
         | Command::Shutdown { reply, .. }
         | Command::Inject { reply, .. }
         | Command::Export { reply, .. }
+        | Command::Save { reply, .. }
+        | Command::ReadPackage { reply, .. }
         | Command::Assess { reply, .. } => reply,
-        Command::Live(_) => Value::Null,
+        Command::Live(_) | Command::Storage(_) | Command::CancelSave { .. } => Value::Null,
     };
     if !id.is_null() {
         out.refuse(id, "the session is not running").await;

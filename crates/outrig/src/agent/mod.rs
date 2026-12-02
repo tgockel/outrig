@@ -175,11 +175,7 @@ impl Agent {
     ) -> Result<Finished, AgentError> {
         let _guard = self.round_gate.lock().await;
         let _running = if primary {
-            Some(
-                self.lifecycle
-                    .open_round()
-                    .map_err(|by| AgentError::Closed(by.into()))?,
-            )
+            Some(self.lifecycle.open_round(crate::python::host::PRIMARY)?)
         } else {
             None
         };
@@ -245,9 +241,22 @@ impl Agent {
         &self.announcer
     }
 
-    /// Run one round of a child's, opening on what `opening` makes of how
-    /// many earlier turns its calls are not sent and what the model is to be
-    /// told of its model requests. The runner decides when.
+    /// Acquire the session boundary before consuming work or changing the runner baseline.
+    pub(crate) fn try_child_round(
+        &self,
+    ) -> Result<crate::harness::lifecycle::RoundGuard, AgentError> {
+        self.lifecycle.open_round(self.interpreter.agent_name())
+    }
+
+    /// Wait for release, then let the runner re-read what changed while held.
+    pub(crate) async fn child_ready(&self) {
+        let _ = self
+            .lifecycle
+            .wait_round(self.interpreter.agent_name())
+            .await;
+    }
+
+    /// Run the child round whose boundary permit its runner already holds.
     pub(crate) async fn opened(
         &self,
         opening: impl Fn(usize, &[String]) -> String,
@@ -324,10 +333,7 @@ impl Agent {
             return Ok(Some((stopped, self.tasks().await)));
         }
         // Refused here, with nothing opened, once the session has closed.
-        let running = self
-            .lifecycle
-            .open_round()
-            .map_err(|by| AgentError::Closed(by.into()))?;
+        let running = self.lifecycle.open_round(crate::python::host::PRIMARY)?;
         let finished = self
             .run_round(
                 |omitted, notices| match &request_opening {
@@ -540,6 +546,9 @@ pub(crate) enum AgentError {
 
     #[error(transparent)]
     Interpreter(#[from] InterpreterError),
+
+    #[error("the session is paused for a continuation cut")]
+    Paused,
 
     /// The session was closed to new work before the round opened.
     #[error(transparent)]

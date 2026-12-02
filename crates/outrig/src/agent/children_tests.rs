@@ -4695,3 +4695,40 @@ print('review execution completed')
         if reread { 4 } else { 5 }
     );
 }
+
+#[tokio::test]
+async fn save_refuses_and_names_a_running_child_and_its_taken_request() {
+    use crate::harness::{CutStatus, SaveOptions};
+    use crate::python::testing::within;
+    let mut tree = tree_built("OUTRIG_TEST_SAVE_OPEN_CHILD", "", vec![
+        ("ROLE worker", Arc::new(|_request| Box::pin(std::future::pending()))),
+        ("", primary_runs("child_for_save = await runtime.spawn('writer', prompt='ROLE worker')\nheld_for_save = child_for_save.submit({'work': 'unfinished'}, result=str)")),
+    ], None, |builder| builder.storage(Arc::new(crate::harness::cut::MemoryStorage::default()))).await;
+    tree.session
+        .user_channel()
+        .unwrap()
+        .send("start")
+        .await
+        .unwrap();
+    within(tree.session.round()).await.unwrap();
+    tree.seen("agent.request.received", 1).await;
+    let options = SaveOptions {
+        preparation: None,
+        deadline: Duration::from_millis(100),
+        ..Default::default()
+    };
+    let result = within(tree.session.save(options)).await;
+    assert_eq!(result.status, CutStatus::Refused, "{result:?}");
+    assert!(
+        result.blockers.iter().any(|why| why.contains("round c1")),
+        "{result:?}"
+    );
+    assert!(
+        result
+            .blockers
+            .iter()
+            .any(|why| why.contains("child c1 request") && why.contains("taken")),
+        "{result:?}"
+    );
+    tree.end().await;
+}

@@ -56,6 +56,12 @@ without touching each other, from one ensured image. [The container facade besid
   Retained-state rounds bound oversized opening announcements with an explicit notice, reserving
   recovery room even in the minimum supported window; no-block openings are unchanged.
 
+- `Session::save` coordinates a reversible round-boundary pause, writer checks, selected-byte
+  capture and immutable package staging through an owner-supplied `Storage` trait. Python owners
+  pass `storage=` to `outrig.Session` and use `save` and `read_package` over the same protocol.
+  Clean cuts refuse unproven writers and open work; degraded cuts explicitly name uncertainty.
+  The terminal close still supersedes a pause and never reopens. Staging is not publication.
+
 - Agents explicitly select recovery files and copied data through
   `runtime.continuation.designate`, `withdraw`, and `designated`, shared session-wide with
   attribution. `Session::prepare` opens recorded, request-exempt preparation rounds, distinguishing

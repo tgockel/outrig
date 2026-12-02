@@ -1355,3 +1355,136 @@ async fn the_close_ends_every_request_and_tells_the_backend() {
         "{settled:?}"
     );
 }
+
+#[tokio::test]
+async fn save_refuses_an_external_request_without_silently_disposing_it() {
+    use crate::harness::{CutStatus, SaveOptions};
+    let backend = Arc::new(Backend::default());
+    let given: Arc<dyn ChannelBackend> = backend.clone();
+    let (tree, _app) = holding("OUTRIG_TEST_SAVE_OPEN_EXTERNAL", vec![], move |builder| {
+        builder
+            .channel(questions(), given)
+            .storage(Arc::new(crate::harness::cut::MemoryStorage::default()))
+    })
+    .await;
+    let channel = tree.session.channel("questions").unwrap();
+    let request = ask(&channel, "still-owed", "owner", json!("answer later")).await;
+    let options = SaveOptions {
+        preparation: None,
+        allow_degraded: true,
+        ..Default::default()
+    };
+    let result = within(tree.session.save(options)).await;
+    assert_eq!(result.status, CutStatus::Refused, "{result:?}");
+    assert!(
+        result
+            .blockers
+            .iter()
+            .any(|why| why.contains("external channel questions")),
+        "{result:?}"
+    );
+    assert!(backend.settlements().is_empty());
+    assert_eq!(
+        tree.session
+            .channels()
+            .iter()
+            .find(|channel| channel.name == "questions")
+            .unwrap()
+            .unread
+            .len(),
+        1
+    );
+    assert!(request > 0);
+    tree.end().await;
+}
+
+#[tokio::test]
+async fn an_unacknowledged_settlement_notice_refuses_a_cut_after_the_request_ends() {
+    let backend = Arc::new(Backend::default());
+    *backend.unsettling.lock().unwrap() = Some("owed-notice".into());
+    let given: Arc<dyn ChannelBackend> = backend.clone();
+    let (tree, _app) = holding(
+        "OUTRIG_TEST_SAVE_OWED_NOTICE",
+        vec![(
+            "ROLE inbox",
+            running(&["d = await runtime.channels['questions'].receive()\nawait d.reply('done')"]),
+        )],
+        move |builder| {
+            builder
+                .channel(questions(), given)
+                .storage(Arc::new(crate::harness::cut::MemoryStorage::default()))
+        },
+    )
+    .await;
+    let _root = ready(&tree, holder(&["questions"])).await;
+    let channel = tree.session.channel("questions").unwrap();
+    ask(&channel, "owed-notice", "owner", json!("reply")).await;
+    tree.seen("agent.request.ended", 1).await;
+    until("failed settlement acknowledgement", || {
+        !backend.settlements().is_empty()
+    })
+    .await;
+    let outcome = within(tree.session.save(crate::harness::SaveOptions {
+        preparation: None,
+        ..Default::default()
+    }))
+    .await;
+    assert_eq!(
+        outcome.status,
+        crate::harness::CutStatus::Refused,
+        "{outcome:?}"
+    );
+    assert!(
+        outcome
+            .blockers
+            .iter()
+            .any(|why| why.contains("external channel questions")),
+        "{outcome:?}"
+    );
+    *backend.unsettling.lock().unwrap() = None;
+    tree.seen("channel.settled", 1).await;
+    tree.end().await;
+}
+
+#[tokio::test]
+async fn a_backend_withdrawal_outliving_owner_settlement_still_blocks_the_cut() {
+    let backend = Arc::new(Backend::default());
+    *backend.withdraw_after.lock().unwrap() = Duration::from_secs(2);
+    let given: Arc<dyn ChannelBackend> = backend.clone();
+    let (tree, _app) = holding("OUTRIG_TEST_SAVE_PENDING_WITHDRAWAL", vec![("ROLE inbox", from_launch(&[
+        "h = runtime.channels['asks'].request('may I?')\nwhile h.status.state == 'sending': await asyncio.sleep(0.005)\nh.cancel()"
+    ]))], move |builder| builder.channel(asks().call_timeout(Duration::from_secs(5)), given).storage(Arc::new(crate::harness::cut::MemoryStorage::default()))).await;
+    let _root = constructed(&tree, holder(&["asks"])).await;
+    until("withdrawal dispatched", || {
+        !backend.withdrawals().is_empty()
+    })
+    .await;
+    let request = backend.withdrawals()[0].request;
+    within(
+        tree.session
+            .channel("asks")
+            .unwrap()
+            .settle(request, Settle::Reply(json!("owner answered"))),
+    )
+    .await
+    .unwrap();
+    tree.seen("channel.request.ended", 1).await;
+    let outcome = within(tree.session.save(crate::harness::SaveOptions {
+        preparation: None,
+        ..Default::default()
+    }))
+    .await;
+    assert_eq!(
+        outcome.status,
+        crate::harness::CutStatus::Refused,
+        "{outcome:?}"
+    );
+    assert!(
+        outcome
+            .blockers
+            .iter()
+            .any(|why| why.contains("external channel asks")),
+        "{outcome:?}"
+    );
+    tree.end().await;
+}

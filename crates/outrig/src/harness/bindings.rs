@@ -416,6 +416,18 @@ impl Bindings {
         }
     }
 
+    /// Pause every attached relay, each with the sequence its endpoint acknowledges. An empty
+    /// live relay is paused too: the owner can inject its first object while the cut is held, and
+    /// a call to it must wait for the release like any other.
+    pub(crate) fn pause(&self) -> Vec<(Relay, u64)> {
+        self.relays()
+            .map(|relay| {
+                let sequence = relay.pause();
+                (relay.clone(), sequence)
+            })
+            .collect()
+    }
+
     /// Resolves once no hosted request an endpoint was sent is still to end.
     pub(crate) fn drained(&self) -> impl Future<Output = ()> + Send + 'static {
         let drained: Vec<_> = self.relays().map(Relay::drained).collect();

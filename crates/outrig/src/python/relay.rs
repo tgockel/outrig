@@ -601,6 +601,20 @@ impl Relay {
 
     /// Close admission at the relay, as the session's close does: with the error a session's
     /// owner's close gives.
+    pub(crate) fn pause(&mut self) {
+        let relay = self.relay().clone();
+        let sequence = relay.pause();
+        self.runtime.block_on(async {
+            tokio::time::timeout(TIMEOUT, relay.pause_acknowledged(sequence))
+                .await
+                .expect("pause acknowledged");
+        });
+    }
+
+    pub(crate) fn release(&mut self) {
+        self.relay().release();
+    }
+
     pub(crate) fn close_admission(&mut self) {
         self.relay()
             .close(&Closed::from(ClosedBy::Owner).to_string());

@@ -201,6 +201,10 @@ pub(super) async fn spawn(arguments: &[&Path]) -> Child {
 
 /// [`spawn`], in `dir` when given.
 async fn spawn_in(arguments: &[&Path], dir: Option<&Path>) -> Child {
+    spawn_policy(arguments, dir, false).await
+}
+
+async fn spawn_policy(arguments: &[&Path], dir: Option<&Path>, no_children: bool) -> Child {
     let python = payload::host_python()
         .await
         .expect("the payload this build embedded");
@@ -210,6 +214,13 @@ async fn spawn_in(arguments: &[&Path], dir: Option<&Path>) -> Child {
     let mut command = tokio::process::Command::new(python);
     if let Some(dir) = dir {
         command.current_dir(dir);
+    }
+    if no_children {
+        let filter = super::no_children::Filter::new().expect("kernel process-creation policy");
+        // SAFETY: parent-allocated filter; the child executes only prctl, without allocation.
+        unsafe {
+            command.pre_exec(move || filter.install());
+        }
     }
     command
         .args(ARGS)
@@ -252,13 +263,23 @@ pub(crate) async fn start_on_host_in(
     rpyc: Option<&Path>,
     dir: Option<&Path>,
 ) -> Interpreter {
+    start_on_host_policy(events, rpyc, dir, false).await
+}
+
+pub(crate) async fn start_on_host_policy(
+    events: Events,
+    rpyc: Option<&Path>,
+    dir: Option<&Path>,
+    no_children: bool,
+) -> Interpreter {
     let package = payload::package_dir()
         .await
         .expect("the package this build carries");
     let arguments: Vec<&Path> = [package.as_path()].into_iter().chain(rpyc).collect();
-    within(Interpreter::from_child(
-        spawn_in(&arguments, dir).await,
+    within(Interpreter::from_child_policy(
+        spawn_policy(&arguments, dir, no_children).await,
         events,
+        no_children,
     ))
     .await
     .unwrap_or_else(|e| panic!("{e}"))

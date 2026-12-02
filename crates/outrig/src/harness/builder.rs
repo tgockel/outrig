@@ -87,6 +87,7 @@ pub enum Progress {
 /// # }
 /// ```
 pub struct SessionBuilder {
+    storage: Option<Arc<dyn super::Storage>>,
     config: Config,
     agent: Option<String>,
     model: Option<String>,
@@ -152,6 +153,8 @@ pub struct SessionBuilder {
     /// The workspace a host session names, in place of none.
     #[cfg(test)]
     host_workspace: Option<PathBuf>,
+    #[cfg(test)]
+    host_no_children: bool,
     /// Why the session's shutdown is to say it is not proven stopped.
     #[cfg(test)]
     fail_stop: Option<String>,
@@ -177,6 +180,7 @@ impl SessionBuilder {
     pub fn new(config: Config, agent: Option<&str>, model: Option<&str>) -> Self {
         Self {
             config,
+            storage: None,
             agent: agent.map(str::to_string),
             model: model.map(str::to_string),
             container: None,
@@ -217,11 +221,19 @@ impl SessionBuilder {
             #[cfg(test)]
             host_workspace: None,
             #[cfg(test)]
+            host_no_children: false,
+            #[cfg(test)]
             fail_stop: None,
             primary: true,
             program: false,
             workdir: None,
         }
+    }
+
+    /// Supply the owner's staging and read-back adapter. No publication is implied.
+    pub fn storage(mut self, storage: Arc<dyn super::Storage>) -> Self {
+        self.storage = Some(storage);
+        self
     }
 
     /// The session of a host program, which may inject live objects into it,
@@ -973,6 +985,7 @@ impl SessionBuilder {
                 return Err(SessionError::Start(Failure(e.into())));
             }
         };
+        interpreter.fence_context(&lifecycle);
         self.served.extend(mcp.ready());
         bindings.connect(&interpreter, &events);
         bindings.declare(&interpreter, bindings::container_path);
@@ -1003,7 +1016,8 @@ impl SessionBuilder {
             mcp,
             channels,
             setup,
-        );
+        )
+        .with_storage(self.storage.take());
         #[cfg(test)]
         let session = session.failing(self.fail_stop.take());
         let wait = self.import_wait();
@@ -1144,6 +1158,12 @@ impl SessionBuilder {
     /// Give a host session `dir` as its workspace: the path its agent names as
     /// its working directory, which on the host is where the files are.
     #[cfg(test)]
+    pub(crate) fn host_no_children(mut self) -> Self {
+        self.host_no_children = true;
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn host_workspace(mut self, dir: &Path) -> Self {
         self.host_workspace = Some(dir.to_path_buf());
         self
@@ -1276,10 +1296,11 @@ impl SessionBuilder {
         };
         let mcp_workspace = self.host_workspace.clone();
         let (interpreter, mcp) = tokio::join!(
-            crate::python::testing::start_on_host_in(
+            crate::python::testing::start_on_host_policy(
                 events.clone(),
                 bindings.rpyc_dir(),
                 self.workdir.as_deref(),
+                self.host_no_children,
             ),
             mcp.start(
                 configured.as_ref(),
@@ -1289,6 +1310,7 @@ impl SessionBuilder {
                 CancellationToken::new(),
             ),
         );
+        interpreter.fence_context(&lifecycle);
         self.served.extend(mcp.ready());
         bindings.connect(&interpreter, &events);
         bindings.declare(&interpreter, Path::to_path_buf);
@@ -1311,6 +1333,7 @@ impl SessionBuilder {
             channels,
             setup,
         )
+        .with_storage(self.storage.take())
         .failing(self.fail_stop.take());
         let wait = self.import_wait();
         assemble(

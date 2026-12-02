@@ -2774,3 +2774,35 @@ fn archived_plans_stay_ended_when_the_ending_carrier_leaves_the_window() {
         store.commit(vec![Message::assistant("done")]);
     }
 }
+
+#[tokio::test]
+async fn cancellation_diagnostics_copy_only_a_bounded_new_suffix_without_waiting_on_the_store() {
+    let (interpreter, _fake) = Fake::connected().await;
+    let history = History::new(interpreter, Window::default());
+    history.commit(vec![Message::user("old-history".repeat(100_000))], false);
+    let start = history.try_len().unwrap();
+    let (mut turns, mut bytes) = (16, 64 << 10);
+    let (empty, omitted) = history.effect_turns("s", start, &mut turns, &mut bytes);
+    assert!(empty.is_empty());
+    assert_eq!(omitted, Some(0));
+    assert_eq!((turns, bytes), (16, 64 << 10));
+    history.commit(vec![Message::user("new effect")], false);
+    history.commit(
+        vec![Message::user("large-new-effect".repeat(100_000))],
+        false,
+    );
+    let (suffix, omitted) = history.effect_turns("s", start, &mut turns, &mut bytes);
+    assert_eq!(suffix.len(), 1);
+    assert_eq!(suffix[0].id, start as u64);
+    assert!(
+        serde_json::to_string(&suffix)
+            .unwrap()
+            .contains("new effect")
+    );
+    assert_eq!(omitted, Some(1));
+    let _store = history.store();
+    assert_eq!(history.try_len(), None);
+    let (busy, omitted) = history.effect_turns("s", start, &mut turns, &mut bytes);
+    assert!(busy.is_empty());
+    assert_eq!(omitted, None);
+}

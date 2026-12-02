@@ -146,6 +146,8 @@ struct Start {
     mcp_policy: Option<McpPolicyRequest>,
     #[serde(default)]
     mcp_identity: BTreeMap<String, String>,
+    #[serde(default)]
+    storage: bool,
 }
 
 /// Read the program's requests until it is gone, then wait for every session it asked for to
@@ -216,6 +218,7 @@ pub(crate) async fn serve(
                             mcp: start.mcp,
                             mcp_policy: start.mcp_policy,
                             mcp_identity: start.mcp_identity,
+                            storage: start.storage,
                         };
                         started.spawn(session::run(
                             request,
@@ -242,6 +245,79 @@ pub(crate) async fn serve(
             Some("question.settle") => {
                 let command = Command::Question(Value::Object(request.clone()));
                 if let Err(why) = route(&sessions, &request, command) {
+                    out.refuse(id, why).await;
+                }
+            }
+            Some("storage.reply") => {
+                let _ = route(
+                    &sessions,
+                    &request,
+                    Command::Storage(Value::Object(request.clone())),
+                );
+            }
+            Some("storage.read") => {
+                let result = request
+                    .get("identity")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "storage.read needs an identity".to_string())
+                    .and_then(|identity| {
+                        route(
+                            &sessions,
+                            &request,
+                            Command::ReadPackage {
+                                reply: id.clone(),
+                                identity: identity.into(),
+                            },
+                        )
+                    });
+                if let Err(why) = result {
+                    out.refuse(id, why).await;
+                }
+            }
+            Some("session.save.cancel") => {
+                let _ = route(
+                    &sessions,
+                    &request,
+                    Command::CancelSave {
+                        call: request.get("call").cloned().unwrap_or(Value::Null),
+                    },
+                );
+            }
+            Some("session.save") => {
+                let deadline = request
+                    .get("deadline")
+                    .and_then(Value::as_f64)
+                    .and_then(|value| Duration::try_from_secs_f64(value).ok())
+                    .filter(|v| *v <= Duration::from_secs(60));
+                let result = match (
+                    deadline,
+                    request.get("prepare").and_then(Value::as_bool),
+                    request.get("allow_degraded").and_then(Value::as_bool),
+                ) {
+                    (Some(deadline), Some(prepare), Some(allow_degraded)) => {
+                        let mut options = crate::harness::SaveOptions {
+                            deadline,
+                            allow_degraded,
+                            ..Default::default()
+                        };
+                        if !prepare {
+                            options.preparation = None;
+                        }
+                        route(
+                            &sessions,
+                            &request,
+                            Command::Save {
+                                reply: id.clone(),
+                                options,
+                            },
+                        )
+                    }
+                    _ => Err(
+                        "save needs a deadline in 0..60 and boolean prepare and allow_degraded"
+                            .into(),
+                    ),
+                };
+                if let Err(why) = result {
                     out.refuse(id, why).await;
                 }
             }

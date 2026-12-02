@@ -196,6 +196,43 @@ pub struct ContainerInspect {
     pub running: bool,
 }
 
+/// A cut's owned commands address the immutable container selector, never a reusable name.
+#[derive(Clone)]
+pub(crate) struct ContainerFreezer {
+    pause: Cmd,
+    unpause: Cmd,
+    transcript: Option<Transcript>,
+    budget: Duration,
+}
+impl ContainerFreezer {
+    pub(crate) async fn pause(&self) -> Result<()> {
+        self.run("pause").await
+    }
+    pub(crate) async fn resume(&self) -> Result<()> {
+        self.run("unpause").await
+    }
+    async fn run(&self, verb: &'static str) -> Result<()> {
+        let cmd = if verb == "pause" {
+            &self.pause
+        } else {
+            &self.unpause
+        };
+        let ran = process::try_capture_logged_until(
+            cmd.clone(),
+            "podman",
+            self.transcript.as_ref(),
+            process::Termination::Kill,
+            tokio::time::sleep(self.budget),
+        )
+        .await;
+        match classify_engine_call(cmd, ran) {
+            EngineOutcome::Done => Ok(()),
+            EngineOutcome::TimedOut => Err(cmd.canceled_error()),
+            EngineOutcome::Failed(error) => Err(error),
+        }
+    }
+}
+
 /// Podman container label carrying the owning session id. Set on every
 /// session-owned container (primary and sidecars) so `outrig clean` can sweep
 /// strays even when the session record is lost.
@@ -1029,7 +1066,7 @@ impl Container {
             .args(["container", "inspect", "--format", "{{.State.Running}}"])
             .arg(name);
         let output = process::try_capture(cmd.clone()).await?;
-        parse_running_state(name, &cmd, &output)
+        parse_state_flag(name, "running", &cmd, &output)
     }
 
     pub fn name(&self) -> &str {
@@ -1835,27 +1872,43 @@ impl Container {
         self.freezer("unpause").await
     }
 
-    async fn freezer(&self, verb: &'static str) -> Result<()> {
-        if self.ownership == ContainerOwnership::Attached {
-            return Err(OutrigError::Configuration(format!(
-                "container {:?} is not outrig's to {verb}",
-                self.name
-            )));
-        }
-        let cmd = Cmd::new("podman").arg(verb).arg(self.selector());
-        let ran = process::try_capture_logged_until(
-            self.engine_call(cmd.clone()),
+    /// Whether the engine reports the container paused now: what a [`Container::pause`] that
+    /// failed is checked against, since a pause can fail after it took. Bounded as a pause is.
+    /// A container that is gone is not paused; a query that failed is an error, proving nothing.
+    pub(crate) async fn is_paused(&self) -> Result<bool> {
+        let cmd = self.engine_call(
+            Cmd::new("podman")
+                .args(["container", "inspect", "--format", "{{.State.Paused}}"])
+                .arg(self.selector()),
+        );
+        let output = process::try_capture_logged_until(
+            cmd.clone(),
             "podman",
             self.transcript.as_ref(),
             process::Termination::Kill,
             tokio::time::sleep(self.engine_budget(MIN_REMOVAL_BUDGET)),
         )
-        .await;
-        match classify_engine_call(&cmd, ran) {
-            EngineOutcome::Done => Ok(()),
-            EngineOutcome::TimedOut => Err(cmd.canceled_error()),
-            EngineOutcome::Failed(e) => Err(e),
+        .await?;
+        parse_state_flag(self.selector(), "paused", &cmd, &output)
+    }
+
+    pub(crate) fn freezer_control(&self) -> Result<ContainerFreezer> {
+        if self.ownership == ContainerOwnership::Attached {
+            return Err(OutrigError::Configuration(format!(
+                "container {:?} is not outrig's to freeze",
+                self.name
+            )));
         }
+        Ok(ContainerFreezer {
+            pause: self.engine_call(Cmd::new("podman").arg("pause").arg(self.selector())),
+            unpause: self.engine_call(Cmd::new("podman").arg("unpause").arg(self.selector())),
+            transcript: self.transcript.clone(),
+            budget: self.engine_budget(MIN_REMOVAL_BUDGET),
+        })
+    }
+
+    async fn freezer(&self, verb: &'static str) -> Result<()> {
+        self.freezer_control()?.run(verb).await
     }
 
     /// The session transcript podman commands are logged to, if any. Cloned
@@ -2948,7 +3001,9 @@ fn diff_lists_passwd(diff: &[u8]) -> bool {
 
 /// Fail closed: only Podman's specific missing-container diagnostic establishes
 /// absence. Unknown diagnostics (including new engine versions) remain errors.
-fn parse_running_state(name: &str, cmd: &Cmd, output: &Output) -> Result<bool> {
+/// Read a `podman container inspect` of one boolean field of a container's state -- `what`
+/// it says, for the error -- where a container that is gone reads `false`.
+fn parse_state_flag(name: &str, what: &str, cmd: &Cmd, output: &Output) -> Result<bool> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         // Podman 4.x prints the name bare; newer versions quote it.
@@ -2965,7 +3020,7 @@ fn parse_running_state(name: &str, cmd: &Cmd, output: &Output) -> Result<bool> {
         b"true" => Ok(true),
         b"false" => Ok(false),
         _ => Err(OutrigError::Configuration(format!(
-            "podman returned an invalid running state for container {name:?}: {:?}",
+            "podman returned an invalid {what} state for container {name:?}: {:?}",
             String::from_utf8_lossy(&output.stdout)
         ))),
     }
@@ -2989,8 +3044,9 @@ mod tests {
         ]);
         let missing = "Error: no such container \"borrowed-db\"\n";
         let probe = |code, stdout: &str, stderr: &str| {
-            parse_running_state(
+            parse_state_flag(
                 "borrowed-db",
+                "running",
                 &cmd,
                 &Output {
                     status: std::process::ExitStatus::from_raw(code << 8),

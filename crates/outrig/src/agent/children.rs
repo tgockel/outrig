@@ -179,6 +179,8 @@ struct State {
     agents: HashMap<String, Node>,
     /// Every request made of a child, by id.
     requests: BTreeMap<u64, Record>,
+    /// Owner asks admitted but not yet ended, including those not announced by Python yet.
+    pending_owner: BTreeMap<u64, String>,
     /// Host-opened rounds requested by the owner, independent of request baselines.
     host_rounds: HashMap<String, VecDeque<HostRound>>,
     /// Child-to-parent questions, retained for attribution and settlement notices.
@@ -565,6 +567,17 @@ impl Children {
     }
 
     /// The ids and positions of non-ended requests, under the registry's lock.
+    pub(crate) fn pending_owner_requests(&self) -> Vec<String> {
+        self.0
+            .state()
+            .pending_owner
+            .iter()
+            .map(|(ask, child)| {
+                format!("owner request {ask} to child {child} remains open or unannounced")
+            })
+            .collect()
+    }
+
     pub(crate) fn request_positions(&self) -> Vec<crate::harness::ChildRequest> {
         self.0
             .state()
@@ -715,6 +728,16 @@ impl Children {
     /// export, once nothing of it runs: no round of its is open, and no
     /// execution of its holds its kernel. `Err` says which, or that the
     /// session holds no such agent.
+    /// Store handles for cancellation diagnostics, not a quiescent export or restore point.
+    pub(crate) fn effect_histories(&self) -> Vec<(String, History)> {
+        self.0
+            .state()
+            .agents
+            .iter()
+            .filter_map(|(id, node)| node.history.clone().map(|history| (id.clone(), history)))
+            .collect()
+    }
+
     pub(crate) fn exportable(&self, agent: &str) -> Result<Exportable, NotExportable> {
         let absent = || NotExportable::NoAgent(format!("the session holds no agent {agent:?}"));
         let exportable = {
@@ -807,12 +830,22 @@ impl Children {
     /// interpreter. A request made once admission has closed ends at once.
     pub(crate) fn owner_line(&self, line: Value) {
         let inner = &self.0;
+        let _admission = (line["t"] == "ask").then(|| inner.lifecycle.cut_admission());
         match line["t"].as_str().unwrap_or_default() {
             "ask" if inner.closed() => inner.to_owner(json!({
                 "t": "agent.ended", "ask": line["ask"], "outcome": "closed",
                 "error": "the session is closing, so the request was not sent",
             })),
-            "ask" | "withdraw" | "verdict" => inner.interpreter.tell(line),
+            "ask" => {
+                if let Some(ask) = line["ask"].as_u64() {
+                    inner
+                        .state()
+                        .pending_owner
+                        .insert(ask, text(&line["agent"]));
+                }
+                inner.interpreter.tell(line);
+            }
+            "withdraw" | "verdict" => inner.interpreter.tell(line),
             // Collected or released once admission has closed, the instance is the close's to
             // release: nothing further, as for a kernel's.
             "agent.release" if inner.closed() => inner.to_owner(json!({
@@ -1205,6 +1238,18 @@ impl Inner {
             self.to_owner(line.clone());
         }
         let kind = line["t"].as_str().unwrap_or_default().to_string();
+        if matches!(kind.as_str(), "agent.ended" | "agent.refused") {
+            let _admission = self.lifecycle.cut_admission();
+            if line["external"].is_object() {
+                self.settings.channels.request_line(&line);
+            }
+            if kind == "agent.ended" {
+                self.ended_guarded(&line);
+            } else {
+                self.refused_guarded(&line);
+            }
+            return;
+        }
         // A step of a request on an external channel, which its backend hears of too: whether or
         // not an agent held it, and so whether or not it is recorded here.
         if line["external"].is_object()
@@ -1345,6 +1390,11 @@ impl Inner {
         parent: &str,
         line: &Value,
     ) -> Result<(String, Option<u64>, Option<Value>), Refused> {
+        let _launch = self
+            .lifecycle
+            .launch(parent)
+            .await
+            .map_err(|error| Refused::new("closed", error.to_string()))?;
         let limits = &self.settings.limits;
         // Made now, so a change the owner makes while the child launches -- it is in the roster
         // from here on -- is to the count it runs with.
@@ -1954,6 +2004,7 @@ impl Inner {
     // -------------------------------------------------------------- requests
 
     fn requested(&self, sender: &str, line: &Value) {
+        let _admission = self.lifecycle.cut_admission();
         let Some(id) = line["request"].as_u64() else {
             return;
         };
@@ -2015,7 +2066,7 @@ impl Inner {
         });
         // Its end came first: heard now, after the request it ends.
         if let Some(ended) = early {
-            self.ended(&ended);
+            self.ended_guarded(&ended);
         }
     }
 
@@ -2292,6 +2343,14 @@ impl Inner {
     }
 
     fn ended(&self, line: &Value) {
+        let _admission = self.lifecycle.cut_admission();
+        self.ended_guarded(line);
+    }
+
+    fn ended_guarded(&self, line: &Value) {
+        if let Some(ask) = line["ask"].as_u64() {
+            self.state().pending_owner.remove(&ask);
+        }
         let Some(id) = line["request"].as_u64() else {
             return;
         };
@@ -2380,6 +2439,14 @@ impl Inner {
     }
 
     fn refused(&self, line: &Value) {
+        let _admission = self.lifecycle.cut_admission();
+        self.refused_guarded(line);
+    }
+
+    fn refused_guarded(&self, line: &Value) {
+        if let Some(ask) = line["ask"].as_u64() {
+            self.state().pending_owner.remove(&ask);
+        }
         let Some(id) = line["request"].as_u64() else {
             return;
         };
@@ -2703,6 +2770,7 @@ impl Inner {
         agent: &str,
         change: Change,
     ) -> Result<ModelRequests, NotChanged> {
+        let _admission = self.lifecycle.cut_admission();
         let closing = self.lifecycle.closed();
         let (limit, wake) = {
             let state = self.state();
@@ -3546,5 +3614,192 @@ mod tests {
         let orphan = row(&roster, "c2");
         assert_eq!(orphan.parent, Some(Parent::Agent("c1".to_string())));
         assert_eq!(orphan.state, Some(RosterState::Wedged));
+    }
+}
+
+#[cfg(test)]
+mod cut_fence_tests {
+    use super::*;
+    use crate::harness::{SessionBuilder, event::Received};
+    use crate::python::testing::within;
+
+    #[tokio::test]
+    async fn new_request_publication_is_strictly_after_the_cut_fence_sequence() {
+        let mut builder = SessionBuilder::new(Config::default(), None, None).no_primary();
+        let mut events = builder.subscribe();
+        let session = within(builder.start_on_host()).await.unwrap();
+        let children = session.children();
+        let lifecycle = Arc::clone(&children.0.lifecycle);
+        let sequence = {
+            let fence = lifecycle.cut_admission();
+            assert!(children.request_positions().is_empty());
+            assert!(children.pending_owner_requests().is_empty());
+            let attempts = lifecycle.cut_attempts();
+            let requested = children.clone();
+            let worker = std::thread::spawn(move || {
+                requested.0.requested(OWNER,
+                &json!({"child":"late-child", "request":777, "channel":"work", "body":"1", "attempts":3}))
+            });
+            let end = std::time::Instant::now() + Duration::from_secs(2);
+            while lifecycle.cut_attempts() == attempts {
+                assert!(
+                    std::time::Instant::now() < end,
+                    "request did not reach the admission fence"
+                );
+                std::thread::yield_now();
+            }
+            // The request tried to cross after the check; its state and event must wait.
+            assert!(children.request_positions().is_empty());
+            let sequence = lifecycle.events().tally().last;
+            drop(fence);
+            worker.join().unwrap();
+            sequence
+        };
+        let mut observed = false;
+        while let Ok(Received::Event(event)) = events.try_recv() {
+            if matches!(event.payload, Payload::AgentRequestSent { request, .. } if request.get() == 777)
+            {
+                observed = true;
+                assert!(
+                    event.id > sequence,
+                    "an undisposed request crossed the chosen history sequence"
+                );
+            }
+        }
+        assert!(observed);
+        within(session.shutdown(crate::harness::DEFAULT_DRAIN)).await;
+    }
+}
+
+#[cfg(test)]
+mod terminal_cut_fence_tests {
+    use super::*;
+    use crate::harness::{SessionBuilder, event::Received};
+    use crate::python::testing::within;
+    #[tokio::test]
+    async fn request_end_state_and_publication_share_the_cut_fence() {
+        let mut builder = SessionBuilder::new(Config::default(), None, None).no_primary();
+        let mut events = builder.subscribe();
+        let session = within(builder.start_on_host()).await.unwrap();
+        let children = session.children();
+        children.0.requested(
+            OWNER,
+            &json!({"child":"ending", "request":889, "channel":"work", "body":"1", "attempts":3}),
+        );
+        let lifecycle = children.0.lifecycle.clone();
+        let sequence = {
+            let fence = lifecycle.cut_admission();
+            let attempts = lifecycle.cut_attempts();
+            let ended = children.clone();
+            let worker = std::thread::spawn(move || {
+                ended.0.ended(&json!({"request":889, "outcome":"closed"}))
+            });
+            let end = std::time::Instant::now() + Duration::from_secs(2);
+            while lifecycle.cut_attempts() == attempts {
+                assert!(std::time::Instant::now() < end);
+                std::thread::yield_now();
+            }
+            assert!(
+                children
+                    .request_positions()
+                    .iter()
+                    .any(|request| request.id == 889)
+            );
+            let sequence = lifecycle.events().tally().last;
+            drop(fence);
+            worker.join().unwrap();
+            sequence
+        };
+        assert!(children.request_positions().is_empty());
+        let mut seen = false;
+        while let Ok(Received::Event(event)) = events.try_recv() {
+            if matches!(event.payload, Payload::AgentRequestEnded { request, .. } if request.get() == 889)
+            {
+                seen = true;
+                assert!(event.id > sequence);
+            }
+        }
+        assert!(seen);
+        within(session.shutdown(crate::harness::DEFAULT_DRAIN)).await;
+    }
+}
+
+#[cfg(test)]
+mod external_refusal_cut_tests {
+    use super::*;
+    use crate::agent::external_tests::Backend;
+    use crate::harness::{
+        ChannelDefinition, ChannelKind, Direction, SessionBuilder, event::Received,
+    };
+    use crate::python::testing::within;
+    #[tokio::test]
+    async fn external_refusal_forwarding_and_child_publication_share_one_fence() {
+        let backend = Arc::new(Backend::default());
+        let mut builder = SessionBuilder::new(Config::default(), None, None)
+            .no_primary()
+            .channel(
+                ChannelDefinition::new("questions").kind(ChannelKind::Request(Direction::Inbound)),
+                backend.clone(),
+            );
+        let mut events = builder.subscribe();
+        let session = within(builder.start_on_host()).await.unwrap();
+        let children = session.children();
+        children.0.requested(
+            OWNER,
+            &json!({"child":"ending", "request":990, "channel":"questions", "body":"1"}),
+        );
+        children
+            .0
+            .ended(&json!({"request":990, "outcome":"closed"}));
+        let lifecycle = children.0.lifecycle.clone();
+        let sequence = {
+            let fence = lifecycle.cut_admission();
+            let attempts = lifecycle.cut_attempts();
+            let refused = children.clone();
+            let runtime = tokio::runtime::Handle::current();
+            let worker = std::thread::spawn(move || {
+                let _runtime = runtime.enter();
+                refused.0.line(
+                    OWNER,
+                    json!({"t":"agent.refused", "agent":"ending", "request":990,
+                "ended":"closed", "external":{"channel":"questions", "item":"refusal"}}),
+                )
+            });
+            let end = std::time::Instant::now() + Duration::from_secs(2);
+            while lifecycle.cut_attempts() == attempts {
+                assert!(std::time::Instant::now() < end);
+                std::thread::yield_now();
+            }
+            assert!(
+                children.0.settings.channels.cut_blockers().is_empty(),
+                "the refusal notice crossed the fence before its child event"
+            );
+            let sequence = lifecycle.events().tally().last;
+            drop(fence);
+            worker.join().unwrap();
+            sequence
+        };
+        within(async {
+            while !children.0.settings.channels.cut_blockers().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let (mut child_event, mut acknowledgement) = (false, false);
+        while let Ok(Received::Event(event)) = events.try_recv() {
+            match event.payload {
+                Payload::AgentRequestRefused { request, .. } if request.get() == 990 => {
+                    child_event = true;
+                    assert!(event.id > sequence);
+                }
+                Payload::ChannelSettled { request, .. } if request.get() == 990 => {
+                    acknowledgement = true;
+                    assert!(event.id > sequence);
+                }
+                _ => {}
+            }
+        }
+        assert!(child_event && acknowledgement);
+        within(session.shutdown(crate::harness::DEFAULT_DRAIN)).await;
     }
 }

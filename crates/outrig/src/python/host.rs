@@ -341,6 +341,21 @@ pub(crate) struct Tasks {
     pub(crate) names: Vec<String>,
     /// How many there are past those named.
     pub(crate) more: usize,
+    #[serde(default)]
+    pub(crate) writers: Vec<String>,
+    #[serde(default)]
+    pub(crate) writers_more: usize,
+}
+
+pub(crate) struct TaskHold {
+    interpreter: Interpreter,
+    hold: ExecId,
+}
+impl Drop for TaskHold {
+    fn drop(&mut self) {
+        self.interpreter
+            .tell(json!({"t":"tasks.release", "hold":self.hold}));
+    }
 }
 
 /// What an optional application hook returned, or why it could not return data.
@@ -378,6 +393,9 @@ pub(crate) struct Interpreter {
     events: Events,
     /// The kernel this handle addresses, as the protocol names it.
     agent: Arc<str>,
+    process: Option<Arc<super::process_view::ProcessView>>,
+    namespace_pid: Option<u32>,
+    children_blocked: bool,
 }
 
 /// The writer's queue, held by a handle either strongly or weakly. A strong
@@ -432,6 +450,8 @@ pub(crate) struct Execution {
 /// The correlation state the reader task shares with every handle.
 #[derive(Default)]
 struct Table {
+    /// Fence context events and their history mutations with the save cut.
+    context_fence: Option<std::sync::Weak<crate::harness::lifecycle::Lifecycle>>,
     last_id: u64,
     /// Each kernel the host addresses, by agent: its outstanding execution,
     /// what it has not reported, and what takes its changes of context. Made
@@ -635,6 +655,7 @@ struct Envelope {
 #[derive(Deserialize)]
 struct Greeting {
     agent: Option<String>,
+    pid: Option<u32>,
     #[serde(flatten)]
     reply: Reply,
 }
@@ -893,15 +914,35 @@ impl Interpreter {
             options = options.with_workdir(dir);
         }
         let child = container.exec_stdio_in_own_group(&argv, &options).await?;
-        Self::from_child(child, events).await
+        let mut interpreter = Self::from_child(child, events).await?;
+        interpreter.process = None; // the podman client is not the interpreter
+        if let (Ok(init), Some(pid)) = (container.pinned().await, interpreter.namespace_pid) {
+            interpreter.process = tokio::task::spawn_blocking(move || {
+                super::process_view::container_process(init, pid)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(Arc::new);
+        }
+        Ok(interpreter)
     }
 
     /// Drive the interpreter `child` runs, over its three piped streams,
     /// recording to `events` what crosses them.
-    pub(super) async fn from_child(
+    pub(super) async fn from_child(child: Child, events: Events) -> Result<Self, InterpreterError> {
+        Self::from_child_policy(child, events, false).await
+    }
+
+    pub(super) async fn from_child_policy(
         mut child: Child,
         events: Events,
+        children_blocked: bool,
     ) -> Result<Self, InterpreterError> {
+        let child_pid = child.id();
+        let pin = child_pid
+            .and_then(|pid| crate::proc_pin::ProcPin::open(pid).ok())
+            .map(Arc::new);
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -911,7 +952,15 @@ impl Interpreter {
         };
         let tail = Arc::new(Mutex::new(VecDeque::new()));
         let drain = tokio::spawn(drain_stderr(stderr, Arc::clone(&tail), events.clone()));
-        Self::connect(stdout, stdin, exit_cause(child, drain, tail), events).await
+        let mut interpreter =
+            Self::connect(stdout, stdin, exit_cause(child, drain, tail), events).await?;
+        interpreter.children_blocked = children_blocked;
+        if interpreter.namespace_pid == child_pid {
+            interpreter.process = pin
+                .and_then(|pin| super::process_view::ProcessView::startup(pin).ok())
+                .map(Arc::new);
+        }
+        Ok(interpreter)
     }
 
     /// Wait for the greeting on `replies`, then start the reader and writer
@@ -933,7 +982,7 @@ impl Interpreter {
         E: Future<Output = String> + Send + 'static,
     {
         let mut replies = BufReader::new(replies);
-        let version = match greeting(&mut replies).await {
+        let (version, namespace_pid) = match greeting(&mut replies).await {
             Ok(version) => version,
             Err(problem) => {
                 // Closing its stdin is what lets a live interpreter exit,
@@ -966,6 +1015,9 @@ impl Interpreter {
             version: version.into(),
             events,
             agent: PRIMARY.into(),
+            process: None,
+            namespace_pid,
+            children_blocked: false,
         })
     }
 
@@ -980,6 +1032,9 @@ impl Interpreter {
             version: Arc::clone(&self.version),
             events: self.events.clone(),
             agent: Arc::clone(&self.agent),
+            process: self.process.clone(),
+            namespace_pid: self.namespace_pid,
+            children_blocked: self.children_blocked,
         }
     }
 
@@ -992,6 +1047,9 @@ impl Interpreter {
             version: Arc::clone(&self.version),
             events: self.events.for_agent(agent),
             agent: agent.into(),
+            process: self.process.clone(),
+            namespace_pid: self.namespace_pid,
+            children_blocked: self.children_blocked,
         }
     }
 
@@ -1008,6 +1066,18 @@ impl Interpreter {
 
     /// The Python version the interpreter reported when it started, such as
     /// `3.13.15`.
+    pub(crate) fn children_blocked(&self) -> bool {
+        self.children_blocked
+    }
+
+    pub(crate) fn process_view(&self) -> Option<Arc<super::process_view::ProcessView>> {
+        self.process.clone()
+    }
+
+    pub(crate) fn agent_name(&self) -> &str {
+        &self.agent
+    }
+
     pub(crate) fn version(&self) -> &str {
         &self.version
     }
@@ -1466,8 +1536,34 @@ impl Interpreter {
     /// The tasks still running on the agent's event loop, other than the
     /// runtime's own. Answered on that loop, so it waits for as long as the
     /// loop is not turning.
+    pub(crate) fn loop_agents(&self) -> Vec<String> {
+        lock(&self.table)
+            .kernels
+            .keys()
+            .map(|agent| agent.to_string())
+            .collect()
+    }
+
+    pub(crate) async fn hold_tasks(
+        &self,
+        acquired: impl FnOnce(TaskHold),
+    ) -> Result<Tasks, InterpreterError> {
+        let hold = self.mint();
+        acquired(TaskHold {
+            interpreter: self.downgrade(),
+            hold,
+        });
+        let receiver = self.request(json!({"t":"tasks", "hold":hold}), Query::Tasks, |_, _| {})?;
+        answer(&self.table, receiver).await
+    }
+
     pub(crate) async fn tasks(&self) -> Result<Tasks, InterpreterError> {
         self.query("tasks", Query::Tasks).await
+    }
+
+    /// Session-wide attributed writers, including descendants of agents whose kernels ended.
+    pub(crate) async fn writers(&self) -> Result<Tasks, InterpreterError> {
+        self.query("writers", Query::Tasks).await
     }
 
     /// The hook queries still registered for this agent, for tests of timeout and retirement.
@@ -1553,17 +1649,25 @@ impl Interpreter {
         lock(&self.table).relays.push(relay);
     }
 
-    /// Tell the interpreter more bindings -- `message` is [`bindings_message`]'s -- and wait for
-    /// it to say that every kernel has a stub of each, at most [`READY_TIMEOUT`].
-    pub(crate) async fn bind(&self, message: Value) -> Result<(), String> {
-        let receiver = self
+    /// Tell the interpreter more bindings -- `message` is [`bindings_message`]'s -- now, and
+    /// return what waits for it to say that every kernel has a stub of each, at most
+    /// [`READY_TIMEOUT`]. The wait is apart from the send: a cut that holds the interpreter
+    /// holds the answer too, and a caller can wait for it without stopping its other work.
+    pub(crate) fn bind(
+        &self,
+        message: Value,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let sent = self
             .request(message, Query::Bound, |_, _| {})
-            .map_err(|e| e.to_string())?;
-        match tokio::time::timeout(READY_TIMEOUT, answer(&self.table, receiver)).await {
-            Ok(bound) => bound.map_err(|e| e.to_string()),
-            Err(_) => Err(format!(
-                "the interpreter did not bind it within {READY_TIMEOUT:?}"
-            )),
+            .map_err(|e| e.to_string());
+        let table = Arc::clone(&self.table);
+        async move {
+            match tokio::time::timeout(READY_TIMEOUT, answer(&table, sent?)).await {
+                Ok(bound) => bound.map_err(|e| e.to_string()),
+                Err(_) => Err(format!(
+                    "the interpreter did not bind it within {READY_TIMEOUT:?}"
+                )),
+            }
         }
     }
 
@@ -1948,6 +2052,10 @@ impl Interpreter {
     /// order it made them. Called on the reader task, and never under this
     /// handle's lock, so `changed` may take locks of its own that are held
     /// around a [`Interpreter::push_turn`]. Registering again replaces it.
+    pub(crate) fn fence_context(&self, lifecycle: &Arc<crate::harness::lifecycle::Lifecycle>) {
+        lock(&self.table).context_fence = Some(Arc::downgrade(lifecycle));
+    }
+
     pub(crate) fn on_context(&self, changed: impl Fn(ContextChange) + Send + Sync + 'static) {
         lock(&self.table)
             .kernel(&self.agent, &self.events)
@@ -2453,7 +2561,9 @@ async fn answer<T>(
 
 /// Read the interpreter's first line, which must be its own `ready`, naming no
 /// agent, and return the version it names.
-async fn greeting<R: AsyncBufRead + Unpin>(replies: &mut R) -> Result<String, String> {
+async fn greeting<R: AsyncBufRead + Unpin>(
+    replies: &mut R,
+) -> Result<(String, Option<u32>), String> {
     let mut line = Vec::new();
     let read =
         tokio::time::timeout(READY_TIMEOUT, next_line(replies, &mut line, REPLY_LINE_MAX)).await;
@@ -2464,13 +2574,14 @@ async fn greeting<R: AsyncBufRead + Unpin>(replies: &mut R) -> Result<String, St
         Ok(Ok(Some(cut))) => match serde_json::from_slice(&line) {
             Ok(Greeting {
                 agent: None,
+                pid,
                 reply:
                     Reply::Ready {
                         version: Some(version),
                         error: None,
                         ..
                     },
-            }) if cut == 0 => Ok(version),
+            }) if cut == 0 => Ok((version, pid)),
             _ => {
                 line.truncate(200);
                 Err(format!(
@@ -3057,6 +3168,11 @@ fn dispatch(table: &Mutex<Table>, lines: &Lines, line: &[u8]) {
 /// Record `change`, which `agent` made, and hand it to whatever registered
 /// for that agent's.
 fn context_changed(table: &Mutex<Table>, agent: &str, change: ContextChange) {
+    let fence = lock(table)
+        .context_fence
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade);
+    let _admission = fence.as_ref().map(|lifecycle| lifecycle.cut_admission());
     // Taken out first: whoever it is may take a lock held around a push,
     // which takes this one.
     let changed = {
@@ -3224,6 +3340,40 @@ mod tests {
                 (String::new(), 0),
                 ("last".to_string(), 0),
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod context_fence_drop_tests {
+    use super::*;
+    use crate::harness::lifecycle::Lifecycle;
+    use crate::python::testing::{Fake, within};
+
+    #[tokio::test]
+    async fn an_ended_session_drops_its_fence_and_interpreter_table() {
+        let (interpreter, fake) = Fake::connected().await;
+        let lifecycle = Lifecycle::starting(Events::off());
+        lifecycle.attach(interpreter.gate());
+        interpreter.fence_context(&lifecycle);
+        let table = Arc::downgrade(&interpreter.table);
+        let lifecycle_weak = Arc::downgrade(&lifecycle);
+        // As a History callback does, retain history data from the table.
+        let store = Arc::new(Mutex::new(vec!["retained turn".to_string()]));
+        interpreter.on_context(move |_| {
+            let _store = store.lock().unwrap();
+        });
+        drop(fake);
+        within(interpreter.gone()).await;
+        drop(interpreter);
+        drop(lifecycle);
+        assert!(
+            lifecycle_weak.upgrade().is_none(),
+            "the lifecycle is retained"
+        );
+        assert!(
+            table.upgrade().is_none(),
+            "the interpreter table is retained"
         );
     }
 }

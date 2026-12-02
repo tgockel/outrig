@@ -416,8 +416,10 @@ files. For each writer that can:
   listed is taken clean; one with no difference and a writer listed -- a loop task or a known
   subprocess still running -- is `degraded` naming them, since nothing proved they were done, and
   refused under the policy that asks for a clean cut; `continuation.cut.degraded` carries the
-  listing, so a reader knows what was running and unproven. The barrier's length is the task's
-  fork.
+  listing, so a reader knows what was running and unproven. The listing is the interpreter's own
+  report and holds against ordinary code: code that rewrites the interpreter's machinery can hide
+  a task from it, and no inspection of a running interpreter can rule that out (`security.md`,
+  "The threat model"). The barrier's length is the task's fork.
 
 **Capture and packaging.** After the barrier the cut exports each saved agent's history ("The
 format"), reads each designated file from the host mount into a staging area, encodes each

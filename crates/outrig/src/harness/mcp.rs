@@ -1335,8 +1335,11 @@ struct Host {
 enum HostState {
     Running,
     /// Its services' new calls are held, and it is not frozen: their calls
-    /// were still running, or the freeze failed.
+    /// were still running.
     Held,
+    /// Its services' new calls are held, and its freeze failed, which may
+    /// have taken all the same: a resume reads whether it is frozen.
+    Unsure,
     Paused,
     /// Stopped, and whether that was proven.
     Stopped(bool),
@@ -1742,14 +1745,74 @@ impl McpServices {
     /// the close, which wait for it, to undo. One dropped while another
     /// control step still held the container does nothing.
     pub async fn quiesce(&self, service: &str, how: Quiesce, wait: Duration) -> QuiesceOutcome {
-        let state = match self.0.locked(service).await {
+        let mut state = match self.0.locked(service).await {
             Ok(state) => state,
             Err(why) => return QuiesceOutcome::Uncontrolled { why },
         };
         let (this, service) = (self.clone(), service.to_string());
         let quiesced =
-            tokio::spawn(async move { this.quiesce_now(&service, how, wait, state).await });
+            tokio::spawn(async move { this.quiesce_now(&service, how, wait, &mut state).await });
         finished(quiesced.await, "quiesce")
+            .unwrap_or_else(|why| QuiesceOutcome::Uncontrolled { why })
+    }
+
+    /// Register a lease before starting external control. The control mutex stays owned until
+    /// that lease releases, so neither an owner resume nor a sibling service can thaw the cut.
+    pub(crate) async fn quiesce_cut(
+        &self,
+        service: &str,
+        until: std::time::Instant,
+        wait: Duration,
+        acquired: impl FnOnce(CutLease) + Send,
+    ) -> QuiesceOutcome {
+        let state = match self.0.locked(service).await {
+            Ok(state) => state,
+            Err(why) => return QuiesceOutcome::Uncontrolled { why },
+        };
+        let control = match self.0.control(service) {
+            Ok(control) => control,
+            Err(why) => return QuiesceOutcome::Uncontrolled { why },
+        };
+        let prior = *state;
+        let siblings = names(&control.siblings);
+        let host = control.entry.planned.host.clone();
+        let slot = Arc::new(tokio::sync::Mutex::new(CutLeaseState {
+            host: Some(state),
+            released: None,
+        }));
+        // Own the slot before registration; abandoned-operation cleanup must wait for the
+        // external control step, not race it and release the host mutex before it starts.
+        let mut owned = Arc::clone(&slot).lock_owned().await;
+        acquired(CutLease {
+            mcp: self.clone(),
+            service: service.into(),
+            host,
+            state: slot,
+            restore_running: prior == HostState::Running,
+        });
+        let how = Quiesce::pause_holding(until);
+        let (this, service) = (self.clone(), service.to_string());
+        let result = tokio::spawn(async move {
+            match prior {
+                HostState::Paused | HostState::Stopped(true) => QuiesceOutcome::Quiesced {
+                    how,
+                    services: siblings,
+                },
+                HostState::Held | HostState::Unsure => QuiesceOutcome::Uncontrolled {
+                    why: format!("service {service:?} already has an unproven owner hold"),
+                },
+                _ => {
+                    this.quiesce_now(
+                        &service,
+                        how,
+                        wait,
+                        owned.host.as_deref_mut().expect("cut owns the host state"),
+                    )
+                    .await
+                }
+            }
+        });
+        finished(result.await, "cut quiesce")
             .unwrap_or_else(|why| QuiesceOutcome::Uncontrolled { why })
     }
 
@@ -1758,7 +1821,7 @@ impl McpServices {
         service: &str,
         how: Quiesce,
         wait: Duration,
-        mut state: HostLock,
+        state: &mut HostState,
     ) -> QuiesceOutcome {
         let uncontrolled = |why: String| QuiesceOutcome::Uncontrolled { why };
         let Control {
@@ -1792,11 +1855,7 @@ impl McpServices {
                 ));
             }
             (_, Quiesce::Stop) => {
-                return match self
-                    .0
-                    .stop_host(host, &mut state, services, &siblings)
-                    .await
-                {
+                return match self.0.stop_host(host, state, services, &siblings).await {
                     Ok(()) => quiesced,
                     Err(why) => uncontrolled(why),
                 };
@@ -1843,7 +1902,7 @@ impl McpServices {
                 quiesced
             }
             Err(why) => {
-                *state = HostState::Held;
+                *state = HostState::Unsure;
                 paused(false, &[]);
                 uncontrolled(format!(
                     "service {service:?}'s container did not freeze: {why}"
@@ -1857,14 +1916,20 @@ impl McpServices {
     /// why they could not be resumed -- a stopped one is not started again.
     /// It runs to its end whether or not anything waits on it, as
     /// [`McpServices::quiesce`] does.
+    /// A continuation cut retains exclusive placement control through capture and staging;
+    /// a concurrent resume waits for that lease to release, including an owner-prepaused server.
     pub async fn resume(&self, service: &str) -> Result<Vec<String>, String> {
-        let state = self.0.locked(service).await?;
+        let mut state = self.0.locked(service).await?;
         let (this, service) = (self.clone(), service.to_string());
-        let resumed = tokio::spawn(async move { this.resume_now(&service, state).await });
+        let resumed = tokio::spawn(async move { this.resume_now(&service, &mut state).await });
         finished(resumed.await, "resume")?
     }
 
-    async fn resume_now(&self, service: &str, mut state: HostLock) -> Result<Vec<String>, String> {
+    async fn resume_now(
+        &self,
+        service: &str,
+        state: &mut HostState,
+    ) -> Result<Vec<String>, String> {
         let Control { host, siblings, .. } = self.0.control(service)?;
         let resumed = names(&siblings);
         let thawed = match *state {
@@ -1876,6 +1941,8 @@ impl McpServices {
             }
             HostState::Held => Ok(()),
             HostState::Paused => host.placement.thaw().await,
+            // Resumed only once proven not frozen: unproven, it stays held.
+            HostState::Unsure => unfreeze(&*host.placement).await,
         };
         if let Err(why) = thawed {
             return Err(format!(
@@ -1901,21 +1968,38 @@ impl McpServices {
     /// [`McpServices::closed`] is told whether it did. Why each container
     /// that may not have stopped did not prove it.
     pub(crate) async fn close(&self) -> Vec<String> {
+        self.close_until(tokio::time::Instant::now() + Duration::from_secs(60))
+            .await
+    }
+
+    /// Never wait past the caller's drain budget for a cut-owned control lock. The owned
+    /// cleanup can finish later, but its stop cannot be reported proven in this close.
+    pub(crate) async fn close_until(&self, end: tokio::time::Instant) -> Vec<String> {
         let stops = self.0.hosts.iter().map(|(key, host)| async move {
-            let mut state = host.state.lock().await;
+            let locked = match Arc::clone(&host.state).try_lock_owned() {
+                Ok(state) => Ok(state),
+                Err(_) => tokio::time::timeout_at(end, Arc::clone(&host.state).lock_owned()).await,
+            };
+            let mut state = match locked {
+                Ok(state) => state,
+                Err(_) => {
+                    let table = Arc::clone(&self.0);
+                    let name = key.to_string();
+                    let key = key.clone();
+                    tokio::spawn(async move {
+                        let host = &table.hosts[&key];
+                        let mut state = Arc::clone(&host.state).lock_owned().await;
+                        let siblings = table.siblings(&key);
+                        if host.stops == McpStopHow::WithPrimary { join_all(siblings.iter().map(|entry| shut_down(entry))).await; }
+                        else if *state != HostState::Stopped(true) { let _ = table.stop_container(host, &mut state, &siblings).await; }
+                    });
+                    return Some(format!("MCP placement {name} stop is unproven: cut control did not release before the close deadline"));
+                }
+            };
             let siblings = self.0.siblings(key);
-            if host.stops == McpStopHow::WithPrimary {
-                join_all(siblings.iter().map(|entry| shut_down(entry))).await;
-                return None;
-            }
-            if *state == HostState::Stopped(true) {
-                return None;
-            }
-            // What an earlier stop could not stop, it kept for this one.
-            self.0
-                .stop_container(host, &mut state, &siblings)
-                .await
-                .err()
+            if host.stops == McpStopHow::WithPrimary { join_all(siblings.iter().map(|entry| shut_down(entry))).await; return None; }
+            if *state == HostState::Stopped(true) { return None; }
+            self.0.stop_container(host, &mut state, &siblings).await.err()
         });
         join_all(stops).await.into_iter().flatten().collect()
     }
@@ -1950,7 +2034,9 @@ impl McpServices {
                         true => host.stops,
                         false => McpStopHow::NotStarted,
                     },
-                    matches!(*host.state.lock().await, HostState::Stopped(true)),
+                    host.state
+                        .try_lock()
+                        .is_ok_and(|state| *state == HostState::Stopped(true)),
                 ),
             };
             rows.push(McpServiceStop {
@@ -1965,6 +2051,20 @@ impl McpServices {
     }
 }
 
+/// Thaw `placement` from what a freeze that failed left, which may have
+/// taken: done once it is proven not frozen, read so or thawed. One read
+/// frozen, or that cannot be read, is thawed; a thaw that fails proves nothing.
+async fn unfreeze(placement: &dyn Placement) -> Result<(), String> {
+    match placement.paused().await {
+        Ok(false) => Ok(()),
+        Ok(true) => placement.thaw().await,
+        Err(unread) => placement
+            .thaw()
+            .await
+            .map_err(|why| format!("{why}; whether it was frozen could not be read: {unread}")),
+    }
+}
+
 /// What a control step spawned to run to its end came to: a panic raised
 /// again, and a task the runtime shut down said so.
 fn finished<T>(joined: Result<T, tokio::task::JoinError>, step: &str) -> Result<T, String> {
@@ -1975,6 +2075,53 @@ fn finished<T>(joined: Result<T, tokio::task::JoinError>, step: &str) -> Result<
 }
 
 /// A container's state, locked for one control step.
+/// A cut's exclusive ownership of one placement, shared by every service it hosts.
+pub(crate) struct CutLease {
+    mcp: McpServices,
+    service: String,
+    host: String,
+    state: Arc<tokio::sync::Mutex<CutLeaseState>>,
+    restore_running: bool,
+}
+struct CutLeaseState {
+    host: Option<HostLock>,
+    released: Option<Result<(), String>>,
+}
+
+impl CutLease {
+    pub(crate) fn covers(&self, service: &str) -> bool {
+        self.mcp
+            .0
+            .entry(service)
+            .is_some_and(|entry| entry.planned.host == self.host)
+    }
+
+    pub(crate) async fn release(&self) -> Result<(), String> {
+        let mut slot = Arc::clone(&self.state).lock_owned().await;
+        if let Some(result) = &slot.released {
+            return result.clone();
+        }
+        if !self.restore_running {
+            slot.released = Some(Ok(()));
+            slot.host.take();
+            return Ok(());
+        }
+        let (this, service) = (self.mcp.clone(), self.service.clone());
+        let result = tokio::spawn(async move {
+            // A panic/aborted control is unproven too; no retry can infer success from absence.
+            slot.released = Some(Err("cut release did not complete".into()));
+            let result = match slot.host.as_deref_mut() {
+                Some(state) => this.resume_now(&service, state).await.map(|_| ()),
+                None => Err("cut release lost its placement state".into()),
+            };
+            slot.released = Some(result.clone());
+            slot.host.take();
+            result
+        });
+        finished(result.await, "cut release")?
+    }
+}
+
 type HostLock = tokio::sync::OwnedMutexGuard<HostState>;
 
 /// What the control acts on for one service: see `Table::control`.
@@ -2215,7 +2362,7 @@ impl Table {
         let state = Arc::clone(&host.state).lock_owned().await;
         match *state {
             HostState::Running => {}
-            HostState::Held | HostState::Paused => {
+            HostState::Held | HostState::Unsure | HostState::Paused => {
                 return Err((
                     ServiceReason::Paused,
                     format!("service {service:?} is paused, so it was not connected again"),
@@ -2420,9 +2567,12 @@ impl Table {
         state: &mut HostState,
         siblings: &[&Arc<Entry>],
     ) -> Result<(), String> {
-        if *state == HostState::Paused
-            && let Err(why) = host.placement.thaw().await
-        {
+        let thawed = match *state {
+            HostState::Paused => host.placement.thaw().await,
+            HostState::Unsure => unfreeze(&*host.placement).await,
+            _ => Ok(()),
+        };
+        if let Err(why) = thawed {
             tracing::warn!(target: "outrig::mcp", "a paused sidecar did not thaw: {why}");
         }
         join_all(siblings.iter().map(|entry| shut_down(entry))).await;

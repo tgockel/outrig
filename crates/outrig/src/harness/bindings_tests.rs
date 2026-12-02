@@ -1808,3 +1808,86 @@ print('boundary ok')
     assert_eq!(body["title"], "new issue");
     assert_eq!(body["body"], "from agent");
 }
+
+#[tokio::test]
+async fn save_names_a_forwarded_hosted_call_that_did_not_drain() {
+    use super::{CutStatus, SaveOptions};
+    let bed = Bed::new();
+    let (session, _events, _) = with_fixture(&bed).await;
+    let session = session.with_storage(Some(Arc::new(super::cut::MemoryStorage::default())));
+    let started = Flag::new();
+    output(&session, &format!("import asyncio\nheld_for_save = asyncio.create_task(asyncio.to_thread(lambda: fx.record(3, 'save-slow', started={})))", started.py())).await;
+    raised(&started).await;
+    let mut options = SaveOptions {
+        preparation: None,
+        deadline: Duration::from_millis(150),
+        barrier: Duration::from_millis(10),
+        ..Default::default()
+    };
+    let refused = within(session.save(options.clone())).await;
+    assert_eq!(refused.status, CutStatus::Refused, "{refused:?}");
+    assert!(
+        refused.blockers.iter().any(|why| why.contains("fx.record")),
+        "{refused:?}"
+    );
+    options.allow_degraded = true;
+    options.deadline = Duration::from_millis(400);
+    let degraded = within(session.save(options)).await;
+    assert_eq!(degraded.status, CutStatus::Degraded, "{degraded:?}");
+    assert!(
+        degraded
+            .blockers
+            .iter()
+            .any(|why| why.contains("fx.record")),
+        "{degraded:?}"
+    );
+    stop(session).await;
+}
+
+#[tokio::test]
+async fn save_lists_the_bindings_process_and_its_idle_background_child() {
+    use super::{CutStatus, SaveOptions};
+    let bed = Bed::new();
+    bed.write(
+        &FIXTURE.replace("outrig_fixture:make", "outrig_fixture:make_stubborn_child"),
+        "",
+    );
+    let file = bed.repo.join("selected");
+    std::fs::write(&file, "state").unwrap();
+    let session = start(
+        bed.builder(bed.load())
+            .host_workspace(&bed.repo)
+            .storage(Arc::new(super::cut::MemoryStorage::default())),
+    )
+    .await;
+    output(
+        &session,
+        &format!("runtime.continuation.designate(paths=[{file:?}])"),
+    )
+    .await;
+    let mut options = SaveOptions {
+        preparation: None,
+        barrier: Duration::from_millis(10),
+        ..Default::default()
+    };
+    let refused = within(session.save(options.clone())).await;
+    assert_eq!(refused.status, CutStatus::Refused, "{refused:?}");
+    assert!(
+        refused
+            .blockers
+            .iter()
+            .any(|why| why.contains("bindings process")),
+        "{refused:?}"
+    );
+    assert!(
+        refused
+            .blockers
+            .iter()
+            .any(|why| why.contains("bindings subprocess")),
+        "{refused:?}"
+    );
+    options.allow_degraded = true;
+    let degraded = within(session.save(options)).await;
+    assert_eq!(degraded.status, CutStatus::Degraded, "{degraded:?}");
+    stop(session).await;
+}

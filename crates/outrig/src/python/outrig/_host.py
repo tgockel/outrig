@@ -22,6 +22,8 @@ serving module the bindings process uses ("live objects", below).
 """
 
 import asyncio
+import base64
+from collections.abc import Mapping
 import builtins
 import collections
 import concurrent.futures
@@ -157,6 +159,7 @@ class _Connection:
         `asyncio.wrap_future`."""
         ident = next(self._ids)
         reply = self._waiting[ident] = concurrent.futures.Future()
+        reply._outrig_id = ident
         try:
             self.tell(kind, id=ident, **fields)
         except BaseException:
@@ -173,7 +176,8 @@ class _Connection:
         # than sent to go unanswered: a str UTF-8 cannot hold -- a path that is not UTF-8, which
         # Python holds as lone surrogates -- raises `UnicodeEncodeError`, and a float JSON has no
         # form for, or a line longer than the engine reads, `ValueError`.
-        line = json.dumps({"t": kind, **fields}, ensure_ascii=False, allow_nan=False).encode()
+        line = json.dumps({"t": kind, **fields}, ensure_ascii=False, allow_nan=False,
+                          separators=(",", ":") if kind == "storage.reply" else None).encode()
         if len(line) > LINE_MAX:
             raise ValueError(
                 f"a {kind} request of {len(line)} bytes is longer than the {LINE_MAX} the engine "
@@ -236,6 +240,7 @@ class _Connection:
                 # one of its agent class instances or their requests.
                 handle = message["session"]
                 if message["t"] == "events.end":
+                    _storage_sessions.pop(handle, None)
                     self.events.pop(handle).push(message)
                     questions = self.questions.pop(handle, None)
                     if questions is not None: questions.push(message)
@@ -437,6 +442,7 @@ def config():
 
 # Each session's handle on the connection, which the program chooses.
 _handles = itertools.count(1)
+_storage_sessions = weakref.WeakValueDictionary()
 # The session whose `async with` block the code reading it runs in.
 _current = contextvars.ContextVar("outrig.current_session", default=None)
 
@@ -1178,6 +1184,7 @@ class Session:
         mcp=(),
         mcp_policy=None,
         mcp_identity=None,
+        storage=None,
     ):
         if grace is not None:
             if isinstance(grace, bool) or not isinstance(grace, (int, float)):
@@ -1195,6 +1202,9 @@ class Session:
         ):
             raise ValueError(f"cwd {self._cwd} is in none of the session's mounts")
         self._grace = grace
+        if storage is not None and not all(callable(getattr(storage, method, None)) for method in ("stage", "read")):
+            raise TypeError("storage must provide stage(identity, package) and read(identity)")
+        self._storage = storage
         if application is not None and not isinstance(application, Application):
             raise TypeError(f"application takes an outrig.Application or None, not {application!r}")
         self._application = None if application is None else dataclasses.asdict(application)
@@ -1250,6 +1260,8 @@ class Session:
                 raise RuntimeError(
                     "a session starts in the program `outrig run-new` started, not a fork"
                 )
+            self._storage_loop = asyncio.get_running_loop()
+            _storage_sessions[self._handle] = self
             _connection.events[self._handle] = self._events
             _connection.questions[self._handle] = self.questions
             start = _connection.post(
@@ -1262,6 +1274,7 @@ class Session:
                 mcp=self._mcp,
                 mcp_policy=self._mcp_policy,
                 mcp_identity=self._mcp_identity,
+                storage=self._storage is not None,
             )
         except BaseException:
             # Nothing was sent, so nothing but this ends the session's events.
@@ -1366,6 +1379,36 @@ class Session:
             deadline=deadline, hook=hook, consult=consult,
         ))
         return answer["assessment"]
+
+    async def save(self, *, deadline=30.0, prepare=True, allow_degraded=False):
+        """Capture a selected-state cut and stage it through this session's storage adapter.
+        This is not publication. A refused/cancelled save rolls back nothing.
+        The outcome keeps `staged=True` if confirmed staging preceded a release failure or close.
+        """
+        if type(prepare) is not bool or type(allow_degraded) is not bool:
+            raise TypeError("prepare and allow_degraded must be booleans")
+        if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
+            raise TypeError("deadline must be seconds in 0..60")
+        future = _connection.post("session.save", session=self._handle,
+            deadline=deadline, prepare=prepare, allow_degraded=allow_degraded)
+        try:
+            answer = await asyncio.shield(asyncio.wrap_future(future))
+        except asyncio.CancelledError:
+            _connection.tell("session.save.cancel", session=self._handle, call=future._outrig_id)
+            # Wait for the engine's cancellation outcome so the hold does not outlive its owner.
+            await _settled(future)
+            self.last_save_outcome = future.result().get("outcome") if future.exception() is None else None
+            raise
+        self.last_save_outcome = answer["outcome"]
+        return answer["outcome"]
+
+    async def read_package(self, identity):
+        """Read back a staged package through the storage adapter. A returned package exposes
+        `to_dict()` for JSON persistence. An adapter may return that reconstructed mapping
+        from `read(identity)`; it need not keep the original package object alive.
+        """
+        answer = await asyncio.wrap_future(_connection.post("storage.read", session=self._handle, identity=identity))
+        return None if answer["package"] is None else _Package(answer["package"])
 
     async def export_history(self, agent):
         """The conversation of `agent`, an `outrig.Agent` this program constructed in this session,
@@ -2014,6 +2057,11 @@ def _pushed(message):
     connection's thread. A request's end is taken here, where a `cancel()` the loop is in waits for
     it; the rest is handed to the loop the instance was constructed on, since handling it may run
     the program's code."""
+    if message["t"] == "storage.call":
+        session = _storage_sessions.get(message["session"])
+        if session is not None:
+            asyncio.run_coroutine_threadsafe(_storage_call(session, message), session._storage_loop)
+        return
     if "ask" in message:
         request = _asks.get(message["ask"])
         if request is not None and message["t"] == "agent.ended":
@@ -2128,3 +2176,109 @@ class _Questions:
                     raise RuntimeError("only one question receiver may wait at once")
                 self.waiter = waiter = asyncio.get_running_loop().create_future()
             await waiter
+
+
+def _freeze_package(value):
+    if isinstance(value, Mapping):
+        return types.MappingProxyType({key: _freeze_package(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_package(item) for item in value)
+    return value
+
+
+class _Package:
+    """An immutable package received from the engine; copied values, never a live remote object."""
+    __slots__ = ("_value",)
+
+    def __init__(self, value):
+        if not isinstance(value, Mapping) or set(value) != {"manifest", "histories", "files"}:
+            raise TypeError("a package mapping must contain manifest, histories, and files")
+        if any(not isinstance(value[key], Mapping) for key in ("manifest", "histories", "files")):
+            raise TypeError("package manifest, histories, and files must be mappings")
+        object.__setattr__(self, "_value", _freeze_package({**value,
+            "files": {path: (base64.b64decode(data, validate=True) if isinstance(data, str) else bytes(data))
+                      for path, data in value["files"].items()}}))
+
+    def __setattr__(self, name, value):
+        raise TypeError("a staged package is immutable")
+
+    @property
+    def manifest(self):
+        return self._value["manifest"]
+
+    @property
+    def histories(self):
+        return self._value["histories"]
+
+    @property
+    def files(self):
+        return self._value["files"]
+
+    def to_dict(self):
+        """Return an independent JSON-compatible mapping for persistence. An adapter's read
+        method may return such a mapping; the engine validates and decodes it on read-back.
+        """
+        return self._wire()
+
+    def _wire(self):
+        def thaw(value):
+            if isinstance(value, types.MappingProxyType):
+                return {key: thaw(item) for key, item in value.items()}
+            if type(value) is bytes:
+                return base64.b64encode(value).decode("ascii")
+            if type(value) is tuple:
+                return [thaw(item) for item in value]
+            return value
+        return thaw(self._value)
+
+
+def _storage_error_reply(session, message, error):
+    fallback = "the storage callback failed (its error could not be encoded)"
+    try:
+        text = str(error).encode("utf-8", "backslashreplace").decode("utf-8")
+        text = text[:65536]
+        _connection.tell("storage.reply", session=session._handle, call=message["call"], error=text)
+    except Exception:
+        _connection.tell("storage.reply", session=session._handle, call=message["call"], error=fallback)
+
+
+async def _storage_call(session, message):
+    try:
+        if session._storage is None:
+            raise RuntimeError("no storage adapter was supplied")
+        method = message["method"]
+        identity = message["identity"]
+        if method == "stage":
+            package = _Package(message["package"])
+            _validate_storage_package(package)
+            args = (identity, package)
+        else:
+            args = (identity,)
+        # A synchronous owner adapter must not block the program's event loop or protocol reader.
+        value = await asyncio.to_thread(getattr(session._storage, method), *args)
+        if inspect.isawaitable(value):
+            value = await value
+        if method == "read" and value is not None:
+            if isinstance(value, Mapping):
+                value = _Package(value)
+            if not isinstance(value, _Package):
+                raise TypeError("read must return a staged package, its persisted mapping, or None")
+            _validate_storage_package(value)
+            value = value._wire()
+        else:
+            value = None
+        _connection.tell("storage.reply", session=session._handle, call=message["call"], value=value)
+    except asyncio.CancelledError:
+        _storage_error_reply(session, message, "the storage callback cancelled itself")
+    except Exception as error:
+        _storage_error_reply(session, message, error)
+
+
+def _validate_storage_package(package, limit=LINE_MAX):
+    """Reject before owner staging if the same values cannot return in a read reply.
+    Use worst-case routing ids and exactly the encoding `storage.reply` sends.
+    """
+    reply = {"t": "storage.reply", "session": 2**64-1, "call": 2**64-1, "value": package._wire()}
+    encoded = json.dumps(reply, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+    if len(encoded) > limit:
+        raise ValueError("package exceeds the owner storage read-back transport limit")

@@ -1097,6 +1097,7 @@ impl Table {
     /// A call: recorded at once, so a cancel that follows finds it, and run
     /// on a task of its own.
     fn accept(self: &Arc<Self>, mut line: Value) {
+        let _admission = self.lifecycle.cut_admission();
         let (Some(agent), Some(ask)) = (line["agent"].as_str(), line["id"].as_u64()) else {
             tracing::warn!("ignored a service call from the interpreter with no agent or id");
             return;
@@ -1479,6 +1480,7 @@ impl Table {
         since: Instant,
         end: End,
     ) {
+        let _admission = self.lifecycle.cut_admission();
         // Where an MCP call ended, which its service said or its outcome does:
         // a call never sent was refused or cancelled, one whose service had it
         // and was abandoned may have been sent, and one that returned was

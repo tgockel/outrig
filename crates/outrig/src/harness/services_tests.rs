@@ -1271,3 +1271,69 @@ fn the_configured_result_bound_is_the_default_policys() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_service_call_started_after_the_drain_is_not_a_clean_history_cut() {
+    use super::event::{Payload, Received};
+    let fixture = Fixture::new();
+    let (session, mut events) = served(&fixture, quick(Duration::from_secs(5))).await;
+    let flag = Flag::new();
+    let source = format!(
+        r#"
+from pathlib import Path
+def poll():
+    if Path({:?}).exists(): svc.sleep(secs=1.5)
+    else: asyncio.get_running_loop().call_later(0.005, poll)
+asyncio.get_running_loop().call_later(0.005, poll)
+"#,
+        flag.path()
+    );
+    output(&session, &source).await;
+    let session =
+        Arc::new(session.with_storage(Some(Arc::new(super::cut::MemoryStorage::default()))));
+    let saving = {
+        let session = session.clone();
+        tokio::spawn(async move {
+            session
+                .save(super::SaveOptions {
+                    preparation: None,
+                    barrier: Duration::from_millis(500),
+                    ..Default::default()
+                })
+                .await
+        })
+    };
+    within(async {
+        loop {
+            if let Some(Received::Event(event)) = events.recv().await
+                && matches!(
+                    event.payload,
+                    Payload::SessionState {
+                        state: super::event::SessionState::Paused
+                    }
+                )
+            {
+                break;
+            }
+        }
+    })
+    .await;
+    flag.raise();
+    within(async {
+        while fixture.running.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let outcome = within(saving).await.unwrap();
+    assert_eq!(outcome.status, super::CutStatus::Refused, "{outcome:?}");
+    assert!(
+        outcome
+            .blockers
+            .iter()
+            .any(|why| why.contains("unfinished service call svc.sleep")),
+        "{outcome:?}"
+    );
+    let session = Arc::try_unwrap(session).unwrap_or_else(|_| panic!("still held"));
+    stop(session).await;
+}

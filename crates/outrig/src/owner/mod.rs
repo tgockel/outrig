@@ -57,6 +57,7 @@
 mod connection;
 mod program;
 mod session;
+mod storage;
 
 #[cfg(test)]
 pub(crate) mod tests;

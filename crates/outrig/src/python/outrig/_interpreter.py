@@ -81,6 +81,7 @@ import mmap
 import multiprocessing.pool
 import operator
 import os
+import re
 import queue
 import resource
 import select
@@ -212,6 +213,8 @@ def _send(message):
 # execution creates carries it, and so does `asyncio.to_thread`, which copies the context. So do
 # a thread it starts and an item it gives a thread pool, through the patches after the fork hooks.
 _CURRENT = contextvars.ContextVar("outrig_execution", default=None)
+_OBSERVE_WRITES = False
+_WRITE_OBSERVERS = set()
 
 
 def _output(data):
@@ -561,6 +564,135 @@ class _Execution:
 
 # Every child process gets the current execution's pipe as the stdout and stderr it would
 # otherwise have inherited, including one started through asyncio, which comes here too.
+_process_launch = threading.local()
+_writer_processes = {}  # observation id -> (agent, creation path, original pid if known)
+_writer_process_ids = itertools.count()
+_writer_process_overflow = False
+# CPython 3.13's Python all_tasks() resolves mutable module globals on every call.
+# Pin both alias identities and backing sets; held reads must not consult that function.
+import _asyncio as _cut_asyncio
+_CUT_TASKS_MODULE = asyncio.tasks
+_CUT_REGISTRY_NAMES = ("_eager_tasks", "_scheduled_tasks")
+_CUT_REGISTRY_BINDINGS = tuple(
+    (module.__dict__, name, module.__dict__[name])
+    for module in (_CUT_TASKS_MODULE, _cut_asyncio)
+    for name in _CUT_REGISTRY_NAMES if name in module.__dict__
+)
+_CUT_TASK_REGISTRIES = tuple(
+    (name, registry, registry if type(registry) is set else
+        registry.__dict__.get("data") if type(registry) is weakref.WeakSet else None)
+    for name in _CUT_REGISTRY_NAMES
+    if (registry := _CUT_TASKS_MODULE.__dict__.get(name)) is not None
+)
+# Native GC enumeration follows Task object lifetime, not asyncio's mutable membership.
+# A retained pending C Task is GC-tracked even after _scheduled_tasks.discard/clear.
+import gc as _cut_gc
+_CUT_GC_OBJECTS = _cut_gc.get_objects
+_CUT_GC_FREEZE_COUNT = _cut_gc.get_freeze_count
+_CUT_GC_FROZEN_AT_BOOT = _CUT_GC_FREEZE_COUNT()
+_CUT_TYPE = type
+_CUT_ID = id
+_CUT_SUBCLASSES = type.__subclasses__
+_CUT_TASK_TYPE = asyncio.Task
+_CUT_PY_TASK_TYPE = asyncio.tasks._PyTask
+_CUT_TASK_CENSUS_MAX = 1_000_000
+_CUT_TASK_TYPES_MAX = 4096
+_CUT_TASK_LOOP = asyncio.Task.get_loop
+_CUT_TASK_NAME = asyncio.Task.get_name
+_CUT_TASK_DONE = asyncio.Task.done
+_CUT_TASK_CORO = asyncio.Task.get_coro
+_CUT_LOOP_HOLDS = {}  # host-issued unique id -> release event, installed by the reader
+_WRITER_PROCESSES_MAX = 1024
+_writer_threads = {}  # native thread id -> (agent, name), only while attributed work runs
+
+
+def _cut_all_tasks(loop):
+    if asyncio.tasks is not _CUT_TASKS_MODULE or len(_CUT_TASK_REGISTRIES) != 2:
+        raise RuntimeError("held task registry layout is unavailable or changed")
+    for namespace, name, registry in _CUT_REGISTRY_BINDINGS:
+        if namespace.get(name) is not registry:
+            raise RuntimeError(f"held task registry {name} was rebound")
+    for name, registry, backing in _CUT_TASK_REGISTRIES:
+        if backing is None or (registry is not backing and registry.__dict__.get("data") is not backing):
+            raise RuntimeError(f"held task registry {name} backing set changed")
+    # Frozen generations are absent from get_objects(). Never interpret that absence as
+    # completeness, even if every registry alias is unchanged.
+    if _CUT_GC_FROZEN_AT_BOOT or _CUT_GC_FREEZE_COUNT():
+        raise RuntimeError("held task lifetime census cannot inspect frozen GC generations")
+    # Classify by exact type identity, not isinstance(object, Task): an unrelated object's
+    # __class__ property or a metaclass hook must not run while inventory is held.
+    classes = [_CUT_TASK_TYPE, _CUT_PY_TASK_TYPE]
+    class_ids = set()
+    for kind in classes:
+        identity = _CUT_ID(kind)
+        if identity in class_ids: continue
+        class_ids.add(identity)
+        if len(class_ids) > _CUT_TASK_TYPES_MAX:
+            raise RuntimeError("held task lifetime census exceeds its type bound")
+        classes.extend(_CUT_SUBCLASSES(kind))
+    objects = _CUT_GC_OBJECTS()
+    if len(objects) > _CUT_TASK_CENSUS_MAX:
+        raise RuntimeError("held task lifetime census exceeds its object bound")
+    tasks = []
+    for candidate in objects:
+        if _CUT_ID(_CUT_TYPE(candidate)) in class_ids:
+            # The saved C descriptor bypasses Task subclass overrides. Unsupported Python
+            # Task implementations fail closed rather than supplying an incomplete census.
+            if _CUT_TASK_LOOP(candidate) is loop:
+                tasks.append(candidate)
+    if _CUT_GC_FREEZE_COUNT():
+        raise RuntimeError("held task lifetime census changed GC generation visibility")
+    return tasks
+
+
+def _record_process_ancestry(kind, pid=None):
+    global _writer_process_overflow
+    execution = _CURRENT.get()
+    agent = "<runtime>" if execution is None else execution.kernel.agent
+    if len(_writer_processes) >= _WRITER_PROCESSES_MAX:
+        _writer_process_overflow = True
+    else:
+        observation = next(_writer_process_ids)
+        _writer_processes[observation] = (agent, kind, pid if type(pid) is int else None)
+        scope = getattr(_process_launch, "scope", None)
+        if scope is not None and kind.rsplit(".", 1)[-1] == scope["kind"]:
+            scope["observations"].add(observation)
+        return observation
+
+
+def _writer_inventory():
+    """Metadata only: no process handles are retained, polled, or finalized by observation.
+    Neither exit nor loss of an originating kernel proves absence of its descendants.
+    """
+    writers = [
+        f"subprocess {pid if pid is not None else 'ancestry'} (agent {agent}, {kind}): descendant absence unproven"
+        for agent, kind, pid in list(_writer_processes.values())
+    ]
+    if _writer_process_overflow:
+        writers.append("additional subprocess ancestries omitted; descendant absence unproven")
+    writers.extend(
+        f"thread {ident} ({name}, agent {agent})"
+        for ident, (agent, name) in list(_writer_threads.items())
+    )
+    return writers
+
+
+def _writer_work(function, args, kwargs, thread_name=None):
+    execution = _CURRENT.get()
+    ident = threading.get_ident()
+    previous = _writer_threads.get(ident)
+    if execution is not None:
+        name = thread_name if thread_name is not None else threading.current_thread().name
+        _writer_threads[ident] = (execution.kernel.agent, name)
+    try:
+        return function(*args, **kwargs)
+    finally:
+        if previous is None:
+            _writer_threads.pop(ident, None)
+        else:
+            _writer_threads[ident] = previous
+
+
 _popen_init = subprocess.Popen.__init__
 _popen_signature = inspect.signature(_popen_init)
 
@@ -587,7 +719,62 @@ def _attributed_popen_init(self, *args, **kwargs):
         return _popen_init(*bound.args, **bound.kwargs)
 
 
+# Validation and stream setup are not process-creation attempts. The two native routes
+# below own observation; failures before either route leave no phantom Popen ancestry.
 subprocess.Popen.__init__ = _attributed_popen_init
+
+import _posixsubprocess as _native_process
+_native_fork_exec = _native_process.fork_exec
+
+
+def _observed_native_launch(kind, native, args, kwargs):
+    previous = getattr(_process_launch, "scope", None)
+    scope = {"observations": set(), "kind": kind, "audits": 0, "audit_rejection": None}
+    _process_launch.scope = scope
+    observation = _record_process_ancestry(kind)
+    try:
+        pid = native(*args, **kwargs)
+    except BaseException as error:
+        # Only a rejection identified while this exact pre-syscall audit ran proves that an
+        # arbitrary exception did not follow creation (a signal handler could raise later).
+        rejected_by_audit = scope["audit_rejection"] is error
+        # Native argument-validation failures and OSError return no child PID. posix_spawn's failed
+        # internal exec helper cannot run application code or leave application descendants;
+        # fork_exec's child-side exec/preexec errors instead return a PID to Popen first.
+        # Multiple matching audits can represent a nested saved-native launch: retain those
+        # observations conservatively rather than clearing an unrelated successful child.
+        if (rejected_by_audit or isinstance(error, (OSError, TypeError, ValueError))) and scope["audits"] <= 1:
+            for recorded in scope["observations"]: _writer_processes.pop(recorded, None)
+        raise
+    else:
+        if observation is not None:
+            agent, creation, _ = _writer_processes[observation]
+            child_pid = pid[0] if kind == "forkpty" else pid
+            _writer_processes[observation] = (agent, creation, child_pid if type(child_pid) is int else None)
+        return pid
+    finally:
+        _process_launch.scope = previous
+
+
+def _tracked_fork_exec(*args, **kwargs):
+    return _observed_native_launch("fork_exec", _native_fork_exec, args, kwargs)
+
+
+_native_process.fork_exec = _tracked_fork_exec
+subprocess._fork_exec = _tracked_fork_exec
+
+
+def _observe_posix_spawn(name):
+    native = getattr(os, name)
+    @functools.wraps(native)
+    def launch(*args, **kwargs):
+        # Both spellings emit os.posix_spawn, so they share the audit's normalized kind.
+        return _observed_native_launch("posix_spawn", native, args, kwargs)
+    setattr(os, name, launch)
+
+
+for _spawn_name in ("posix_spawn", "posix_spawnp"):
+    if hasattr(os, _spawn_name): _observe_posix_spawn(_spawn_name)
 
 
 # libc's `system()` ignores SIGINT for the whole process while it waits, as POSIX asks of it, so an
@@ -646,6 +833,77 @@ def _after_fork_in_child():
     if late is not None:
         execution, fd = late
         execution.adopt(fd)
+
+
+def _process_creation_audit(event, args):
+    if event in ("os.posix_spawn", "os.fork", "os.forkpty", "_posixsubprocess.fork_exec"):
+        scope = getattr(_process_launch, "scope", None)
+        if scope is not None and event.rsplit(".", 1)[-1] == scope["kind"]:
+            scope["audits"] += 1
+        _record_process_ancestry(event.removeprefix("os."))
+
+
+sys.addaudithook(_process_creation_audit)
+
+
+_native_addaudithook = sys.addaudithook
+
+
+def _observed_addaudithook(hook):
+    def observed(event, args):
+        try:
+            return hook(event, args)
+        except BaseException as error:
+            scope = getattr(_process_launch, "scope", None)
+            if scope is not None and event in ("os.fork", "os.forkpty", "os.posix_spawn", "_posixsubprocess.fork_exec") and event.rsplit(".", 1)[-1] == scope["kind"]:
+                scope["audit_rejection"] = error
+            raise
+    # Preserve CPython's opt-in tracing of Python audit hooks.
+    if getattr(hook, "__cantrace__", False): observed.__cantrace__ = True
+    return _native_addaudithook(observed)
+
+
+sys.addaudithook = _observed_addaudithook
+
+# Native boundaries retain partial creation. Add the high-level multiprocessing label only
+# after start succeeds, never for a rejected closed/repeat/daemon start.
+_mp_start = multiprocessing.process.BaseProcess.start
+
+
+@functools.wraps(_mp_start)
+def _tracked_mp_start(self):
+    result = _mp_start(self)
+    _record_process_ancestry(f"multiprocessing/{self._start_method}", self.pid)
+    return result
+
+
+multiprocessing.process.BaseProcess.start = _tracked_mp_start
+
+
+# Ordinary agent modules already ignore DeprecationWarning by default. Moving fork through
+# this __main__ implementation must not turn that warning into extra tool output. An agent
+# that explicitly enables warnings still overrides this default filter in the usual way.
+import warnings
+warnings.filterwarnings("ignore", message=r"This process .* is multi-threaded, use of fork\(\) may lead to deadlocks in the child\.",
+                        category=DeprecationWarning, module=r"^__main__$")
+
+
+def _observe_fork(name):
+    native = getattr(os, name)
+    @functools.wraps(native)
+    def launch(*args, **kwargs):
+        try:
+            return _observed_native_launch(name, native, args, kwargs)
+        except BaseException:
+            # A denied fork never invokes after_in_parent; close its execution descriptor.
+            late, _fork.late = getattr(_fork, "late", None), None
+            if late is not None: os.close(late[1])
+            raise
+    setattr(os, name, launch)
+
+
+for _fork_name in ("fork", "forkpty"):
+    if hasattr(os, _fork_name): _observe_fork(_fork_name)
 
 
 os.register_at_fork(
@@ -720,7 +978,7 @@ def _attributed_bootstrap_inner(self):
     if context is None:
         _thread_bootstrap_inner(self)
     else:
-        context.run(_thread_bootstrap_inner, self)
+        context.run(_writer_work, _thread_bootstrap_inner, (self,), {}, self.name)
 
 
 threading.Thread.start = _attributed_thread_start
@@ -738,7 +996,7 @@ def _submitted(fn):
     context = contextvars.copy_context()
 
     def submitted(*args, **kwargs):
-        return context.copy().run(fn, *args, **kwargs)
+        return context.copy().run(_writer_work, fn, args, kwargs)
 
     return submitted
 
@@ -760,7 +1018,7 @@ def _attributed_work_item_init(self, *args, **kwargs):
 
 @functools.wraps(_work_item_run)
 def _attributed_work_item_run(self, *args):
-    return self.context.run(_work_item_run, self, *args)
+    return self.context.run(_writer_work, _work_item_run, (self, *args), {})
 
 
 _WorkItem.__init__ = _attributed_work_item_init
@@ -8259,7 +8517,7 @@ class Kernel:
             }
         )
 
-    def tasks(self, request_id):
+    def tasks(self, request_id, held=False, _held_inventory=None):
         """Name the tasks still running on this loop, other than the executions' own wrappers:
         what an agent's code left running, which a round ending does not stop. Always answered.
 
@@ -8268,16 +8526,20 @@ class Kernel:
         """
         names, more = [], 0
         try:
-            running = sorted(
-                str.__str__(task.get_name())
-                for task in asyncio.all_tasks(self.loop)
-                if not task.done() and _code_of(task) is not _WRAPPER
-            )
+            if held:
+                running = _held_inventory(self.loop)
+            else:
+                running = sorted(str.__str__(task.get_name()) for task in asyncio.all_tasks(self.loop)
+                                 if not _CUT_TASK_DONE(task) and _code_of(task) is not _WRAPPER)
             more = max(len(running) - TASKS_MAX, 0)
             names = [name[:TASK_NAME_MAX] for name in running[:TASKS_MAX]]
         except Exception as e:
             _diag(f"agent {self.agent!r}: listing its tasks failed: {e!r}")
-        _send({"t": "tasks", "agent": self.agent, "id": request_id, "names": names, "more": more})
+            more = max(more, 1)  # failed enumeration is never evidence of absence
+        writers = _writer_inventory()
+        _send({"t": "tasks", "agent": self.agent, "id": request_id, "names": names,
+               "more": more, "writers": writers[:TASKS_MAX],
+               "writers_more": max(len(writers) - TASKS_MAX, 0)})
 
 
 # ---------------------------------------------------------------------------- interrupts
@@ -8391,7 +8653,7 @@ def _code_of(task):
     any awaitable `asyncio.iscoroutine` accepts, a hosted proxy among them, whose attributes are
     requests -- and this is read inside the SIGINT handler. `asyncio.Task`'s own method, not an
     override a subclass of it may carry."""
-    coro = asyncio.Task.get_coro(task)
+    coro = _CUT_TASK_CORO(task)
     return coro.cr_code if type(coro) is types.CoroutineType else None
 
 
@@ -8416,6 +8678,40 @@ _MACHINERY = frozenset(
 )
 _HANDLE_RUN = asyncio.events.Handle._run.__code__
 _WRAPPER = Kernel._run.__code__
+
+
+def _bind_held_task_inventory():
+    source = globals()
+    expected = tuple((name, value) for name, value in source.items()
+                     if name.startswith("_CUT_") or name in ("_cut_all_tasks", "_WRAPPER"))
+    private = dict(source)
+    private["__builtins__"] = dict(vars(builtins))
+    census = types.FunctionType(_cut_all_tasks.__code__, private)
+    done, name_of, coro_of = _CUT_TASK_DONE, _CUT_TASK_NAME, _CUT_TASK_CORO
+    kind_of, coroutine_type, wrapper = type, types.CoroutineType, _WRAPPER
+    sort, plain_string, error = sorted, str.__str__, RuntimeError
+
+    def inventory(loop):
+        for name, original in expected:
+            if source.get(name) is not original:
+                raise error(f"held task census bootstrap binding {name} changed")
+        names = []
+        for task in census(loop):
+            if done(task): continue
+            coro = coro_of(task)
+            if kind_of(coro) is coroutine_type and coro.cr_code is wrapper: continue
+            names.append(plain_string(name_of(task)))
+        return sort(names)
+    return inventory
+
+
+# Installed before any agent kernel opens, so rebinding a module global does not replace this
+# collector or the primitive references its copied census uses. That holds against ordinary code
+# only: agent code can rewrite these function attributes, as it can any of this interpreter's
+# machinery, and hide a task. That is deliberate evasion, outside the threat model
+# (`plan/phase/0003-python/security.md`, "The threat model"); the cut's host-held facts do not
+# depend on this report.
+Kernel.tasks.__defaults__ = (False, _bind_held_task_inventory())
 
 
 # ---------------------------------------------------------------------------- bindings
@@ -9302,9 +9598,21 @@ def _inventory(kernel, request_id, message):
     )
 
 
-def _tasks(kernel, request_id, _message):
-    """Name the tasks running on the agent's loop, on that loop."""
-    kernel.loop.call_soon_threadsafe(kernel.tasks, request_id)
+def _tasks(kernel, request_id, message):
+    """A held snapshot parks this very loop callback without yielding to timers or tasks."""
+    hold = message.get("hold")
+    if hold is None:
+        kernel.loop.call_soon_threadsafe(kernel.tasks, request_id)
+        return
+    released = threading.Event()
+    _CUT_LOOP_HOLDS[hold] = released
+    def snapshot_and_park():
+        try:
+            kernel.tasks(request_id, held=True)
+            released.wait()
+        finally:
+            _CUT_LOOP_HOLDS.pop(hold, None)
+    kernel.loop.call_soon_threadsafe(snapshot_and_park)
 
 
 def _assess(kernel, request_id, _message):
@@ -9756,6 +10064,23 @@ def _route(line):
         # The program on the host's, about its requests: no kernel of its own to address.
         _OWNER_ROUTES[kind](message)
         return
+    if kind == "tasks.release":
+        released = _CUT_LOOP_HOLDS.pop(message["hold"], None)
+        if released is not None: released.set()
+        return
+    if kind == "writers":
+        writers = _writer_inventory()
+        _send({"t": "tasks", "agent": agent, "id": message["id"], "names": [], "more": 0,
+               "writers": writers[:TASKS_MAX], "writers_more": max(len(writers) - TASKS_MAX, 0)})
+        return
+    if kind == "continuation.observe":
+        global _OBSERVE_WRITES
+        if message.get("enabled"):
+            _WRITE_OBSERVERS.add(message["observation"])
+        else:
+            _WRITE_OBSERVERS.discard(message["observation"])
+        _OBSERVE_WRITES = bool(_WRITE_OBSERVERS)
+        return
     if kind == "continuation.mounts":
         global _CONTINUATION_MOUNTS
         _CONTINUATION_MOUNTS = tuple(message["paths"])
@@ -9841,13 +10166,56 @@ def main():
     # Before the reader starts, so no interrupt can arrive with nothing to handle it.
     signal.signal(signal.SIGINT, _on_sigint)
     # The greeting names no agent: there is none yet, and there may never be one on this thread.
-    _send({"t": "ready", "version": _VERSION})
     _reader_thread = threading.Thread(target=_read, name="reader", daemon=True)
     _reader_thread.start()
+    _send({"t": "ready", "version": _VERSION, "pid": os.getpid()})
     # The main thread serves the kernel the host opens onto it, and until then -- in a session
     # with no primary agent, for good -- waits, still taking signals, for the reader to end the
     # process.
     _onto_main.get().serve()
 
+
+
+# Observe mutation intent without opening or scanning any additional file. Audit events precede
+# operations, so these are attempts, not success claims. Native/subprocess/descriptor writes can
+# bypass this hook and cancellation always labels its effects incomplete.
+_write_audit_busy = threading.local()
+
+
+def _write_audit(event, args):
+    if not _OBSERVE_WRITES or getattr(_write_audit_busy, "active", False):
+        return
+    execution = _CURRENT.get()
+    if execution is None or execution.kernel.ended:
+        return
+    paths = []
+    if event == "open" and len(args) >= 3:
+        mode, flags = args[1], args[2]
+        if (type(mode) is str and any(letter in mode for letter in "wax+")) or (
+            type(flags) is int and flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC)
+        ):
+            paths = [args[0]]
+    elif event in ("os.remove", "os.mkdir", "os.rmdir", "os.truncate", "os.chmod"):
+        paths = args[:1]
+    elif event in ("os.rename", "os.link", "os.symlink"):
+        paths = args[:2]
+    if not paths:
+        return
+    _write_audit_busy.active = True
+    try:
+        for path in paths:
+            if type(path) not in (str, bytes):
+                continue
+            path = os.path.abspath(os.fsdecode(path))[:1024]
+            _notify({"t": "continuation", "agent": execution.kernel.agent,
+                     "operation": "write_attempt", "path": path, "audit": event})
+    except Exception:
+        # An observation must never change whether the underlying operation succeeds.
+        pass
+    finally:
+        _write_audit_busy.active = False
+
+
+sys.addaudithook(_write_audit)
 
 main()

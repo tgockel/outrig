@@ -822,6 +822,161 @@ remains null even if the model replied normally, and explicit reuse opens anothe
 is a snapshot, not a lease: later mutation invalidates it, and a capture must match the current
 revision after establishing its cut.
 
+### Taking a selected-state cut
+
+A Rust owner supplies `SessionBuilder::storage(Arc<dyn Storage>)` and calls
+`Session::save(SaveOptions)`. A Python owner passes `storage=` to `outrig.Session`:
+
+```python
+class Storage:
+    def __init__(self):
+        self.packages = {}
+
+    def stage(self, identity, package):
+        self.packages[identity] = package
+
+    def read(self, identity):
+        return self.packages.get(identity)
+
+async with outrig.Session(storage=Storage()) as session:
+    result = await session.save(prepare=False)
+    if result["identity"] is not None:
+        package = await session.read_package(result["identity"])
+```
+
+Adapters can persist `package.to_dict()` as JSON and return the reconstructed mapping from
+`read(identity)`, including from a fresh adapter in a later session. Read-back validates and
+decodes that mapping; keeping the original Python package object alive is not required.
+
+The example is history-only until an agent designates files or data. `prepare=False` explicitly
+uses the standing designation without a review; the default asks for preparation first. Adapter
+methods receive Python values, not live remote proxies, and may return awaitables. Synchronous
+methods run on worker threads, not on the protocol reader or the owner's event loop.
+
+A save is staging, not publication, durable acknowledgement, sleep, or resume. Its outcome is
+`staged`, `degraded`, `refused`, `failed`, or `cancelled`. No outcome claims rollback. The package
+identity resolves a staging attempt even if storage's answer is lost. `read_package` reads through
+the same adapter; it does not infer persistence from the event stream.
+
+The reversible pause holds new rounds at their boundary. A running round finishes with its
+submissions admitted. Child runners re-read their work after release; an owner-driven `round()`
+asked for during the pause answers paused. Hosted relays hold new boundary requests within their
+existing bounds while bookkeeping and replies continue. Serving processes acknowledge the hold
+and hold requests read after it. Requests already admitted before that pause, even if still
+unsent, must settle or be named as unfinished; only admissions during this pause are deferred
+past its cut. Release forwards held work in order. The terminal
+`close_admission()` still refuses new work; it supersedes a pause and never returns to idle.
+
+After rounds finish, the save drains executions and calls, quiesces relevant MCP placements, and
+reads only designated files from the host mount twice. Before reading, a host-controlled
+execution hold freezes the owned primary container's cgroup, descendants included, and keeps
+it held through capture and storage staging. Descendant quiescence is established by host
+containment, never by absence from Python's process records. This is independent of Python task
+enumeration; a negative Python task report
+alone never authorizes concurrent interpreter execution during file capture. Each loop's
+inventory callback parks that loop without yielding until host release, closing the
+inventory-to-stop interval against timer-driven task creation. Held snapshots use bootstrap-pinned
+task accessors; replacing the public `asyncio.all_tasks` does not change them. Writable MCP
+host-mount
+declarations are
+conservatively treated as potential overlap: different path spellings alone do not disprove
+symlink, bind-mount, or hard-link aliases. A cut retains exclusive placement control through
+capture and staging, including when the owner had already paused that placement; concurrent
+owner resume waits for release, and the cut does not undo the owner's pre-existing pause. New
+request admission shares a fence
+with the final open-work check and cut-sequence choice. Service flight admission and completion,
+child-request terminal events, backend notice acknowledgements, and plain-send flight removal,
+outcome publication, Python result handoff, and outbound request terminal transitions use the
+same fence. Owner
+requests awaiting interpreter
+announcement are open work too; newly admitted requests are strictly after the chosen sequence. The
+default barrier is 250 ms; Rust options
+can choose 10 ms through one second. A changed path names an uncontrolled writer. Unchanged bytes
+with a known loop task, active attributed thread, or subprocess still do not prove quiescence.
+Held task inventory uses a native live-Task object census independent of asyncio registry
+membership, not a saved Python `all_tasks` function or the contents of its sets. Removing a
+retained task from those sets does not hide it. Registry identity checks remain conservative;
+frozen GC generations, unsupported task layouts, or census limits make inventory unproven and
+refuse a clean selected-file cut. Restoring registries does not replace finishing pending writers.
+The held reader binds its collector and primitive references during bootstrap, checks those
+bootstrap identities, and does not dynamically resolve an agent-replaced `__main__` census.
+These checks hold against ordinary code. The census runs in the agent's interpreter, so code that
+rewrites its machinery -- a function's defaults, closure, globals or code -- can still hide a task.
+That is deliberate evasion, which the threat model excludes; the cgroup or thread hold and the
+bytes read from the host mount do not depend on the interpreter's report.
+An exited `Popen` parent does not prove that reparented or detached descendants stopped. Until
+OutRig can establish descendant absence, it conservatively retains bounded ancestry uncertainty
+for the rest of the session, even if the originating agent's kernel ends. A file save in that
+session requires explicit degradation; a history-only save does not. Loop and writer inventories
+are separate so surviving descendants are not hidden by an empty agent roster. Native threads
+are also observed through host kernel handles pinned before agent code runs. Live threads that
+cannot be verified as startup-owned are conservatively uncontrolled, including idle worker pools
+and secondary kernels; file saves may require explicit degradation while those threads remain.
+Direct CPython 3.13 `fork_exec` and its stock aliases are intercepted even where no audit event is
+emitted. Observation starts at the native creation boundary, not Popen's argument-validation work.
+A failed native spawn clears only that attempt's observations; once a PID was returned,
+a later Popen launch/exec failure still retains ancestry uncertainty.
+A writable MCP command's inability to freeze independently is superseded only after this same
+primary-container hold is proven. Host interpreter thread holds do not cover such commands,
+and failed primary holds retain their command-specific uncertainty.
+
+Bindings, owner services, and live objects can have background writers even with no RPC in flight.
+Such uncertainty refuses a clean save; `allow_degraded=True` explicitly accepts it with the writers
+named. Open child or external requests, pending backend settlement notices, or a child that is not
+idle refuse until open-work disposition exists. Pending backend withdrawals and resolutions
+remain open work even after their request is logically settled. Service calls still in flight at the
+final
+decision refuse a clean cut (or are explicitly named in a degraded cut).
+
+Directory selections that span another container mount are refused; designate mount-local
+paths separately. Capture reads the effective mount table and root through host-held `/proc`
+process handles, not through Python `open` or an agent-reported inventory. Each captured path's
+kernel-visible identity must match the selected host object, including when a new mount replaces
+the selection itself. Namespace/root changes or an unverifiable view refuse capture. Hidden
+parent-host files cannot substitute for the container view.
+
+The package contains a versioned manifest, each saved agent's exported conversation, explicitly
+copied data, and selected file bytes. The manifest records the cut's stream sequence, paths,
+BLAKE3 digests, quiesced and uncontrolled writers, and restore obligations. Rust exposes borrow-only
+accessors; Python exposes read-only mappings, tuples, and immutable bytes. There is no writable
+staging path. A package remains unchanged when the live workspace changes. Serialized file bytes
+use base64 rather than integer arrays; readers still accept earlier arrays. The Python adapter
+checks both transport directions before invoking owner storage. A package that cannot fit a
+bounded read-back reply is refused rather than successfully staged and then unreadable. Capture has
+an explicit
+byte budget (256 MiB by default), entry/depth bounds, and refuses unsupported files or unsafe path
+resolution instead of following replacement symlinks. Empty directories are recorded too.
+
+One deadline, at most sixty seconds, bounds preparation, drain, barrier, capture, and adapter
+staging. Cancellation releases the hold without undoing history, file changes, or designations.
+Python cancellation retains the engine's response as `session.last_save_outcome` before propagating
+`CancelledError`. Cancellation includes only a bounded suffix of newly committed turns, current
+designations, and bounded Python audit file-write attempts. No pre-save boundary turn is copied.
+Turn diagnostics have a global 16-turn/64 KiB JSON budget; oversized or excess turns are reported
+in `turns_omitted`, with `null` when a busy store prevented counting them. Size eligibility is
+cached at commit time, and diagnostics never wait for a busy conversation store. Attempts are not
+success claims; the result explicitly marks effects incomplete for native/subprocess writes,
+already-open descriptors, and later work. It never scans unrelated files. A preparation round
+already running may finish later, as `prepare` documents.
+Abandoned capture workers retain serialization until their current filesystem call exits, and
+check cancellation between directory entries and bounded file chunks. Cancelled release retains
+the round and hosted gates until pause/unpause cleanup finishes, even past the operation's
+original deadline. A pending pause cannot race newly admitted work. Failed release leaves
+admission held; the owner must close that unproven session rather than drive more rounds. A cut
+lease
+retains its completed thaw result across cancelled awaits, so cleanup observes a failed thaw
+rather than mistaking an empty lease slot for success.
+An adapter callback that raises `CancelledError` sends an explicit error reply rather than
+leaving the engine waiting for the save/read deadline.
+A confirmed stage remains explicit as `staged=True` in the outcome even if later release fails;
+that failure does not emit `continuation.cut.refused`.
+
+Cut blocker checks read live reservation counts and live request/call/notice tables per channel.
+They do not snapshot retained delivery history or scan acknowledged item IDs under the admission
+fence. Queued unread plain messages are still allowed; unresolved push reservations are not.
+
+Closing during capture fails the operation; a package already handed to storage is not discarded.
+
 ## Agent TODO lists
 
 `runtime.plans` records the owning agent's intent, not verified progress. A child starts with no

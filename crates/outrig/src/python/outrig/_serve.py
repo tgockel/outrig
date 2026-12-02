@@ -292,6 +292,8 @@ class Channel(FrameChannel):
         self.key = key  # (binding, agent, connection id)
         self.server = server
         self.cancelled = set()  # seqs a cancel named while a frame was unclaimed
+        self.pauses = collections.deque()
+        self.paused = False
         self.labels = collections.deque()  # those of the frames held, and of the one in progress
 
     def put(self, part, more, label=None):
@@ -300,8 +302,17 @@ class Channel(FrameChannel):
                 self.server.dropped(self.key, label, self._reason)
             elif not self._parts:
                 self.labels.append(label)
+                with self.server.pause_condition:
+                    self.pauses.append(
+                        self.server.pause_generation if self.server.paused else None
+                    )
             held = len(self._frames)
             reason = super().put(part, more)
+            if len(self._frames) > held:
+                with self.server.pause_condition:
+                    self.pauses[-1] = (
+                        self.server.pause_generation if self.server.paused else None
+                    )
             if self.server.closing is None:
                 self.early += len(self._frames) - held
             with _cancel_lock:
@@ -312,6 +323,7 @@ class Channel(FrameChannel):
         with self._cond:
             data = super().recv()
             self.label = self.labels.popleft()
+            self.paused = self.pauses.popleft()
             self.late = not self.early
             self.early = max(self.early - 1, 0)
             return data
@@ -862,6 +874,7 @@ def connection_class(rpyc):
             released = False
             # Read under the receive lock, as the frame was.
             late, label = self._channel.late, self._channel.label
+            paused = self._channel.paused
             try:
                 msg = data[0]
                 if msg == consts.MSG_REQUEST:
@@ -869,7 +882,7 @@ def connection_class(rpyc):
                     released = True
                     seq, args = brine.load(data[1:])
                     labeled, label = label, None  # the request ends under it from here
-                    self._dispatch_request(seq, args, late, labeled)
+                    self._dispatch_request(seq, args, late, labeled, paused)
                 elif label is not None:
                     raise ValueError(f"a reply labeled as request {label}")
                 elif msg == consts.MSG_REPLY:
@@ -901,7 +914,7 @@ def connection_class(rpyc):
                 self.close_with(reason, label)
                 raise EOFError(reason) from None
 
-        def _dispatch_request(self, seq, raw_args, late=False, label=None):
+        def _dispatch_request(self, seq, raw_args, late=False, label=None, paused=False):
             """Serve one request, `late` when it arrived after the closed flag, and record it:
             a boundary request's receipt before anything is decided, its dispatch before its
             target runs -- held until the owner answers that the event is published, and
@@ -940,6 +953,13 @@ def connection_class(rpyc):
                 with contextlib.ExitStack() as turn:
                     try:
                         if request.boundary:
+                            if paused:
+                                with self._server.pause_condition:
+                                    while (self._server.released_generation < paused
+                                           and self._server.closing is None):
+                                        self._server.pause_condition.wait()
+                                    if self._server.closing is not None:
+                                        raise Closed(self._server.closing)
                             record(self._key, "received", seq, **receipt)
                             if late:
                                 raise Closed(self._server.closing)
@@ -1061,6 +1081,12 @@ def connection_class(rpyc):
                 target = self._target(handler, boxed)
                 if target is not None and self._lookup(target, required=False) is not None:
                     receipt["target"] = self._claimed(target)
+                    if handler == consts.HANDLE_CALL:
+                        called = self._lookup(target, required=False)
+                        if type(called) in (types.MethodType, types.BuiltinMethodType, types.FunctionType, types.BuiltinFunctionType):
+                            receipt["called_member"] = called.__name__[:PREVIEW_CHARS]
+                        else:
+                            receipt["called_member"] = "__call__"
             return receipt
 
         def _send(self, msg, seq, args):
@@ -1442,6 +1468,10 @@ class Server:
         self._objects = {}  # (binding, agent) -> its Objects
         self._serving = collections.Counter()  # (binding, agent) -> its connections still serving
         self.closing = None
+        self.paused = False
+        self.pause_generation = 0
+        self.released_generation = 0
+        self.pause_condition = threading.Condition()
         # Every request being served, by `(binding, agent, connection, seq)`, from its receipt
         # until it ends: what a cancel and the close find it by. Serving threads add and pop
         # entries and the thread handing lines reads them, each one dict operation.
@@ -1493,11 +1523,24 @@ class Server:
         error. It comes behind every frame the owner forwarded before the close, so a boundary
         request read from now on is refused; one waiting for its binding's turn is cancelled now.
         Bookkeeping, and what is running, go on."""
+        with self.pause_condition:
+            if type(message.get("pause")) is int and self.closing is None:
+                self.pause_generation += 1
+                self.paused = True
+                self.send(dict(t="event", kind="paused", sequence=message["pause"]))
+                return
+            if type(message.get("release")) is int and self.closing is None:
+                self.paused = False
+                self.released_generation = self.pause_generation
+                self.pause_condition.notify_all()
+                return
         text = message.get("closed")
         if not isinstance(text, str):
             self.diag(f"a control line nothing handles: {json.dumps(message)}")
             return
-        self.closing = text
+        with self.pause_condition:
+            self.closing = text
+            self.pause_condition.notify_all()
         for request in list(self.requests.values()):
             if request.boundary:
                 request.turn.drop(request, Closed(text))
@@ -1592,6 +1635,11 @@ class Server:
             waiting, self.acks = self.acks, {}
         for published in waiting.values():
             published.put(False)
+        # A serving worker may be waiting for a pause release that the router never
+        # delivers after session shutdown. Wake it before taking any channel lock.
+        with self.pause_condition:
+            self.closing = reason
+            self.pause_condition.notify_all()
         with self._lock:
             channels = list(self._open.values())
         for channel in channels:

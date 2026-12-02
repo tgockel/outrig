@@ -1262,6 +1262,8 @@ struct Chan {
     /// Each item the owner pushed that the channel took, or is taking, by the
     /// owner's id for it.
     items: HashMap<String, Taken>,
+    /// Live in-progress push reservations, independent of retained acknowledged IDs.
+    pushing: usize,
     /// Each inbound request the channel took, by the request's id, until its
     /// backend has acknowledged how it ended: where it is, `items` says.
     asked: BTreeMap<u64, Asked>,
@@ -1306,6 +1308,23 @@ struct Chan {
 }
 
 impl Chan {
+    fn record_item(&mut self, item: String, taken: Taken) -> Option<Taken> {
+        let previous = self.items.insert(item, taken);
+        if previous == Some(Taken::Pushing) {
+            self.pushing -= 1;
+        }
+        if taken == Taken::Pushing {
+            self.pushing += 1;
+        }
+        previous
+    }
+    fn forget_item(&mut self, item: &str) -> Option<Taken> {
+        let previous = self.items.remove(item);
+        if previous == Some(Taken::Pushing) {
+            self.pushing -= 1;
+        }
+        previous
+    }
     fn bound(&self) -> usize {
         self.definition.bound
     }
@@ -1355,8 +1374,7 @@ impl Chan {
             asked.received.get_or_insert_with(Instant::now);
         }
         let delivery = DeliveryId::Request(AgentRequestId::new(id));
-        self.items
-            .insert(item.to_string(), Taken::Queued(delivery, position));
+        self.record_item(item.to_string(), Taken::Queued(delivery, position));
     }
 
     /// Queue `notice` for the backend: whether a task must start to tell it.
@@ -1991,6 +2009,7 @@ impl Channels {
                 question_changes: Default::default(),
                 closed: None,
                 items: HashMap::new(),
+                pushing: 0,
                 asked: BTreeMap::new(),
                 outgoing: BTreeMap::new(),
                 finished: HashMap::new(),
@@ -2237,6 +2256,43 @@ impl Channels {
 
     /// Each channel as the registry holds it now, in the order the owner
     /// declared them.
+    /// Called under the lifecycle cut fence. One table borrow covers reservations and
+    /// delivered positions, so Pushing -> Queued cannot disappear between separate snapshots.
+    pub(crate) fn cut_blockers(&self) -> Vec<String> {
+        self.0
+            .state
+            .borrow()
+            .channels
+            .iter()
+            .filter_map(|channel| {
+                let open = channel.withdrawing != 0
+                    || channel.resolving != 0
+                    || channel.pushing != 0
+                    || !channel.notices.is_empty()
+                    || !channel.flights.is_empty()
+                    || !channel.asked.is_empty()
+                    || !channel.outgoing.is_empty()
+                    || !channel.uncertain.is_empty();
+                open.then(|| {
+                    format!(
+                        "external channel {} has open or reserved work",
+                        channel.definition.name
+                    )
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn names(&self) -> Vec<String> {
+        self.0
+            .state
+            .borrow()
+            .channels
+            .iter()
+            .map(|channel| channel.definition.name.clone())
+            .collect()
+    }
+
     pub(crate) fn snapshot(&self) -> Vec<ChannelSnapshot> {
         self.0
             .state
@@ -2493,6 +2549,7 @@ impl Table {
 
     /// Begin pushing `item` on `name`.
     fn push(self: &Arc<Self>, name: &str, item: &Inbound) -> Push {
+        let _admission = self.lifecycle.cut_admission();
         // Read before the channels' state is locked: the close is the host's
         // table's, which is locked before it, never after.
         let closing = self.lifecycle.closed().is_some();
@@ -2536,7 +2593,7 @@ impl Table {
             } else if item.kind == ItemKind::Request && item.skill.is_some() {
                 DeliverError::Contract(vec!["a request names no skill".to_string()])
             } else {
-                chan.items.insert(item.item.clone(), Taken::Pushing);
+                chan.record_item(item.item.clone(), Taken::Pushing);
                 return None;
             };
             Some(Push::Answered(Err(refused)))
@@ -2549,7 +2606,7 @@ impl Table {
             Err(refused) => {
                 self.with(|state| {
                     if let Some(chan) = state.find_mut(name) {
-                        chan.items.remove(&item.item);
+                        chan.forget_item(&item.item);
                     }
                 });
                 Push::Answered(Err(refused))
@@ -2659,6 +2716,7 @@ impl Table {
         delivery: MessageId,
         posted: Result<Result<Posted, PostRefusal>, InterpreterError>,
     ) -> Result<Delivered, DeliverError> {
+        let _admission = self.lifecycle.cut_admission();
         let (refused, request) = match posted {
             Ok(Ok(posted)) => (None, posted.request),
             Ok(Err(refusal)) => (Some(refused(name, refusal)), None),
@@ -2669,7 +2727,7 @@ impl Table {
                 return (None, false);
             };
             if refused.is_some() {
-                chan.items.remove(id);
+                chan.forget_item(id);
                 chan.deliveries.remove(&delivery);
             } else if let Some(request) = request {
                 // Its holder may have taken it, or it may have ended, before this answer came.
@@ -2683,6 +2741,7 @@ impl Table {
                 // The holder may have taken it before this answer came.
                 if let Some(taken @ Taken::Pushing) = chan.items.get_mut(id) {
                     *taken = Taken::Queued(DeliveryId::Message(delivery), Position::Unread);
+                    chan.pushing -= 1;
                     chan.unread += 1;
                 }
             }
@@ -2725,6 +2784,7 @@ impl Table {
     /// `agent`'s code received the item delivered on `channel` as `delivery`:
     /// recorded, and its backend told, in order.
     fn consumed(self: &Arc<Self>, agent: &str, channel: &str, delivery: MessageId) {
+        let _admission = self.lifecycle.cut_admission();
         let start = self.with(|state| {
             let chan = state.find_mut(channel)?;
             let (id, reference) = chan.deliveries.get(&delivery)?;
@@ -2743,6 +2803,7 @@ impl Table {
                 // Taken before the push's answer came: never counted unread.
                 Taken::Pushing => {
                     *taken = Taken::Queued(DeliveryId::Message(delivery), Position::Consumed);
+                    chan.pushing -= 1;
                 }
                 Taken::Queued(..) => return None,
             }
@@ -2849,6 +2910,7 @@ impl Table {
     /// `channel`'s backend acknowledged the first of its notices: nothing
     /// reads it again, and it is evented under the agent it was of.
     fn acknowledged(&self, channel: &str) {
+        let _admission = self.lifecycle.cut_admission();
         let told = self.with(|state| {
             let chan = state.find_mut(channel)?;
             let told = chan.notices.pop_front()?;
@@ -2914,6 +2976,7 @@ impl Table {
         body: Value,
         mut chain: Vec<String>,
     ) {
+        let _admission = self.lifecycle.cut_admission();
         if channel == super::QUESTION_CHANNEL {
             chain.push(agent.to_string());
         }
@@ -3034,7 +3097,7 @@ impl Table {
         let (calls, body_type) = match decided {
             Ok(decided) => decided,
             Err(refused) => {
-                self.finish(agent, waiter, channel, item, refused, false);
+                self.finish_guarded(agent, waiter, channel, item, refused, false);
                 return;
             }
         };
@@ -3245,6 +3308,19 @@ impl Table {
         ended: Ended,
         in_flight: bool,
     ) {
+        let _admission = self.lifecycle.cut_admission();
+        self.finish_guarded(agent, waiter, channel, item, ended, in_flight);
+    }
+
+    fn finish_guarded(
+        self: &Arc<Self>,
+        agent: &str,
+        waiter: Waiter,
+        channel: &str,
+        item: MessageId,
+        ended: Ended,
+        in_flight: bool,
+    ) {
         // What a request's send leaves to do is decided in the step that ends its flight, so the
         // drain never finds the flight gone and what its backend is owed not yet counted.
         let next = self.with(|state| {
@@ -3428,6 +3504,7 @@ impl Table {
     /// a reply that did not fit, the channel's close -- or asked to withdraw it,
     /// when its holder was released or the session closed.
     fn outbound_ended(self: &Arc<Self>, agent: &str, channel: &str, id: u64, line: &Value) {
+        let _admission = self.lifecycle.cut_admission();
         let end = RequestEnd::named(line["outcome"].as_str().unwrap_or_default());
         let problems: Vec<String> = line["problems"]
             .as_array()
@@ -4206,5 +4283,464 @@ mod ownership_tests {
             "the reservation was not released"
         );
         drop(interpreter);
+    }
+}
+
+#[cfg(test)]
+mod plain_completion_cut_tests {
+    use super::*;
+    use crate::harness::{SessionBuilder, event::Received};
+    use crate::python::testing::within;
+    struct Never;
+    impl ChannelBackend for Never {
+        fn send(&self, _: Outbound) -> BackendFuture<'_, SendAnswer> {
+            unreachable!()
+        }
+        fn consumed(&self, _: Consumed) -> BackendFuture<'_, io::Result<()>> {
+            unreachable!()
+        }
+        fn settled(&self, _: Settled) -> BackendFuture<'_, io::Result<()>> {
+            unreachable!()
+        }
+        fn withdrawn(&self, _: Withdrawal) -> BackendFuture<'_, io::Result<WithdrawAnswer>> {
+            unreachable!()
+        }
+        fn resolve_send(&self, _: Query) -> BackendFuture<'_, SendAnswer> {
+            unreachable!()
+        }
+        fn resolve_withdrawal(&self, _: Query) -> BackendFuture<'_, io::Result<WithdrawAnswer>> {
+            unreachable!()
+        }
+        fn positions(&self, _: Positions) -> BackendFuture<'_, io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    #[tokio::test]
+    async fn cut_checks_ignore_retained_history_and_track_only_live_reservations() {
+        let session = within(
+            SessionBuilder::new(crate::config::Config::default(), None, None)
+                .no_primary()
+                .channel(ChannelDefinition::new("inbox"), Arc::new(Never))
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let table = session.channel("inbox").unwrap().table;
+        let channels = Channels(table.clone());
+        let delivery = table.interpreter.mint().message();
+        table.with(|state| {
+            let channel = state.find_mut("inbox").unwrap();
+            for index in 0..100_000 {
+                channel.record_item(
+                    format!("old-{index}"),
+                    Taken::Queued(DeliveryId::Message(delivery), Position::Acknowledged),
+                );
+            }
+            assert_eq!(channel.pushing, 0);
+        });
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut checks = 0;
+        while checks < 10_000 && Instant::now() < end {
+            assert!(channels.cut_blockers().is_empty());
+            checks += 1;
+        }
+        assert_eq!(
+            checks, 10_000,
+            "cut checks grew with retained historical IDs"
+        );
+        assert_eq!(
+            channels.names(),
+            ["inbox".to_string(), "__questions".to_string()]
+        );
+        table.with(|state| {
+            let channel = state.find_mut("inbox").unwrap();
+            channel.record_item("pending".into(), Taken::Pushing);
+            channel.record_item("pending".into(), Taken::Pushing);
+            assert_eq!(channel.pushing, 1);
+            channel
+                .deliveries
+                .insert(delivery, ("pending".into(), None));
+            channel.notifying = true;
+        });
+        assert!(!channels.cut_blockers().is_empty());
+        table.consumed("primary", "inbox", delivery); // receipt may beat the post answer
+        assert_eq!(table.state.borrow().find("inbox").unwrap().pushing, 0);
+        table
+            .posted(
+                "inbox",
+                "pending",
+                None,
+                delivery,
+                Ok(Ok(Posted {
+                    pending: 0,
+                    request: None,
+                })),
+            )
+            .unwrap();
+        assert!(
+            !channels.cut_blockers().is_empty(),
+            "consumption notice remains live"
+        );
+        table.acknowledged("inbox");
+        table.with(|state| state.find_mut("inbox").unwrap().notifying = false);
+        assert!(channels.cut_blockers().is_empty());
+        table.with(|state| {
+            let channel = state.find_mut("inbox").unwrap();
+            channel.record_item("removed".into(), Taken::Pushing);
+            channel.forget_item("removed");
+            assert_eq!(channel.pushing, 0);
+        });
+        within(session.shutdown(crate::harness::DEFAULT_DRAIN)).await;
+    }
+
+    #[tokio::test]
+    async fn unresolved_plain_push_blocks_a_cut_but_queued_plain_unread_does_not() {
+        let session = within(
+            SessionBuilder::new(crate::config::Config::default(), None, None)
+                .no_primary()
+                .storage(Arc::new(super::super::cut::MemoryStorage::default()))
+                .channel(ChannelDefinition::new("inbox"), Arc::new(Never))
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let table = session.channel("inbox").unwrap().table;
+        let channels = Channels(table.clone());
+        table.with(|state| {
+            state
+                .find_mut("inbox")
+                .unwrap()
+                .record_item("pre-cut-push".into(), Taken::Pushing);
+        });
+        assert!(
+            channels
+                .cut_blockers()
+                .iter()
+                .any(|why| why.contains("inbox"))
+        );
+        let options = super::super::SaveOptions {
+            preparation: None,
+            ..Default::default()
+        };
+        let unresolved = within(session.save(options.clone())).await;
+        assert_eq!(
+            unresolved.status,
+            super::super::CutStatus::Refused,
+            "{unresolved:?}"
+        );
+        assert!(!unresolved.staged);
+        assert!(
+            unresolved
+                .blockers
+                .iter()
+                .any(|why| why.contains("external channel inbox"))
+        );
+        let delivery = table.interpreter.mint().message();
+        table
+            .posted(
+                "inbox",
+                "pre-cut-push",
+                None,
+                delivery,
+                Ok(Ok(Posted {
+                    pending: 1,
+                    request: None,
+                })),
+            )
+            .unwrap();
+        assert!(
+            channels.cut_blockers().is_empty(),
+            "queued plain unread is not an open request"
+        );
+        let queued = within(session.save(options)).await;
+        assert_eq!(queued.status, super::super::CutStatus::Staged, "{queued:?}");
+        assert!(queued.staged);
+        // A refused post also leaves no reservation, without making plain unread work open.
+        table.with(|state| {
+            state
+                .find_mut("inbox")
+                .unwrap()
+                .record_item("refused-push".into(), Taken::Pushing);
+        });
+        assert!(!channels.cut_blockers().is_empty());
+        let refused = table.posted(
+            "inbox",
+            "refused-push",
+            None,
+            table.interpreter.mint().message(),
+            Ok(Err(PostRefusal {
+                code: Some("full".into()),
+                message: "full".into(),
+                problems: Vec::new(),
+            })),
+        );
+        assert!(refused.is_err());
+        assert!(channels.cut_blockers().is_empty());
+        within(session.shutdown(crate::harness::DEFAULT_DRAIN)).await;
+    }
+
+    #[tokio::test]
+    async fn plain_post_refusal_keeps_the_reservation_until_its_event_is_fenced() {
+        let mut builder = SessionBuilder::new(crate::config::Config::default(), None, None)
+            .no_primary()
+            .channel(ChannelDefinition::new("inbox"), Arc::new(Never));
+        let mut events = builder.subscribe();
+        let session = within(builder.start_on_host()).await.unwrap();
+        let table = session.channel("inbox").unwrap().table;
+        let delivery = table.interpreter.mint().message();
+        table.with(|state| {
+            state
+                .find_mut("inbox")
+                .unwrap()
+                .record_item("pending".into(), Taken::Pushing);
+        });
+        let lifecycle = table.lifecycle.clone();
+        let sequence = {
+            let fence = lifecycle.cut_admission();
+            let attempts = lifecycle.cut_attempts();
+            let completing = table.clone();
+            let worker = std::thread::spawn(move || {
+                completing.posted(
+                    "inbox",
+                    "pending",
+                    None,
+                    delivery,
+                    Ok(Err(PostRefusal {
+                        code: Some("full".into()),
+                        message: "full".into(),
+                        problems: Vec::new(),
+                    })),
+                )
+            });
+            let end = std::time::Instant::now() + Duration::from_secs(2);
+            while lifecycle.cut_attempts() == attempts {
+                assert!(std::time::Instant::now() < end);
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                table
+                    .state
+                    .borrow()
+                    .find("inbox")
+                    .unwrap()
+                    .items
+                    .get("pending"),
+                Some(&Taken::Pushing)
+            );
+            let sequence = lifecycle.events().tally().last;
+            drop(fence);
+            assert!(worker.join().unwrap().is_err());
+            sequence
+        };
+        assert!(Channels(table.clone()).cut_blockers().is_empty());
+        let mut refused = false;
+        while let Ok(Received::Event(event)) = events.try_recv() {
+            if matches!(event.payload, Payload::MessageRefused { message, .. } if message == delivery)
+            {
+                refused = true;
+                assert!(event.id > sequence);
+            }
+        }
+        assert!(refused);
+        within(session.shutdown(crate::harness::DEFAULT_DRAIN)).await;
+    }
+
+    #[tokio::test]
+    async fn consumed_position_and_receipt_publish_before_notice_acknowledgement() {
+        let mut builder = SessionBuilder::new(crate::config::Config::default(), None, None)
+            .no_primary()
+            .channel(ChannelDefinition::new("inbox"), Arc::new(Never));
+        let mut events = builder.subscribe();
+        let session = within(builder.start_on_host()).await.unwrap();
+        let table = session.channel("inbox").unwrap().table;
+        let delivery = table.interpreter.mint().message();
+        table.with(|state| {
+            let channel = state.find_mut("inbox").unwrap();
+            channel
+                .deliveries
+                .insert(delivery, ("plain-item".into(), None));
+            channel.record_item(
+                "plain-item".into(),
+                Taken::Queued(DeliveryId::Message(delivery), Position::Unread),
+            );
+            channel.unread += 1;
+            channel.notifying = true; // a notice worker is already running
+        });
+        let lifecycle = table.lifecycle.clone();
+        let sequence = {
+            let fence = lifecycle.cut_admission();
+            let attempts = lifecycle.cut_attempts();
+            let receiving = table.clone();
+            let worker =
+                std::thread::spawn(move || receiving.consumed("primary", "inbox", delivery));
+            let end = std::time::Instant::now() + Duration::from_secs(2);
+            while lifecycle.cut_attempts() == attempts {
+                assert!(std::time::Instant::now() < end);
+                std::thread::yield_now();
+            }
+            let unread = table.state.borrow().find("inbox").unwrap().unread;
+            assert_eq!(
+                unread, 1,
+                "consumption crossed the fence before MessageReceived"
+            );
+            let sequence = lifecycle.events().tally().last;
+            drop(fence);
+            worker.join().unwrap();
+            sequence
+        };
+        table.acknowledged("inbox");
+        table.with(|state| state.find_mut("inbox").unwrap().notifying = false);
+        let (mut receipt, mut acknowledgement) = (None, None);
+        while let Ok(Received::Event(event)) = events.try_recv() {
+            match event.payload {
+                Payload::MessageReceived { message, .. } if message == delivery => {
+                    receipt = Some(event.id)
+                }
+                Payload::ChannelConsumed { delivery: id, .. } if id == delivery => {
+                    acknowledgement = Some(event.id)
+                }
+                _ => {}
+            }
+        }
+        assert!(receipt.unwrap() > sequence);
+        assert!(acknowledgement.unwrap() > receipt.unwrap());
+        within(session.shutdown(crate::harness::DEFAULT_DRAIN)).await;
+    }
+
+    #[tokio::test]
+    async fn outbound_terminal_removal_and_event_share_the_cut_fence() {
+        let mut builder = SessionBuilder::new(crate::config::Config::default(), None, None)
+            .no_primary()
+            .channel(
+                ChannelDefinition::new("out").kind(ChannelKind::Request(Direction::Outbound)),
+                Arc::new(Never),
+            );
+        let mut events = builder.subscribe();
+        let session = within(builder.start_on_host()).await.unwrap();
+        let table = session.channel("out").unwrap().table;
+        let item = table.interpreter.mint().message();
+        table.with(|state| {
+            state.find_mut("out").unwrap().outgoing.insert(
+                888,
+                Outgoing {
+                    agent: "primary".into(),
+                    item,
+                    reference: None,
+                    state: Out::Waiting,
+                    question: None,
+                },
+            );
+        });
+        let lifecycle = table.lifecycle.clone();
+        let sequence = {
+            let fence = lifecycle.cut_admission();
+            let attempts = lifecycle.cut_attempts();
+            let ending = table.clone();
+            let worker = std::thread::spawn(move || {
+                ending.outbound_ended("primary", "out", 888, &json!({"outcome":"accepted"}))
+            });
+            let end = std::time::Instant::now() + Duration::from_secs(2);
+            while lifecycle.cut_attempts() == attempts {
+                assert!(std::time::Instant::now() < end);
+                std::thread::yield_now();
+            }
+            assert!(
+                table
+                    .state
+                    .borrow()
+                    .find("out")
+                    .unwrap()
+                    .outgoing
+                    .contains_key(&888)
+            );
+            let sequence = lifecycle.events().tally().last;
+            drop(fence);
+            worker.join().unwrap();
+            sequence
+        };
+        assert!(
+            table
+                .state
+                .borrow()
+                .find("out")
+                .unwrap()
+                .outgoing
+                .is_empty()
+        );
+        let mut published = false;
+        while let Ok(Received::Event(event)) = events.try_recv() {
+            if matches!(event.payload, Payload::ChannelRequestEnded { request, .. } if request.get() == 888)
+            {
+                published = true;
+                assert!(event.id > sequence);
+            }
+        }
+        assert!(published);
+        within(session.shutdown(crate::harness::DEFAULT_DRAIN)).await;
+    }
+
+    #[tokio::test]
+    async fn accepted_plain_completion_keeps_its_flight_until_outcome_and_handoff_are_fenced() {
+        let mut builder = SessionBuilder::new(crate::config::Config::default(), None, None)
+            .no_primary()
+            .channel(ChannelDefinition::new("out"), Arc::new(Never));
+        let mut events = builder.subscribe();
+        let session = within(builder.start_on_host()).await.unwrap();
+        let table = session.channel("out").unwrap().table;
+        let item = table.interpreter.mint().message();
+        table.with(|state| {
+            state.find_mut("out").unwrap().flights.insert(
+                item,
+                Flight {
+                    agent: "primary".into(),
+                    unsent: CancellationToken::new(),
+                },
+            );
+        });
+        let lifecycle = table.lifecycle.clone();
+        let sequence = {
+            let fence = lifecycle.cut_admission();
+            let attempts = lifecycle.cut_attempts();
+            let completing = table.clone();
+            let worker = std::thread::spawn(move || {
+                completing.finish(
+                    "primary",
+                    Waiter::Send(987),
+                    "out",
+                    item,
+                    Ended::accepted(None),
+                    true,
+                )
+            });
+            let end = std::time::Instant::now() + Duration::from_secs(2);
+            while lifecycle.cut_attempts() == attempts {
+                assert!(std::time::Instant::now() < end);
+                std::thread::yield_now();
+            }
+            assert!(
+                table
+                    .state
+                    .borrow()
+                    .find("out")
+                    .unwrap()
+                    .flights
+                    .contains_key(&item)
+            );
+            let sequence = lifecycle.events().tally().last;
+            drop(fence);
+            worker.join().unwrap();
+            sequence
+        };
+        assert!(table.state.borrow().find("out").unwrap().flights.is_empty());
+        let mut published = false;
+        while let Ok(Received::Event(event)) = events.try_recv() {
+            if matches!(event.payload, Payload::ChannelItemOutcome { item: id, outcome: ItemOutcome::Accepted, .. } if id == item)
+            {
+                published = true;
+                assert!(event.id > sequence);
+            }
+        }
+        assert!(published);
+        within(session.shutdown(crate::harness::DEFAULT_DRAIN)).await;
     }
 }

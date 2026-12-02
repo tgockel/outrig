@@ -127,6 +127,7 @@ struct Record {
     #[serde(default)]
     operation: String,
     member: Option<String>,
+    called_member: Option<String>,
     target: Option<String>,
     #[serde(default)]
     arguments: Vec<String>,
@@ -164,6 +165,8 @@ struct Call {
     since: Instant,
     /// Forwarded to the process, or received by it.
     sent: bool,
+    /// Only calls first admitted during this pause may be deferred past its cut.
+    deferred_by: Option<u64>,
     /// Its receipt published by the process.
     received: bool,
     /// Its dispatch published, so the process may be running it.
@@ -205,6 +208,9 @@ struct State {
     calls: HashMap<Key, Call>,
     /// The session's closing error, once it closed.
     closing: Option<String>,
+    paused: bool,
+    pause_sequence: u64,
+    pause_ack: u64,
     /// Set once the session stops the process, whose exit is then expected.
     stopping: bool,
     /// How the process ended, when it ended unasked.
@@ -269,7 +275,11 @@ impl State {
         if self.hung_up || self.gone.is_some() {
             return None;
         }
-        let item = self.queue.pop_front()?;
+        let position = self
+            .queue
+            .iter()
+            .position(|item| !self.paused || item.request.is_none())?;
+        let item = self.queue.remove(position)?;
         self.queued -= item.cost;
         if let Some(call) = item
             .request
@@ -555,6 +565,7 @@ impl Relay {
                 target: bounded(notice.target.as_deref()),
                 since: Instant::now(),
                 sent: false,
+                deferred_by: None,
                 received: false,
                 dispatched: false,
             };
@@ -573,6 +584,16 @@ impl Relay {
                 return false;
             }
             s.closing = Some(closing.to_string());
+            s.paused = false;
+            let mut kept = VecDeque::new();
+            while let Some(item) = s.queue.pop_front() {
+                if item.lines.iter().any(|line| line.get("release").is_some()) {
+                    s.queued -= item.cost;
+                } else {
+                    kept.push_back(item);
+                }
+            }
+            s.queue = kept;
             let (mut refused, kept): (VecDeque<Item>, _) = std::mem::take(&mut s.queue)
                 .into_iter()
                 .partition(|item| item.request.is_some());
@@ -599,6 +620,32 @@ impl Relay {
         }
     }
 
+    /// Hold boundary frames, but keep replies, bookkeeping and control lines moving.
+    pub(crate) fn pause(&self) -> u64 {
+        self.with(|s| {
+            s.pause_sequence += 1;
+            if s.closing.is_none() {
+                s.paused = true;
+                s.push(json!({"t": "control", "pause": s.pause_sequence}), LINE);
+            }
+            s.pause_sequence
+        })
+    }
+
+    pub(crate) async fn pause_acknowledged(&self, sequence: u64) {
+        self.until(move |s| s.pause_ack >= sequence || s.gone.is_some())
+            .await;
+    }
+
+    pub(crate) fn release(&self) {
+        self.with(|s| {
+            if s.paused && s.closing.is_none() {
+                s.push(json!({"t": "control", "release": s.pause_sequence}), LINE);
+            }
+            s.paused = false;
+        });
+    }
+
     /// The session is stopping the process: its exit is expected.
     pub(crate) fn stopping(&self) {
         self.with(|s| s.stopping = true);
@@ -617,6 +664,7 @@ impl Relay {
                 live,
                 operation: call.op,
                 member: call.member.clone(),
+                target: call.target.clone(),
                 dispatched: call.dispatched,
             })
             .collect();
@@ -624,9 +672,43 @@ impl Relay {
         calls
     }
 
+    /// Pre-pause admissions, including unsent frames, are not deferred work.
+    pub(crate) fn drained_for_cut(
+        &self,
+        sequence: u64,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        self.until(move |state| {
+            state
+                .calls
+                .values()
+                .all(|call| !call.sent && call.deferred_by == Some(sequence))
+        })
+    }
+
+    pub(crate) fn cut_blockers(&self, sequence: u64) -> Vec<String> {
+        self.0
+            .state
+            .borrow()
+            .calls
+            .values()
+            .filter(|call| call.sent || call.deferred_by != Some(sequence))
+            .map(|call| {
+                format!(
+                    "unfinished pre-pause hosted call {}.{} ({})",
+                    call.binding,
+                    call.member
+                        .as_deref()
+                        .or(call.target.as_deref())
+                        .unwrap_or("<unknown member>"),
+                    call.id.get()
+                )
+            })
+            .collect()
+    }
+
     /// Resolves once no request the process was sent is still to end.
     pub(crate) fn drained(&self) -> impl Future<Output = ()> + Send + 'static {
-        self.until(|s| s.calls.is_empty())
+        self.until(|s| s.calls.values().all(|call| !call.sent))
     }
 
     /// Resolves once the process's output has closed and every line it wrote is handled.
@@ -696,7 +778,10 @@ impl Relay {
         out.expect("send_modify runs the change")
     }
 
-    fn until(&self, done: fn(&State) -> bool) -> impl Future<Output = ()> + Send + 'static {
+    fn until(
+        &self,
+        done: impl Fn(&State) -> bool + Send + 'static,
+    ) -> impl Future<Output = ()> + Send + 'static {
         let mut state = self.0.state.subscribe();
         async move {
             let _ = state.wait_for(done).await;
@@ -756,6 +841,7 @@ impl Relay {
                     target: bounded(rpc.target.as_deref()),
                     since: Instant::now(),
                     sent: false,
+                    deferred_by: s.paused.then_some(s.pause_sequence),
                     received: false,
                     dispatched: false,
                 };
@@ -883,6 +969,12 @@ impl Relay {
     /// An event line of the process: a request's receipt, dispatch, outcome or callback,
     /// recorded under the request's id. Any other kind is a library's own.
     fn event(&self, line: Value) {
+        if line["kind"] == "paused" {
+            if let Some(sequence) = line["sequence"].as_u64() {
+                self.with(|s| s.pause_ack = s.pause_ack.max(sequence.min(s.pause_sequence)));
+            }
+            return;
+        }
         let kinds = ["received", "dispatched", "ended", "callback"];
         if !kinds.contains(&line["kind"].as_str().unwrap_or_default()) {
             #[cfg(test)]
@@ -934,6 +1026,7 @@ impl Relay {
                             target: r.target.clone(),
                             since: Instant::now(),
                             sent: true,
+                            deferred_by: None,
                             received: false,
                             dispatched: false,
                         };
@@ -942,6 +1035,9 @@ impl Relay {
                     let call = s.calls.get_mut(&key).expect("inserted above");
                     call.sent = true;
                     call.received = true;
+                    if call.member.is_none() {
+                        call.member = bounded(r.called_member.as_deref());
+                    }
                     // Its duration counts from here, as `hosted.ended`'s does.
                     call.since = Instant::now();
                     let received = Payload::HostedReceived {
@@ -1085,7 +1181,13 @@ impl Relay {
 async fn write(relay: Relay, stdin: mpsc::Sender<Value>) {
     let mut state = relay.0.state.subscribe();
     while state
-        .wait_for(|s| !s.queue.is_empty() || s.hung_up || s.gone.is_some())
+        .wait_for(|s| {
+            s.queue
+                .iter()
+                .any(|item| !s.paused || item.request.is_none())
+                || s.hung_up
+                || s.gone.is_some()
+        })
         .await
         .is_ok()
     {

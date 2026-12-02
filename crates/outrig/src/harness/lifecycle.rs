@@ -9,6 +9,7 @@
 //! owner reads from here. A session with no primary agent runs no round, so it
 //! is idle from its start until it closes.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use tokio_util::sync::CancellationToken;
@@ -22,6 +23,11 @@ use crate::python::host::{Admission, Gate};
 /// interpreter's, never after.
 pub(crate) struct Lifecycle {
     state: Mutex<SessionState>,
+    rounds: Mutex<BTreeMap<String, usize>>,
+    cut_admission: Mutex<()>,
+    #[cfg(test)]
+    cut_attempts: std::sync::atomic::AtomicU64,
+    changed: tokio::sync::Notify,
     events: Events,
     /// The interpreter's admission, once there is an interpreter.
     gate: OnceLock<Gate>,
@@ -44,12 +50,29 @@ impl Lifecycle {
         });
         Arc::new(Self {
             state: Mutex::new(SessionState::Starting),
+            rounds: Mutex::default(),
+            cut_admission: Mutex::new(()),
+            #[cfg(test)]
+            cut_attempts: std::sync::atomic::AtomicU64::new(0),
+            changed: tokio::sync::Notify::new(),
             events,
             gate: OnceLock::new(),
             closers: Mutex::default(),
             told: AtomicBool::new(false),
             close_signal: CancellationToken::new(),
         })
+    }
+
+    /// Linearize new request admission with the final open-work read and cut sequence.
+    pub(crate) fn cut_admission(&self) -> MutexGuard<'_, ()> {
+        #[cfg(test)]
+        self.cut_attempts.fetch_add(1, Ordering::Relaxed);
+        lock(&self.cut_admission)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cut_attempts(&self) -> u64 {
+        self.cut_attempts.load(Ordering::Relaxed)
     }
 
     /// Where the session publishes.
@@ -88,11 +111,14 @@ impl Lifecycle {
     /// cause nothing is published, so closing follows the exit's event.
     pub(crate) fn set(&self, next: SessionState) {
         let mut state = self.state();
-        if *state == SessionState::Closing {
+        if matches!(*state, SessionState::Closing | SessionState::Reported) {
             return;
         }
         match self.admission() {
-            Admission::Open => self.publish(&mut state, next),
+            Admission::Open if !matches!(*state, SessionState::Pausing | SessionState::Paused) => {
+                self.publish(&mut state, next)
+            }
+            Admission::Open => {}
             Admission::Closed(_) => self.publish(&mut state, SessionState::Closing),
             Admission::Exiting(_) => {}
         }
@@ -100,18 +126,107 @@ impl Lifecycle {
 
     /// A round opens, if admission is open: round running until the guard is
     /// dropped, then idle.
-    pub(crate) fn open_round(self: &Arc<Self>) -> Result<RoundGuard, ClosedBy> {
+    pub(crate) fn open_round(
+        self: &Arc<Self>,
+        agent: &str,
+    ) -> Result<RoundGuard, crate::agent::AgentError> {
         let mut state = self.state();
         match self.admission() {
             Admission::Open => {
-                self.publish(&mut state, SessionState::RoundRunning);
-                Ok(RoundGuard(Arc::clone(self)))
+                if matches!(*state, SessionState::Pausing | SessionState::Paused) {
+                    return Err(crate::agent::AgentError::Paused);
+                }
+                *lock(&self.rounds).entry(agent.into()).or_default() += 1;
+                if agent == crate::python::host::PRIMARY {
+                    self.publish(&mut state, SessionState::RoundRunning);
+                }
+                Ok(RoundGuard(Arc::clone(self), agent.into()))
             }
             Admission::Closed(by) => {
                 self.publish(&mut state, SessionState::Closing);
-                Err(by)
+                Err(crate::agent::AgentError::Closed(by.into()))
             }
-            Admission::Exiting(by) => Err(by),
+            Admission::Exiting(by) => Err(crate::agent::AgentError::Closed(by.into())),
+        }
+    }
+
+    /// Child rounds wait without consuming work or changing their summary baseline.
+    pub(crate) async fn wait_round(
+        self: &Arc<Self>,
+        agent: &str,
+    ) -> Result<RoundGuard, crate::agent::AgentError> {
+        loop {
+            let changed = self.changed.notified();
+            match self.open_round(agent) {
+                Err(crate::agent::AgentError::Paused) => changed.await,
+                result => return result,
+            }
+        }
+    }
+
+    pub(crate) async fn launch(
+        self: &Arc<Self>,
+        parent: &str,
+    ) -> Result<RoundGuard, crate::agent::AgentError> {
+        loop {
+            let changed = self.changed.notified();
+            let allowed = {
+                let state = self.state();
+                let mut rounds = lock(&self.rounds);
+                if let Some(by) = self.closed() {
+                    return Err(crate::agent::AgentError::Closed(by.into()));
+                }
+                if !matches!(*state, SessionState::Pausing | SessionState::Paused)
+                    || rounds.contains_key(parent)
+                {
+                    let name = format!("launch by {parent}");
+                    *rounds.entry(name.clone()).or_default() += 1;
+                    Some(RoundGuard(Arc::clone(self), name))
+                } else {
+                    None
+                }
+            };
+            if let Some(guard) = allowed {
+                return Ok(guard);
+            }
+            changed.await;
+        }
+    }
+
+    pub(crate) fn paused(&self) -> bool {
+        matches!(*self.state(), SessionState::Pausing | SessionState::Paused)
+    }
+
+    pub(crate) fn pause(self: &Arc<Self>) -> Result<PauseGuard, String> {
+        let mut state = self.state();
+        if !matches!(self.admission(), Admission::Open) {
+            return Err("the session is closing".into());
+        }
+        if matches!(*state, SessionState::Pausing | SessionState::Paused) {
+            return Err("a save is already in progress".into());
+        }
+        self.publish(&mut state, SessionState::Pausing);
+        Ok(PauseGuard(Arc::clone(self), true))
+    }
+
+    pub(crate) fn running_rounds(&self) -> Vec<String> {
+        lock(&self.rounds).keys().cloned().collect()
+    }
+
+    pub(crate) async fn rounds_ended(&self) {
+        loop {
+            let changed = self.changed.notified();
+            if lock(&self.rounds).is_empty() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    pub(crate) fn held(&self) {
+        let mut state = self.state();
+        if *state == SessionState::Pausing && matches!(self.admission(), Admission::Open) {
+            self.publish(&mut state, SessionState::Paused);
         }
     }
 
@@ -164,6 +279,7 @@ impl Lifecycle {
             return;
         }
         self.close_signal.cancel();
+        self.changed.notify_waiters();
         let closers = lock(&self.closers).clone();
         for closer in closers {
             closer(&by);
@@ -177,10 +293,119 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// A round in progress. Dropped -- the round returned, or its future was --
 /// the session is idle again, unless it is closing.
-pub(crate) struct RoundGuard(Arc<Lifecycle>);
+pub(crate) struct RoundGuard(Arc<Lifecycle>, String);
 
 impl Drop for RoundGuard {
     fn drop(&mut self) {
-        self.0.set(SessionState::Idle);
+        {
+            let mut state = self.0.state();
+            let mut rounds = lock(&self.0.rounds);
+            if let Some(count) = rounds.get_mut(&self.1) {
+                *count -= 1;
+                if *count == 0 {
+                    rounds.remove(&self.1);
+                }
+            }
+            if self.1 == crate::python::host::PRIMARY
+                && matches!(self.0.admission(), Admission::Open)
+                && !matches!(
+                    *state,
+                    SessionState::Pausing
+                        | SessionState::Paused
+                        | SessionState::Closing
+                        | SessionState::Reported
+                )
+            {
+                self.0.publish(&mut state, SessionState::Idle);
+            }
+        }
+        self.0.changed.notify_waiters();
+    }
+}
+
+/// Releasing a save never reopens the one-way close, even on cancellation.
+pub(crate) struct PauseGuard(Arc<Lifecycle>, bool);
+
+impl PauseGuard {
+    pub(crate) fn prevent_release(&mut self) {
+        self.1 = false;
+    }
+    /// The close and release share the lifecycle lock. In particular a close already published
+    /// must not race its relay callback with a releasing control line.
+    pub(crate) fn release_with(&self, release: impl FnOnce()) -> bool {
+        if !self.1 {
+            return false;
+        }
+        let mut released = false;
+        {
+            let mut state = self.0.state();
+            if matches!(*state, SessionState::Pausing | SessionState::Paused)
+                && matches!(self.0.admission(), Admission::Open)
+            {
+                release();
+                released = true;
+                if matches!(self.0.admission(), Admission::Open) {
+                    let next = if lock(&self.0.rounds).contains_key(crate::python::host::PRIMARY) {
+                        SessionState::RoundRunning
+                    } else {
+                        SessionState::Idle
+                    };
+                    self.0.publish(&mut state, next);
+                }
+            }
+        }
+        self.0.changed.notify_waiters();
+        released
+    }
+}
+
+impl Drop for PauseGuard {
+    fn drop(&mut self) {
+        self.release_with(|| {});
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::AgentError;
+
+    #[tokio::test]
+    async fn pause_keeps_existing_rounds_and_releases_waiting_children() {
+        let lifecycle = Lifecycle::starting(Events::off());
+        lifecycle.set(SessionState::Idle);
+        let running = lifecycle.open_round("primary").unwrap();
+        let pause = lifecycle.pause().unwrap();
+        assert!(matches!(
+            lifecycle.open_round("primary"),
+            Err(AgentError::Paused)
+        ));
+        lifecycle.set(SessionState::Executing);
+        assert_eq!(*lifecycle.state(), SessionState::Pausing);
+        assert_eq!(lifecycle.running_rounds(), ["primary"]);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(5),
+                lifecycle.rounds_ended()
+            )
+            .await
+            .is_err()
+        );
+        drop(running);
+        lifecycle.rounds_ended().await;
+        lifecycle.held();
+        assert_eq!(*lifecycle.state(), SessionState::Paused);
+        let waiting = {
+            let lifecycle = Arc::clone(&lifecycle);
+            tokio::spawn(async move { lifecycle.wait_round("child").await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        drop(pause);
+        let child = waiting.await.unwrap().unwrap();
+        assert!(!lifecycle.paused());
+        assert_eq!(lifecycle.running_rounds(), ["child"]);
+        drop(child);
+        assert!(lifecycle.running_rounds().is_empty());
     }
 }

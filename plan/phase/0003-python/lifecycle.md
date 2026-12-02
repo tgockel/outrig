@@ -168,6 +168,16 @@ for a table. For each state the resource can be in at close: the outcome, whethe
 the host object a call was aimed at -- was invoked, and what is then known about effects outside
 the session.
 
+**A reversible continuation cut** (`0003-62`)
+
+- *Pause in progress.* Superseded by the terminal close. Held boundary requests are refused
+  with the closing reason. No releasing control line is sent; the closing line wakes serving
+  requests with the closing reason. No path returns from `closing` to `idle`.
+- *Barrier or capture in progress.* Abandoned; the operation reports `failed`, naming the close.
+  Completed preparation turns, file writes, and designations remain; nothing is rolled back.
+- *Package staged.* Kept: closing discards no package already handed to storage. Staging alone
+  does not establish publication or durable acknowledgement.
+
 **Executions** (`0003-19`)
 
 - *Running.* Outcome: continues until the drain ends, then its kernel is interrupted, and the

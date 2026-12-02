@@ -1057,6 +1057,16 @@ def every_event() -> list[tuple[str, dict, str | None]]:
             None,
         ),
         (
+            "continuation.cut.staged",
+            {"identity": "s1-1", "paths": [{"path": "/workspace/index.json",
+              "host_path": "/repo/index.json", "agent": "primary"}],
+             "data": [{"name": "ticket", "type": "str", "agent": "primary"}], "writers": []},
+            None,
+        ),
+        ("continuation.cut.refused", {"blockers": ["round c1"]}, None),
+        ("continuation.cut.degraded", {"writers": ["subprocess 123: descendants unproven"]}, None),
+        ("continuation.storage", {"identity": "s1-1", "method": "stage", "outcome": "ok"}, None),
+        (
             "history.imported",
             {
                 "version": 1,

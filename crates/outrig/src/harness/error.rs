@@ -13,6 +13,9 @@ use crate::agent::AgentError;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SessionError {
+    /// A reversible continuation cut holds new rounds.
+    #[error("the session is paused for a continuation cut")]
+    Paused,
     /// The session takes no new work: its owner closed admission, or its
     /// interpreter exited. A round asked for afterward, and every submission a
     /// running round makes, gets this.

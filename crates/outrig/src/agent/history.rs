@@ -961,6 +961,7 @@ impl History {
                     incomplete: turn.incomplete,
                     issuer,
                     beside: None,
+                    diagnostic_bound: None,
                 };
                 // What the store's form does not give back as it came is kept
                 // as it came.
@@ -1041,6 +1042,7 @@ impl History {
         store.instances = retained_instances;
         store.retained.continue_after(retained_revision);
         store.start = turns.len();
+        store.imported = turns.len();
         store.turns = turns;
         store.promoted = promoted;
         store.calls = carried.calls.len() as u64;
@@ -1108,6 +1110,43 @@ impl History {
         self.store().reconstruct(manifest)
     }
 
+    pub(crate) fn try_len(&self) -> Option<usize> {
+        self.store.try_lock().ok().map(|store| store.turns.len())
+    }
+
+    /// Diagnostic-only suffix. Never clone carried calls, metadata, or pre-save turns, and
+    /// never wait behind a store mutation after the operation has already been cancelled.
+    pub(crate) fn effect_turns(
+        &self,
+        session: &str,
+        after: usize,
+        turns_left: &mut usize,
+        bytes_left: &mut usize,
+    ) -> (Vec<format::Turn>, Option<u64>) {
+        let Ok(store) = self.store.try_lock() else {
+            return (Vec::new(), None);
+        };
+        let start = after.max(store.imported).min(store.turns.len());
+        let total = store.turns.len() - start;
+        let mut copied = Vec::new();
+        if session.len() <= 256 {
+            for (id, turn) in store.turns.iter().enumerate().skip(start).take(16) {
+                if *turns_left == 0 {
+                    break;
+                }
+                if let Some(bound) = turn.diagnostic_bound
+                    && bound <= *bytes_left
+                {
+                    copied.push(turn.out_as(id, Some(session)));
+                    *turns_left -= 1;
+                    *bytes_left -= bound;
+                }
+            }
+        }
+        let omitted = (total - copied.len()) as u64;
+        (copied, Some(omitted))
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.store().turns.len()
@@ -1142,6 +1181,8 @@ struct Store {
     appended_tokens: u64,
     /// Every committed turn, oldest first. A turn's id is its index.
     turns: Vec<Turn>,
+    /// Prefix imported before this session committed anything (not cancellation effects).
+    imported: usize,
     /// The ids of the turns the agent promoted, until it demotes them.
     promoted: BTreeSet<usize>,
     /// Where the round in progress begins.
@@ -1240,9 +1281,28 @@ struct Turn {
     /// know, content it does not send -- that form, which an export gives back
     /// as it came.
     beside: Option<format::Turn>,
+    diagnostic_bound: Option<usize>,
 }
 
 impl Turn {
+    fn diagnostic_bound(&self) -> Option<usize> {
+        if self.beside.is_some() {
+            return None;
+        }
+        if self.issuer.as_ref().is_some_and(|issuer| {
+            issuer.model.len()
+                + issuer.provider.len()
+                + issuer.identifier.len()
+                + issuer.session.as_ref().map_or(0, String::len)
+                > 1024
+        }) {
+            return None;
+        }
+        json_bound(&self.messages, 32 << 10)?;
+        // Worst-case escaped session id and turn id: actual diagnostics never clone larger.
+        json_bound(&self.out_as(usize::MAX, Some(&"\0".repeat(256))), 64 << 10)
+    }
+
     /// This turn, numbered `id`, in the form of OutRig's own, a reply of this
     /// session's written in `session` when that is given.
     fn out_as(&self, id: usize, session: Option<&str>) -> format::Turn {
@@ -1399,14 +1459,17 @@ impl Store {
             round += 1;
         }
         let id = self.turns.len();
-        self.turns.push(Turn {
+        let mut turn = Turn {
             round,
             tokens: budget::tokens(&messages),
             messages,
             incomplete,
             issuer,
             beside: None,
-        });
+            diagnostic_bound: None,
+        };
+        turn.diagnostic_bound = turn.diagnostic_bound();
+        self.turns.push(turn);
         (id, &self.turns[id])
     }
 
@@ -2213,3 +2276,24 @@ fn texts<'a>(parts: impl Iterator<Item = &'a ToolResultContent>) -> String {
 #[cfg(test)]
 #[path = "history_tests.rs"]
 mod history_tests;
+
+fn json_bound(value: &impl serde::Serialize, limit: usize) -> Option<usize> {
+    struct Count {
+        remaining: usize,
+    }
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.remaining {
+                return Err(std::io::Error::other("diagnostic budget"));
+            }
+            self.remaining -= bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count { remaining: limit };
+    serde_json::to_writer(&mut count, value).ok()?;
+    Some(limit - count.remaining)
+}

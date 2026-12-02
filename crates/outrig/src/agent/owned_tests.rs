@@ -2517,3 +2517,116 @@ asyncio.run(main())
     );
     assert_eq!(of_agent(&requests, "ROLE assessment advisor").len(), 2);
 }
+
+#[tokio::test]
+async fn a_python_storage_adapter_receives_mock_model_history_and_copied_data() {
+    let script = format!(
+        r#"
+import asyncio, json, outrig
+{READER}
+class Storage:
+    def __init__(self): self.packages = {{}}
+    def stage(self, identity, package):
+        assert package.manifest['designation']['data'][0]['value'] == 'owned'
+        assert len(package.histories) == 1
+        assert len(next(iter(package.histories.values()))['turns']) > 0
+        self.packages[identity] = package
+    def read(self, identity): return self.packages.get(identity)
+async def main():
+    store = Storage()
+    async with outrig.Session(storage=store) as session:
+        async with ProjectReader() as reader:
+            outcome = await session.save(prepare=False)
+            assert outcome['status'] == 'staged', outcome
+            package = await session.read_package(outcome['identity'])
+            assert package.manifest == store.packages[outcome['identity']].manifest
+            print(json.dumps([outcome['status'], package.manifest['designation']['data'][0]['value']]))
+asyncio.run(main())
+"#
+    );
+    let run = owned(
+        "OUTRIG_TEST_OWNED_STORAGE",
+        "",
+        &script,
+        vec![(
+            "ROLE reader",
+            scripted(vec![
+                submit(
+                    "select-data",
+                    "runtime.continuation.designate(data={'ticket': 'owned'})",
+                ),
+                text_reply("ready"),
+            ]),
+        )],
+    )
+    .await;
+    let (ran, records, _) = run.finish().await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(ran.json(), [json!(["staged", "owned"])]);
+    assert_eq!(of_kind(&records, "continuation.cut.staged").len(), 1);
+    assert_eq!(of_kind(&records, "continuation.storage").len(), 2);
+}
+
+#[tokio::test]
+async fn a_child_reads_the_changed_request_summary_only_after_save_releases() {
+    let script = format!(
+        r#"
+import asyncio, json, outrig
+{READER}
+class Storage:
+    def __init__(self):
+        self.entered, self.release = asyncio.Event(), asyncio.Event()
+    async def stage(self, identity, package):
+        self.entered.set()
+        await self.release.wait()
+    def read(self, identity): return None
+async def main():
+    store = Storage()
+    async with outrig.Session(storage=store) as session:
+        async with ProjectReader() as reader:
+            saving = asyncio.create_task(session.save(prepare=False))
+            await store.entered.wait()
+            request = reader.explain('queued during the pause')
+            await asyncio.sleep(0.1)
+            assert not request.done(), 'the paused child opened a round'
+            store.release.set()
+            outcome = await saving
+            assert outcome['status'] == 'staged', outcome
+            assert await request == 'read the changed summary'
+            print(json.dumps('released in order'))
+asyncio.run(main())
+"#
+    );
+    let run = owned("OUTRIG_TEST_OWNED_SAVE_SUMMARY", "", &script, vec![("ROLE reader", scripted(vec![
+        text_reply("ready"),
+        submit("changed-summary", "delivery = await runtime.channels['explain'].receive()\nassert delivery.body == 'queued during the pause'\nawait delivery.reply('read the changed summary')"),
+        text_reply("answered"),
+    ]))]).await;
+    let (ran, records, _) = run.finish().await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(ran.json(), [json!("released in order")]);
+    let staged = records
+        .iter()
+        .position(|record| record["type"] == "org.outrig.continuation.cut.staged")
+        .unwrap();
+    let resumed = records
+        .iter()
+        .enumerate()
+        .skip(staged)
+        .find(|(_, record)| {
+            record["type"] == "org.outrig.session.state" && record["data"]["state"] == "idle"
+        })
+        .unwrap()
+        .0;
+    let calls: Vec<_> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| record["type"] == "org.outrig.model.call")
+        .map(|(index, _)| index)
+        .collect();
+    assert!(calls.len() >= 2);
+    assert!(
+        calls.into_iter().skip(1).all(|index| index > resumed),
+        "a child model call preceded release"
+    );
+}

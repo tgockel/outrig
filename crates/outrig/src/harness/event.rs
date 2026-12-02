@@ -940,6 +940,40 @@ pub enum Payload {
         /// Whether the owner asked for application context.
         hook: bool,
     },
+    /// A cut is immutable and has been handed to storage. Execution diagnostic.
+    #[non_exhaustive]
+    ContinuationCutStaged {
+        /// Package identity.
+        identity: String,
+        /// Designated paths (never file bytes).
+        paths: Vec<super::DesignatedPath>,
+        /// Copied datum identities; values are not logged.
+        data: Vec<super::DesignatedDatumSummary>,
+        /// Known, unproven writers.
+        writers: Vec<String>,
+    },
+    /// A cut could not be established. Execution diagnostic.
+    #[non_exhaustive]
+    ContinuationCutRefused {
+        /// Named blockers.
+        blockers: Vec<String>,
+    },
+    /// The owner explicitly accepted unproven writers. Execution diagnostic.
+    #[non_exhaustive]
+    ContinuationCutDegraded {
+        /// Known, unproven writers.
+        writers: Vec<String>,
+    },
+    /// An adapter call ended. Integration audit, not proof of publication.
+    #[non_exhaustive]
+    ContinuationStorage {
+        /// Package identity.
+        identity: String,
+        /// Adapter method.
+        method: String,
+        /// `ok` or the reported failure.
+        outcome: String,
+    },
     /// Preparation ended, or a save explicitly reused the standing selection. Not a capture.
     #[non_exhaustive]
     ContinuationDesignated {
@@ -1997,6 +2031,10 @@ impl Payload {
             Payload::ModelLimitReset { .. } => "model.limit.reset",
             Payload::HistoryExported { .. } => "history.exported",
             Payload::ContinuationAssessed { .. } => "continuation.assessed",
+            Payload::ContinuationCutStaged { .. } => "continuation.cut.staged",
+            Payload::ContinuationCutRefused { .. } => "continuation.cut.refused",
+            Payload::ContinuationCutDegraded { .. } => "continuation.cut.degraded",
+            Payload::ContinuationStorage { .. } => "continuation.storage",
             Payload::ContinuationDesignated { .. } => "continuation.designated",
             Payload::HistoryImported { .. } => "history.imported",
             Payload::AgentCallStarted { .. } => "agent.call.started",
@@ -2681,6 +2719,10 @@ pub enum SessionState {
     RoundRunning,
     /// Within a round, a submission is running in the interpreter.
     Executing,
+    /// New rounds are held while existing rounds and operations drain.
+    Pausing,
+    /// The reversible cut is held.
+    Paused,
     /// From the close of admission until the shutdown report exists.
     Closing,
     /// The shutdown report exists. The last event of a session.

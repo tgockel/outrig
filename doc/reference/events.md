@@ -257,12 +257,13 @@ three times for one call before the rejection ends it.
 
 - `session.state` -- what the session is doing, as it changes: `state`, which is `starting` while
   the container and the interpreter come up, `idle` between rounds, `round_running` while a round
-  calls its model, `executing` while a submission it made runs, `closing` from when the session
+  calls its model, `executing` while a submission it made runs, `pausing` while a reversible cut
+  drains rounds and operations, `paused` while the cut is held, and `closing` from when the session
   is closed to new work until its shutdown report exists, and `reported` once it does. The first
   event of a session is `starting`, and the last is `reported`. Once `closing`, no state follows
   but `reported`, even while a round that was running at the close runs on. The interpreter
   exiting is `interpreter.exited` rather than a state; the session is then `closing`. A session
-  with no primary agent runs no round, so it is `idle` from `starting` until `closing`, and never
+  with no primary agent runs no round; outside a save it is `idle` until `closing`, and never
   `round_running` or `executing`.
 - `session.report` -- what the session's shutdown found, just before `reported`:
   - `closed_by`: what closed the session to new work: `{"by": "owner"}`, or
@@ -447,6 +448,16 @@ three times for one call before the rejection ends it.
   explicitly report an empty selection. `refreshed` distinguishes model preparation from explicit
   save reuse. This is not proof of capture. The preparation rounds have their normal round/turn
   events; a round that outlives the owner's wait still records this result when it ends.
+- `continuation.cut.staged` -- an immutable package was staged: `identity`, designated `paths`,
+  copied datum identities in `data`, and the unproven `writers` explicitly accepted by the owner.
+  This is not publication or an acknowledgement of durable storage. Execution diagnostic.
+- `continuation.cut.refused` -- no cut staging was confirmed: `blockers` names running rounds,
+  executions, calls, open work, uncontrolled writers, cancellation, close, or storage failure.
+  Completed preparation effects are not rolled back. This is not emitted after confirmed
+  staging: a later release failure keeps the staged identity and `staged: true` in the returned
+  failed/cancelled outcome. Execution diagnostic.
+- `continuation.cut.degraded` -- the owner explicitly accepted unproven `writers` in a staged
+  package. Absence of byte changes is not proof of writer quiescence. Execution diagnostic.
 - `continuation.assessed` -- the owner read an advisory assessment. `sequence` is the latest
   published event at the read, before this diagnostic; `consulted` says whether an agent was
   selected for a model consultation, and `hook` whether any hook was confirmed to have run. A
@@ -553,6 +564,8 @@ three times for one call before the rejection ends it.
 
 ## Integration audit
 
+- `continuation.storage` -- an owner adapter call ended: package `identity`, `method` (`stage`
+  or `read`), and `outcome` (`ok` or the failure reason). A successful stage is not publication.
 - `plan.changed` -- one accepted agent-owned TODO write, with the
   agent as subject. `list_id` and `revision` identify the list and its new revision;
   `plan_revision` is the agent-wide accepted-write counter. `list` is the whole list after the

@@ -18,7 +18,10 @@ pub(crate) mod host;
 pub(crate) mod host_python;
 pub(crate) mod hosted;
 pub(crate) mod install;
+#[cfg(test)]
+mod no_children;
 pub(crate) mod payload;
+pub(crate) mod process_view;
 pub(crate) mod program;
 pub(crate) mod recovery;
 pub(crate) mod supervisor;

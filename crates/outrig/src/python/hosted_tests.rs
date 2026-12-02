@@ -2176,3 +2176,149 @@ fn describing_threaded_proxies_makes_no_hosted_request() {
         "describing made a request"
     );
 }
+
+#[test]
+fn paused_relay_holds_boundary_calls_and_releases_them_in_order() {
+    let mut relay = Relay::start();
+    relay.bind("fx", FACTORY);
+    relay.output(1, &with_stub("print(stub.public)")); // establish the connection
+    relay.pause();
+    let forwarded = relay.forwarded();
+    let out = relay.output(
+        2,
+        &with_stub(
+            r#"
+import builtins
+builtins.after_pause = asyncio.create_task(asyncio.to_thread(lambda: stub.method(42)))
+await asyncio.sleep(0.02)
+print('queued')
+"#,
+        ),
+    );
+    assert!(out.contains("queued"), "{out}");
+    assert_eq!(relay.forwarded(), forwarded);
+    relay.release();
+    let out = relay.output(3, &with_stub("print(await builtins.after_pause)"));
+    assert!(out.contains("43"), "{out}");
+    assert!(relay.forwarded() > forwarded);
+}
+
+#[test]
+fn close_refuses_a_request_held_by_the_pause_and_release_does_not_reopen() {
+    let mut relay = Relay::start();
+    relay.bind("fx", FACTORY);
+    relay.output(1, &with_stub("print(stub.public)"));
+    relay.pause();
+    relay.output(
+        2,
+        &with_stub(
+            r#"
+import builtins
+async def held_call():
+    try:
+        await asyncio.to_thread(lambda: stub.method(17))
+    except Exception as error:
+        return str(error)
+    return 'unexpected invocation'
+builtins.closed_pause = asyncio.create_task(held_call())
+await asyncio.sleep(0.02)
+"#,
+        ),
+    );
+    relay.close_admission();
+    relay.release();
+    // Drive the protocol directly: close admission at this fixture's relay does not close its
+    // test interpreter's submission gate.
+    let out = relay.output(3, &with_stub("print(await builtins.closed_pause)"));
+    assert!(out.contains("closed"), "{out}");
+    assert!(!out.contains("unexpected invocation"), "{out}");
+}
+
+#[test]
+fn serving_module_holds_a_request_read_after_the_control_line() {
+    let mut relay = Relay::start();
+    relay.bind("fx", FACTORY);
+    relay.output(1, &with_stub("print(stub.public)"));
+    relay.inject_to_binding(json!({"t": "control", "pause": 1}));
+    relay.output(
+        2,
+        &with_stub(
+            r#"
+import builtins
+builtins.held_in_server = asyncio.create_task(asyncio.to_thread(lambda: stub.method(8)))
+await asyncio.sleep(0.03)
+assert not builtins.held_in_server.done()
+"#,
+        ),
+    );
+    relay.inject_to_binding(json!({"t": "control", "release": 1}));
+    let out = relay.output(3, &with_stub("print(await builtins.held_in_server)"));
+    assert_eq!(out, "9\n");
+}
+
+#[tokio::test]
+async fn the_pause_releases_multiple_boundary_frames_in_fifo_order() {
+    let bare = Bare::new();
+    let mut wire = bare.relay.attach_program();
+    let pause = bare.relay.pause();
+    let control = tokio::time::timeout(Duration::from_secs(2), wire.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(control["pause"], pause);
+    for seq in [100, 101] {
+        bare.rpc(
+            1,
+            json!({"request": seq, "op": "getattr", "member": "public",
+            "size": 1, "data": "eA==", "more": false}),
+        );
+    }
+    assert_eq!(bare.relay.forwarded(), 0);
+    bare.relay.release();
+    let mut seqs = Vec::new();
+    loop {
+        let line = tokio::time::timeout(Duration::from_secs(2), wire.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if line.get("release").is_some() {
+            break;
+        }
+        if let Some(request) = line["request"].as_u64() {
+            seqs.push(request);
+        }
+    }
+    assert_eq!(seqs, [100, 101]);
+    assert_eq!(bare.relay.forwarded(), 2);
+    bare.relay.hang_up();
+}
+
+#[tokio::test]
+async fn cut_drain_includes_unsent_pre_pause_admissions_but_not_new_deferred_calls() {
+    let bare = Bare::new();
+    bare.rpc(1, json!({"request":100, "op":"getattr", "member":"old", "size":1, "data":"eA==", "more":false}));
+    let pause = bare.relay.pause();
+    assert!(bare.relay.drained_for_cut(pause).now_or_never().is_none());
+    assert!(
+        bare.relay
+            .cut_blockers(pause)
+            .iter()
+            .any(|why| why.contains("fx.old"))
+    );
+    bare.rpc(1, json!({"request":101, "op":"getattr", "member":"new", "size":1, "data":"eA==", "more":false}));
+    assert_eq!(bare.relay.cut_blockers(pause).len(), 1);
+    bare.wrote("ended", json!(100), json!({"outcome":"ok"}));
+    assert!(bare.relay.drained_for_cut(pause).now_or_never().is_some());
+    assert!(bare.relay.cut_blockers(pause).is_empty());
+    bare.relay.release();
+    let next = bare.relay.pause();
+    assert!(bare.relay.drained_for_cut(next).now_or_never().is_none());
+    assert!(
+        bare.relay
+            .cut_blockers(next)
+            .iter()
+            .any(|why| why.contains("fx.new")),
+        "an older pause cannot defer a call across a later cut"
+    );
+    bare.relay.close("test complete");
+}

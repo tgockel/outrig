@@ -64,6 +64,10 @@ const EXIT_WAIT: Duration = Duration::from_secs(6);
 /// return `None`. It is idle from its start until it closes.
 pub struct Session {
     id: String,
+    storage: Option<Arc<dyn super::Storage>>,
+    saves: Arc<tokio::sync::Mutex<()>>,
+    save_sequence: std::sync::atomic::AtomicU64,
+    last_save: std::sync::Mutex<Option<serde_json::Value>>,
     /// The primary agent, when the session has one.
     agent: Option<Agent>,
     interpreter: Interpreter,
@@ -168,6 +172,10 @@ impl Session {
         channels.lend(children.rounds());
         Self {
             id,
+            storage: None,
+            saves: Arc::new(tokio::sync::Mutex::new(())),
+            save_sequence: std::sync::atomic::AtomicU64::new(0),
+            last_save: std::sync::Mutex::new(None),
             agent: None,
             interpreter,
             container,
@@ -186,6 +194,11 @@ impl Session {
             #[cfg(test)]
             fail_stop: None,
         }
+    }
+
+    pub(crate) fn with_storage(mut self, storage: Option<Arc<dyn super::Storage>>) -> Self {
+        self.storage = storage;
+        self
     }
 
     /// The session, whose shutdown says it is not proven stopped for
@@ -458,7 +471,27 @@ impl Session {
     /// has closed, in a session that takes no live object, and for a name the
     /// session binds already: a binding's, a service's -- an MCP service's
     /// among them, whether or not it started -- or a live object's.
-    pub(crate) async fn inject(&self, brief: Brief) -> Result<(), String> {
+    ///
+    /// The name is admitted and sent to the interpreter at the call, in the
+    /// order calls come; only the wait for every kernel is the returned
+    /// future's. A cut that holds the interpreter holds that wait, so a
+    /// caller that must go on serving the cut -- the owner's command loop,
+    /// which carries its storage replies -- awaits it apart.
+    pub(crate) fn inject(
+        &self,
+        brief: Brief,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
+        let _admission = self.lifecycle.cut_admission();
+        let admitted = self.admit_live(brief);
+        async move { admitted?.await }
+    }
+
+    /// [`Session::inject`]'s admission and send: what waits for the bind.
+    fn admit_live(
+        &self,
+        brief: Brief,
+    ) -> Result<impl std::future::Future<Output = Result<(), String>> + Send + 'static, String>
+    {
         if let Some(by) = self.lifecycle.closed() {
             return Err(Closed::from(by).to_string());
         }
@@ -491,7 +524,7 @@ impl Session {
             type_name: brief.type_name.clone(),
         });
         self.children.inject(brief.clone());
-        self.interpreter.bind(bindings_message(&[brief], [])).await
+        Ok(self.interpreter.bind(bindings_message(&[brief], [])))
     }
 
     /// What carries hosted calls to the live objects of the program on the
@@ -793,8 +826,16 @@ impl Session {
             bindings_group,
             loops,
             designation: Fact::Present(serde_json::json!(self.selections.snapshot())),
-            last_save: Fact::Unavailable {
-                why: "the save facility is not implemented yet".into(),
+            last_save: match self
+                .last_save
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                Some(saved) => Fact::Present(saved),
+                None => Fact::Unavailable {
+                    why: "no package has been staged".into(),
+                },
             },
             advice,
         }
@@ -1193,6 +1234,9 @@ impl Session {
         if let Some(by) = self.lifecycle.closed() {
             return Err(Closed::from(by).into());
         }
+        if self.lifecycle.paused() {
+            return Err(SessionError::Paused);
+        }
         match agent.round().await {
             Ok(None) => Ok(RoundOutcome::NothingNew),
             Ok(Some((finished, tasks))) => Ok(RoundOutcome::Ended(RoundEnd {
@@ -1209,6 +1253,7 @@ impl Session {
                     },
                 },
             })),
+            Err(AgentError::Paused) => Err(SessionError::Paused),
             Err(AgentError::Closed(closed)) => Err(closed.into()),
             Err(e) => Err(SessionError::Round(Failure(e))),
         }
@@ -1250,6 +1295,10 @@ impl Session {
             owner: _,
             constructed: _,
             selections: _,
+            storage: _,
+            saves: _,
+            save_sequence: _,
+            last_save: _,
             #[cfg(test)]
             fail_stop,
         } = self;
@@ -1314,7 +1363,7 @@ impl Session {
         failed.extend(bindings.seal_live());
         // After the drain, so no call of theirs is still running, and before
         // the container, whose interceptor their sidecars must leave first.
-        failed.extend(mcp.close().await);
+        failed.extend(mcp.close_until(until).await);
         let gone = interpreter.gone();
         interpreter.expect_exit();
         let before = failed.len();
@@ -1588,3 +1637,6 @@ impl SessionReader {
         self.children.plans()
     }
 }
+
+#[path = "save.rs"]
+mod save;

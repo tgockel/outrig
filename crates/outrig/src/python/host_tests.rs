@@ -65,6 +65,43 @@ async fn run(interpreter: &Interpreter, source: &str) -> Outcome {
 }
 
 #[tokio::test]
+async fn attributed_thread_pool_forwards_target_keyword_names_unchanged() {
+    let interpreter = start_on_host().await;
+    assert_eq!(
+        run(
+            &interpreter,
+            "from multiprocessing.pool import ThreadPool\ndef target(*, function, _thread_name):\n    return (function, _thread_name)\nwith ThreadPool(1) as pool:\n    print(pool.apply(target, kwds={'function': 'call', '_thread_name': 'worker'}))",
+        )
+        .await,
+        ok("('call', 'worker')\n"),
+    );
+}
+
+#[tokio::test]
+async fn attributed_thread_inventory_uses_its_real_name_before_bootstrap_registration() {
+    let interpreter = start_on_host().await;
+    assert_eq!(
+        run(
+            &interpreter,
+            "import threading\ncheckpoint_done = threading.Event()\ncheckpoint_started = threading.Event()\ndef work():\n    checkpoint_started.set()\n    checkpoint_done.wait()\ncheckpoint_thread = threading.Thread(target=work, name='checkpoint-writer', daemon=True)\ncheckpoint_thread.start()\ncheckpoint_started.wait()\npass",
+        )
+        .await,
+        ok(""),
+    );
+    let writers = within(interpreter.writers())
+        .await
+        .expect("writer inventory");
+    assert!(
+        writers
+            .writers
+            .iter()
+            .any(|name| name.contains("checkpoint-writer")),
+        "{writers:?}"
+    );
+    assert_eq!(run(&interpreter, "checkpoint_done.set()").await, ok(""));
+}
+
+#[tokio::test]
 async fn one_plus_one_comes_back_as_its_echo() {
     let interpreter = start_on_host().await;
     assert_eq!(run(&interpreter, "1 + 1").await, ok("2\n"));
@@ -1270,7 +1307,9 @@ async fn an_exit_seen_before_the_owner_closes_is_still_the_close() {
         cause: "its output closed".to_string(),
     };
     assert_eq!(lifecycle.closed(), Some(so_far.clone()));
-    assert_eq!(lifecycle.open_round().err(), Some(so_far));
+    assert!(
+        matches!(lifecycle.open_round(PRIMARY), Err(crate::agent::AgentError::Closed(closed)) if *closed.by() == so_far)
+    );
     lifecycle.set(SessionState::Idle);
     diagnose.send(()).expect("the cause is still awaited");
     within(interpreter.gone()).await;

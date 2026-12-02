@@ -119,6 +119,10 @@ pub(crate) trait Placement: Send + Sync + 'static {
     /// Thaw what [`Placement::freeze`] froze, or say why not.
     fn thaw(&self) -> BoxFuture<'_, std::result::Result<(), String>>;
 
+    /// Whether what the placement runs is frozen now, as what runs it reports: what a freeze
+    /// that failed is checked against, since one can fail after it took. Why it cannot tell.
+    fn paused(&self) -> BoxFuture<'_, std::result::Result<bool, String>>;
+
     /// Stop what the placement started, or say what was not proven stopped.
     fn stop(&self) -> BoxFuture<'_, std::result::Result<(), String>>;
 
@@ -169,6 +173,10 @@ impl Placement for Primary {
     }
 
     fn thaw(&self) -> BoxFuture<'_, std::result::Result<(), String>> {
+        Box::pin(async { Err(SHARES_THE_PRIMARY.to_string()) })
+    }
+
+    fn paused(&self) -> BoxFuture<'_, std::result::Result<bool, String>> {
         Box::pin(async { Err(SHARES_THE_PRIMARY.to_string()) })
     }
 
@@ -379,6 +387,16 @@ impl Placement for Sidecar {
         })
     }
 
+    /// One it holds no container of was never frozen: a freeze needs the container it holds.
+    fn paused(&self) -> BoxFuture<'_, std::result::Result<bool, String>> {
+        Box::pin(async move {
+            match &*self.container.lock().await {
+                Some(container) => container.is_paused().await.map_err(|e| e.to_string()),
+                None => Ok(false),
+            }
+        })
+    }
+
     /// A container that is gone -- killed, its servers' transports with it --
     /// is stopped as a held one is, which proves it gone and frees its name,
     /// so the connect after starts a new one; a running one is left for the
@@ -517,6 +535,10 @@ impl Placement for Http {
         Box::pin(async { Ok(()) })
     }
 
+    fn paused(&self) -> BoxFuture<'_, std::result::Result<bool, String>> {
+        Box::pin(async { Ok(false) })
+    }
+
     fn stop(&self) -> BoxFuture<'_, std::result::Result<(), String>> {
         // The server is not the session's to stop: closing its transport,
         // which the table does first, ends the HTTP session.
@@ -586,6 +608,13 @@ pub(crate) mod fake {
         thaws: AtomicUsize,
         stops: AtomicUsize,
         freeze_fails: Mutex<Option<String>>,
+        /// A failing freeze froze it first, as a `podman pause` that errs after it took.
+        freeze_takes: AtomicBool,
+        /// Why asking whether it is frozen fails.
+        paused_fails: Mutex<Option<String>>,
+        thaw_fails: Mutex<Option<String>>,
+        thaw_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+        pub(crate) thaw_started: tokio::sync::Notify,
         stop_fails: Mutex<Option<String>>,
         /// How long each stop takes.
         stop_takes: Mutex<Duration>,
@@ -628,6 +657,30 @@ pub(crate) mod fake {
             *self.freeze_fails.lock().unwrap() = Some(why.to_string());
         }
 
+        /// Fail each freeze with `why` after it took.
+        pub(crate) fn fail_freeze_after_taking(&self, why: &str) {
+            self.freeze_takes.store(true, Ordering::SeqCst);
+            self.fail_freeze(why);
+        }
+
+        pub(crate) fn fail_paused(&self, why: &str) {
+            *self.paused_fails.lock().unwrap() = Some(why.to_string());
+        }
+
+        /// Let thaws, and reads of whether it is frozen, succeed again.
+        pub(crate) fn mend(&self) {
+            self.thaw_fails.lock().unwrap().take();
+            self.paused_fails.lock().unwrap().take();
+        }
+
+        pub(crate) fn hold_thaw(&self, gate: Arc<tokio::sync::Notify>) {
+            *self.thaw_gate.lock().unwrap() = Some(gate);
+        }
+
+        pub(crate) fn fail_thaw(&self, why: &str) {
+            *self.thaw_fails.lock().unwrap() = Some(why.to_string());
+        }
+
         pub(crate) fn fail_stop(&self, why: &str) {
             *self.stop_fails.lock().unwrap() = Some(why.to_string());
         }
@@ -657,6 +710,9 @@ pub(crate) mod fake {
             Box::pin(async move {
                 self.freezes.fetch_add(1, Ordering::SeqCst);
                 if let Some(why) = self.freeze_fails.lock().unwrap().clone() {
+                    if self.freeze_takes.load(Ordering::SeqCst) {
+                        self.frozen.store(true, Ordering::SeqCst);
+                    }
                     return Err(why);
                 }
                 self.frozen.store(true, Ordering::SeqCst);
@@ -667,8 +723,25 @@ pub(crate) mod fake {
         fn thaw(&self) -> BoxFuture<'_, std::result::Result<(), String>> {
             Box::pin(async move {
                 self.thaws.fetch_add(1, Ordering::SeqCst);
+                self.thaw_started.notify_one();
+                let gate = self.thaw_gate.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
+                if let Some(why) = self.thaw_fails.lock().unwrap().clone() {
+                    return Err(why);
+                }
                 self.frozen.store(false, Ordering::SeqCst);
                 Ok(())
+            })
+        }
+
+        fn paused(&self) -> BoxFuture<'_, std::result::Result<bool, String>> {
+            Box::pin(async move {
+                match self.paused_fails.lock().unwrap().clone() {
+                    Some(why) => Err(why),
+                    None => Ok(self.frozen.load(Ordering::SeqCst)),
+                }
             })
         }
 

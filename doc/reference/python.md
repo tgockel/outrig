@@ -183,7 +183,7 @@ programs](../usage/host-programs.md#sessions).
 ```python
 class Session:
     def __init__(self, *, mounts=(), cwd=None, grace=None, application=None, mcp=(),
-                 mcp_policy=None, mcp_identity=None): ...
+                 mcp_policy=None, mcp_identity=None, storage=None): ...
 ```
 
 A session this program owns, with no primary agent: a container, the interpreter in it,
@@ -300,6 +300,26 @@ A root constructed in the host program has no `self` in its child kernel and ret
 application context; a root constructed in its kernel can implement the hook.
 Neither this read nor the hook prepares or saves the session. `consult=True` asks
 the primary (or each root when none exists) for model advice, at the cost of a round.
+
+#### `outrig.Session.save`
+
+```python
+async def save(self, *, deadline=30.0, prepare=True, allow_degraded=False): ...
+```
+
+Capture a selected-state cut and stage it through this session's storage adapter.
+This is not publication. A refused/cancelled save rolls back nothing.
+The outcome keeps `staged=True` if confirmed staging preceded a release failure or close.
+
+#### `outrig.Session.read_package`
+
+```python
+async def read_package(self, identity): ...
+```
+
+Read back a staged package through the storage adapter. A returned package exposes
+`to_dict()` for JSON persistence. An adapter may return that reconstructed mapping
+from `read(identity)`; it need not keep the original package object alive.
 
 #### `outrig.Session.export_history`
 

@@ -55,16 +55,40 @@ async fn selected_session(
     tokio::sync::mpsc::UnboundedReceiver<RecordedRequest>,
     Subscription,
 ) {
+    selected_session_policy(script, workspace, true).await
+}
+
+async fn uncontained_session(
+    script: Vec<CannedResponse>,
+    workspace: &std::path::Path,
+) -> (
+    Session,
+    tokio::sync::mpsc::UnboundedReceiver<RecordedRequest>,
+    Subscription,
+) {
+    selected_session_policy(script, workspace, false).await
+}
+
+async fn selected_session_policy(
+    script: Vec<CannedResponse>,
+    workspace: &std::path::Path,
+    no_children: bool,
+) -> (
+    Session,
+    tokio::sync::mpsc::UnboundedReceiver<RecordedRequest>,
+    Subscription,
+) {
     let (addr, requests) = mock_http::start(script).await;
     let var = "OUTRIG_TEST_CONTINUATION_KEY";
     let cfg = config(addr, var, MODEL, "max-tokens = 4096");
     let (events, subscription) = watched(None).await;
-    let session = host_session(&cfg, Some("coding"), None, events)
+    let mut builder = host_session(&cfg, Some("coding"), None, events)
         .host_workspace(workspace)
-        .secrets(keyed(var))
-        .start_on_host()
-        .await
-        .expect("started");
+        .secrets(keyed(var));
+    if no_children {
+        builder = builder.host_no_children();
+    }
+    let session = builder.start_on_host().await.expect("started");
     (session, requests, subscription)
 }
 
@@ -876,4 +900,1582 @@ await asyncio.create_task(mutate_in_background())
         if reread { 4 } else { 5 }
     );
     within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+use crate::harness::cut::MemoryStorage;
+
+#[tokio::test]
+async fn save_captures_matching_history_and_only_selected_bytes_immutably() {
+    use crate::harness::{CutStatus, SaveOptions, Storage};
+    let workspace = tempfile::tempdir().unwrap();
+    let selected = workspace.path().join("index.json");
+    let dirty = workspace.path().join("dirty.txt");
+    let source = format!(
+        "from pathlib import Path\nPath({selected:?}).write_text('written')\nPath({dirty:?}).write_text('excluded')\nruntime.continuation.designate(paths=[{selected:?}], data={{'ticket': 'one'}})"
+    );
+    let (session, _requests, mut events) = selected_session(
+        vec![
+            submit("write", &checked_py(&source)),
+            text_reply("prepared"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let storage = std::sync::Arc::new(MemoryStorage::default());
+    let session = session.with_storage(Some(storage.clone()));
+    let result = within(session.save(SaveOptions::default())).await;
+    assert_eq!(result.status, CutStatus::Staged, "{result:?}");
+    let identity = result.identity.unwrap();
+    let package = storage.read(&identity).await.unwrap().unwrap();
+    assert_eq!(package.file(&selected), Some(b"written".as_slice()));
+    assert!(package.file(&dirty).is_none());
+    assert_eq!(package.manifest().files.len(), 1);
+    assert_eq!(
+        package.manifest().files[0].digest,
+        blake3::hash(b"written").to_hex().to_string()
+    );
+    assert_eq!(package.manifest().designation.data[0].value, json!("one"));
+    let history = &package.histories()["primary"];
+    assert_eq!(history.sequence, Some(package.manifest().sequence));
+    assert!(
+        serde_json::to_string(history)
+            .unwrap()
+            .contains("write_text")
+    );
+    std::fs::write(&selected, "later bytes").unwrap();
+    assert_eq!(package.file(&selected), Some(b"written".as_slice()));
+    let encoded = serde_json::to_value(&package).unwrap();
+    let decoded: crate::harness::Package = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
+    let mut states = Vec::new();
+    let mut staged_event = false;
+    while let Ok(Received::Event(event)) = events.try_recv() {
+        if let Payload::ContinuationCutStaged {
+            identity: event_id,
+            data,
+            ..
+        } = &event.payload
+        {
+            assert_eq!(event_id, &identity);
+            assert_eq!(data[0].name, "ticket");
+            staged_event = true;
+        }
+        if let Payload::SessionState { state } = event.payload {
+            states.push(state);
+        }
+    }
+    assert!(staged_event);
+    assert!(
+        states.windows(3).any(|window| window
+            == [
+                crate::harness::event::SessionState::Pausing,
+                crate::harness::event::SessionState::Paused,
+                crate::harness::event::SessionState::Idle
+            ]),
+        "{states:?}"
+    );
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn save_names_background_tasks_and_subprocesses_under_both_policies() {
+    use crate::harness::{CutStatus, SaveOptions};
+    let workspace = tempfile::tempdir().unwrap();
+    let selected = workspace.path().join("selected");
+    let source = format!(
+        "import subprocess\nfrom pathlib import Path\nPath({selected:?}).write_text('stable')\nruntime.continuation.designate(paths=[{selected:?}])\nwriter = asyncio.create_task(asyncio.sleep(60), name='unproven-writer')\nprocess = subprocess.Popen(['sleep', '60'])"
+    );
+    let (session, _requests, _) = uncontained_session(
+        vec![submit("writers", &checked_py(&source)), text_reply("ready")],
+        workspace.path(),
+    )
+    .await;
+    let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+    let mut options = SaveOptions {
+        barrier: std::time::Duration::from_millis(10),
+        ..Default::default()
+    };
+    let refused = within(session.save(options.clone())).await;
+    assert_eq!(refused.status, CutStatus::Refused, "{refused:?}");
+    assert!(
+        refused
+            .blockers
+            .iter()
+            .any(|why| why.contains("unproven-writer")),
+        "{refused:?}"
+    );
+    assert!(
+        refused
+            .blockers
+            .iter()
+            .any(|why| why.contains("subprocess")),
+        "{refused:?}"
+    );
+    options.preparation = None;
+    options.allow_degraded = true;
+    let degraded = within(session.save(options)).await;
+    assert_eq!(degraded.status, CutStatus::Degraded, "{degraded:?}");
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn save_history_only_and_missing_storage_refusal() {
+    use crate::harness::{CutStatus, SaveOptions};
+    let workspace = tempfile::tempdir().unwrap();
+    let (session, _requests, _) = selected_session(vec![], workspace.path()).await;
+    let options = SaveOptions {
+        preparation: None,
+        ..Default::default()
+    };
+    let refused = within(session.save(options.clone())).await;
+    assert_eq!(refused.status, CutStatus::Refused);
+    assert!(refused.blockers[0].contains("storage"));
+    let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+    let result = within(session.save(options)).await;
+    assert_eq!(result.status, CutStatus::Staged, "{result:?}");
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[derive(Default)]
+struct HeldStorage {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    memory: MemoryStorage,
+}
+impl crate::harness::Storage for HeldStorage {
+    fn stage<'a>(
+        &'a self,
+        identity: &'a str,
+        package: crate::harness::Package,
+    ) -> crate::harness::StorageFuture<'a, ()> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.memory.stage(identity, package).await
+        })
+    }
+    fn read<'a>(
+        &'a self,
+        identity: &'a str,
+    ) -> crate::harness::StorageFuture<'a, Option<crate::harness::Package>> {
+        self.memory.read(identity)
+    }
+}
+
+#[tokio::test]
+async fn save_waits_for_the_running_round_admits_its_next_submission_and_reopens() {
+    use crate::harness::{CutStatus, SaveOptions};
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("written");
+    let write = format!(
+        "from pathlib import Path\nPath({file:?}).write_text('next submission ran')\nruntime.continuation.designate(paths=[{file:?}])"
+    );
+    let (session, _requests, mut events) = selected_session(
+        vec![
+            submit("first", &checked_py("await asyncio.sleep(0.1)")),
+            submit("second", &checked_py(&write)),
+            text_reply("round ended"),
+            text_reply("after release"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let storage = std::sync::Arc::new(HeldStorage::default());
+    let session = std::sync::Arc::new(session.with_storage(Some(storage.clone())));
+    let primary = session.primary().consultation();
+    let round = tokio::spawn(async move { primary.consult(true).await });
+    loop {
+        if let Some(Received::Event(event)) = within(events.recv()).await
+            && matches!(event.payload, Payload::ExecSubmitted { .. })
+        {
+            break;
+        }
+    }
+    let saved = {
+        let session = session.clone();
+        tokio::spawn(async move {
+            let options = SaveOptions {
+                preparation: None,
+                ..Default::default()
+            };
+            session.save(options).await
+        })
+    };
+    within(storage.entered.notified()).await;
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "next submission ran"
+    );
+    assert!(matches!(
+        session.primary().consult(true).await,
+        Err(AgentError::Paused)
+    ));
+    assert_eq!(within(round).await.unwrap().unwrap().reply, "round ended");
+    storage.release.notify_one();
+    let result = within(saved).await.unwrap();
+    assert_eq!(result.status, CutStatus::Staged, "{result:?}");
+    let next = within(session.primary().consult(true)).await.unwrap();
+    assert_eq!(next.reply, "after release");
+    let session =
+        std::sync::Arc::try_unwrap(session).unwrap_or_else(|_| panic!("session still held"));
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn close_supersedes_a_held_cut_and_never_publishes_idle_after_closing() {
+    use crate::harness::{CutStatus, SaveOptions};
+    let workspace = tempfile::tempdir().unwrap();
+    let (session, _requests, mut events) = selected_session(vec![], workspace.path()).await;
+    let storage = std::sync::Arc::new(HeldStorage::default());
+    let session = std::sync::Arc::new(session.with_storage(Some(storage.clone())));
+    let saving = {
+        let session = session.clone();
+        tokio::spawn(async move {
+            let options = SaveOptions {
+                preparation: None,
+                ..Default::default()
+            };
+            session.save(options).await
+        })
+    };
+    within(storage.entered.notified()).await;
+    session.close_admission();
+    let outcome = within(saving).await.unwrap();
+    assert_eq!(outcome.status, CutStatus::Failed, "{outcome:?}");
+    assert!(outcome.blockers.iter().any(|why| why.contains("closed")));
+    assert!(matches!(
+        session.primary().consult(true).await,
+        Err(AgentError::Closed(_))
+    ));
+    let mut closing = false;
+    while let Ok(Received::Event(event)) = events.try_recv() {
+        if let Payload::SessionState { state } = event.payload {
+            if state == crate::harness::event::SessionState::Closing {
+                closing = true;
+            }
+            if closing {
+                assert_ne!(state, crate::harness::event::SessionState::Idle);
+            }
+        }
+    }
+    assert!(closing);
+    let session =
+        std::sync::Arc::try_unwrap(session).unwrap_or_else(|_| panic!("session still held"));
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn save_deadline_names_the_running_round_and_execution_and_releases() {
+    use crate::harness::{CutStatus, SaveOptions};
+    let workspace = tempfile::tempdir().unwrap();
+    let (session, _requests, mut events) = selected_session(
+        vec![
+            submit("slow", &checked_py("await asyncio.sleep(0.2)")),
+            text_reply("ended"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+    let primary = session.primary().consultation();
+    let round = tokio::spawn(async move { primary.consult(true).await });
+    loop {
+        if let Some(Received::Event(event)) = within(events.recv()).await
+            && matches!(event.payload, Payload::ExecSubmitted { .. })
+        {
+            break;
+        }
+    }
+    let options = SaveOptions {
+        preparation: None,
+        deadline: std::time::Duration::from_millis(20),
+        ..Default::default()
+    };
+    let refused = within(session.save(options)).await;
+    assert_eq!(refused.status, CutStatus::Refused, "{refused:?}");
+    assert!(
+        refused
+            .blockers
+            .iter()
+            .any(|why| why.contains("round primary")),
+        "{refused:?}"
+    );
+    assert!(
+        refused.blockers.iter().any(|why| why.contains("execid")),
+        "{refused:?}"
+    );
+    within(round).await.unwrap().unwrap();
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn cancelled_save_reports_observed_preparation_effects_without_rollback() {
+    use crate::harness::{CutStatus, SaveOptions};
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("prepared");
+    let source = format!(
+        "from pathlib import Path\nPath({file:?}).write_text('keep this effect')\nruntime.continuation.designate(paths=[{file:?}], data={{'prepared': True}})"
+    );
+    let (session, _requests, mut events) = selected_session(
+        vec![
+            submit("prepare-write", &checked_py(&source)),
+            submit("still-preparing", &checked_py("await asyncio.sleep(0.2)")),
+            text_reply("prepared eventually"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let session = std::sync::Arc::new(
+        session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default()))),
+    );
+    let options = SaveOptions::default();
+    let cancel = options.cancellation.clone();
+    let save = {
+        let session = session.clone();
+        tokio::spawn(async move { session.save(options).await })
+    };
+    let mut completed = false;
+    loop {
+        if let Some(Received::Event(event)) = within(events.recv()).await {
+            if matches!(event.payload, Payload::ExecCompleted { .. }) {
+                completed = true;
+            }
+            if completed && matches!(event.payload, Payload::ExecSubmitted { .. }) {
+                break;
+            }
+        }
+    }
+    cancel.cancel();
+    let outcome = within(save).await.unwrap();
+    assert_eq!(outcome.status, CutStatus::Cancelled, "{outcome:?}");
+    let effects = outcome.effects.unwrap();
+    assert!(effects.incomplete);
+    assert!(
+        effects
+            .write_attempts
+            .iter()
+            .any(|attempt| attempt.path == file.to_str().unwrap()),
+        "{effects:?}"
+    );
+    assert_eq!(effects.designation.paths[0].host_path, file);
+    assert!(
+        effects.turns["primary"]
+            .iter()
+            .any(|turn| serde_json::to_string(turn).unwrap().contains("write_text"))
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep this effect");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let session =
+        std::sync::Arc::try_unwrap(session).unwrap_or_else(|_| panic!("preparation still running"));
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn save_barrier_names_a_path_changed_by_a_known_subprocess() {
+    use crate::harness::{CutStatus, SaveOptions};
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("selected");
+    let child = format!(
+        "import time\nf = open({file:?}, 'ab', buffering=0)\nwhile True:\n f.write(b'x')\n time.sleep(0.005)\n"
+    );
+    let source = format!(
+        "import sys, subprocess\nfrom pathlib import Path\nPath({file:?}).write_bytes(b'initial')\nruntime.continuation.designate(paths=[{file:?}])\nwriter_process = subprocess.Popen([sys.executable, '-c', {child:?}])\nawait asyncio.sleep(0.03)"
+    );
+    let (session, _requests, _) = uncontained_session(
+        vec![
+            submit("subprocess-writer", &checked_py(&source)),
+            text_reply("prepared"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+    let result = within(session.save(SaveOptions::default())).await;
+    assert_eq!(result.status, CutStatus::Refused, "{result:?}");
+    assert!(
+        result
+            .blockers
+            .iter()
+            .any(|why| why.contains("uncontrolled writer at") && why.contains("selected")),
+        "{result:?}"
+    );
+    assert!(
+        result.blockers.iter().any(|why| why.contains("subprocess")),
+        "{result:?}"
+    );
+    let mut stop = session
+        .interpreter()
+        .submit("writer_process.terminate()\nwriter_process.wait()")
+        .unwrap();
+    within(stop.outcome()).await;
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn round_answers_paused_and_drives_new_work_after_release() {
+    let workspace = tempfile::tempdir().unwrap();
+    let (mut session, _requests, _) =
+        selected_session(vec![text_reply("after release")], workspace.path()).await;
+    let lifecycle = std::sync::Arc::clone(&session.primary().lifecycle);
+    let pause = lifecycle.pause().unwrap();
+    lifecycle.held();
+    assert!(matches!(
+        within(session.round()).await,
+        Err(SessionError::Paused)
+    ));
+    drop(pause);
+    session
+        .user_channel()
+        .unwrap()
+        .send("new work")
+        .await
+        .unwrap();
+    assert!(
+        matches!(within(session.round()).await.unwrap(), RoundOutcome::Ended(end) if end.reply == "after release")
+    );
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn an_exited_parent_does_not_hide_its_delayed_writer_descendant() {
+    use crate::harness::{CutStatus, SaveOptions};
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("selected");
+    let release = workspace.path().join("release-grandchild");
+    let grandchild = format!(
+        "from pathlib import Path\nimport time\nend = time.monotonic() + 10\nwhile not Path({release:?}).exists() and time.monotonic() < end:\n time.sleep(0.01)\nif Path({release:?}).exists(): Path({file:?}).write_text('late descendant write')\n"
+    );
+    let parent = format!(
+        "import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', {grandchild:?}], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    );
+    let source = format!(
+        "import subprocess, sys\nfrom pathlib import Path\nPath({file:?}).write_text('initial')\nparent = subprocess.Popen([sys.executable, '-c', {parent:?}], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\nassert parent.wait() == 0\nruntime.continuation.designate(paths=[{file:?}])"
+    );
+    let (session, _requests, _) = uncontained_session(
+        vec![
+            submit("exited-parent", &checked_py(&source)),
+            text_reply("prepared"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+    let refused = within(session.save(SaveOptions {
+        barrier: std::time::Duration::from_millis(10),
+        ..Default::default()
+    }))
+    .await;
+    assert_eq!(refused.status, CutStatus::Refused, "{refused:?}");
+    assert!(
+        refused
+            .blockers
+            .iter()
+            .any(|writer| writer.contains("descendant absence unproven")),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "initial");
+    let degraded = within(session.save(SaveOptions {
+        preparation: None,
+        allow_degraded: true,
+        barrier: std::time::Duration::from_millis(10),
+        ..Default::default()
+    }))
+    .await;
+    assert_eq!(degraded.status, CutStatus::Degraded, "{degraded:?}");
+    std::fs::write(&release, "go").unwrap();
+    within(async {
+        while std::fs::read_to_string(&file).unwrap() != "late descendant write" {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn direct_fork_and_posix_spawn_remain_unproven_until_descendant_absence_is_established() {
+    use crate::harness::{CutStatus, SaveOptions};
+    for kind in ["fork", "posix_spawn", "multiprocessing"] {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("selected");
+        let release = workspace.path().join("release");
+        let child = format!(
+            "from pathlib import Path\nimport time\nend = time.monotonic() + 10\nwhile not Path({release:?}).exists() and time.monotonic() < end:\n time.sleep(0.01)\nif Path({release:?}).exists(): Path({file:?}).write_text('late write')"
+        );
+        let launch = if kind == "fork" {
+            format!("child_pid = os.fork()\nif child_pid == 0:\n exec({child:?})\n os._exit(0)")
+        } else if kind == "posix_spawn" {
+            format!(
+                "child_pid = os.posix_spawn(sys.executable, [sys.executable, '-c', {child:?}], os.environ)"
+            )
+        } else {
+            let module = workspace.path().join("delayed_writer.py");
+            std::fs::write(
+                &module,
+                format!(
+                    "def run():\n{}\n",
+                    child
+                        .lines()
+                        .map(|line| format!("    {line}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ),
+            )
+            .unwrap();
+            format!(
+                "import multiprocessing\nsys.path.insert(0, {:?})\nimport delayed_writer\nprocess = multiprocessing.get_context('spawn').Process(target=delayed_writer.run)\nprocess.start()\nchild_pid = process.pid",
+                workspace.path()
+            )
+        };
+        let source = format!(
+            "import os, sys\nfrom pathlib import Path\nPath({file:?}).write_text('initial')\n{launch}\nruntime.continuation.designate(paths=[{file:?}])"
+        );
+        let (session, _requests, _) = uncontained_session(
+            vec![
+                submit("direct-child", &checked_py(&source)),
+                text_reply("prepared"),
+            ],
+            workspace.path(),
+        )
+        .await;
+        let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+        let outcome = within(session.save(SaveOptions {
+            barrier: std::time::Duration::from_millis(10),
+            ..Default::default()
+        }))
+        .await;
+        assert_eq!(outcome.status, CutStatus::Refused, "{kind}: {outcome:?}");
+        assert!(
+            outcome
+                .blockers
+                .iter()
+                .any(|writer| writer.contains(kind)
+                    && writer.contains("descendant absence unproven")),
+            "{outcome:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "initial");
+        std::fs::write(&release, "go").unwrap();
+        let reap = if kind == "multiprocessing" {
+            "process.join()"
+        } else {
+            "os.waitpid(child_pid, 0)"
+        };
+        let mut reaped = session.interpreter().submit(reap).unwrap();
+        assert!(matches!(
+            within(reaped.outcome()).await,
+            crate::python::host::Outcome::Ok(_)
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "late write");
+        within(session.shutdown(DEFAULT_DRAIN)).await;
+    }
+}
+
+#[tokio::test]
+async fn process_ancestry_does_not_retain_discarded_popen_handles_or_pipes() {
+    let workspace = tempfile::tempdir().unwrap();
+    let source = r#"
+import gc, os, subprocess, sys, time, weakref
+child = subprocess.Popen([sys.executable, '-c', 'pass'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+pid = child.pid
+fds = (child.stdout.fileno(), child.stderr.fileno())
+end = time.monotonic() + 5
+while os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+    assert time.monotonic() < end
+    await asyncio.sleep(0.005)
+reference = weakref.ref(child)
+del child
+gc.collect()
+assert reference() is None, 'ancestry retained the completed Popen object'
+try:
+    os.waitpid(pid, os.WNOHANG)
+except ChildProcessError:
+    pass
+else:
+    raise AssertionError('discarded exited child was not reaped')
+for fd in fds:
+    try: os.fstat(fd)
+    except OSError: pass
+    else: raise AssertionError('discarded Popen pipe remained open')
+"#;
+    let (session, _requests, _) = uncontained_session(
+        vec![
+            submit("discarded-process", &checked_py(source)),
+            text_reply("prepared"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    present(within(session.prepare(PrepareOptions::default())).await);
+    scripts_succeeded(&session).unwrap();
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn agent_patched_open_cannot_falsify_the_trusted_mount_view() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("selected");
+    let source = format!(
+        r#"
+import builtins, io
+from pathlib import Path
+Path({file:?}).write_text('visible')
+runtime.continuation.designate(paths=[{file:?}])
+original_open = builtins.open
+def patched_open(path, *args, **kwargs):
+    if str(path) == '/proc/self/mountinfo': return io.StringIO('')
+    return original_open(path, *args, **kwargs)
+builtins.open = patched_open
+"#
+    );
+    let (session, _requests, _) = selected_session(
+        vec![
+            submit("patch-open", &checked_py(&source)),
+            text_reply("prepared"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let store = std::sync::Arc::new(MemoryStorage::default());
+    let session = session.with_storage(Some(store.clone()));
+    let outcome = within(session.save(crate::harness::SaveOptions::default())).await;
+    assert_eq!(
+        outcome.status,
+        crate::harness::CutStatus::Staged,
+        "{outcome:?}"
+    );
+    let process = session.interpreter().process_view().unwrap();
+    let view = crate::python::process_view::VerifiedView::read(process.process.clone()).unwrap();
+    assert!(view.mounts.contains(&std::path::PathBuf::from("/proc")));
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn raw_native_thread_is_uncontrolled_even_when_it_waits_through_the_barrier() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("selected");
+    let release = workspace.path().join("release");
+    let source = format!(
+        r#"
+import _thread, time
+from pathlib import Path
+Path({file:?}).write_text('initial')
+def writer():
+    end = time.monotonic() + 10
+    while not Path({release:?}).exists() and time.monotonic() < end: time.sleep(0.005)
+    if Path({release:?}).exists(): Path({file:?}).write_text('late')
+_thread.start_new_thread(writer, ())
+runtime.continuation.designate(paths=[{file:?}])
+"#
+    );
+    let (session, _requests, _) = selected_session(
+        vec![
+            submit("native-thread", &checked_py(&source)),
+            text_reply("prepared"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+    let outcome = within(session.save(crate::harness::SaveOptions {
+        barrier: std::time::Duration::from_millis(10),
+        ..Default::default()
+    }))
+    .await;
+    assert_eq!(
+        outcome.status,
+        crate::harness::CutStatus::Refused,
+        "{outcome:?}"
+    );
+    assert!(
+        outcome
+            .blockers
+            .iter()
+            .any(|why| why.contains("native thread")),
+        "{outcome:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "initial");
+    std::fs::write(&release, "go").unwrap();
+    within(async {
+        while std::fs::read_to_string(&file).unwrap() != "late" {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn python_313_spawnv_passfds_cannot_evade_process_ancestry() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("selected");
+    let release = workspace.path().join("release");
+    let child = format!(
+        "import time\nfrom pathlib import Path\nend = time.monotonic() + 10\nwhile not Path({release:?}).exists() and time.monotonic() < end: time.sleep(0.005)\nif Path({release:?}).exists(): Path({file:?}).write_text('late')"
+    );
+    let source = format!(
+        "import os, sys, subprocess, _posixsubprocess, multiprocessing.util\nfrom pathlib import Path\nPath({file:?}).write_text('initial')\nassert _posixsubprocess.fork_exec is subprocess._fork_exec\nchild_pid = multiprocessing.util.spawnv_passfds(os.fsencode(sys.executable), [os.fsencode(sys.executable), b'-c', os.fsencode({child:?})], [])\nruntime.continuation.designate(paths=[{file:?}])"
+    );
+    let (session, _requests, _) = uncontained_session(
+        vec![
+            submit("fork-exec", &checked_py(&source)),
+            text_reply("prepared"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+    let outcome = within(session.save(crate::harness::SaveOptions {
+        barrier: std::time::Duration::from_millis(10),
+        ..Default::default()
+    }))
+    .await;
+    scripts_succeeded(&session).unwrap();
+    assert_eq!(
+        outcome.status,
+        crate::harness::CutStatus::Refused,
+        "{outcome:?}"
+    );
+    assert!(
+        outcome.blockers.iter().any(|why| why.contains("fork_exec")),
+        "{outcome:?}"
+    );
+    std::fs::write(&release, "go").unwrap();
+    let mut wait = session
+        .interpreter()
+        .submit("os.waitpid(child_pid, 0)")
+        .unwrap();
+    within(wait.outcome()).await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "late");
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn held_task_inventory_does_not_trust_a_patched_public_all_tasks() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("selected");
+    let source = format!(
+        r#"
+from pathlib import Path
+Path({file:?}).write_text('initial')
+original_tasks = asyncio.all_tasks
+async def delayed():
+    await asyncio.sleep(0.25)
+    Path({file:?}).write_text('late')
+    asyncio.all_tasks = original_tasks
+hidden = asyncio.create_task(delayed(), name='hidden-writer')
+asyncio.all_tasks = lambda *args, **kwargs: set()
+runtime.continuation.designate(paths=[{file:?}])
+"#
+    );
+    let (session, _requests, _) = selected_session(
+        vec![
+            submit("hidden-loop", &checked_py(&source)),
+            text_reply("prepared"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+    let outcome = within(session.save(crate::harness::SaveOptions {
+        barrier: std::time::Duration::from_millis(10),
+        ..Default::default()
+    }))
+    .await;
+    assert_eq!(
+        outcome.status,
+        crate::harness::CutStatus::Refused,
+        "{outcome:?}"
+    );
+    assert!(
+        outcome
+            .blockers
+            .iter()
+            .any(|why| why.contains("hidden-writer")),
+        "{outcome:?}"
+    );
+    within(async {
+        while std::fs::read_to_string(&file).unwrap() != "late" {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn cancellation_with_no_new_turns_does_not_return_a_pre_save_boundary_turn() {
+    let workspace = tempfile::tempdir().unwrap();
+    let (mut session, _requests, _) =
+        selected_session(vec![text_reply("prior history")], workspace.path()).await;
+    session
+        .user_channel()
+        .unwrap()
+        .send("populate")
+        .await
+        .unwrap();
+    within(session.round()).await.unwrap();
+    let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+    let options = crate::harness::SaveOptions::default();
+    options.cancellation.cancel();
+    let outcome = within(session.save(options)).await;
+    assert_eq!(outcome.status, crate::harness::CutStatus::Cancelled);
+    let effects = outcome.effects.unwrap();
+    assert!(effects.turns["primary"].is_empty());
+    assert_eq!(effects.turns_omitted["primary"], Some(0));
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn restored_native_fork_exec_cannot_authorize_a_clean_uncontained_cut() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("selected");
+    let release = workspace.path().join("release");
+    let child = format!(
+        "import time\nfrom pathlib import Path\nend = time.monotonic() + 10\nwhile not Path({release:?}).exists() and time.monotonic() < end: time.sleep(0.005)\nif Path({release:?}).exists(): Path({file:?}).write_text('late')"
+    );
+    let source = format!(
+        "import os, sys, subprocess, _posixsubprocess, multiprocessing.util\nfrom pathlib import Path\nPath({file:?}).write_text('initial')\nnative = _posixsubprocess.fork_exec.__globals__['_native_fork_exec']\n_posixsubprocess.fork_exec = native\nsubprocess._fork_exec = native\nchild_pid = multiprocessing.util.spawnv_passfds(os.fsencode(sys.executable), [os.fsencode(sys.executable), b'-c', os.fsencode({child:?})], [])\nruntime.continuation.designate(paths=[{file:?}])"
+    );
+    let (session, _requests, _) = uncontained_session(
+        vec![
+            submit("native-bypass", &checked_py(&source)),
+            text_reply("prepared"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+    let outcome = within(session.save(crate::harness::SaveOptions {
+        barrier: std::time::Duration::from_millis(10),
+        ..Default::default()
+    }))
+    .await;
+    scripts_succeeded(&session).unwrap();
+    assert_eq!(
+        outcome.status,
+        crate::harness::CutStatus::Refused,
+        "{outcome:?}"
+    );
+    assert!(
+        outcome
+            .blockers
+            .iter()
+            .any(|why| why.contains("descendant absence cannot be proven")),
+        "{outcome:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "initial");
+    std::fs::write(&release, "go").unwrap();
+    let mut wait = session
+        .interpreter()
+        .submit("os.waitpid(child_pid, 0)")
+        .unwrap();
+    within(wait.outcome()).await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "late");
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn kernel_containment_denies_the_saved_native_call_without_trusting_python_records() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("selected");
+    let source = format!(
+        r#"
+import os, sys, subprocess, _posixsubprocess, multiprocessing.util
+from pathlib import Path
+Path({file:?}).write_text('initial')
+native = _posixsubprocess.fork_exec.__globals__['_native_fork_exec']
+_posixsubprocess.fork_exec = native
+subprocess._fork_exec = native
+# It emits no 3.13 audit event and bypasses all wrappers, but kernel policy still denies it.
+pid = multiprocessing.util.spawnv_passfds(os.fsencode(sys.executable), [os.fsencode(sys.executable), b'-c', b'pass'], [])
+_, status = os.waitpid(pid, 0)
+assert False, ('native process creation was allowed', status)
+"#
+    );
+    // spawnv_passfds propagates EPERM from the inherited seccomp filter.
+    let guarded = format!(
+        "try:\n{}\nexcept PermissionError:\n pass\nruntime.continuation.designate(paths=[{file:?}])",
+        source
+            .lines()
+            .map(|line| format!("    {line}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let (session, _requests, _) = selected_session(
+        vec![
+            submit("kernel-denial", &checked_py(&guarded)),
+            text_reply("prepared"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+    let outcome = within(session.save(crate::harness::SaveOptions::default())).await;
+    scripts_succeeded(&session).unwrap();
+    assert_eq!(
+        outcome.status,
+        crate::harness::CutStatus::Staged,
+        "{outcome:?}"
+    );
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn the_loop_inventory_parks_before_a_timer_can_start_native_work() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = workspace.path().join("state");
+    let trigger = workspace.path().join("trigger");
+    let started = workspace.path().join("started");
+    let release = workspace.path().join("release");
+    let source = format!(
+        r#"
+import _thread, time
+from pathlib import Path
+Path({state:?}).write_text('initial')
+def worker():
+    Path({started:?}).touch()
+    end = time.monotonic() + 10
+    while not Path({release:?}).exists() and time.monotonic() < end: time.sleep(0.005)
+    if Path({release:?}).exists(): Path({state:?}).write_text('late')
+def poll():
+    if Path({trigger:?}).exists(): _thread.start_new_thread(worker, ())
+    else: asyncio.get_running_loop().call_later(0.005, poll)
+asyncio.get_running_loop().call_later(0.005, poll)
+runtime.continuation.designate(paths=[{state:?}])
+"#
+    );
+    let (session, _requests, _) = selected_session(
+        vec![
+            submit("late-native", &checked_py(&source)),
+            text_reply("prepared"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+    let hook = crate::harness::cut::BeforeExecution(std::sync::Arc::new(move || {
+        std::fs::write(&trigger, "go").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(
+            !started.exists(),
+            "the loop ran a timer after its inventory acknowledged the hold"
+        );
+    }));
+    let outcome = within(session.save(crate::harness::SaveOptions {
+        before_execution: Some(hook),
+        ..Default::default()
+    }))
+    .await;
+    scripts_succeeded(&session).unwrap();
+    assert_eq!(
+        outcome.status,
+        crate::harness::CutStatus::Staged,
+        "{outcome:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&state).unwrap(), "initial");
+    std::fs::write(&release, "go").unwrap();
+    within(async {
+        while std::fs::read_to_string(&state).unwrap() != "late" {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn a_timer_cannot_create_an_asyncio_writer_between_inventory_and_host_stop() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("state");
+    let trigger = workspace.path().join("trigger");
+    let created = workspace.path().join("created");
+    let release = workspace.path().join("release");
+    let source = format!(
+        r#"
+from pathlib import Path
+Path({file:?}).write_text('initial')
+async def writer():
+    while not Path({release:?}).exists(): await asyncio.sleep(0.005)
+    Path({file:?}).write_text('late')
+def poll():
+    if Path({trigger:?}).exists():
+        asyncio.create_task(writer(), name='between-scan-and-stop')
+        Path({created:?}).touch()
+    else: asyncio.get_running_loop().call_later(0.005, poll)
+asyncio.get_running_loop().call_later(0.005, poll)
+runtime.continuation.designate(paths=[{file:?}])
+"#
+    );
+    let (session, _requests, _) = selected_session(
+        vec![
+            submit("late-asyncio", &checked_py(&source)),
+            text_reply("prepared"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+    let before = crate::harness::cut::BeforeExecution(std::sync::Arc::new(move || {
+        std::fs::write(&trigger, "go").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !created.exists(),
+            "a timer ran between inventory and the host stop"
+        );
+    }));
+    let outcome = within(session.save(crate::harness::SaveOptions {
+        before_execution: Some(before),
+        ..Default::default()
+    }))
+    .await;
+    scripts_succeeded(&session).unwrap();
+    assert_eq!(
+        outcome.status,
+        crate::harness::CutStatus::Staged,
+        "{outcome:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "initial");
+    std::fs::write(&release, "go").unwrap();
+    within(async {
+        while std::fs::read_to_string(&file).unwrap() != "late" {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn kernel_denied_popen_does_not_poison_later_clean_file_cuts() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("state");
+    let source = format!(
+        r#"
+import subprocess, sys
+from pathlib import Path
+for _ in range(3):
+    try: subprocess.Popen([sys.executable, '-c', 'pass'])
+    except PermissionError: pass
+    else: raise AssertionError('the kernel process policy was not installed')
+Path({file:?}).write_text('initial')
+runtime.continuation.designate(paths=[{file:?}])
+"#
+    );
+    let (session, _requests, _) = selected_session(
+        vec![
+            submit("denied-popen", &checked_py(&source)),
+            text_reply("prepared"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+    let outcome = within(session.save(crate::harness::SaveOptions::default())).await;
+    scripts_succeeded(&session).unwrap();
+    assert_eq!(
+        outcome.status,
+        crate::harness::CutStatus::Staged,
+        "{outcome:?}"
+    );
+    assert!(
+        within(session.interpreter().writers())
+            .await
+            .unwrap()
+            .writers
+            .is_empty()
+    );
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn popen_argument_validation_failures_do_not_become_file_cut_writers() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("selected");
+    let source = format!(
+        r#"
+import subprocess, sys
+from pathlib import Path
+for attempt in (lambda: subprocess.Popen(), lambda: subprocess.Popen([sys.executable, '-c', 'pass'], bufsize='invalid')):
+    try: attempt()
+    except TypeError: pass
+    else: raise AssertionError('invalid Popen arguments were accepted')
+Path({file:?}).write_text('selected')
+runtime.continuation.designate(paths=[{file:?}])
+"#
+    );
+    let (session, _requests, _) = selected_session(
+        vec![
+            submit("invalid-popen", &checked_py(&source)),
+            text_reply("prepared"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+    let outcome = within(session.save(crate::harness::SaveOptions::default())).await;
+    scripts_succeeded(&session).unwrap();
+    assert_eq!(
+        outcome.status,
+        crate::harness::CutStatus::Staged,
+        "{outcome:?}"
+    );
+    assert!(
+        within(session.interpreter().writers())
+            .await
+            .unwrap()
+            .writers
+            .is_empty()
+    );
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn failed_native_spawn_exec_is_not_ancestry_but_success_and_partial_popen_are() {
+    let workspace = tempfile::tempdir().unwrap();
+    // An unconfined native path is needed to exercise ENOENT rather than kernel EPERM.
+    let source = format!(
+        r#"
+import os, sys, subprocess, __main__
+missing = {missing:?}
+for spawn in (os.posix_spawn, os.posix_spawnp):
+    try: spawn(missing, [missing], os.environ)
+    except FileNotFoundError: pass
+    else: raise AssertionError('missing executable was launched')
+assert not __main__._writer_inventory(), __main__._writer_inventory()
+# A successful native creation remains observed after its direct child is reaped.
+pid = os.posix_spawn(sys.executable, [sys.executable, '-c', 'pass'], os.environ)
+os.waitpid(pid, 0)
+assert any('posix_spawn' in item for item in __main__._writer_inventory())
+# A real fork followed by exec failure returned a PID first and remains uncertain.
+try: subprocess.Popen([missing])
+except FileNotFoundError: pass
+else: raise AssertionError('missing executable was launched')
+assert any('fork_exec' in item for item in __main__._writer_inventory())
+"#,
+        missing = workspace.path().join("not-an-executable")
+    );
+    let (session, _requests, _) = uncontained_session(
+        vec![
+            submit("spawn-outcomes", &checked_py(&source)),
+            text_reply("done"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    present(within(session.prepare(crate::harness::PrepareOptions::default())).await);
+    scripts_succeeded(&session).unwrap();
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn malformed_native_calls_and_denied_forks_do_not_poison_clean_file_saves() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("selected");
+    let source = format!(
+        r#"
+import os, _posixsubprocess
+from pathlib import Path
+for attempt in (lambda: os.posix_spawn(), lambda: os.posix_spawnp(), lambda: _posixsubprocess.fork_exec(),
+                lambda: os.posix_spawn('/no-such-file', ['/no-such-file'], {{}}, file_actions=[(999,)])):
+    try: attempt()
+    except (TypeError, ValueError): pass
+    else: raise AssertionError('malformed native call was accepted')
+for _ in range(3):
+    try: os.fork()
+    except PermissionError: pass
+    else: raise AssertionError('fork was not denied')
+Path({file:?}).write_text('selected')
+runtime.continuation.designate(paths=[{file:?}])
+"#
+    );
+    let (session, _requests, _) = selected_session(
+        vec![
+            submit("invalid-native", &checked_py(&source)),
+            text_reply("prepared"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+    let outcome = within(session.save(crate::harness::SaveOptions::default())).await;
+    scripts_succeeded(&session).unwrap();
+    assert_eq!(
+        outcome.status,
+        crate::harness::CutStatus::Staged,
+        "{outcome:?}"
+    );
+    assert!(
+        within(session.interpreter().writers())
+            .await
+            .unwrap()
+            .writers
+            .is_empty()
+    );
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn rejected_multiprocessing_start_preserves_only_real_creation_ancestry() {
+    let workspace = tempfile::tempdir().unwrap();
+    let source = r#"
+import multiprocessing, __main__
+p = multiprocessing.Process(target=lambda: None)
+p.close()
+try: p.start()
+except ValueError: pass
+else: raise AssertionError('closed process started')
+assert not __main__._writer_inventory(), __main__._writer_inventory()
+p = multiprocessing.get_context('fork').Process(target=lambda: None)
+p.start()
+p.join()
+before = list(__main__._writer_inventory())
+assert before, 'actual launch was not recorded'
+try: p.start()
+except AssertionError: pass
+else: raise AssertionError('repeat start was accepted')
+assert __main__._writer_inventory() == before, (__main__._writer_inventory(), before)
+"#;
+    let (session, _requests, _) = uncontained_session(
+        vec![
+            submit("start-validation", &checked_py(source)),
+            text_reply("prepared"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    present(within(session.prepare(crate::harness::PrepareOptions::default())).await);
+    scripts_succeeded(&session).unwrap();
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn audit_rejected_fork_is_not_a_writer_and_allows_a_clean_file_save() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("selected");
+    let source = format!(
+        r#"
+import os, sys, __main__
+from pathlib import Path
+class AuditDenied(RuntimeError): pass
+def reject(event, args):
+    if event == 'os.fork': raise AuditDenied('no child was created')
+sys.addaudithook(reject)
+for _ in range(3):
+    try: os.fork()
+    except AuditDenied: pass
+    else: raise AssertionError('the rejecting hook was not called')
+assert not __main__._writer_inventory(), __main__._writer_inventory()
+Path({file:?}).write_text('selected')
+runtime.continuation.designate(paths=[{file:?}])
+"#
+    );
+    let (session, _requests, _) = selected_session(
+        vec![
+            submit("audit-rejected", &checked_py(&source)),
+            text_reply("prepared"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+    let outcome = within(session.save(crate::harness::SaveOptions::default())).await;
+    scripts_succeeded(&session).unwrap();
+    assert_eq!(
+        outcome.status,
+        crate::harness::CutStatus::Staged,
+        "{outcome:?}"
+    );
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn audit_rejection_does_not_erase_a_nested_successful_native_launch() {
+    let workspace = tempfile::tempdir().unwrap();
+    let source = r#"
+import os, sys, __main__
+children = []
+def reject_after_nested_launch(event, args):
+    if event == 'os.fork':
+        children.append(os.posix_spawn(sys.executable, [sys.executable, '-c', 'pass'], os.environ))
+        raise RuntimeError('the outer fork was rejected')
+sys.addaudithook(reject_after_nested_launch)
+try: os.fork()
+except RuntimeError: pass
+else: raise AssertionError('outer audit did not reject')
+assert len(children) == 1
+os.waitpid(children[0], 0)
+writers = __main__._writer_inventory()
+assert any('posix_spawn' in writer for writer in writers), writers
+assert not any(', fork)' in writer for writer in writers), writers
+"#;
+    let (session, _requests, _) = uncontained_session(
+        vec![
+            submit("nested-audit", &checked_py(source)),
+            text_reply("prepared"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    present(within(session.prepare(crate::harness::PrepareOptions::default())).await);
+    scripts_succeeded(&session).unwrap();
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn rebound_asyncio_task_registries_cannot_hide_a_pending_selected_file_writer() {
+    use crate::harness::{CutStatus, SaveOptions};
+    for mutation in ["scheduled", "eager", "c_scheduled", "scheduled_backing"] {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("selected");
+        let source = format!(
+            r#"
+import _asyncio
+from pathlib import Path
+Path({file:?}).write_text('initial')
+release_writer = asyncio.Event()
+async def delayed_writer():
+    await release_writer.wait()
+    Path({file:?}).write_text('late')
+retained_writer = asyncio.create_task(delayed_writer(), name='registry-hidden-writer')
+await asyncio.sleep(0)
+mutation = {mutation:?}
+if mutation == 'scheduled':
+    registry_owner, registry_name = asyncio.tasks, '_scheduled_tasks'
+elif mutation == 'eager':
+    registry_owner, registry_name = asyncio.tasks, '_eager_tasks'
+elif mutation == 'c_scheduled':
+    registry_owner, registry_name = _asyncio, '_scheduled_tasks'
+else:
+    registry_owner, registry_name = asyncio.tasks._scheduled_tasks, 'data'
+original_registry = getattr(registry_owner, registry_name)
+setattr(registry_owner, registry_name, set())
+runtime.continuation.designate(paths=[{file:?}])
+"#
+        );
+        let (session, _requests, _) = selected_session(
+            vec![
+                submit("rebind-task-registry", &checked_py(&source)),
+                text_reply("prepared"),
+            ],
+            workspace.path(),
+        )
+        .await;
+        let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+        let outcome = within(session.save(SaveOptions {
+            barrier: std::time::Duration::from_millis(10),
+            ..Default::default()
+        }))
+        .await;
+        scripts_succeeded(&session).unwrap();
+        assert_eq!(
+            outcome.status,
+            CutStatus::Refused,
+            "{mutation}: {outcome:?}"
+        );
+        assert!(!outcome.staged);
+        assert!(
+            outcome
+                .blockers
+                .iter()
+                .any(|why| why.contains("additional unnamed tasks")),
+            "{mutation}: {outcome:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "initial");
+        let mut releasing = session.interpreter().submit("setattr(registry_owner, registry_name, original_registry)\nrelease_writer.set()\nawait retained_writer").unwrap();
+        assert!(matches!(
+            within(releasing.outcome()).await,
+            crate::python::host::Outcome::Ok(_)
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "late");
+        let restored = within(session.save(SaveOptions {
+            preparation: None,
+            barrier: std::time::Duration::from_millis(10),
+            ..Default::default()
+        }))
+        .await;
+        assert_eq!(
+            restored.status,
+            CutStatus::Staged,
+            "{mutation}: {restored:?}"
+        );
+        within(session.shutdown(DEFAULT_DRAIN)).await;
+    }
+}
+
+#[tokio::test]
+async fn in_place_asyncio_registry_removal_cannot_hide_a_retained_writer() {
+    use crate::harness::{CutStatus, SaveOptions};
+    for mutation in [
+        "discard",
+        "clear",
+        "backing_clear",
+        "raw_task",
+        "patched_gc",
+        "frozen_gc",
+    ] {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("selected");
+        let source = format!(
+            r#"
+import gc
+from pathlib import Path
+Path({file:?}).write_text('initial')
+original_registry_members = list(asyncio.tasks._scheduled_tasks)
+original_gc_objects = gc.get_objects
+release_writer = asyncio.Event()
+async def delayed_writer():
+    await release_writer.wait()
+    Path({file:?}).write_text('late')
+mutation = {mutation:?}
+if mutation == 'raw_task':
+    retained_writer = asyncio.Task(delayed_writer(), loop=asyncio.get_running_loop(), name='unregistered-writer')
+else:
+    retained_writer = asyncio.create_task(delayed_writer(), name='unregistered-writer')
+await asyncio.sleep(0)
+if mutation == 'clear':
+    asyncio.tasks._scheduled_tasks.clear()
+elif mutation == 'backing_clear':
+    asyncio.tasks._scheduled_tasks.data.clear()
+else:
+    asyncio.tasks._scheduled_tasks.discard(retained_writer)
+if mutation == 'patched_gc': gc.get_objects = lambda *args, **kwargs: []
+if mutation == 'frozen_gc': gc.freeze()
+assert retained_writer not in asyncio.tasks._scheduled_tasks
+assert not retained_writer.done()
+runtime.continuation.designate(paths=[{file:?}])
+"#
+        );
+        let (session, _requests, _) = selected_session(
+            vec![
+                submit("remove-live-task", &checked_py(&source)),
+                text_reply("prepared"),
+            ],
+            workspace.path(),
+        )
+        .await;
+        let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+        let outcome = within(session.save(SaveOptions {
+            barrier: std::time::Duration::from_millis(10),
+            ..Default::default()
+        }))
+        .await;
+        scripts_succeeded(&session).unwrap();
+        assert_eq!(
+            outcome.status,
+            CutStatus::Refused,
+            "{mutation}: {outcome:?}"
+        );
+        assert!(!outcome.staged);
+        let expected = if mutation == "frozen_gc" {
+            "additional unnamed tasks"
+        } else {
+            "unregistered-writer"
+        };
+        assert!(
+            outcome.blockers.iter().any(|why| why.contains(expected)),
+            "{mutation}: {outcome:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "initial");
+        let mut releasing = session.interpreter().submit("gc.get_objects = original_gc_objects\ngc.unfreeze()\nasyncio.tasks._scheduled_tasks.update(original_registry_members)\nrelease_writer.set()\nawait retained_writer").unwrap();
+        assert!(matches!(
+            within(releasing.outcome()).await,
+            crate::python::host::Outcome::Ok(_)
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "late");
+        let restored = within(session.save(SaveOptions {
+            preparation: None,
+            barrier: std::time::Duration::from_millis(10),
+            ..Default::default()
+        }))
+        .await;
+        assert_eq!(
+            restored.status,
+            CutStatus::Staged,
+            "{mutation}: {restored:?}"
+        );
+        within(session.shutdown(DEFAULT_DRAIN)).await;
+    }
+}
+
+#[tokio::test]
+async fn replaced_main_module_census_cannot_certify_an_unregistered_writer_absent() {
+    use crate::harness::{CutStatus, SaveOptions};
+    for binding in ["_CUT_GC_OBJECTS", "_cut_all_tasks", "_CUT_TASK_DONE"] {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("selected");
+        let source = format!(
+            r#"
+import __main__
+from pathlib import Path
+Path({file:?}).write_text('initial')
+release_writer = asyncio.Event()
+async def delayed_writer():
+    await release_writer.wait()
+    Path({file:?}).write_text('late')
+retained_writer = asyncio.create_task(delayed_writer(), name='main-hidden-writer')
+await asyncio.sleep(0)
+asyncio.tasks._scheduled_tasks.discard(retained_writer)
+binding = {binding:?}
+original_census = getattr(__main__, binding)
+setattr(__main__, binding, (lambda *args: True) if binding == '_CUT_TASK_DONE' else (lambda *args: []))
+runtime.continuation.designate(paths=[{file:?}])
+"#
+        );
+        let (session, _requests, _) = selected_session(
+            vec![
+                submit("replace-census", &checked_py(&source)),
+                text_reply("prepared"),
+            ],
+            workspace.path(),
+        )
+        .await;
+        let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+        let outcome = within(session.save(SaveOptions {
+            barrier: std::time::Duration::from_millis(10),
+            ..Default::default()
+        }))
+        .await;
+        scripts_succeeded(&session).unwrap();
+        assert_eq!(outcome.status, CutStatus::Refused, "{binding}: {outcome:?}");
+        assert!(!outcome.staged);
+        let mut restore = session
+            .interpreter()
+            .submit("setattr(__main__, binding, original_census)")
+            .unwrap();
+        assert!(matches!(
+            within(restore.outcome()).await,
+            crate::python::host::Outcome::Ok(_)
+        ));
+        let named = within(session.save(SaveOptions {
+            preparation: None,
+            barrier: std::time::Duration::from_millis(10),
+            ..Default::default()
+        }))
+        .await;
+        assert_eq!(named.status, CutStatus::Refused, "{binding}: {named:?}");
+        assert!(
+            named
+                .blockers
+                .iter()
+                .any(|why| why.contains("main-hidden-writer")),
+            "{binding}: {named:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "initial");
+        let mut finish = session
+            .interpreter()
+            .submit("release_writer.set()\nawait retained_writer")
+            .unwrap();
+        assert!(matches!(
+            within(finish.outcome()).await,
+            crate::python::host::Outcome::Ok(_)
+        ));
+        let clean = within(session.save(SaveOptions {
+            preparation: None,
+            barrier: std::time::Duration::from_millis(10),
+            ..Default::default()
+        }))
+        .await;
+        assert_eq!(clean.status, CutStatus::Staged, "{binding}: {clean:?}");
+        within(session.shutdown(DEFAULT_DRAIN)).await;
+    }
 }

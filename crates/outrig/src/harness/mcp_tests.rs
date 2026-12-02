@@ -1277,6 +1277,46 @@ async fn a_pause_given_up_on_is_resumed() {
     stop(session).await;
 }
 
+/// A freeze that failed may have taken all the same. The resume after it reads whether the
+/// container is frozen and thaws it; while that cannot be proven, the resume fails and the
+/// services' calls stay held.
+#[tokio::test]
+async fn a_resume_after_a_failed_freeze_resumes_only_what_it_proves_thawed() {
+    let fakes = Fakes::default();
+    let fake = fakes.of("mcp-side");
+    let (session, _events) = placed(
+        &fakes,
+        builder().mcp("side", McpServiceSpec::sidecar(sidecar(&[]))),
+    )
+    .await;
+    let mcp = session.mcp().clone();
+    fake.fail_freeze_after_taking("the engine answered after it paused");
+    let paused = mcp
+        .quiesce("side", Quiesce::Pause, Duration::from_secs(1))
+        .await;
+    assert!(
+        matches!(&paused, QuiesceOutcome::Uncontrolled { why } if why.contains("did not freeze")),
+        "{paused:?}"
+    );
+    assert!(fake.frozen.load(Ordering::SeqCst));
+    fake.fail_thaw("the engine is gone");
+    fake.fail_paused("the engine is gone");
+    let unproven = mcp.resume("side").await.unwrap_err();
+    assert!(unproven.contains("could not be read"), "{unproven}");
+    assert_eq!(
+        output(&session, "err(side.echo, text='x')").await,
+        "refused paused paused None\n"
+    );
+    fake.mend();
+    assert_eq!(mcp.resume("side").await, Ok(vec!["side".to_string()]));
+    assert!(!fake.frozen.load(Ordering::SeqCst), "resumed while frozen");
+    assert_eq!(
+        output(&session, "print(side.echo(text='back').content[0].text)").await,
+        "back\n"
+    );
+    stop(session).await;
+}
+
 /// A stop the owner gives up on part-way -- its container still stopping -- runs to its end all
 /// the same: the service is stopped, and a resume says so rather than reopening it.
 #[tokio::test]
@@ -1792,4 +1832,669 @@ fn the_configured_budget_is_the_default_policys() {
         Duration::from_secs(9),
         "the owner's policy wins"
     );
+}
+
+#[tokio::test]
+async fn save_quiesces_a_sidecar_writer_without_an_active_rpc_and_resumes_it() {
+    check_cut_writer(false).await;
+}
+
+#[tokio::test]
+async fn save_quiesces_a_writer_mounted_through_an_absolute_symlink_alias() {
+    check_cut_writer(true).await;
+}
+
+async fn check_cut_writer(aliased: bool) {
+    use super::{CutStatus, SaveOptions, Storage};
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("selected");
+    std::fs::write(&file, b"start").unwrap();
+    let fakes = Fakes::default();
+    let fake = fakes.of("mcp-writer");
+    let store = Arc::new(super::cut::MemoryStorage::default());
+    let alias_root = tempfile::tempdir().unwrap();
+    let alias = alias_root.path().join("mount-alias");
+    std::os::unix::fs::symlink(workspace.path(), &alias).unwrap();
+    let mount_source = if aliased {
+        alias.as_path()
+    } else {
+        workspace.path()
+    };
+    if aliased {
+        assert!(!file.starts_with(&alias));
+    }
+    let declared = sidecar(&[]).with_mount(crate::MountSpec::new(
+        mount_source,
+        "/data",
+        crate::config::MountAccess::ReadWrite,
+    ));
+    let (session, _events) = placed(
+        &fakes,
+        builder()
+            .host_workspace(workspace.path())
+            .host_no_children()
+            .storage(store.clone())
+            .mcp("writer", McpServiceSpec::sidecar(declared)),
+    )
+    .await;
+    output(
+        &session,
+        &format!("runtime.continuation.designate(paths=[{:?}])", file),
+    )
+    .await;
+    let stop_writing = CancellationToken::new();
+    let writer = {
+        let fake = fake.clone();
+        let file = file.clone();
+        let stop = stop_writing.clone();
+        tokio::spawn(async move {
+            use std::io::Write;
+            while !stop.is_cancelled() {
+                if !fake.frozen.load(Ordering::SeqCst) {
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&file)
+                        .unwrap()
+                        .write_all(b"x")
+                        .unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    let mut options = SaveOptions {
+        preparation: None,
+        ..Default::default()
+    };
+    let result = within(session.save(options.clone())).await;
+    assert_eq!(result.status, CutStatus::Staged, "{result:?}");
+    assert_eq!(fake.freezes(), 1);
+    assert_eq!(fake.thaws(), 1);
+    let package = store
+        .read(result.identity.as_ref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let captured = package.file(&file).unwrap().to_vec();
+    assert!(
+        package
+            .manifest()
+            .quiesced
+            .iter()
+            .any(|writer| writer.contains("writer"))
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(std::fs::metadata(&file).unwrap().len() > captured.len() as u64);
+    assert_eq!(package.file(&file), Some(captured.as_slice()));
+    let paused = session
+        .mcp()
+        .quiesce("writer", Quiesce::Pause, Duration::from_secs(1))
+        .await;
+    assert!(matches!(paused, QuiesceOutcome::Quiesced { .. }));
+    let thaws = fake.thaws();
+    let already_paused = within(session.save(options.clone())).await;
+    assert_eq!(
+        already_paused.status,
+        CutStatus::Staged,
+        "{already_paused:?}"
+    );
+    assert_eq!(
+        fake.thaws(),
+        thaws,
+        "a save must not resume the owner's pause"
+    );
+    assert!(fake.frozen.load(Ordering::SeqCst));
+    session.mcp().resume("writer").await.unwrap();
+    fake.fail_freeze("cannot control the writer");
+    let refused = within(session.save(options.clone())).await;
+    assert_eq!(refused.status, CutStatus::Refused, "{refused:?}");
+    assert!(
+        refused.blockers.iter().any(|why| why.contains("writer")),
+        "{refused:?}"
+    );
+    options.allow_degraded = true;
+    let degraded = within(session.save(options)).await;
+    assert_eq!(degraded.status, CutStatus::Degraded, "{degraded:?}");
+    assert!(
+        degraded.blockers.iter().any(|why| why.contains("writer")),
+        "{degraded:?}"
+    );
+    stop_writing.cancel();
+    within(writer).await.unwrap();
+    stop(session).await;
+}
+
+#[derive(Default)]
+struct CutStorage {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    staged: std::sync::atomic::AtomicBool,
+}
+impl super::Storage for CutStorage {
+    fn stage<'a>(&'a self, _: &'a str, _: super::Package) -> super::StorageFuture<'a, ()> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.staged.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+    fn read<'a>(&'a self, _: &'a str) -> super::StorageFuture<'a, Option<super::Package>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+#[tokio::test]
+async fn owner_resume_waits_for_the_cut_lease_even_for_a_preexisting_pause() {
+    for (owner_paused, abandon) in [(false, false), (true, false), (false, true), (true, true)] {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("selected");
+        std::fs::write(&file, "unchanged").unwrap();
+        let fakes = Fakes::default();
+        let fake = fakes.of("mcp-writer");
+        let storage = Arc::new(CutStorage::default());
+        let declared = sidecar(&[]).with_mount(crate::MountSpec::new(
+            workspace.path(),
+            "/data",
+            crate::config::MountAccess::ReadWrite,
+        ));
+        let (session, _events) = placed(
+            &fakes,
+            builder()
+                .host_workspace(workspace.path())
+                .host_no_children()
+                .storage(storage.clone())
+                .mcp("writer", McpServiceSpec::sidecar(declared)),
+        )
+        .await;
+        output(
+            &session,
+            &format!("runtime.continuation.designate(paths=[{file:?}])"),
+        )
+        .await;
+        if owner_paused {
+            assert!(matches!(
+                session
+                    .mcp()
+                    .quiesce("writer", Quiesce::Pause, Duration::from_secs(1))
+                    .await,
+                QuiesceOutcome::Quiesced { .. }
+            ));
+        }
+        let session = Arc::new(session);
+        let cancellation = super::SaveCancellation::new();
+        let saving = {
+            let session = session.clone();
+            let cancellation = cancellation.clone();
+            tokio::spawn(async move {
+                session
+                    .save(super::SaveOptions {
+                        preparation: None,
+                        cancellation,
+                        ..Default::default()
+                    })
+                    .await
+            })
+        };
+        within(storage.entered.notified()).await;
+        assert!(fake.frozen.load(Ordering::SeqCst));
+        let mut resumed = {
+            let mcp = session.mcp().clone();
+            let storage = storage.clone();
+            tokio::spawn(async move {
+                let result = mcp.resume("writer").await;
+                assert!(
+                    abandon || storage.staged.load(Ordering::SeqCst),
+                    "the owner thawed a writer before staging completed"
+                );
+                result
+            })
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut resumed)
+                .await
+                .is_err()
+        );
+        assert!(fake.frozen.load(Ordering::SeqCst));
+        if abandon {
+            cancellation.cancel();
+        } else {
+            storage.release.notify_one();
+        }
+        let result = within(saving).await.unwrap();
+        assert_eq!(
+            result.status,
+            if abandon {
+                super::CutStatus::Cancelled
+            } else {
+                super::CutStatus::Staged
+            },
+            "{result:?}"
+        );
+        within(resumed).await.unwrap().unwrap();
+        let session = Arc::try_unwrap(session).unwrap_or_else(|_| panic!("session still borrowed"));
+        stop(session).await;
+    }
+}
+
+#[tokio::test]
+async fn cancelled_cut_keeps_rounds_paused_until_thaw_finishes_even_past_the_deadline() {
+    for finish_thaw in [true, false] {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("selected");
+        std::fs::write(&file, "bytes").unwrap();
+        let fakes = Fakes::default();
+        let fake = fakes.of("mcp-writer");
+        let gate = Arc::new(tokio::sync::Notify::new());
+        fake.hold_thaw(gate.clone());
+        let storage = Arc::new(super::cut::MemoryStorage::default());
+        let declared = sidecar(&[]).with_mount(crate::MountSpec::new(
+            workspace.path(),
+            "/data",
+            crate::config::MountAccess::ReadWrite,
+        ));
+        let (session, _events) = placed(
+            &fakes,
+            builder()
+                .host_workspace(workspace.path())
+                .host_no_children()
+                .storage(storage)
+                .mcp("writer", McpServiceSpec::sidecar(declared)),
+        )
+        .await;
+        output(
+            &session,
+            &format!("runtime.continuation.designate(paths=[{file:?}])"),
+        )
+        .await;
+        let cancellation = super::SaveCancellation::new();
+        let options = super::SaveOptions {
+            preparation: None,
+            cancellation: cancellation.clone(),
+            deadline: Duration::from_millis(700),
+            barrier: Duration::from_millis(10),
+            ..Default::default()
+        };
+        let end = tokio::time::Instant::now() + options.deadline;
+        let session = Arc::new(session);
+        let saving = {
+            let session = session.clone();
+            tokio::spawn(async move { session.save(options).await })
+        };
+        within(fake.thaw_started.notified()).await;
+        cancellation.cancel();
+        let outcome = within(saving).await.unwrap();
+        assert_eq!(outcome.status, super::CutStatus::Cancelled);
+        assert!(
+            outcome.staged,
+            "staging confirmation was lost during release cancellation"
+        );
+        let mut session =
+            Arc::try_unwrap(session).unwrap_or_else(|_| panic!("session still borrowed"));
+        assert!(matches!(
+            session.round().await,
+            Err(super::SessionError::Paused)
+        ));
+        if finish_thaw {
+            gate.notify_one();
+            within(async {
+                while fake.frozen.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+        } else {
+            tokio::time::sleep_until(end + Duration::from_millis(30)).await;
+            assert!(fake.frozen.load(Ordering::SeqCst));
+            assert!(matches!(
+                session.round().await,
+                Err(super::SessionError::Paused)
+            ));
+            gate.notify_one();
+        }
+        within(async {
+            loop {
+                if !matches!(session.round().await, Err(super::SessionError::Paused)) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        stop(session).await;
+    }
+}
+
+/// A cut whose sidecar freeze failed after it took keeps the lease it took, and its release
+/// reads the container frozen and thaws it. One it cannot prove thawed keeps the session's rounds
+/// paused rather than reopening them beside a frozen sidecar.
+#[tokio::test]
+async fn a_cut_release_thaws_a_freeze_that_failed_after_it_took() {
+    for provable in [true, false] {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("selected");
+        std::fs::write(&file, "bytes").unwrap();
+        let fakes = Fakes::default();
+        let fake = fakes.of("mcp-writer");
+        fake.fail_freeze_after_taking("the engine answered after it paused");
+        if !provable {
+            fake.fail_thaw("the engine is gone");
+            fake.fail_paused("the engine is gone");
+        }
+        let declared = sidecar(&[]).with_mount(crate::MountSpec::new(
+            workspace.path(),
+            "/data",
+            crate::config::MountAccess::ReadWrite,
+        ));
+        let (mut session, _events) = placed(
+            &fakes,
+            builder()
+                .host_workspace(workspace.path())
+                .host_no_children()
+                .storage(Arc::new(super::cut::MemoryStorage::default()))
+                .mcp("writer", McpServiceSpec::sidecar(declared)),
+        )
+        .await;
+        output(
+            &session,
+            &format!("runtime.continuation.designate(paths=[{file:?}])"),
+        )
+        .await;
+        let outcome = within(session.save(super::SaveOptions {
+            preparation: None,
+            barrier: Duration::from_millis(10),
+            allow_degraded: true,
+            ..Default::default()
+        }))
+        .await;
+        assert!(outcome.staged, "{outcome:?}");
+        let paused = matches!(session.round().await, Err(super::SessionError::Paused));
+        if provable {
+            assert_eq!(outcome.status, super::CutStatus::Degraded, "{outcome:?}");
+            assert!(
+                !fake.frozen.load(Ordering::SeqCst),
+                "the release left it frozen"
+            );
+            assert_eq!(fake.thaws(), 1);
+            assert!(!paused, "a proven release did not reopen rounds");
+        } else {
+            assert_eq!(outcome.status, super::CutStatus::Failed, "{outcome:?}");
+            assert!(
+                outcome
+                    .blockers
+                    .iter()
+                    .any(|why| why.contains("could not release")),
+                "{outcome:?}"
+            );
+            assert!(fake.frozen.load(Ordering::SeqCst));
+            assert!(
+                paused,
+                "rounds reopened beside a sidecar that may be frozen"
+            );
+        }
+        stop(session).await;
+    }
+}
+
+#[tokio::test]
+async fn post_stage_release_failure_retains_staged_identity_without_a_refused_event() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("selected");
+    std::fs::write(&file, "bytes").unwrap();
+    let fakes = Fakes::default();
+    let fake = fakes.of("mcp-writer");
+    fake.fail_thaw("test thaw failure");
+    let storage = Arc::new(super::cut::MemoryStorage::default());
+    let declared = sidecar(&[]).with_mount(crate::MountSpec::new(
+        workspace.path(),
+        "/data",
+        crate::config::MountAccess::ReadWrite,
+    ));
+    let (session, mut events) = placed(
+        &fakes,
+        builder()
+            .host_workspace(workspace.path())
+            .host_no_children()
+            .storage(storage.clone())
+            .mcp("writer", McpServiceSpec::sidecar(declared)),
+    )
+    .await;
+    output(
+        &session,
+        &format!("runtime.continuation.designate(paths=[{file:?}])"),
+    )
+    .await;
+    let outcome = within(session.save(super::SaveOptions {
+        preparation: None,
+        barrier: Duration::from_millis(10),
+        ..Default::default()
+    }))
+    .await;
+    assert_eq!(outcome.status, super::CutStatus::Failed);
+    assert!(outcome.staged);
+    let identity = outcome.identity.as_ref().unwrap();
+    use super::Storage;
+    assert!(storage.read(identity).await.unwrap().is_some());
+    let records = taken(&mut events);
+    assert_eq!(of_kind(&records, "continuation.cut.staged").len(), 1);
+    assert!(of_kind(&records, "continuation.cut.refused").is_empty());
+    stop(session).await;
+}
+
+#[tokio::test]
+async fn close_during_post_stage_thaw_retains_the_confirmed_cut_without_refusing_it() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("selected");
+    std::fs::write(&file, "bytes").unwrap();
+    let fakes = Fakes::default();
+    let fake = fakes.of("mcp-writer");
+    let gate = Arc::new(tokio::sync::Notify::new());
+    fake.hold_thaw(gate.clone());
+    let declared = sidecar(&[]).with_mount(crate::MountSpec::new(
+        workspace.path(),
+        "/data",
+        crate::config::MountAccess::ReadWrite,
+    ));
+    let (session, mut events) = placed(
+        &fakes,
+        builder()
+            .host_workspace(workspace.path())
+            .host_no_children()
+            .storage(Arc::new(super::cut::MemoryStorage::default()))
+            .mcp("writer", McpServiceSpec::sidecar(declared)),
+    )
+    .await;
+    output(
+        &session,
+        &format!("runtime.continuation.designate(paths=[{file:?}])"),
+    )
+    .await;
+    let session = Arc::new(session);
+    let saving = {
+        let session = session.clone();
+        tokio::spawn(async move {
+            session
+                .save(super::SaveOptions {
+                    preparation: None,
+                    barrier: Duration::from_millis(10),
+                    ..Default::default()
+                })
+                .await
+        })
+    };
+    within(fake.thaw_started.notified()).await;
+    session.close_admission();
+    let outcome = within(saving).await.unwrap();
+    assert_eq!(outcome.status, super::CutStatus::Failed);
+    assert!(outcome.staged && outcome.identity.is_some());
+    let records = taken(&mut events);
+    assert_eq!(of_kind(&records, "continuation.cut.staged").len(), 1);
+    assert!(of_kind(&records, "continuation.cut.refused").is_empty());
+    gate.notify_one();
+    let mut session = Arc::try_unwrap(session).unwrap_or_else(|_| panic!("session still borrowed"));
+    assert!(matches!(
+        session.round().await,
+        Err(super::SessionError::Closed(_))
+    ));
+    stop(session).await;
+}
+
+#[tokio::test]
+async fn terminal_close_does_not_wait_for_a_cut_thaw_past_its_drain_budget() {
+    let fakes = Fakes::default();
+    let fake = fakes.of("mcp-writer");
+    let gate = Arc::new(tokio::sync::Notify::new());
+    fake.hold_thaw(gate.clone());
+    let (session, _events) = placed(
+        &fakes,
+        builder().mcp("writer", McpServiceSpec::sidecar(sidecar(&[]))),
+    )
+    .await;
+    let mut lease = None;
+    let outcome = session
+        .mcp()
+        .quiesce_cut(
+            "writer",
+            std::time::Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(1),
+            |cut| lease = Some(cut),
+        )
+        .await;
+    assert!(matches!(outcome, super::QuiesceOutcome::Quiesced { .. }));
+    let releasing = tokio::spawn(async move { lease.unwrap().release().await });
+    within(fake.thaw_started.notified()).await;
+    let report = tokio::time::timeout(
+        Duration::from_secs(2),
+        session.shutdown(Duration::from_millis(30)),
+    )
+    .await
+    .expect("terminal close waited for the cut's thaw");
+    assert!(
+        matches!(report.stopped, super::Stopped::NotProven { .. }),
+        "{report:?}"
+    );
+    assert!(
+        report.mcp_services.iter().any(|row| !row.proven),
+        "{report:?}"
+    );
+    gate.notify_one();
+    within(releasing).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_release_retains_thaw_failure_and_never_reopens_round_admission() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("selected");
+    std::fs::write(&file, "bytes").unwrap();
+    let fakes = Fakes::default();
+    let fake = fakes.of("mcp-writer");
+    let gate = Arc::new(tokio::sync::Notify::new());
+    fake.hold_thaw(gate.clone());
+    fake.fail_thaw("retained thaw failure");
+    let declared = sidecar(&[]).with_mount(crate::MountSpec::new(
+        workspace.path(),
+        "/data",
+        crate::config::MountAccess::ReadWrite,
+    ));
+    let (session, _events) = placed(
+        &fakes,
+        builder()
+            .host_workspace(workspace.path())
+            .host_no_children()
+            .storage(Arc::new(super::cut::MemoryStorage::default()))
+            .mcp("writer", McpServiceSpec::sidecar(declared)),
+    )
+    .await;
+    output(
+        &session,
+        &format!("runtime.continuation.designate(paths=[{file:?}])"),
+    )
+    .await;
+    let cancellation = super::SaveCancellation::new();
+    let session = Arc::new(session);
+    let saving = {
+        let session = session.clone();
+        let cancellation = cancellation.clone();
+        tokio::spawn(async move {
+            session
+                .save(super::SaveOptions {
+                    preparation: None,
+                    cancellation,
+                    ..Default::default()
+                })
+                .await
+        })
+    };
+    within(fake.thaw_started.notified()).await;
+    cancellation.cancel();
+    let outcome = within(saving).await.unwrap();
+    assert_eq!(outcome.status, super::CutStatus::Cancelled, "{outcome:?}");
+    assert!(outcome.staged);
+    gate.notify_one();
+    // This control query waits for abandoned-save cleanup to release the placement lock.
+    let resume = session.mcp().resume("writer");
+    let release_owner_retry = async {
+        fake.thaw_started.notified().await;
+        gate.notify_one();
+    };
+    let (resumed, ()) = within(async { tokio::join!(resume, release_owner_retry) }).await;
+    resumed.unwrap_err();
+    let mut session = Arc::try_unwrap(session).unwrap_or_else(|_| panic!("still held"));
+    for _ in 0..10 {
+        assert!(matches!(
+            session.round().await,
+            Err(super::SessionError::Paused)
+        ));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The fake's next thaw must not block terminal cleanup.
+    gate.notify_one();
+    stop(session).await;
+}
+
+#[tokio::test]
+async fn a_host_interpreter_hold_does_not_cover_a_primary_mcp_command() {
+    use super::{CutStatus, SaveOptions};
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("selected");
+    std::fs::write(&file, "state").unwrap();
+    let fakes = Fakes::default();
+    let (session, _events) = placed(
+        &fakes,
+        builder()
+            .host_workspace(workspace.path())
+            .storage(Arc::new(super::cut::MemoryStorage::default()))
+            .mcp("command", McpServiceSpec::command(["writer-server"])),
+    )
+    .await;
+    output(
+        &session,
+        &format!("runtime.continuation.designate(paths=[{file:?}])"),
+    )
+    .await;
+    let mut options = SaveOptions {
+        preparation: None,
+        barrier: Duration::from_millis(10),
+        ..Default::default()
+    };
+    let refused = within(session.save(options.clone())).await;
+    assert_eq!(refused.status, CutStatus::Refused, "{refused:?}");
+    assert!(
+        refused
+            .blockers
+            .iter()
+            .any(|why| why.contains("MCP service command")),
+        "{refused:?}"
+    );
+    options.allow_degraded = true;
+    let degraded = within(session.save(options)).await;
+    assert_eq!(degraded.status, CutStatus::Degraded, "{degraded:?}");
+    assert!(
+        degraded
+            .blockers
+            .iter()
+            .any(|why| why.contains("MCP service command")),
+        "{degraded:?}"
+    );
+    stop(session).await;
 }

@@ -208,6 +208,15 @@ pub(crate) async fn run(
         if children.closed() || children.released(&id) {
             return;
         }
+        let ready = match agent.try_child_round() {
+            Ok(guard) => guard,
+            Err(super::AgentError::Paused) => {
+                drop(children);
+                agent.child_ready().await;
+                continue;
+            }
+            Err(_) => return,
+        };
         if orienting.is_none()
             && let Some(super::children::HostRound {
                 opening,
@@ -253,6 +262,7 @@ pub(crate) async fn run(
             // baseline, warning, and the readiness of a normal request-driven round.
             continue;
         }
+        drop(ready);
         let open = children.open(&id);
         ending.retain(|(request, ..)| open.contains(request));
         if !ending.is_empty() {
@@ -359,6 +369,15 @@ pub(crate) async fn run(
             wake.notified().await;
             continue;
         }
+        let _running = match agent.try_child_round() {
+            Ok(guard) => guard,
+            Err(super::AgentError::Paused) => {
+                drop(children);
+                agent.child_ready().await;
+                continue;
+            }
+            Err(_) => return,
+        };
         resting = None;
         // Unchanged since the last round opened on it, and holding something.
         let unchanged = orienting.is_none() && live == baseline && !news;

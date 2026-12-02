@@ -48,6 +48,26 @@ impl ProcPin {
         })
     }
 
+    /// Pin one member of this process's task directory, never a recycled TID in another process.
+    pub(crate) fn task(&self, tid: u32) -> io::Result<Self> {
+        let path = CString::new(format!("task/{tid}")).expect("digits only");
+        // SAFETY: the relative path is a live C string and the opened descriptor is owned.
+        let fd = unsafe {
+            libc::openat(
+                self.dir.as_raw_fd(),
+                path.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            pid: tid,
+            dir: unsafe { OwnedFd::from_raw_fd(fd) },
+        })
+    }
+
     /// The number the process held when it was pinned. Good for display and for
     /// commands that can only take a number -- not for deciding who it is.
     pub(crate) fn pid(&self) -> u32 {

@@ -67,7 +67,13 @@ pub(crate) mod bindings;
 mod builder;
 pub(crate) mod channels;
 pub(crate) mod continuation;
+pub(crate) mod cut;
 mod error;
+mod execution_hold;
+pub use cut::{
+    CapturedFile, CutStatus, Manifest, Package, PreparationEffects, SaveCancellation, SaveOptions,
+    SaveOutcome, Storage, StorageFuture, WriteAttempt,
+};
 pub mod event;
 pub mod history;
 pub(crate) mod lifecycle;

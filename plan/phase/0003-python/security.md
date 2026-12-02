@@ -234,6 +234,13 @@ that assumption and no more:
   safe; a narrow binding ("What a binding grants") grants less.
 - **Capture and attribution are not security mechanisms.** Output attribution
   (`agent-placement.md`) holds against ordinary code, and deliberate evasion is outside this model.
+- **A cut proves on the host what it claims to prove.** The frozen primary cgroup or held native
+  threads, the bytes read from the host mount, and the host's own thread inventory hold against
+  any code in the container. The list of the loop's tasks is the interpreter's report, like
+  attribution: it holds against ordinary code, and code that rewrites the interpreter's machinery
+  to hide a task is deliberate evasion (`continuation.md`, "The agent's own tasks"). Nothing that
+  inspects a running interpreter could rule that out, and a steered model gains nothing by it:
+  it writes the designated bytes itself before the cut.
 
 ## Open questions
 

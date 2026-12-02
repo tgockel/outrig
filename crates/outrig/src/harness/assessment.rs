@@ -119,6 +119,8 @@ pub struct HostedInFlight {
     pub operation: Operation,
     /// The member it calls or reads, when any.
     pub member: Option<String>,
+    /// Descriptive target when a call invokes a previously fetched method.
+    pub target: Option<String>,
     /// Whether the serving endpoint has reported dispatch.
     pub dispatched: bool,
 }
@@ -241,7 +243,7 @@ impl Assessment {
             "last_save": fact(&self.last_save),
             "hosted": self.hosted.iter().map(|call| json!({"id": call.id.get(),
                 "agent": call.agent, "binding": call.binding, "live": call.live,
-                "operation": call.operation, "member": call.member,
+                "operation": call.operation, "member": call.member, "target": call.target,
                 "dispatched": call.dispatched})).collect::<Vec<_>>(),
             "loops": loops, "advice": self.advice.iter().map(|a| json!({"agent": a.agent, "text": fact(&a.text)})).collect::<Vec<_>>()})
     }

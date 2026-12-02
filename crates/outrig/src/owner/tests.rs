@@ -65,6 +65,7 @@ impl Testing {
 pub(crate) struct Sessions {
     /// On the host, in place of a container.
     pub(crate) on_host: bool,
+    pub(crate) no_children: bool,
     /// Where bindings install and remember approvals, in place of the user's own.
     pub(crate) places: Option<Places>,
     /// Why each session's shutdown is to say it is not proven stopped.
@@ -123,6 +124,9 @@ impl Sessions {
         }
         if self.on_host {
             builder = builder.host_id(id).log_in(logs);
+            if self.no_children {
+                builder = builder.host_no_children();
+            }
         }
         if let Some(progress) = &self.progress {
             let progress = Arc::clone(progress);
@@ -3417,4 +3421,371 @@ async fn assessment_names_an_idle_live_object() {
     let ran = bed.finish(program).await;
     assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
     assert_eq!(ran.json(), [serde_json::json!(["store"])]);
+}
+
+#[tokio::test]
+async fn python_owner_stages_and_reads_immutable_packages() {
+    let bed = Bed::new();
+    bed.write(
+        "storage.py",
+        r#"
+        import asyncio, json, outrig
+        class Storage:
+            def __init__(self): self.packages = {}
+            def stage(self, identity, package):
+                assert package.manifest['identity'] == identity
+                try:
+                    package.manifest['version'] = 9
+                except TypeError: pass
+                else: raise AssertionError('mutable manifest')
+                try:
+                    package.histories = {}
+                except TypeError: pass
+                else: raise AssertionError('mutable package')
+                self.packages[identity] = package
+            def read(self, identity): return self.packages.get(identity)
+        async def main():
+            store = Storage()
+            async with outrig.Session(storage=store) as session:
+                result = await session.save(prepare=False)
+                assert result['status'] == 'staged', result
+                package = await session.read_package(result['identity'])
+                assert dict(package.manifest) == dict(store.packages[result['identity']].manifest)
+                assert len(package.files) == 0
+                assert len(package.histories) == 0
+                assert await session.read_package('missing') is None
+                print(json.dumps(result))
+        asyncio.run(main())
+    "#,
+    );
+    let program = bed
+        .start("storage.py", bed.config("", false), bed.sessions(), |p| p)
+        .await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(ran.json()[0]["status"], "staged");
+}
+
+#[tokio::test]
+async fn a_live_call_at_the_cut_is_named_without_cancelling_or_replaying_it() {
+    let bed = Bed::new();
+    bed.write(
+        "save-live.py",
+        r#"
+        import asyncio, json, time, outrig, wait
+        class Slow:
+            def nap(self):
+                open('napping', 'w').close()
+                time.sleep(2)
+                open('woke', 'w').close()
+                return 'finished once'
+        class Storage:
+            def stage(self, identity, package): pass
+            def read(self, identity): return None
+        async def main():
+            async with outrig.Session(storage=Storage()) as session:
+                session.inject('slow', Slow())
+                wait.raise_flag('injected')
+                await wait.flag('napping')
+                refused = await session.save(prepare=False, deadline=0.2)
+                assert refused['status'] == 'refused', refused
+                assert any('slow.nap' in why for why in refused['blockers']), refused
+                degraded = await session.save(prepare=False, deadline=0.5, allow_degraded=True)
+                assert degraded['status'] == 'degraded', degraded
+                assert any('slow.nap' in why for why in degraded['blockers']), degraded
+                await wait.flag('woke')
+                print(json.dumps([refused, degraded]))
+        asyncio.run(main())
+    "#,
+    );
+    let program = bed
+        .start("save-live.py", bed.config("", false), bed.sessions(), |p| p)
+        .await;
+    bed.raised("injected").await;
+    let interpreter = interpreter(&program, 1);
+    run_in(&bed, &interpreter, "a", "import asyncio\nheld_for_save = asyncio.create_task(asyncio.to_thread(lambda: slow.nap()))", "launched").await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(ran.json()[0][0]["status"], "refused");
+    assert_eq!(ran.json()[0][1]["status"], "degraded");
+}
+
+#[tokio::test]
+async fn python_storage_reads_back_fifty_five_mebibytes_of_binary_bytes() {
+    let bed = Bed::new();
+    let directory = bed.dir.to_str().unwrap();
+    bed.write("binary-storage.py", &format!(r#"
+        import asyncio, json, outrig, wait
+        from outrig._host import _validate_storage_package
+        class Storage:
+            def __init__(self): self.packages = {{}}
+            def stage(self, identity, package):
+                contents = next(iter(package.files.values()))
+                assert len(contents) == 55 * 1024 * 1024
+                assert contents == b'\xff' * len(contents)
+                # A too-small transport must be rejected before user storage is called.
+                try: _validate_storage_package(package, limit=128)
+                except ValueError: pass
+                else: raise AssertionError('accepted an unreadable package')
+                self.packages[identity] = package
+            def read(self, identity): return self.packages.get(identity)
+        async def main():
+            store = Storage()
+            async with outrig.Session(storage=store, mounts=[outrig.Mount({directory:?}, 'read-write')], cwd={directory:?}) as session:
+                wait.raise_flag('entered')
+                await wait.flag('selected')
+                outcome = await session.save(prepare=False, deadline=60)
+                assert outcome['status'] == 'staged', outcome
+                package = await session.read_package(outcome['identity'])
+                assert package.files == store.packages[outcome['identity']].files
+                print(json.dumps(['round-trip', len(next(iter(package.files.values())))]))
+        asyncio.run(main())
+    "#));
+    let program = bed
+        .start(
+            "binary-storage.py",
+            bed.config("", false),
+            Sessions {
+                no_children: true,
+                ..bed.sessions()
+            },
+            |p| p,
+        )
+        .await;
+    bed.raised("entered").await;
+    let interpreter = interpreter(&program, 1);
+    let file = bed.dir.join("binary.bin");
+    let worker = interpreter.for_agent(crate::python::host::PRIMARY);
+    crate::python::testing::within(worker.open(crate::python::host::PRIMARY))
+        .await
+        .unwrap();
+    let mut execution = worker.submit(&format!("from pathlib import Path\nPath({file:?}).write_bytes(b'\\xff' * (55 * 1024 * 1024))\nruntime.continuation.designate(paths=[{file:?}])")).unwrap();
+    let outcome = crate::python::testing::within(execution.outcome()).await;
+    assert!(
+        matches!(outcome, crate::python::host::Outcome::Ok(_)),
+        "{outcome:?}"
+    );
+    bed.raise("selected");
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(
+        ran.json()[0],
+        serde_json::json!(["round-trip", 55 * 1024 * 1024])
+    );
+}
+
+/// An object injected while a selected-file save holds the interpreter binds once the cut
+/// releases, and its wait never holds up the storage reply the save is waiting on.
+#[tokio::test]
+async fn an_injection_during_a_held_cut_does_not_hold_up_its_storage_reply() {
+    let bed = Bed::new();
+    let directory = bed.dir.to_str().unwrap();
+    bed.write("inject-at-stage.py", &format!(r#"
+        import asyncio, json, threading, outrig, wait
+        class Notes:
+            """Notes."""
+        async def main():
+            seen = threading.Event()
+            injected = []
+            async def watch(records):
+                async for record in records:
+                    if record.type == 'binding.injected':
+                        seen.set()
+            class Storage:
+                def stage(self, identity, package):
+                    # The cut holds the interpreter while this runs: the engine takes the
+                    # injection now, and binds it once the cut releases.
+                    injecting.start()
+                    assert seen.wait(10), 'the injection never reached the engine'
+                def read(self, identity): return None
+            async with outrig.Session(storage=Storage(), mounts=[outrig.Mount({directory:?}, 'read-write')], cwd={directory:?}) as session:
+                injecting = threading.Thread(target=lambda: injected.append(session.inject('notes', Notes())))
+                watcher = asyncio.create_task(watch(session.events()))
+                wait.raise_flag('entered')
+                await wait.flag('selected')
+                outcome = await session.save(prepare=False, deadline=5)
+                await asyncio.to_thread(injecting.join, 10)
+                watcher.cancel()
+                print(json.dumps([outcome['status'], outcome['blockers'], injected]))
+        asyncio.run(main())
+    "#));
+    let program = bed
+        .start(
+            "inject-at-stage.py",
+            bed.config("", false),
+            Sessions {
+                no_children: true,
+                ..bed.sessions()
+            },
+            |p| p,
+        )
+        .await;
+    bed.raised("entered").await;
+    let interpreter = interpreter(&program, 1);
+    let file = bed.dir.join("selected.txt");
+    let worker = interpreter.for_agent(crate::python::host::PRIMARY);
+    crate::python::testing::within(worker.open(crate::python::host::PRIMARY))
+        .await
+        .unwrap();
+    let mut execution = worker.submit(&format!("from pathlib import Path\nPath({file:?}).write_text('kept')\nruntime.continuation.designate(paths=[{file:?}])")).unwrap();
+    let outcome = crate::python::testing::within(execution.outcome()).await;
+    assert!(
+        matches!(outcome, crate::python::host::Outcome::Ok(_)),
+        "{outcome:?}"
+    );
+    bed.raise("selected");
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(
+        ran.json()[0],
+        serde_json::json!(["staged", [], [null]]),
+        "the save waited on the injection's bind"
+    );
+}
+
+#[tokio::test]
+async fn python_storage_rejects_unreadable_packages_before_calling_stage() {
+    let bed = Bed::new();
+    bed.write(
+        "limited-storage.py",
+        r#"
+        import asyncio, json, outrig
+        import outrig._host as host
+        validate = host._validate_storage_package
+        host._validate_storage_package = lambda package: validate(package, limit=128)
+        class Storage:
+            called = False
+            def stage(self, identity, package): self.called = True
+            def read(self, identity): return None
+        async def main():
+            store = Storage()
+            async with outrig.Session(storage=store) as session:
+                outcome = await session.save(prepare=False)
+                assert outcome['status'] == 'failed', outcome
+                assert any('transport limit' in why for why in outcome['blockers']), outcome
+                assert not store.called, 'storage was called before read-back validation'
+                print(json.dumps(outcome['status']))
+        asyncio.run(main())
+    "#,
+    );
+    let program = bed
+        .start(
+            "limited-storage.py",
+            bed.config("", false),
+            bed.sessions(),
+            |p| p,
+        )
+        .await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(ran.json()[0], "failed");
+}
+
+#[tokio::test]
+async fn a_fresh_python_adapter_reads_a_json_persisted_package_mapping() {
+    let bed = Bed::new();
+    bed.write("persisted-package.py", r#"
+        import asyncio, collections, json, pathlib, outrig
+        class Store:
+            def stage(self, identity, package):
+                pathlib.Path('package.json').write_text(json.dumps(package.to_dict()))
+            def read(self, identity): raise AssertionError('writer adapter read unexpectedly')
+        class Reader:
+            def stage(self, identity, package): raise AssertionError('reader adapter staged unexpectedly')
+            def read(self, identity):
+                return json.loads(pathlib.Path('package.json').read_text(), object_pairs_hook=collections.OrderedDict)
+        async def main():
+            async with outrig.Session(storage=Store()) as session:
+                outcome = await session.save(prepare=False)
+                assert outcome['staged'] is True, outcome
+                identity = outcome['identity']
+            async with outrig.Session(storage=Reader()) as fresh:
+                package = await fresh.read_package(identity)
+                assert package.manifest['identity'] == identity
+                try: package.manifest['identity'] = 'changed'
+                except TypeError: pass
+                else: raise AssertionError('persisted mapping remained mutable')
+                print(json.dumps(package.to_dict()['manifest']['version']))
+        asyncio.run(main())
+    "#);
+    let program = bed
+        .start(
+            "persisted-package.py",
+            bed.config("", false),
+            bed.sessions(),
+            |p| p,
+        )
+        .await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(ran.json()[0], 1);
+}
+
+#[tokio::test]
+async fn self_cancelled_storage_callbacks_reply_promptly_for_stage_and_read() {
+    let bed = Bed::new();
+    bed.write("cancel-storage.py", r#"
+        import asyncio, json, outrig
+        class Store:
+            async def stage(self, identity, package): raise asyncio.CancelledError()
+            async def read(self, identity): raise asyncio.CancelledError()
+        async def main():
+            async with outrig.Session(storage=Store()) as session:
+                outcome = await asyncio.wait_for(session.save(prepare=False, deadline=10), timeout=2)
+                assert outcome['status'] == 'failed' and not outcome['staged'], outcome
+                assert any('cancelled itself' in why for why in outcome['blockers']), outcome
+                try: await asyncio.wait_for(session.read_package('missing'), timeout=2)
+                except RuntimeError as error: assert 'cancelled itself' in str(error), str(error)
+                else: raise AssertionError('read cancellation was not reported')
+                print(json.dumps('replied promptly'))
+        asyncio.run(main())
+    "#);
+    let program = bed
+        .start(
+            "cancel-storage.py",
+            bed.config("", false),
+            bed.sessions(),
+            |p| p,
+        )
+        .await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(ran.json()[0], "replied promptly");
+}
+
+#[tokio::test]
+async fn surrogate_and_unprintable_storage_errors_reply_without_waiting_for_deadlines() {
+    let bed = Bed::new();
+    bed.write("unsafe-storage-errors.py", r#"
+        import asyncio, json, outrig
+        class Unprintable(Exception):
+            def __str__(self): raise UnicodeEncodeError('utf-8', '\udcff', 0, 1, 'surrogate')
+        class Store:
+            def __init__(self, error): self.error = error
+            async def stage(self, identity, package): raise self.error
+            async def read(self, identity): raise self.error
+        async def main():
+            for error in (FileNotFoundError(2, 'missing', 'bad-\udcff'), Unprintable()):
+                async with outrig.Session(storage=Store(error)) as session:
+                    outcome = await asyncio.wait_for(session.save(prepare=False, deadline=10), timeout=2)
+                    assert outcome['status'] == 'failed' and not outcome['staged'], outcome
+                    expected = 'bad-' if isinstance(error, FileNotFoundError) else 'could not be encoded'
+                    assert any(expected in why for why in outcome['blockers']), outcome
+                    try: await asyncio.wait_for(session.read_package('missing'), timeout=2)
+                    except RuntimeError as reported: assert expected in str(reported), str(reported)
+                    else: raise AssertionError('storage read failure was not reported')
+            print(json.dumps('replied promptly'))
+        asyncio.run(main())
+    "#);
+    let program = bed
+        .start(
+            "unsafe-storage-errors.py",
+            bed.config("", false),
+            bed.sessions(),
+            |p| p,
+        )
+        .await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(ran.json()[0], "replied promptly");
 }

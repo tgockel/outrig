@@ -139,6 +139,8 @@ struct State {
     refusal_count: u64,
     review_sequence: u64,
     review: Option<ReviewState>,
+    writes: VecDeque<(u64, super::WriteAttempt)>,
+    write_count: u64,
 }
 
 struct ReviewState {
@@ -422,6 +424,19 @@ impl Selections {
         }
     }
 
+    /// Choose the stream cut while the exact selected revision is held against mutation.
+    pub(crate) fn cut_sequence(
+        &self,
+        expected: &Designation,
+        events: &crate::events::Events,
+    ) -> Result<u64, String> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if &state.designation != expected {
+            return Err("designation changed during the cut".into());
+        }
+        Ok(events.tally().last)
+    }
+
     pub(crate) fn snapshot(&self) -> Designation {
         self.state
             .lock()
@@ -461,6 +476,28 @@ impl Selections {
             id,
             initial: state.designation.clone(),
         }
+    }
+
+    pub(crate) fn effect_sequence(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_count
+    }
+
+    pub(crate) fn write_attempts(&self, after: u64) -> (Vec<super::WriteAttempt>, u64) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entries: Vec<_> = state
+            .writes
+            .iter()
+            .filter(|(sequence, _)| *sequence > after)
+            .map(|(_, attempt)| attempt.clone())
+            .collect();
+        let omitted = state
+            .write_count
+            .saturating_sub(after)
+            .saturating_sub(entries.len() as u64);
+        (entries, omitted)
     }
 
     pub(crate) fn begin_refusals(&self) -> u64 {
@@ -507,6 +544,25 @@ impl Selections {
 
     pub(crate) fn answer(&self, line: Value) -> Value {
         let agent = line["agent"].as_str().unwrap_or_default();
+        if line["operation"] == "write_attempt" && line.get("id").is_none() {
+            if let (Some(path), Some(operation)) = (line["path"].as_str(), line["audit"].as_str()) {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.write_count = state.write_count.saturating_add(1);
+                let sequence = state.write_count;
+                if state.writes.len() >= 1024 {
+                    state.writes.pop_front();
+                }
+                state.writes.push_back((
+                    sequence,
+                    super::WriteAttempt {
+                        agent: agent.into(),
+                        path: path.chars().take(1024).collect(),
+                        operation: operation.chars().take(64).collect(),
+                    },
+                ));
+            }
+            return Value::Null;
+        }
         if line["operation"] == "observed" && line.get("id").is_none() {
             self.state
                 .lock()
@@ -714,6 +770,33 @@ impl Selections {
         }
         state.designation = next;
         Ok(encoded)
+    }
+
+    /// Revalidate the pinned mount and resolve beneath it without following any symlink.
+    pub(crate) fn open_selected(&self, selected: &DesignatedPath) -> Result<File, String> {
+        if self.mounts.iter().any(|mount| {
+            mount.container != selected.path && mount.container.starts_with(&selected.path)
+        }) {
+            return Err(format!(
+                "selected path {} spans a nested container mount; designate mount-local paths separately",
+                selected.path.display()
+            ));
+        }
+        let mapped = self.host_path(&selected.path, true)?;
+        if mapped != selected.host_path {
+            return Err("selected host mapping changed".into());
+        }
+        let mount = self
+            .mounts
+            .iter()
+            .find(|mount| selected.path.starts_with(&mount.container))
+            .ok_or_else(|| "selected path is outside every mount".to_string())?;
+        let root = mount.pinned.as_ref().map_err(Clone::clone)?;
+        let relative = selected
+            .path
+            .strip_prefix(&mount.container)
+            .map_err(|e| e.to_string())?;
+        super::cut::open_beneath(root, relative)
     }
 
     fn host_path(&self, path: &Path, verify: bool) -> Result<PathBuf, String> {
@@ -1405,6 +1488,41 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("unknown continuation operation")
+        );
+    }
+}
+
+#[cfg(test)]
+mod effect_tests {
+    use super::*;
+    #[test]
+    fn write_attempt_observations_are_bounded_and_never_designate_the_paths() {
+        let selections = Selections::new(Vec::new());
+        let start = selections.effect_sequence();
+        for index in 0..1100 {
+            assert_eq!(
+                selections.answer(json!({"operation": "write_attempt", "agent": "primary",
+                "path": format!("/unselected/{index}"), "audit": "open"})),
+                Value::Null
+            );
+        }
+        let (attempts, omitted) = selections.write_attempts(start);
+        assert_eq!(attempts.len(), 1024);
+        assert_eq!(omitted, 76);
+        assert!(selections.snapshot().paths.is_empty());
+        assert_eq!(attempts[0].path, "/unselected/76");
+        let current = selections.snapshot();
+        assert!(
+            selections
+                .cut_sequence(&current, &crate::events::Events::off())
+                .is_ok()
+        );
+        let mut stale = current;
+        stale.revision += 1;
+        assert!(
+            selections
+                .cut_sequence(&stale, &crate::events::Events::off())
+                .is_err()
         );
     }
 }
