@@ -245,6 +245,13 @@ the session.
   is refused after admission closes. Invoked: the model was asked once. Effects: whatever code it
   already ran stands, but the consultation neither prepares nor saves anything by itself.
 
+**Recovery preparation** (`0003-61`)
+
+- *Preparation round in progress at the close.* It runs on as any round does; its next
+  submission is refused after admission closes. Invoked: the model was asked to prepare, and
+  whatever code it already ran stands in history. Effects: no cut was taken, so nothing was
+  captured by preparation; the standing selection ends with the session.
+
 **Child work** (`0003-30`)
 
 - *Running.* Outcome: cancelled -- the child's round makes no further model call, and a completion

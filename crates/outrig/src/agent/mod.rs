@@ -143,6 +143,34 @@ impl Agent {
 
     /// One host-opened advisory round, which does not consume an announcement or prepare work.
     pub(crate) async fn consult(&self, primary: bool) -> Result<Finished, AgentError> {
+        self.host_round(primary, crate::harness::assessment::CONSULT_OPENING)
+            .await
+    }
+
+    /// A host-opened round unrelated to request progress. The caller supplies its notice.
+    pub(crate) async fn host_round(
+        &self,
+        primary: bool,
+        opening: &str,
+    ) -> Result<Finished, AgentError> {
+        self.host_round_scoped(primary, opening, None).await
+    }
+
+    pub(crate) async fn prepare_round(
+        &self,
+        primary: bool,
+        opening: &str,
+        review: crate::harness::continuation::ReviewRound,
+    ) -> Result<Finished, AgentError> {
+        self.host_round_scoped(primary, opening, Some(review)).await
+    }
+
+    async fn host_round_scoped(
+        &self,
+        primary: bool,
+        opening: &str,
+        review: Option<crate::harness::continuation::ReviewRound>,
+    ) -> Result<Finished, AgentError> {
         let _guard = self.round_gate.lock().await;
         let _running = if primary {
             Some(
@@ -153,16 +181,23 @@ impl Agent {
         } else {
             None
         };
-        self.run_round(
-            |omitted, notices| {
-                orientation::told(
-                    orientation::opening(crate::harness::assessment::CONSULT_OPENING, omitted),
-                    notices,
-                )
-            },
-            None,
-        )
-        .await
+        let review = review.map(|review| review.start(self.interpreter.execution_watermark()));
+        let result = self
+            .run_round(
+                |omitted, notices| {
+                    orientation::told(orientation::opening(opening, omitted), notices)
+                },
+                None,
+            )
+            .await;
+        if let Some(review) = review {
+            review.finish(
+                result
+                    .as_ref()
+                    .is_ok_and(|finished| finished.stopped.is_none()),
+            );
+        }
+        result
     }
 
     /// Apply request liveness to this owner-driven primary.

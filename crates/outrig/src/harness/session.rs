@@ -77,6 +77,7 @@ pub struct Session {
     mcp: McpServices,
     /// The external channels its owner declared.
     channels: Channels,
+    selections: super::continuation::Selections,
     /// The application code it runs, when its owner gave any.
     application: Option<ApplicationIdentity>,
     /// Every model call the session makes, whichever agent makes it.
@@ -103,6 +104,7 @@ pub(crate) struct ChildSetup {
     pub(crate) agent: Option<String>,
     pub(crate) workspace: Option<PathBuf>,
     pub(crate) skills: Vec<SkillBrief>,
+    pub(crate) selections: Option<super::continuation::Selections>,
 }
 
 impl Session {
@@ -135,6 +137,10 @@ impl Session {
                 lifecycle.exited();
             }
         });
+        let selections = setup
+            .selections
+            .unwrap_or_else(|| super::continuation::Selections::new(Vec::new()));
+        selections.serve(&interpreter);
         let limits = setup.config.limits(setup.agent.as_deref());
         let ledger = Ledger::new(
             lifecycle.events().clone(),
@@ -171,6 +177,7 @@ impl Session {
             services,
             mcp,
             channels,
+            selections,
             application: None,
             ledger,
             children,
@@ -724,7 +731,7 @@ impl Session {
                         match self.children.consult(&root.id) {
                             Some(receiver) => {
                                 match assessment::bounded(&close, end, receiver).await {
-                                    Ok(Ok(reply)) => reply,
+                                    Ok(Ok(reply)) => reply.map(|reply| reply.reply),
                                     Ok(Err(_)) => {
                                         Err("the root was released before it answered".into())
                                     }
@@ -763,13 +770,177 @@ impl Session {
             mcp_writers,
             bindings_group,
             loops,
-            designation: Fact::Unavailable {
-                why: "the standing designation facility is not implemented yet".into(),
-            },
+            designation: Fact::Present(serde_json::json!(self.selections.snapshot())),
             last_save: Fact::Unavailable {
                 why: "the save facility is not implemented yet".into(),
             },
             advice,
+        }
+    }
+
+    /// Read the session's explicit recovery selections. This never scans or captures files.
+    pub fn designated(&self) -> super::Designation {
+        self.selections.snapshot()
+    }
+
+    /// Ask the primary, or every root without a primary, to prepare selected recovery state.
+    ///
+    /// This does not save, pause or stop the session. By default a save asks again; an explicit
+    /// `refresh: false` reuses only an unchanged selection with a completed review (including
+    /// reviewed none). Proactive designation alone is not a review. Sleep always asks; the first
+    /// save asks even if state was designated earlier. Failed refreshes revoke reuse eligibility.
+    ///
+    /// The deadline bounds this owner's wait, not a model round's life. On timeout or close the
+    /// result is missing, never a claim that preparation finished. Queued/running rounds run on,
+    /// keep their history and effects, and emit `continuation.designated` when they end. A later
+    /// cut must independently prove quiescence and match the returned selection revision.
+    /// Natural replies alone do not certify concurrent changes: `reviewed_at` stays unset if
+    /// the latest revision was not observed by a participating foreground review execution.
+    /// Concurrent preparations are serialized.
+    pub async fn prepare(&self, options: super::PrepareOptions) -> Fact<super::Preparation> {
+        use super::continuation::{self, PreparationKind};
+        let close = self.lifecycle.closing();
+        let end = tokio::time::Instant::now() + options.deadline.min(Duration::from_secs(60));
+        if close.is_cancelled() {
+            return Fact::Unavailable {
+                why: "the session is closing".into(),
+            };
+        }
+        let selections = self.selections.clone();
+        let primary = self.agent.as_ref().map(Agent::consultation);
+        let children = self.children.clone();
+        let lifecycle = Arc::clone(&self.lifecycle);
+        let running = tokio::spawn(async move {
+            let _guard = selections.preparation.lock().await;
+            let start = selections.begin_refusals();
+            let previous = selections.snapshot();
+            let refreshed = options.kind == PreparationKind::Sleep
+                || options.refresh
+                || previous.reviewed_at.is_none();
+            let mut rounds = Vec::new();
+            if lifecycle.closing().is_cancelled() {
+                return super::Preparation {
+                    designation: previous,
+                    refusals: Vec::new(),
+                    refusals_omitted: 0,
+                    rounds: vec![Advice {
+                        agent: PRIMARY.into(),
+                        text: Fact::Unavailable {
+                            why: "the session is closing".into(),
+                        },
+                    }],
+                    refreshed: false,
+                };
+            }
+            let mut review_window = None;
+            if refreshed {
+                let roots: Vec<_> = if primary.is_none() {
+                    children
+                        .roster()
+                        .agents
+                        .into_iter()
+                        .filter(|row| matches!(row.kind, super::roster::AgentKind::Root { .. }))
+                        .map(|root| root.id)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let participants = if primary.is_some() {
+                    vec![PRIMARY.to_string()]
+                } else {
+                    roots.clone()
+                };
+                let review = selections.begin_review(&participants);
+                let opening = continuation::opening(options.kind, &review.initial);
+                if let Some(primary) = primary {
+                    let result = primary
+                        .prepare_round(true, &opening, review.round(PRIMARY))
+                        .await
+                        .map(crate::agent::children::HostReply::from)
+                        .map_err(|e| e.to_string())
+                        .and_then(crate::agent::children::HostReply::reviewed);
+                    rounds.push(Advice {
+                        agent: PRIMARY.into(),
+                        text: match result {
+                            Ok(text) => Fact::Present(text),
+                            Err(why) => Fact::Unavailable { why },
+                        },
+                    });
+                } else {
+                    // Queue every root before waiting for any of them.
+                    let replies: Vec<_> = roots
+                        .into_iter()
+                        .map(|id| {
+                            let reply =
+                                children.prepare_round(&id, opening.clone(), review.round(&id));
+                            (id, reply)
+                        })
+                        .collect();
+                    for (agent, reply) in replies {
+                        let text = match reply {
+                            Some(reply) => match reply.await {
+                                Ok(Ok(reply)) => match reply.reviewed() {
+                                    Ok(text) => Fact::Present(text),
+                                    Err(why) => Fact::Unavailable { why },
+                                },
+                                Ok(Err(why)) => Fact::Unavailable { why },
+                                Err(_) => Fact::Unavailable {
+                                    why: "the root was released before preparation ended".into(),
+                                },
+                            },
+                            None => Fact::Unavailable {
+                                why: "the root is no longer running".into(),
+                            },
+                        };
+                        rounds.push(Advice { agent, text });
+                    }
+                }
+                review_window = Some(review);
+            }
+            // A mutation after this atomic snapshot invalidates eligibility for the next
+            // operation; it cannot be certified merely because the model replied naturally.
+            let designation = match review_window {
+                Some(review) => review.finish(
+                    rounds
+                        .iter()
+                        .all(|round| matches!(round.text, Fact::Present(_))),
+                ),
+                None => previous,
+            };
+            let refusals = selections.finish_refusals(start);
+            lifecycle.events().emit(Payload::ContinuationDesignated {
+                operation: options.kind,
+                paths: designation.paths.clone(),
+                data: designation
+                    .data
+                    .iter()
+                    .map(|datum| super::DesignatedDatumSummary {
+                        name: datum.name.clone(),
+                        r#type: datum.r#type.clone(),
+                        agent: datum.agent.clone(),
+                    })
+                    .collect(),
+                revision: designation.revision,
+                at: designation.at,
+                reviewed_at: designation.reviewed_at,
+                refusals: refusals.entries.clone(),
+                refusals_omitted: refusals.omitted,
+                refreshed,
+            });
+            super::Preparation {
+                designation,
+                refusals: refusals.entries,
+                refusals_omitted: refusals.omitted,
+                rounds,
+                refreshed,
+            }
+        });
+        match assessment::bounded(&close, end, running).await {
+            Ok(Ok(result)) => Fact::Present(result),
+            Ok(Err(error)) => Fact::Unavailable {
+                why: error.to_string(),
+            },
+            Err(fact) => assessment::missing(fact),
         }
     }
 
@@ -1056,6 +1227,7 @@ impl Session {
             children,
             owner: _,
             constructed: _,
+            selections: _,
             #[cfg(test)]
             fail_stop,
         } = self;

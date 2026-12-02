@@ -1610,6 +1610,16 @@ pub outrig::harness::event::Payload::ContextPromoted::turns: alloc::vec::Vec<u64
 pub outrig::harness::event::Payload::ContinuationAssessed::consulted: bool
 pub outrig::harness::event::Payload::ContinuationAssessed::hook: bool
 pub outrig::harness::event::Payload::ContinuationAssessed::sequence: u64
+#[non_exhaustive] pub outrig::harness::event::Payload::ContinuationDesignated
+pub outrig::harness::event::Payload::ContinuationDesignated::at: core::option::Option<f64>
+pub outrig::harness::event::Payload::ContinuationDesignated::data: alloc::vec::Vec<outrig::harness::DesignatedDatumSummary>
+pub outrig::harness::event::Payload::ContinuationDesignated::operation: outrig::harness::PreparationKind
+pub outrig::harness::event::Payload::ContinuationDesignated::paths: alloc::vec::Vec<outrig::harness::DesignatedPath>
+pub outrig::harness::event::Payload::ContinuationDesignated::refreshed: bool
+pub outrig::harness::event::Payload::ContinuationDesignated::refusals: alloc::vec::Vec<outrig::harness::DesignationRefusal>
+pub outrig::harness::event::Payload::ContinuationDesignated::refusals_omitted: u64
+pub outrig::harness::event::Payload::ContinuationDesignated::reviewed_at: core::option::Option<f64>
+pub outrig::harness::event::Payload::ContinuationDesignated::revision: u64
 #[non_exhaustive] pub outrig::harness::event::Payload::ExecAbandoned
 pub outrig::harness::event::Payload::ExecAbandoned::execid: outrig::harness::event::ExecId
 pub outrig::harness::event::Payload::ExecAbandoned::why: outrig::harness::event::Abandoned
@@ -2632,6 +2642,9 @@ pub outrig::harness::Position::Acknowledged
 pub outrig::harness::Position::Consumed
 pub outrig::harness::Position::Settled
 pub outrig::harness::Position::Unread
+#[non_exhaustive] pub enum outrig::harness::PreparationKind
+pub outrig::harness::PreparationKind::Save
+pub outrig::harness::PreparationKind::Sleep
 #[non_exhaustive] pub enum outrig::harness::Progress
 pub outrig::harness::Progress::Finished(outrig::harness::Step)
 pub outrig::harness::Progress::Started(outrig::harness::Step)
@@ -2960,6 +2973,28 @@ pub outrig::harness::Consumed::reference: core::option::Option<alloc::string::St
 #[non_exhaustive] pub struct outrig::harness::ContainerSpec
 pub outrig::harness::ContainerSpec::left_out: alloc::vec::Vec<alloc::string::String>
 pub outrig::harness::ContainerSpec::spec: outrig::LaunchSpec
+#[non_exhaustive] pub struct outrig::harness::DesignatedDatum
+pub outrig::harness::DesignatedDatum::agent: alloc::string::String
+pub outrig::harness::DesignatedDatum::name: alloc::string::String
+pub outrig::harness::DesignatedDatum::type: alloc::string::String
+pub outrig::harness::DesignatedDatum::value: serde_json::value::Value
+#[non_exhaustive] pub struct outrig::harness::DesignatedDatumSummary
+pub outrig::harness::DesignatedDatumSummary::agent: alloc::string::String
+pub outrig::harness::DesignatedDatumSummary::name: alloc::string::String
+pub outrig::harness::DesignatedDatumSummary::type: alloc::string::String
+#[non_exhaustive] pub struct outrig::harness::DesignatedPath
+pub outrig::harness::DesignatedPath::agent: alloc::string::String
+pub outrig::harness::DesignatedPath::host_path: std::path::PathBuf
+pub outrig::harness::DesignatedPath::path: std::path::PathBuf
+#[non_exhaustive] pub struct outrig::harness::Designation
+pub outrig::harness::Designation::at: core::option::Option<f64>
+pub outrig::harness::Designation::data: alloc::vec::Vec<outrig::harness::DesignatedDatum>
+pub outrig::harness::Designation::paths: alloc::vec::Vec<outrig::harness::DesignatedPath>
+pub outrig::harness::Designation::reviewed_at: core::option::Option<f64>
+pub outrig::harness::Designation::revision: u64
+#[non_exhaustive] pub struct outrig::harness::DesignationRefusal
+pub outrig::harness::DesignationRefusal::agent: alloc::string::String
+pub outrig::harness::DesignationRefusal::reason: alloc::string::String
 pub struct outrig::harness::DirectorySource
 impl outrig::harness::DirectorySource
 pub fn outrig::harness::DirectorySource::new(impl core::convert::Into<std::path::PathBuf>) -> Self
@@ -3159,6 +3194,18 @@ pub outrig::harness::Positions::acknowledged: core::option::Option<outrig::harne
 pub outrig::harness::Positions::channel: alloc::string::String
 pub outrig::harness::Positions::consumed: core::option::Option<outrig::harness::InboundItem>
 pub outrig::harness::Positions::unread: alloc::vec::Vec<outrig::harness::InboundItem>
+#[non_exhaustive] pub struct outrig::harness::Preparation
+pub outrig::harness::Preparation::designation: outrig::harness::Designation
+pub outrig::harness::Preparation::refreshed: bool
+pub outrig::harness::Preparation::refusals: alloc::vec::Vec<outrig::harness::DesignationRefusal>
+pub outrig::harness::Preparation::refusals_omitted: u64
+pub outrig::harness::Preparation::rounds: alloc::vec::Vec<outrig::harness::Advice>
+#[non_exhaustive] pub struct outrig::harness::PrepareOptions
+pub outrig::harness::PrepareOptions::deadline: core::time::Duration
+pub outrig::harness::PrepareOptions::kind: outrig::harness::PreparationKind
+pub outrig::harness::PrepareOptions::refresh: bool
+impl core::default::Default for outrig::harness::PrepareOptions
+pub fn outrig::harness::PrepareOptions::default() -> Self
 #[non_exhaustive] pub struct outrig::harness::Problem
 pub outrig::harness::Problem::message: alloc::string::String
 pub outrig::harness::Problem::path: alloc::string::String
@@ -3321,12 +3368,14 @@ pub fn outrig::harness::Session::closer(&self) -> outrig::harness::Closer
 pub async fn outrig::harness::Session::construct(&self, outrig::harness::ConstructSpec) -> core::result::Result<outrig::harness::RootHandle, outrig::harness::SessionError>
 pub fn outrig::harness::Session::constructed(&self) -> core::option::Option<outrig::harness::RootHandle>
 pub fn outrig::harness::Session::container_name(&self) -> &str
+pub fn outrig::harness::Session::designated(&self) -> outrig::harness::Designation
 pub fn outrig::harness::Session::export_history(&self, &str) -> core::result::Result<outrig::harness::history::Conversation, outrig::harness::SessionError>
 pub fn outrig::harness::Session::id(&self) -> &str
 pub fn outrig::harness::Session::interrupter(&self) -> core::option::Option<impl core::ops::function::Fn() -> core::option::Option<alloc::string::String> + core::marker::Send + core::marker::Sync + 'static>
 pub fn outrig::harness::Session::mcp(&self) -> &outrig::harness::McpServices
 pub fn outrig::harness::Session::model(&self) -> core::option::Option<&str>
 pub fn outrig::harness::Session::model_requests(&self, &str) -> core::option::Option<outrig::harness::ModelRequests>
+pub async fn outrig::harness::Session::prepare(&self, outrig::harness::PrepareOptions) -> outrig::harness::Fact<outrig::harness::Preparation>
 pub fn outrig::harness::Session::python_version(&self) -> &str
 pub fn outrig::harness::Session::raise_model_request_limit(&self, &str, core::num::nonzero::NonZeroU32) -> core::result::Result<outrig::harness::ModelRequests, outrig::harness::SessionError>
 pub fn outrig::harness::Session::reset_model_requests(&self, &str, core::option::Option<core::num::nonzero::NonZeroU32>) -> core::result::Result<outrig::harness::ModelRequests, outrig::harness::SessionError>

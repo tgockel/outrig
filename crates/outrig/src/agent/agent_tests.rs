@@ -8956,3 +8956,6 @@ async fn consultation_tells_the_model_of_a_queued_limit_warning() {
     let opening = text_of(&sent.last().expect("consultation opening")["content"]);
     assert!(opening.contains("2 model requests remain"), "{opening}");
 }
+
+#[path = "continuation_tests.rs"]
+mod continuation_tests;

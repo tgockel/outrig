@@ -141,6 +141,37 @@ pub(crate) struct Inner {
 /// and its runner.
 type Marked = Vec<(String, bool, Option<JoinHandle<()>>)>;
 
+/// A host-opened round that must not advance a child's request-progress baseline.
+pub(crate) struct HostRound {
+    pub(crate) opening: String,
+    pub(crate) review: Option<crate::harness::continuation::ReviewRound>,
+    pub(crate) reply: oneshot::Sender<Result<HostReply, String>>,
+}
+
+pub(crate) struct HostReply {
+    pub(crate) reply: String,
+    pub(crate) stopped: Option<crate::harness::RoundStop>,
+}
+
+impl From<super::round::Finished> for HostReply {
+    fn from(finished: super::round::Finished) -> Self {
+        Self {
+            reply: finished.reply,
+            stopped: finished.stopped,
+        }
+    }
+}
+
+impl HostReply {
+    /// A stopped round is not a completed review, even when it committed no turn at all.
+    pub(crate) fn reviewed(self) -> Result<String, String> {
+        match self.stopped {
+            Some(reason) => Err(format!("preparation stopped: {reason}")),
+            None => Ok(self.reply),
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// Every agent in the session's tree -- the primary, and each child -- by
@@ -148,8 +179,8 @@ struct State {
     agents: HashMap<String, Node>,
     /// Every request made of a child, by id.
     requests: BTreeMap<u64, Record>,
-    /// Advisory rounds requested by the owner, each independent of request baselines.
-    consultations: HashMap<String, VecDeque<oneshot::Sender<Result<String, String>>>>,
+    /// Host-opened rounds requested by the owner, independent of request baselines.
+    host_rounds: HashMap<String, VecDeque<HostRound>>,
     /// Child-to-parent questions, retained for attribution and settlement notices.
     questions: BTreeMap<u64, ChildQuestion>,
     /// How many children have been launched: the next is `c` and one more.
@@ -244,7 +275,7 @@ struct ChildNode {
     delivered: BTreeMap<String, u64>,
     /// The round running now, if one is.
     round: Option<u32>,
-    /// An advisory round does not count as a round on a request it spans.
+    /// A host-opened consultation/preparation does not count as a request attempt.
     advisory: bool,
     /// The agent class instance it serves, if it serves one: for a root
     /// child, the program's number for it, which what it is told names.
@@ -481,15 +512,51 @@ impl Children {
     }
 
     /// Queue a model consultation for a root's runner, without waking the model at a polling read.
-    pub(crate) fn consult(&self, agent: &str) -> Option<oneshot::Receiver<Result<String, String>>> {
+    pub(crate) fn consult(
+        &self,
+        agent: &str,
+    ) -> Option<oneshot::Receiver<Result<HostReply, String>>> {
+        self.host_round(agent, crate::harness::assessment::CONSULT_OPENING.into())
+    }
+
+    pub(crate) fn host_round(
+        &self,
+        agent: &str,
+        opening: String,
+    ) -> Option<oneshot::Receiver<Result<HostReply, String>>> {
+        self.queue_host_round(agent, opening, None)
+    }
+
+    pub(crate) fn prepare_round(
+        &self,
+        agent: &str,
+        opening: String,
+        review: crate::harness::continuation::ReviewRound,
+    ) -> Option<oneshot::Receiver<Result<HostReply, String>>> {
+        self.queue_host_round(agent, opening, Some(review))
+    }
+
+    fn queue_host_round(
+        &self,
+        agent: &str,
+        opening: String,
+        review: Option<crate::harness::continuation::ReviewRound>,
+    ) -> Option<oneshot::Receiver<Result<HostReply, String>>> {
         let mut state = self.0.state();
+        if state.closed.is_some() || state.released(agent) {
+            return None;
+        }
         let wake = Arc::clone(&state.child(agent)?.wake);
         let (reply, receiver) = oneshot::channel();
         state
-            .consultations
+            .host_rounds
             .entry(agent.to_string())
             .or_default()
-            .push_back(reply);
+            .push_back(HostRound {
+                opening,
+                review,
+                reply,
+            });
         wake.notify_one();
         Some(receiver)
     }
@@ -883,6 +950,7 @@ impl State {
             child.wake.notify_one();
             let runner = child.runner.take();
             next.extend(node.children.iter().cloned());
+            self.host_rounds.remove(&id);
             subtree.push((id, launching, runner));
         }
         subtree
@@ -1037,13 +1105,10 @@ fn row(id: &str, node: &Node, outstanding: &HashMap<&str, Outstanding>) -> Optio
 }
 
 impl Inner {
-    /// One advisory round queued for this runner, removed before it opens. The owner may have
+    /// One exempt host-opened round queued for this runner. The owner may have
     /// stopped waiting: the round still runs, and its answer is simply discarded.
-    pub(crate) fn take_consultation(
-        &self,
-        agent: &str,
-    ) -> Option<oneshot::Sender<Result<String, String>>> {
-        self.state().consultations.get_mut(agent)?.pop_front()
+    pub(crate) fn take_host_round(&self, agent: &str) -> Option<HostRound> {
+        self.state().host_rounds.get_mut(agent)?.pop_front()
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -1345,6 +1410,9 @@ impl Inner {
                 // is passed over.
                 let (launched, subtree) = {
                     let mut state = self.state();
+                    // No runner will ever take this root's queued host rounds. Retire them
+                    // before removing the node, including requests queued during construction.
+                    state.host_rounds.remove(&id);
                     if let Some(child) = state.child_mut(&id) {
                         child.life = Life::Released;
                     }
@@ -2858,6 +2926,7 @@ impl Inner {
                 return;
             }
             state.closed = Some(by.clone());
+            state.host_rounds.clear();
             let terminated = matches!(by, ClosedBy::InterpreterExited { .. });
             self.to_owner(json!({"t": "agent.closed", "terminated": terminated}));
             // Every child the close comes to is released by it, or, when the interpreter died,

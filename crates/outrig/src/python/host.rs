@@ -481,6 +481,7 @@ struct Table {
     mcp: Option<ServiceLines>,
     /// Where the lines about the session's channels go, once it declares any.
     channels: Option<ChannelLines>,
+    continuation: Option<Arc<dyn Fn(Value) -> Value + Send + Sync>>,
     /// The writer's queue, held weakly, for the close's own line to the
     /// interpreter when no relay carries it.
     lines: Option<Lines>,
@@ -1192,8 +1193,12 @@ impl Interpreter {
         lock(&self.table).next_id()
     }
 
-    /// Hand each line the interpreter sends about the session's channels to `lines`, from now
-    /// on.
+    /// Answer explicit recovery-selection calls in the same order as interpreter protocol lines.
+    pub(crate) fn attach_continuation(&self, hook: Arc<dyn Fn(Value) -> Value + Send + Sync>) {
+        lock(&self.table).continuation = Some(hook);
+    }
+
+    /// Hand each line about external channels to the session's channel registry.
     pub(crate) fn attach_channels(&self, lines: ChannelLines) {
         lock(&self.table).channels = Some(lines);
     }
@@ -1253,6 +1258,11 @@ impl Interpreter {
         if lock(&self.table).open().is_ok() {
             self.lines.send(format!("{line}\n"));
         }
+    }
+
+    /// Watermark for executions admitted before a host-opened preparation round starts.
+    pub(crate) fn execution_watermark(&self) -> u64 {
+        lock(&self.table).last_id
     }
 
     /// Submit `source` to run in the agent's namespace.
@@ -2609,6 +2619,36 @@ fn dispatch(table: &Mutex<Table>, lines: &Lines, line: &[u8]) {
             return;
         }
     };
+    if value["t"] == "continuation" {
+        let (hook, opened, review_exec) = {
+            let table = lock(table);
+            (
+                table.continuation.clone(),
+                value["agent"]
+                    .as_str()
+                    .is_some_and(|id| table.kernels.contains_key(id)),
+                value["exec"].as_u64().filter(|id| {
+                    value["foreground"] == true
+                        && value["agent"]
+                            .as_str()
+                            .and_then(|agent| table.kernels.get(agent))
+                            .and_then(|kernel| kernel.slot.as_ref())
+                            .is_some_and(|slot| slot.id.0 == *id)
+                }),
+            )
+        };
+        let mut value = value;
+        value["review_exec"] = serde_json::json!(review_exec);
+        let answer = match hook {
+            Some(hook) if opened => hook(value),
+            _ => serde_json::json!({"t": "continuation", "id": value["id"],
+                "error": {"message": "continuation is unavailable for this kernel"}}),
+        };
+        if !answer.is_null() {
+            lines.send(format!("{answer}\n"));
+        }
+        return;
+    }
     // A line about child agents is the session's to read, whichever kernel
     // sent it.
     if let (Some(kind), Some(agent)) = (value["t"].as_str(), value["agent"].as_str())

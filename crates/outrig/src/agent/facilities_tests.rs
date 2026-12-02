@@ -736,3 +736,43 @@ async fn an_mcp_service_is_attributed_as_a_rust_one_is() {
         assert!(caller_told.contains(said), "{said}: {caller_told}");
     }
 }
+
+/// A hosted proxy and a facility reference are not recovery data, even though the associated
+/// facility itself will be an obligation of the later capture/resume operations.
+#[tokio::test]
+async fn continuation_refuses_hosted_proxies_and_facility_references() {
+    let source = r#"
+import outrig
+for value, reason in [(repo, 'binding holds on the host'),
+                      (outrig.facility('repo'), 'facility reference')]:
+    try:
+        runtime.continuation.designate(data={'unsupported': value})
+    except ValueError as error:
+        assert reason in str(error), str(error)
+    else:
+        raise AssertionError('accepted a facility as data')
+assert runtime.continuation.designated()['data'] == []
+print('refused both')
+"#;
+    let (tree, _approvals) = session(
+        "OUTRIG_TEST_CONTINUATION_PROXY_KEY",
+        vec![("", primary_runs(source))],
+    )
+    .await;
+    let crate::harness::Fact::Present(result) = within(
+        tree.session
+            .prepare(crate::harness::PrepareOptions::default()),
+    )
+    .await
+    else {
+        panic!("preparation did not finish");
+    };
+    assert_eq!(result.refusals.len(), 2, "{result:?}");
+    assert!(result.designation.data.is_empty());
+    let (_, events, _) = tree.end().await;
+    assert!(
+        exec_outputs(&events, "agent/primary")
+            .join("")
+            .contains("refused both")
+    );
+}

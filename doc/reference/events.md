@@ -431,6 +431,20 @@ three times for one call before the rejection ends it.
 - `model.limit.reset` -- the session's owner reset the subject's count, or raised its limit:
   `spent_before`, `limit_before`, `spent_after`, `limit_after`, a limit `null` for none. Its
   model is told once, as a warning is. Only the owner can: no agent's code lifts a limit.
+- `continuation.designated` -- preparation ended, or the owner explicitly reused the standing
+  selection. `revision` identifies the selected entries/data snapshot; capture must still match it
+  against the current standing version. `operation` is `save` or `sleep`; `paths` lists each
+  container `path`, `host_path` and latest designator `agent`. `data` lists each datum's `name`,
+  `type` and `agent`, not its value. `at` is the latest selection/review time in Unix seconds, or
+  null if none has been made. `reviewed_at` is the eligible completed-review time, or null before
+  review or after the selection changes or a refreshed review fails or ends without covering
+  concurrent changes. `refusals` lists up to 64 retained `agent`/`reason` details from calls refused
+  while preparation was queued or running, with each reason bounded to 1 KiB of UTF-8 text.
+  `refusals_omitted` counts additional refusals whose details did not fit. Their sum is the total
+  refused-call count; overflow is never reported as zero refusals. Empty `paths` and `data`
+  explicitly report an empty selection. `refreshed` distinguishes model preparation from explicit
+  save reuse. This is not proof of capture. The preparation rounds have their normal round/turn
+  events; a round that outlives the owner's wait still records this result when it ends.
 - `continuation.assessed` -- the owner read an advisory assessment. `sequence` is the latest
   published event at the read, before this diagnostic; `consulted` says whether an agent was
   selected for a model consultation, and `hook` whether any hook was confirmed to have run. A

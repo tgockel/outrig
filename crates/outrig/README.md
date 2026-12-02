@@ -376,6 +376,41 @@ leaves its request uncertain. The session's close drain may cut a call short reg
 timeout. The eight-call cap stays fixed; changing a slow store's timeout does not increase its
 concurrency.
 
+## Preparing recovery state
+
+Agent Python selects files and copied data with `runtime.continuation.designate`, removes
+entries with `.withdraw`, and reads the session-wide, attributed selection with `.designated`.
+Only workspace and declared mount paths are accepted; unsupported data and special files are
+refused atomically. Launch and selection share the same absolute mount sources, resolving relative/parent spellings
+with filesystem semantics and folding destinations as the runtime does. Ambiguous symlink/parent spellings are refused, not redirected. This is selection, not capture: nothing scans the workspace or Git status.
+
+`Session::designated()` reads that selection on the host. `Session::prepare(PrepareOptions)`
+asks the primary, or every root without a primary, to review it in recorded, request-exempt
+rounds. `PreparationKind::Save` says this interpreter continues; `Sleep` announces its replacement
+in a later session. Both tell the agent to finish its own writers to selected state. Saves
+refresh by default; `refresh = false` reuses only an unchanged, successfully reviewed selection,
+including reviewed none. Proactive designation is not a completed review. Sleep always prepares. Data is copied at designation time, so reuse can retain old values.
+
+The result is `Fact<Preparation>`: a missing result on deadline/close is not completed
+preparation. Each returned `rounds` entry also reports any failure to obtain the agent's reply.
+A queued/running round runs on and records its result when it ends; a later cut must
+check that no round or writer remains. A stopped round is unavailable, not a completed review.
+Integers outside `-2**63` through `2**64 - 1`, JSON nesting beyond 64 levels, and surrogate code
+points are refused without rounding or replacement. Refusal diagnostics retain at most 64
+1 KiB reasons per window and report additional calls as `refusals_omitted`. Preparation does not pause, capture, store or stop the
+session; those operations are not implemented yet. Completed-review eligibility is separate from
+selection mutation time and is revoked by selection changes or a failed refresh. Openings use
+bounded summaries and point to `.designated()` for the complete list. Source descriptors pinned
+before launch and container-observed identities prevent replacement paths from being mistaken
+for the bound files; a later cut must still revalidate mappings.
+
+Preparation qualifies a specific `Designation::revision`, not whatever state happens to exist
+when the model stops. Concurrent changes need a participating agent's foreground snapshot read;
+background tasks and nonparticipating children cannot certify their own updates. The runtime
+acknowledges the returned revision, and review completion checks it under the same lock as
+mutation. Uncovered changes leave `reviewed_at` unset and force another round on explicit reuse.
+A later cut must still match the current revision and independently verify writers and mappings.
+
 ## Assessing a live session
 
 `Session::assess(AssessOptions::default()).await` reads a roster and bounded runtime facts without

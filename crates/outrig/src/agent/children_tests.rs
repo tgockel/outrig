@@ -4540,3 +4540,158 @@ mod e2e {
         );
     }
 }
+
+/// A local child's choice belongs to the session, remains after release, and is visible to
+/// the primary without relaying it through a request reply.
+#[tokio::test]
+async fn a_childs_continuation_designation_is_shared_and_attributed() {
+    let mut tree = tree(
+        "OUTRIG_TEST_CONTINUATION_CHILD_KEY",
+        "",
+        vec![
+            (
+                "ROLE indexer",
+                serving(
+                    r#"
+runtime.continuation.designate(data={'ticket': {'upload': 'u-42'}})
+await runtime.complete('selected')
+"#,
+                ),
+            ),
+            (
+                "",
+                primary_runs(
+                    r#"
+child = await runtime.spawn('indexer', prompt='ROLE indexer')
+assert await child.submit({}, result=str) == 'selected'
+read = runtime.continuation.designated()
+assert len(read['data']) == 1, read
+assert read['data'][0]['name'] == 'ticket', read
+assert read['data'][0]['agent'] != 'primary', read
+await runtime.release([child])
+assert runtime.continuation.designated()['data'] == read['data']
+runtime.continuation.withdraw(data=['ticket'])
+assert runtime.continuation.designated()['data'] == []
+print('shared and withdrawn')
+"#,
+                ),
+            ),
+        ],
+    )
+    .await;
+    round(&mut tree.session, "index").await;
+    let (_, events, _) = tree.end().await;
+    assert!(
+        exec_outputs(&events, "agent/primary")
+            .join("")
+            .contains("shared and withdrawn")
+    );
+}
+
+#[tokio::test]
+async fn an_uninspected_child_change_cannot_be_certified_by_the_parents_review() {
+    child_change_during_preparation(false).await;
+}
+
+#[tokio::test]
+async fn a_foreground_reread_can_cover_a_child_change_during_preparation() {
+    child_change_during_preparation(true).await;
+}
+
+async fn child_change_during_preparation(reread: bool) {
+    use crate::harness::{Fact, PrepareOptions};
+    use crate::python::testing::within;
+    use serde_json::json;
+    let flags = tempfile::tempdir().unwrap();
+    let allow = flags.path().join("allow-child");
+    let initial = r#"
+runtime.continuation.designate(data={'ticket': 'old'})
+child = await runtime.spawn('mutator', prompt='ROLE concurrent mutator')
+child_done = child.submit({}, result=str)
+print('initial selection ready')
+"#;
+    let child = format!(
+        r#"
+from pathlib import Path
+while not Path({allow:?}).exists():
+    await asyncio.sleep(0.005)
+runtime.continuation.designate(data={{'ticket': 'new'}})
+await runtime.complete('changed')
+"#
+    );
+    let ack = if reread {
+        "assert runtime.continuation.designated()['data'][0]['value'] == 'new'"
+    } else {
+        ""
+    };
+    let review = format!(
+        r#"
+from pathlib import Path
+read = runtime.continuation.designated()
+assert read['data'][0]['value'] == 'old'
+Path({allow:?}).write_text('change after my last read')
+assert await child_done == 'changed'
+{ack}
+print('review execution completed')
+"#
+    );
+    let mut tree = tree(
+        if reread {
+            "OUTRIG_TEST_REVIEW_CHILD_REREAD_KEY"
+        } else {
+            "OUTRIG_TEST_REVIEW_CHILD_RACE_KEY"
+        },
+        "",
+        vec![
+            ("ROLE concurrent mutator", serving(&child)),
+            (
+                "",
+                scripted(vec![
+                    submit("initial", &py(initial)),
+                    text_reply("working"),
+                    submit("review", &py(&review)),
+                    text_reply("preparation round ended"),
+                    text_reply("latest revision reviewed"),
+                ]),
+            ),
+        ],
+    )
+    .await;
+    round(&mut tree.session, "work normally").await;
+    let Fact::Present(first) = within(tree.session.prepare(PrepareOptions::default())).await else {
+        panic!("preparation unavailable");
+    };
+    assert!(matches!(first.rounds[0].text, Fact::Present(_)));
+    assert_eq!(first.designation.revision, 2);
+    assert_eq!(first.designation.data[0].value, json!("new"));
+    assert_eq!(first.designation.reviewed_at.is_some(), reread);
+    let reuse = PrepareOptions {
+        refresh: false,
+        ..Default::default()
+    };
+    let Fact::Present(next) = within(tree.session.prepare(reuse)).await else {
+        panic!("next preparation unavailable");
+    };
+    assert_eq!(next.refreshed, !reread);
+    assert!(next.designation.reviewed_at.is_some());
+    assert_eq!(next.designation.revision, 2);
+    let Fact::Present(reused) = within(tree.session.prepare(reuse)).await else {
+        panic!("reuse unavailable");
+    };
+    assert!(!reused.refreshed);
+    let (_, events, requests) = tree.end().await;
+    assert!(
+        exec_outputs(&events, "agent/primary")
+            .join("")
+            .contains("review execution completed"),
+        "{:?}",
+        exec_outputs(&events, "agent/primary")
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| !system_text(&request.body).contains("ROLE concurrent mutator"))
+            .count(),
+        if reread { 4 } else { 5 }
+    );
+}

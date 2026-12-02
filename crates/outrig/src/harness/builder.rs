@@ -725,6 +725,7 @@ impl SessionBuilder {
             agent: self.agent.clone(),
             workspace,
             skills: catalog.briefs(),
+            selections: None,
         }
     }
 
@@ -824,6 +825,7 @@ impl SessionBuilder {
                 .await
                 .map_err(start_error)?,
         };
+        normalize_user_mounts(&mut spec).map_err(start_error)?;
         let id = resolve_session_id(&spec).map_err(start_error)?;
         spec.session_id = Some(id.clone());
         let (events, lifecycle) = self.open_stream(&id, &spec.log_dir).await?;
@@ -876,6 +878,23 @@ impl SessionBuilder {
             bindings.stop_after_failed_start().await;
             return Err(start_error(e));
         }
+        let selection_mounts = spec
+            .workspace
+            .iter()
+            .map(|w| {
+                (
+                    crate::config::fold_container_path(&w.container),
+                    w.host.clone(),
+                )
+            })
+            .chain(spec.mounts.iter().map(|m| {
+                (
+                    crate::config::fold_container_path(&m.container),
+                    m.host.clone(),
+                )
+            }))
+            .collect();
+        let selections = super::continuation::Selections::new(selection_mounts);
         spec.packages = package_mounts(&bindings, application.as_ref());
 
         self.report(Progress::Started(Step::Container));
@@ -971,7 +990,8 @@ impl SessionBuilder {
                 .map(Path::to_path_buf)
         });
         let name = primary.name().to_string();
-        let setup = self.child_setup(workspace.clone(), &catalog);
+        let mut setup = self.child_setup(workspace.clone(), &catalog);
+        setup.selections = Some(selections);
         let session = Session::new(
             id,
             interpreter,
@@ -1228,6 +1248,16 @@ impl SessionBuilder {
                 .collect(),
             &events,
         );
+        let workspace = self
+            .host_workspace
+            .clone()
+            .or(self.workdir.clone())
+            .map(std::fs::canonicalize)
+            .transpose()
+            .map_err(|error| start_error(error.into()))?;
+        let selections = super::continuation::Selections::new(
+            workspace.iter().map(|p| (p.clone(), p.clone())).collect(),
+        );
         let application = self.prepare_application().await.map_err(start_error)?;
         let mut bindings = self
             .start_bindings(declared, &repo_root, &cwd, &events)
@@ -1244,7 +1274,7 @@ impl SessionBuilder {
                 None => Arc::new(super::mcp_placement::fake::Fake::default()),
             }
         };
-        let workspace = self.host_workspace.clone();
+        let mcp_workspace = self.host_workspace.clone();
         let (interpreter, mcp) = tokio::join!(
             crate::python::testing::start_on_host_in(
                 events.clone(),
@@ -1254,7 +1284,7 @@ impl SessionBuilder {
             mcp.start(
                 configured.as_ref(),
                 async { labels },
-                workspace,
+                mcp_workspace,
                 place,
                 CancellationToken::new(),
             ),
@@ -1267,8 +1297,8 @@ impl SessionBuilder {
         mcp.bind(&services, &interpreter);
         let channels = self.channels(&interpreter, &lifecycle, &catalog);
         self.report(Progress::Finished(Step::Python));
-        let workspace = self.host_workspace.take().or(self.workdir.clone());
-        let setup = self.child_setup(workspace.clone(), &catalog);
+        let mut setup = self.child_setup(workspace.clone(), &catalog);
+        setup.selections = Some(selections);
         let session = Session::new(
             id,
             interpreter,
@@ -1480,6 +1510,32 @@ fn start_error(e: OutrigError) -> SessionError {
     SessionError::Start(Failure(AgentError::from(e)))
 }
 
+/// Resolve relative/parent-containing sources with filesystem semantics, and fold destinations
+/// as the runtime does. Keep unambiguous absolute aliases so bindings' same-path convention is
+/// unchanged. Launch and selection mapping use the identical resulting source spellings.
+fn normalize_user_mounts(spec: &mut LaunchSpec) -> Result<(), OutrigError> {
+    for (host, container) in spec
+        .workspace
+        .iter_mut()
+        .map(|w| (&mut w.host, &mut w.container))
+        .chain(
+            spec.mounts
+                .iter_mut()
+                .map(|m| (&mut m.host, &mut m.container)),
+        )
+    {
+        if !host.is_absolute()
+            || host
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            *host = std::fs::canonicalize(&*host)?;
+        }
+        *container = crate::config::fold_container_path(container);
+    }
+    Ok(())
+}
+
 /// `spec`, rewritten for a session with bindings: every directory it mounts
 /// appears in the container at a path that names it on the host, so a path the
 /// agent writes and a path the library reads name one file. That is its host
@@ -1644,6 +1700,94 @@ mod tests {
     use super::*;
     use crate::config::{MountAccess, Workspace};
     use crate::{MountSpec, WorkspaceSpec};
+
+    #[test]
+    fn selection_mounts_use_the_exact_normalized_launch_sources_and_destinations() {
+        let cwd = std::env::current_dir().unwrap();
+        let tmp = tempfile::tempdir_in(&cwd).unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let outer = root.join("outer");
+        let target = root.join("actual/state");
+        std::fs::create_dir_all(outer.join("nested")).unwrap();
+        std::fs::create_dir_all(root.join("actual/sub")).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(outer.join("nested/file"), "wrong hidden file").unwrap();
+        std::fs::write(target.join("file"), "right mounted file").unwrap();
+        std::os::unix::fs::symlink(root.join("actual/sub"), root.join("link")).unwrap();
+        let name = tmp.path().file_name().unwrap();
+        let relative = PathBuf::from("..")
+            .join(cwd.file_name().unwrap())
+            .join(name)
+            .join("outer");
+        let symlink_parent = PathBuf::from(".").join(name).join("link/../state");
+        let mut spec = LaunchSpec::from_image("img:latest", BTreeMap::new(), root.join("logs"))
+            .with_workspace(WorkspaceSpec::new(relative, "/tmp/../workspace"))
+            .with_mount(MountSpec::new(
+                &symlink_parent,
+                "/workspace/sub/../nested",
+                MountAccess::ReadOnly,
+            ))
+            .with_mount(MountSpec::new(
+                &symlink_parent,
+                "/tmp/../data",
+                MountAccess::ReadOnly,
+            ));
+        normalize_user_mounts(&mut spec).unwrap();
+        let workspace = spec.workspace.as_ref().unwrap();
+        assert_eq!(workspace.host, outer);
+        assert_eq!(workspace.container, Path::new("/workspace"));
+        assert_eq!(spec.mounts[0].host, target);
+        assert_eq!(spec.mounts[0].container, Path::new("/workspace/nested"));
+        assert_eq!(spec.mounts[1].host, target);
+        assert_eq!(spec.mounts[1].container, Path::new("/data"));
+        let mounts = spec
+            .workspace
+            .iter()
+            .map(|w| (w.container.clone(), w.host.clone()))
+            .chain(
+                spec.mounts
+                    .iter()
+                    .map(|m| (m.container.clone(), m.host.clone())),
+            )
+            .collect();
+        let selections = super::super::continuation::Selections::new(mounts);
+        for path in ["/workspace/nested/file", "/data/file"] {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::metadata(target.join("file")).unwrap();
+            let root = std::fs::metadata(&target).unwrap();
+            let fields = serde_json::json!({"paths": [path], "data": [], "identities": {
+                path: {"device": metadata.dev(), "inode": metadata.ino()},
+                "/workspace/nested": {"device": root.dev(), "inode": root.ino()},
+                "/data": {"device": root.dev(), "inode": root.ino()}
+            }});
+            let answer = selections.answer(serde_json::json!({"agent": "primary", "operation": "designate", "payload": fields.to_string()}));
+            assert!(answer.get("error").is_none(), "{answer}");
+        }
+        for entry in selections.snapshot().paths {
+            assert_eq!(entry.host_path, target.join("file"));
+            assert_eq!(
+                std::fs::read_to_string(entry.host_path).unwrap(),
+                "right mounted file"
+            );
+        }
+    }
+
+    #[test]
+    fn normalizing_mount_sources_preserves_absolute_aliases_for_bindings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        let alias = tmp.path().join("alias");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let mut spec =
+            LaunchSpec::from_image("img:latest", BTreeMap::new(), tmp.path().join("logs"))
+                .with_workspace(WorkspaceSpec::new(&alias, "/workspace"));
+        normalize_user_mounts(&mut spec).unwrap();
+        same_paths(&Config::default(), &mut spec).unwrap();
+        let workspace = spec.workspace.unwrap();
+        assert_eq!(workspace.host, alias);
+        assert_eq!(workspace.container, alias);
+    }
 
     /// A container path that resolves on the host to the directory mounted
     /// there names it, as the host path does: a repository's mount is bound

@@ -179,7 +179,7 @@ pub struct Assessment {
     pub bindings_group: Fact<Option<Vec<String>>>,
     /// A bounded question to each agent's Python event loop.
     pub loops: Vec<LoopTasks>,
-    /// The latest standing designation, when the later designation facility exists.
+    /// The standing explicit selection, including its latest mutation/review time.
     pub designation: Fact<Value>,
     /// The latest successful save, when the later capture facility exists.
     pub last_save: Fact<Value>,

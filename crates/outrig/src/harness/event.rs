@@ -925,6 +925,28 @@ pub enum Payload {
         /// Whether the owner asked for application context.
         hook: bool,
     },
+    /// Preparation ended, or a save explicitly reused the standing selection. Not a capture.
+    #[non_exhaustive]
+    ContinuationDesignated {
+        /// Whether the preparation is for a save or a sleep.
+        operation: super::PreparationKind,
+        /// Paths and their host mappings, each attributed to its latest designator.
+        paths: Vec<super::DesignatedPath>,
+        /// Datum names, types and designators; values are not logged in this event.
+        data: Vec<super::DesignatedDatumSummary>,
+        /// Version of the selected entries/data represented by this result.
+        revision: u64,
+        /// Latest selection/review time, in seconds since the Unix epoch.
+        at: Option<f64>,
+        /// Eligible completed review time; cleared by selection changes or incomplete refresh.
+        reviewed_at: Option<f64>,
+        /// Calls refused while preparation was queued or running.
+        refusals: Vec<super::DesignationRefusal>,
+        /// Additional refused calls whose details exceeded the bounded diagnostic window.
+        refusals_omitted: u64,
+        /// Whether the owner requested model preparation rather than reuse.
+        refreshed: bool,
+    },
     /// A conversation the owner attached to the event's subject seeded its
     /// store, before its first round. Its turns are not recorded again as
     /// `turn.committed`, since this session did not commit them.
@@ -1953,6 +1975,7 @@ impl Payload {
             Payload::ModelLimitReset { .. } => "model.limit.reset",
             Payload::HistoryExported { .. } => "history.exported",
             Payload::ContinuationAssessed { .. } => "continuation.assessed",
+            Payload::ContinuationDesignated { .. } => "continuation.designated",
             Payload::HistoryImported { .. } => "history.imported",
             Payload::AgentCallStarted { .. } => "agent.call.started",
             Payload::AgentCallEnded { .. } => "agent.call.ended",

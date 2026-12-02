@@ -62,6 +62,7 @@ mod approval;
 pub(crate) mod bindings;
 mod builder;
 pub(crate) mod channels;
+pub(crate) mod continuation;
 mod error;
 pub mod event;
 pub mod history;
@@ -85,6 +86,11 @@ pub(crate) mod skills;
 pub(crate) mod stop;
 
 use std::time::Duration;
+
+pub use self::continuation::{
+    DesignatedDatum, DesignatedDatumSummary, DesignatedPath, Designation, DesignationRefusal,
+    Preparation, PreparationKind, PrepareOptions,
+};
 
 pub use self::application::{ApplicationIdentity, ApplicationSpec};
 pub use self::assessment::{

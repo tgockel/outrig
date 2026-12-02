@@ -355,7 +355,7 @@ fn rest(workspace: Option<&Path>, view: View<'_>, window: Window, begins: &str) 
          do not import however they are installed; `runtime.python` says what can run here and \
          where such code can run instead. Programs the container's image provides are reachable \
          through `subprocess`. `help(x)` describes anything, and `help(runtime)` describes what \
-         OutRig gives you.",
+         OutRig gives you. `runtime.continuation` designates files and data for saves and sleeps.",
     );
     match view {
         View::Session { bindings, services } if !bindings.is_empty() || !services.is_empty() => {

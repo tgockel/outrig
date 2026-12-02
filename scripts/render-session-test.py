@@ -1031,6 +1031,21 @@ def every_event() -> list[tuple[str, dict, str | None]]:
         ("history.exported", {"turns": 3, "sequence": 40}, "agent/c2"),
         ("continuation.assessed", {"sequence": 40, "consulted": True, "hook": False}, None),
         (
+            "continuation.designated",
+            {
+                "operation": "save",
+                "revision": 1,
+                "paths": [],
+                "data": [],
+                "at": 1.0,
+                "reviewed_at": 1.0,
+                "refusals": [],
+                "refusals_omitted": 0,
+                "refreshed": True,
+            },
+            None,
+        ),
+        (
             "history.imported",
             {
                 "version": 1,

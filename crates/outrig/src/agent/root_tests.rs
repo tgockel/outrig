@@ -182,6 +182,21 @@ class Raising(outrig.Agent):
         ...
 
 
+class PreparationFailure(outrig.Agent):
+    """ROLE preparation failure. A constructor that waits, then raises."""
+
+    def __init__(self, entered, release):
+        super().__init__()
+        from pathlib import Path
+        Path(entered).write_text('entered')
+        end = time.monotonic() + 10
+        while not Path(release).exists():
+            if time.monotonic() > end:
+                raise TimeoutError('test constructor was not released')
+            time.sleep(0.005)
+        raise ValueError('deliberate preparation constructor failure')
+
+
 class Slow(outrig.Agent):
     """ROLE slow. Your constructor waits on the task."""
 
@@ -2141,6 +2156,15 @@ async fn consultation_deadline_does_not_cancel_the_roots_round() {
 /// following ordinary warning still happens, and only that warning can trigger cancellation.
 #[tokio::test]
 async fn consultation_does_not_advance_a_request_warning_baseline() {
+    host_round_preserves_request_warning(false).await;
+}
+
+#[tokio::test]
+async fn preparation_does_not_advance_a_request_warning_baseline() {
+    host_round_preserves_request_warning(true).await;
+}
+
+async fn host_round_preserves_request_warning(preparation: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
     let calls = Arc::new(AtomicUsize::new(0));
@@ -2169,7 +2193,11 @@ async fn consultation_does_not_advance_a_request_warning_baseline() {
         })
     });
     let (tree, _app) = owned(
-        "OUTRIG_TEST_ROOT_CONSULT_EXEMPT_KEY",
+        if preparation {
+            "OUTRIG_TEST_ROOT_PREPARE_EXEMPT_KEY"
+        } else {
+            "OUTRIG_TEST_ROOT_CONSULT_EXEMPT_KEY"
+        },
         "",
         vec![("ROLE reviewer", ready_then(responder))],
         |builder| builder,
@@ -2185,13 +2213,26 @@ async fn consultation_does_not_advance_a_request_warning_baseline() {
         consult: true,
         ..Default::default()
     };
-    let assessment = tree.session.assess(options);
+    let assessment = async {
+        if preparation {
+            let Fact::Present(result) = tree
+                .session
+                .prepare(crate::harness::PrepareOptions::default())
+                .await
+            else {
+                panic!("preparation did not finish");
+            };
+            result.rounds[0].text.clone()
+        } else {
+            tree.session.assess(options).await.advice[0].text.clone()
+        }
+    };
     let freeing = async {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         release.notify_one();
     };
     let (assessment, ()) = within(async { tokio::join!(assessment, freeing) }).await;
-    assert_eq!(assessment.advice[0].text, Fact::Present("advice".into()));
+    assert_eq!(assessment, Fact::Present("advice".into()));
     let Err(RootError::Cancelled(why)) = within(request.outcome()).await else {
         panic!("the request was not cancelled after the warning");
     };
@@ -2199,7 +2240,12 @@ async fn consultation_does_not_advance_a_request_warning_baseline() {
     let (_, events, requests) = tree.end().await;
     let rounds = of_agent(&requests, "ROLE reviewer");
     assert_eq!(rounds.len(), 6, "{rounds:?}");
-    assert!(opening(rounds[3]).contains("nothing is being saved"));
+    let notice = if preparation {
+        "a save is being taken"
+    } else {
+        "nothing is being saved"
+    };
+    assert!(opening(rounds[3]).contains(notice));
     assert!(
         opening(rounds[5]).contains("cancelled"),
         "{}",
@@ -2329,5 +2375,189 @@ async fn a_released_root_forgets_its_unanswered_hook_query() {
     within(root.release()).await;
     assert_eq!(kernel.pending_assessments(), 0);
     assert!(within(awaiting).await.expect("join").is_err());
+    tree.end().await;
+}
+
+/// Each root contributes to the session-wide selection, attributed to its own kernel.
+#[tokio::test]
+async fn preparation_reaches_each_root_and_attributes_its_designation() {
+    use crate::harness::PrepareOptions;
+    let responder: Responder = Arc::new(|request| {
+        let response = if super::children_tests::after_result(request) {
+            text_reply("prepared")
+        } else {
+            submit(
+                "designate",
+                &py("runtime.continuation.designate(data={'ticket_' + str(id(self)): 'kept'})"),
+            )
+        };
+        Box::pin(async move { response })
+    });
+    let (tree, _app) = owned(
+        "OUTRIG_TEST_ROOT_PREPARE_ALL_KEY",
+        "",
+        vec![("ROLE reviewer", ready_then(responder))],
+        |builder| builder,
+    )
+    .await;
+    let first = within(tree.session.construct(reviewer())).await.unwrap();
+    let second = within(tree.session.construct(reviewer())).await.unwrap();
+    within(first.ready()).await.unwrap();
+    within(second.ready()).await.unwrap();
+    let Fact::Present(result) = within(tree.session.prepare(PrepareOptions::default())).await
+    else {
+        panic!("preparation unavailable");
+    };
+    assert_eq!(result.rounds.len(), 2);
+    assert_eq!(result.designation.data.len(), 2);
+    let ids: Vec<_> = result.rounds.iter().map(|row| row.agent.as_str()).collect();
+    assert!(
+        result
+            .designation
+            .data
+            .iter()
+            .all(|datum| ids.contains(&datum.agent.as_str()))
+    );
+    assert_ne!(
+        result.designation.data[0].agent,
+        result.designation.data[1].agent
+    );
+    assert_eq!(tree.session.designated(), result.designation);
+    let (_, events, requests) = tree.end().await;
+    assert_eq!(kind(&events, "continuation.designated", None).len(), 1);
+    assert_eq!(of_agent(&requests, "ROLE reviewer").len(), 6);
+}
+
+/// Closing ends the owner's wait without claiming the agent completed preparation.
+#[tokio::test]
+async fn preparation_in_progress_at_close_is_unavailable() {
+    let (tree, _app) = owned(
+        "OUTRIG_TEST_ROOT_PREPARE_CLOSE_KEY",
+        "",
+        vec![("ROLE reviewer", stalling())],
+        |builder| builder,
+    )
+    .await;
+    let root = within(tree.session.construct(reviewer())).await.unwrap();
+    within(root.ready()).await.unwrap();
+    let preparation = tree
+        .session
+        .prepare(crate::harness::PrepareOptions::default());
+    let close = async {
+        tree.seen("round.started", 2).await;
+        tree.session.close_admission();
+    };
+    let (prepared, ()) = within(async { tokio::join!(preparation, close) }).await;
+    assert!(matches!(prepared, Fact::Unavailable { why } if why.contains("closing")));
+    let (_, _, requests) = tree.end().await;
+    assert_eq!(of_agent(&requests, "ROLE reviewer").len(), 2);
+}
+
+#[tokio::test]
+async fn failed_root_launch_retires_queued_preparation_and_releases_the_gate() {
+    use crate::harness::{AgentKind, PrepareOptions};
+    use std::time::Duration;
+    let flags = tempfile::tempdir().unwrap();
+    let entered = flags.path().join("entered");
+    let release = flags.path().join("release");
+    let (tree, _app) = owned(
+        "OUTRIG_TEST_PREPARE_FAILED_LAUNCH_KEY",
+        "",
+        vec![(
+            "ROLE reviewer",
+            ready_then(Arc::new(|_| Box::pin(async { text_reply("reviewed") }))),
+        )],
+        |builder| builder,
+    )
+    .await;
+    let healthy = within(tree.session.construct(reviewer())).await.unwrap();
+    within(healthy.ready()).await.unwrap();
+    let spec = ConstructSpec::new("review.agents:PreparationFailure", "fast")
+        .arg("entered", Argument::data(json!(entered)))
+        .arg("release", Argument::data(json!(release)));
+    let constructing = tree.session.construct(spec);
+    let preparing = async {
+        within(async {
+            while !entered.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let options = PrepareOptions {
+            deadline: Duration::from_millis(100),
+            ..Default::default()
+        };
+        assert!(matches!(
+            within(tree.session.prepare(options)).await,
+            Fact::TimedOut
+        ));
+        std::fs::write(&release, "release").unwrap();
+        within(async {
+            while tree.session.roster().agents.iter().any(|row| {
+                matches!(&row.kind,
+                AgentKind::Root { class } if class.ends_with("PreparationFailure"))
+            }) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let options = PrepareOptions {
+            deadline: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let Fact::Present(reviewed) = within(tree.session.prepare(options)).await else {
+            panic!("failed launch stranded the preparation gate");
+        };
+        assert_eq!(reviewed.rounds.len(), 1);
+        assert_eq!(reviewed.rounds[0].text, Fact::Present("reviewed".into()));
+        assert!(reviewed.designation.at.is_some());
+    };
+    let (failed, ()) = within(async { tokio::join!(constructing, preparing) }).await;
+    let failed = failed.expect("the owner receives a handle before construction ends");
+    let error = within(failed.ready())
+        .await
+        .expect_err("the gated constructor failed");
+    assert!(
+        error
+            .to_string()
+            .contains("deliberate preparation constructor failure"),
+        "{error}"
+    );
+    tree.end().await;
+}
+
+#[tokio::test]
+async fn stopped_root_preparation_is_not_a_completed_review() {
+    let (tree, _app) = owned(
+        "OUTRIG_TEST_PREPARE_ROOT_STOP_KEY",
+        "tool-call-max = 1",
+        vec![(
+            "ROLE reviewer",
+            ready_then(Arc::new(|_| {
+                Box::pin(async { submit("cap", &py("x = 1")) })
+            })),
+        )],
+        |builder| builder,
+    )
+    .await;
+    let root = within(tree.session.construct(reviewer())).await.unwrap();
+    within(root.ready()).await.unwrap();
+    for refresh in [true, false] {
+        let options = crate::harness::PrepareOptions {
+            refresh,
+            ..Default::default()
+        };
+        let Fact::Present(prepared) = within(tree.session.prepare(options)).await else {
+            panic!("preparation did not return its stopped result");
+        };
+        assert!(prepared.refreshed);
+        assert!(prepared.designation.at.is_none());
+        assert!(
+            matches!(&prepared.rounds[0].text, Fact::Unavailable { why }
+            if why.contains("tool-call iteration max")),
+            "{:?}",
+            prepared.rounds
+        );
+    }
     tree.end().await;
 }

@@ -717,3 +717,98 @@ request's own asker can resolve its send or withdrawal. Replies returned during 
 withdrawal recovery undergo the same validation and choice ordering as explicit owner answers.
 An invalid withdrawal reply is refused and leaves the handle uncertain, not completed; its asker
 can resolve the withdrawal again or its owner can explicitly settle it with a valid answer.
+
+## Selecting state for recovery
+
+An agent can say which files and data matter for a later recovery:
+
+```python
+runtime.continuation.designate(
+    paths=["/workspace/index.json"],
+    data={"ticket": {"upload": "u-42"}},
+)
+selection = runtime.continuation.designated()
+runtime.continuation.withdraw(data=["ticket"])
+```
+
+This selects state; it does not save it. Actual capture, storage, sleep and resume are not yet
+implemented. The selection is shared by all agents in the session and lasts until withdrawn or the
+session ends. Any agent can replace or withdraw an entry; each entry names its latest designator.
+Releasing a child does not remove what it selected.
+
+Paths must be absolute container paths under the workspace or a declared directory mount, naming a
+regular file or directory. Read-back includes the host path a later capture must revalidate and
+read. A directory selects its contents for that later capture. Paths outside mounts, symlink
+escapes, sockets and other special files are refused. Spellings such as `link/../state` are also
+refused when lexical normalization would change their symlink target; use the resolved path instead.
+Nothing is inferred from Git status or a workspace scan, and files not selected are not promised to
+survive.
+
+Data is copied when designated, not when a later save occurs. Mutating the original Python value
+does not update the copy: designate it again to do that. Supported values are the same serializable
+subset used for agent inputs, including schema-checked dataclasses, recorded in JSON form with a
+descriptive type. Integers must fit the exact range `-2**63` through `2**64 - 1`; larger integers
+are refused, never rounded. The selection's JSON nesting is limited to 64 levels, including
+metadata. Surrogate code points in strings, names, keys and paths are refused, never replaced. Live
+objects, hosted proxies and facility references are not data. The standing selection is limited to 1
+MiB as encoded JSON. An invalid call raises `ValueError` with its reason, records the refusal and
+leaves the previous selection unchanged. Diagnostics retain at most 64 refusal details, with at most
+1 KiB of UTF-8 reason text per entry. Preparation results and `continuation.designated` report
+`refusals_omitted` for refused calls whose details did not fit; the total is that count plus the
+retained entries. Earlier windows' details are retired before another review. Read-back is a fresh
+copy; changing it does not change the selection. An empty `designate()` records an explicitly empty
+selection on a new session; it does not clear existing entries.
+
+The host can open a preparation round on the primary, or every root when there is no primary. For
+sleep, its notice says the interpreter will be replaced and every variable lost. For a save-only
+checkpoint, it says this interpreter continues running. Both ask the agent to review its selected
+files and copied values and finish or stop its own tasks, threads and subprocesses writing to
+selected state before the round ends. Facilities, channels, services and application code are
+carried by OutRig without selection. The preparation and its API calls remain in conversation
+history. These rounds do not consume request-warning attempts.
+
+Saves ask for a fresh review by default; an owner can explicitly reuse the last selection for
+frequent checkpoints. The first save still asks even after proactive designation, and sleep always
+asks. Reusing the list does not reuse old file bytes, but it does reuse copied data values until
+updated. Preparation alone is not proof that writers have stopped or that any selected bytes have
+been captured.
+
+A stopped preparation round is not a completed review, even if it produced some reply text or made
+no model request at all. Budget, request-limit and tool-call stops are reported as unavailable. They
+do not mark an otherwise absent selection as reviewed, so explicit reuse cannot silently skip a
+later review that never happened.
+
+Selection mutation time (`at`) is separate from completed review time (`reviewed_at`). A first save
+cannot skip review just because an agent proactively designated state. Explicit reuse is eligible
+only after a natural preparation completion, and changes to the selected entries or copied data
+revoke eligibility. Changing a selected file's contents does not change the selected set; a later
+cut reads new bytes. No-op API calls do not revoke an otherwise valid review. Starting a fresh
+review revokes reuse until it completes, so a stopped refresh cannot leave an older review looking
+current.
+
+The preparation opening contains a summary of at most 512 UTF-8 bytes: counts and at most three
+escaped name previews, with omission counts when needed. It directs the agent to
+`runtime.continuation.designated()` for the complete selection. Large lists and long names do not
+grow the opening without bound; read the full list in Python and print only needed portions.
+
+Mounted source identities are pinned before launch. Selection verifies that the host source name
+still names that object, and that container root/file identities match the pinned host mapping. A
+renamed-and-replaced source or retargeted source symlink is refused, not accepted as a new binding.
+Read-back records the standing choice, not permanent proof that its host path is still valid; a
+capture must revalidate mappings again. Withdrawal can remove stale choices even when their mount
+sources have changed.
+
+Every change to the selected entries or copied data advances `revision`. A preparation round opens
+on an identified revision summary. Later revisions qualify for reuse only if a participating agent
+receives that revision's complete snapshot in its foreground review code, through `designated()` or
+a successful designation/withdrawal call. A child or background task cannot certify its own
+concurrent change merely by returning a snapshot. Reread `runtime.continuation.designated()` in the
+foreground after background preparation finishes.
+
+The runtime acknowledges the exact revision it received; the host does not substitute a newer
+revision when that acknowledgment arrives. Reads while a review is queued, reads from older
+executions and reads after a participant's review ended do not extend that review. Every participant
+must finish naturally, and at least one must cover the final revision. Otherwise `reviewed_at`
+remains null even if the model replied normally, and explicit reuse opens another review. A result
+is a snapshot, not a lease: later mutation invalidates it, and a capture must match the current
+revision after establishing its cut.

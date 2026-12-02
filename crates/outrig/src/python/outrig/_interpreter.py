@@ -4911,13 +4911,11 @@ waits: see `help(runtime.wait)`.
 
 `runtime.names()` lists what you have bound, with the type of each value.
 
-`runtime.history.turns` is your whole conversation, to read with ordinary Python at no cost in
-context: see `help(runtime.history)`. Not all of it is sent to the model on each call:
-`runtime.context.promote(turn)` sends a turn again until `runtime.context.demote(turn)`, and
-every call is held to the model's context window: see `help(runtime.context)`.
+`runtime.history.turns` holds your conversation, read at no context cost: see
+`help(runtime.history)`. Each model call gets a view: `runtime.context.promote(turn)` adds a
+turn until `runtime.context.demote(turn)`, within its window: see `help(runtime.context)`.
 
-`runtime.python` says what this interpreter can import -- `pip install` adds pure-Python
-packages, and nothing compiled loads -- and where code that needs more can run.
+`runtime.python` describes imports and where code needing compiled packages can run.
 
 {facilities}
 
@@ -4929,12 +4927,184 @@ each binding as `outrig.bindings[name]`; `outrig.schema` declares types, decodes
 them strictly, and renders their JSON Schema."""
 
 
+# Declared once by the host before any agent code runs; all kernels share this mount inventory.
+_CONTINUATION_MOUNTS = ()
+
+
+def _continuation_value(value, depth=0):
+    """Check the JSON form without changing it, including keys and dataclass encodings.
+
+    Rust's JSON values have exact i64/u64 integers and Unicode scalar strings. Do not let the
+    ordinary protocol sanitizer replace a selected string, or its parser round an integer.
+    Keep well below the host parser's depth limit, including selection metadata.
+    """
+    if depth > 64:
+        raise ValueError("continuation JSON exceeds the supported nesting depth of 64")
+    kind = type(value)
+    if kind is int and not -(1 << 63) <= value < (1 << 64):
+        raise ValueError("continuation integers must be in the exact range -2**63 through 2**64-1")
+    if kind is str:
+        try:
+            value.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            raise ValueError("continuation strings and keys cannot contain surrogate code points") from None
+    elif kind is dict:
+        for key, item in value.items():
+            _continuation_value(key, depth + 1)
+            _continuation_value(item, depth + 1)
+    elif kind is list:
+        for item in value:
+            _continuation_value(item, depth + 1)
+
+
+class _Continuation:
+    """Select recovery state for saves and sleeps; this does not save anything.
+
+    The selection is shared by every agent in this session. Paths must name regular files or
+    directories under the workspace or a declared mount. Nothing else in the workspace is
+    inferred or selected. Data is copied at designation time as the serializable subset checked
+    by outrig.schema (including supported dataclasses), not as Python objects to reconstruct.
+    Live objects, hosted proxies and facilities cannot be designated. OutRig carries facility,
+    channel, service and application-code associations itself.
+
+    Any agent may replace or withdraw an entry; the latest designator is attributed. A call
+    validates all its entries before changing the selection. Integers must fit -2**63 through
+    2**64-1, JSON nesting is bounded to 64, and surrogate code points are refused, not replaced.
+    Refusals are recorded in bounded diagnostics with omitted counts for the preparation result. Files are read only by the later capture operation, not by these calls.
+    """
+
+    __slots__ = ("_kernel",)
+
+    def __init__(self, kernel):
+        self._kernel = kernel
+
+    def _ask(self, operation, **fields):
+        kernel = self._kernel
+        if kernel.ended:
+            raise RuntimeError("this agent was released; its continuation API is no longer live")
+        calling = _CURRENT.get()
+        if calling is not None and calling.kernel is not kernel:
+            raise TypeError("use the calling agent's runtime.continuation")
+        _refuse_closing()
+        # Keep data out of the protocol envelope: malformed/deep payload JSON must reach a
+        # handler that answers with a refusal, not make dispatch discard the entire request.
+        payload = json.dumps(fields, ensure_ascii=True, allow_nan=False)
+        foreground = False
+        if calling is not None:
+            with contextlib.suppress(RuntimeError):
+                foreground = asyncio.current_task() is calling.task
+        line = {"t": "continuation", "agent": kernel.agent, "operation": operation,
+                "id": next(_ids), "payload": payload,
+                "exec": None if calling is None else calling.id, "foreground": foreground}
+        encoded = _refuse_long(line, "continuation selection", "select less data",
+                               MESSAGE_MAX, _encode_strict)
+        answer = _await_host(line["id"], encoded, None)
+        if "error" in answer:
+            raise ValueError(answer["error"]["message"])
+        if answer.get("review_observation") and foreground:
+            _notify({"t": "continuation", "agent": kernel.agent, "operation": "observed",
+                     "exec": calling.id, "foreground": True, "call": line["id"],
+                     "revision": answer["value"]["revision"]})
+        return answer["value"]
+
+    def _checked(self, operation, paths, data):
+        try:
+            if isinstance(paths, (str, bytes, os.PathLike)):
+                raise TypeError("paths is an iterable of paths, not a single path")
+            paths = [os.fspath(path) for path in paths]
+            if any(type(path) is not str or not os.path.isabs(path) for path in paths):
+                raise ValueError("paths must be absolute container paths expressed as strings")
+            # Resolve original spellings first: link/../file need not name the file that
+            # normpath(link/../file) names. Refuse those ambiguous spellings atomically, for
+            # both designation and withdrawal, rather than silently switching their target.
+            _continuation_value(paths)
+            normalized = []
+            resolved = {}
+            identities = {}
+            for path in paths:
+                key = os.path.normpath(path)
+                target = os.path.realpath(path)
+                if target != os.path.realpath(key):
+                    raise ValueError("path normalization changes the symlink target; use the resolved path")
+                normalized.append(key)
+                if operation == "designate":
+                    resolved[key] = target
+                    metadata = os.stat(path)
+                    identities[key] = {"device": metadata.st_dev, "inode": metadata.st_ino}
+                    for spelling in (key, target):
+                        for mount in _CONTINUATION_MOUNTS:
+                            if os.path.commonpath((mount, spelling)) == mount:
+                                if mount not in identities:
+                                    root = os.stat(mount)
+                                    identities[mount] = {"device": root.st_dev, "inode": root.st_ino}
+                                break
+            paths = list(dict.fromkeys(normalized))
+            if operation == "designate":
+                if data is None:
+                    data = {}
+                if type(data) is not dict:
+                    raise TypeError("data is a dict of names to values")
+                entries = []
+                for name, value in data.items():
+                    if type(name) is not str or not name:
+                        raise ValueError("data names must be non-empty strings")
+                    _continuation_value(name)
+                    encoded, shape, _ = _agents.walk(value, name, _hosted_name)
+                    entries.append({"name": name, "type": shape, "value": encoded,
+                                    "agent": self._kernel.agent})
+            else:
+                if type(data) is str:
+                    raise TypeError("data is an iterable of names, not a single name")
+                entries = list(data)
+                if any(type(name) is not str or not name for name in entries):
+                    raise ValueError("data names must be non-empty strings")
+            # Check the size before sending, so even a local refusal can be recorded below.
+            fields = {"paths": paths, "resolved": resolved, "identities": identities, "data": entries}
+            _continuation_value(fields)
+            _refuse_long({"payload": json.dumps(fields, ensure_ascii=True, allow_nan=False)},
+                         "continuation selection", "select less data", MESSAGE_MAX - 1024,
+                         _encode_strict)
+        except (TypeError, ValueError, RecursionError, OSError) as error:
+            reason = f"{type(error).__name__}: {error}"
+            if len(reason) > 8192:
+                reason = reason[:4094] + "..." + reason[-4094:]
+            self._ask("refused", reason=reason)
+            raise  # _ask raises with the host's recorded reason
+        return self._ask(operation, paths=paths, resolved=resolved, identities=identities, data=entries)
+
+    def designate(self, *, paths=(), data=None):
+        """Add/replace paths and named data, returning the session's complete selection.
+
+        An empty call explicitly selects nothing on a new session; it does not clear earlier
+        entries. Data is copied now, so later mutation of the original does not update it.
+        Unsupported entries raise ValueError with the reason, recording no part of this call.
+        A selected directory selects its contents for the later capture; symlink escapes are
+        not supported. No file bytes are captured now.
+        """
+        return self._checked("designate", paths, data)
+
+    def withdraw(self, *, paths=(), data=()):
+        """Remove selected paths and datum names; absent entries are harmless.
+
+        A path need not still exist. Removing the last entry leaves an explicitly empty
+        selection, not an instruction to infer other files.
+        """
+        return self._checked("withdraw", paths, data)
+
+    def designated(self):
+        """Return a fresh JSON copy: paths (with host paths), data, attribution and timestamp.
+
+        Reading and mutating this copy does not change the session's selection.
+        """
+        return self._ask("designated")
+
+
 class Runtime:
     __doc__ = _runtime_doc(_USER_CHANNELS)
 
     # These and nothing else. The agent reads a runtime and never adds to one, and without this
     # `help(runtime)` spends a tenth of its bound on `__dict__` and `__weakref__`.
-    __slots__ = ("_channels", "_held", "_history", "_context", "_kernel")
+    __slots__ = ("_channels", "_held", "_history", "_context", "_kernel", "_continuation")
 
     MessageAvailable = MessageAvailable
 
@@ -4948,6 +5118,7 @@ class Runtime:
         runtime._history = history
         runtime._context = context
         runtime._kernel = kernel
+        runtime._continuation = _Continuation(kernel)
         return runtime
 
     def __getattr__(self, name):
@@ -4964,6 +5135,11 @@ class Runtime:
                 "`await d.reply(value)`, or end it with `await d.fail(message)`"
             )
         raise AttributeError(f"'runtime' has no attribute {name!r}")
+
+    @property
+    def continuation(self):
+        """Explicit recovery selections for saves and sleeps; see help(runtime.continuation)."""
+        return self._continuation
 
     def ask(self, question):
         """Return a question handle at once. See help(outrig.Question)."""
@@ -9540,7 +9716,11 @@ def _route(line):
         # The program on the host's, about its requests: no kernel of its own to address.
         _OWNER_ROUTES[kind](message)
         return
-    if kind in ("skill", "service"):
+    if kind == "continuation.mounts":
+        global _CONTINUATION_MOUNTS
+        _CONTINUATION_MOUNTS = tuple(message["paths"])
+        return
+    if kind in ("skill", "service", "continuation"):
         # The answer to a request about a skill, or to a call of a service or another ask of one's
         # object, for the thread still waiting for it.
         answers = _answers.pop(message.get("id"), None)

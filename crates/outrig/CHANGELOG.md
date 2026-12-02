@@ -19,6 +19,24 @@ without touching each other, from one ensured image. [The container facade besid
 
 ### Added
 
+- Agents explicitly select recovery files and copied data through
+  `runtime.continuation.designate`, `withdraw`, and `designated`, shared session-wide with
+  attribution. `Session::prepare` opens recorded, request-exempt preparation rounds, distinguishing
+  sleep from a save that leaves the interpreter running. Saves review selections by default;
+  owners can explicitly reuse a standing selection. Paths are restricted to user mounts,
+  unsupported data is refused atomically, and `continuation.designated` reports selections and
+  refusals with explicit diagnostic-overflow counts. Data refuses integers outside the exact
+  i64/u64 range, excessive JSON nesting and surrogate code points rather than rounding,
+  replacing or stranding a call. Stopped rounds do not count as completed reviews, and failed
+  root construction retires queued preparation. Launch and selection use the same resolved
+  mount sources and folded destinations; ambiguous symlink/parent spellings are refused.
+  Selection mutations do not count as completed reviews: explicit reuse needs an unchanged,
+  successfully reviewed selection. Concurrent changes require a participating agent to receive
+  their revision in foreground review code; late, background and unacknowledged reads do not
+  certify a newer state. Preparation summaries are bounded, and mount-source pins
+  plus container observations refuse mappings after source replacement or retargeting.
+  This prepares state only; capture, storage and resume are not implemented yet.
+
 - **Assess a session before deciding whether to interrupt it.** `Session::assess` returns a
   stamped roster and bounded reads of loop tasks, channel counts, child requests, in-flight
   executions and hosted/MCP calls, and known writers; a blocked loop is timed out rather than

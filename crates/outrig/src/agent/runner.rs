@@ -209,7 +209,11 @@ pub(crate) async fn run(
             return;
         }
         if orienting.is_none()
-            && let Some(reply) = children.take_consultation(&id)
+            && let Some(super::children::HostRound {
+                opening,
+                review,
+                reply,
+            }) = children.take_host_round(&id)
         {
             let count = agent.slot().limit().read();
             if count.limit.is_some_and(|limit| count.spent >= limit) {
@@ -219,11 +223,16 @@ pub(crate) async fn run(
             let opened = agent.history.next_round();
             round = Some(opened);
             if !children.advisory_opened(&id, opened) {
-                let _ = reply.send(Err("the agent was released before consultation".into()));
+                let _ = reply.send(Err(
+                    "the agent was released before its host-opened round".into()
+                ));
                 return;
             }
             drop(children);
-            let ended = agent.consult(false).await;
+            let ended = match review {
+                Some(review) => agent.prepare_round(false, &opening, review).await,
+                None => agent.host_round(false, &opening).await,
+            };
             let Some(children) = registry.upgrade() else {
                 return;
             };
@@ -237,7 +246,7 @@ pub(crate) async fn run(
             children.round_ended(&id, facts);
             let _ = reply.send(
                 ended
-                    .map(|finished| finished.reply)
+                    .map(super::children::HostReply::from)
                     .map_err(|error| error.to_string()),
             );
             // Nothing about the requests was announced, answered or warned here. Preserve
