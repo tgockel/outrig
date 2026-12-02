@@ -339,6 +339,9 @@ impl Screen {
     pub(super) fn question_retry(&self, id: u64) {
         let _ = self.queue.send(ToScreen::QuestionRetry(id));
     }
+    pub(super) fn asked_question_entry(&self, title: String, question: outrig::harness::Question) {
+        self.say(ToScreen::Entry(Entry::asked(title, question), None));
+    }
     pub(super) fn question_entry(&self, title: String, body: String) {
         self.say(ToScreen::Entry(
             Entry::titled(Kind::Question, title, body),

@@ -2,10 +2,11 @@
 //! Markers are supplied as text, so focus and selection never depend on color.
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
+use ratatui::text::Line;
 
 #[derive(Debug, Default)]
 pub(super) struct List {
-    pub rows: Vec<String>,
+    pub rows: Vec<Line<'static>>,
     pub focus: usize,
     pub cursor: Option<(usize, usize)>,
 }
@@ -21,13 +22,7 @@ impl List {
             .saturating_sub(height - 1)
             .min(self.rows.len().saturating_sub(height));
         for (n, row) in self.rows.iter().skip(first).take(height).enumerate() {
-            buf.set_stringn(
-                area.x,
-                area.y + n as u16,
-                row,
-                usize::from(area.width),
-                ratatui::style::Style::default(),
-            );
+            buf.set_line(area.x, area.y + n as u16, row, area.width);
         }
         self.cursor
             .filter(|(row, _)| *row >= first && *row < first + height)
@@ -46,7 +41,7 @@ mod tests {
     #[test]
     fn list_follows_focus_and_keeps_cursor_inside_a_resized_area() {
         let list = List {
-            rows: (0..20).map(|n| format!("row {n}")).collect(),
+            rows: (0..20).map(|n| Line::raw(format!("row {n}"))).collect(),
             focus: 18,
             cursor: Some((18, 50)),
         };

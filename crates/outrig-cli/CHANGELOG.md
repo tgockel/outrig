@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `run-new` question dialogs have a separating rule, bold questions, dim indented details,
+  and reversed focused choices. Asked questions keep the same hierarchy in scrollback,
+  including with `NO_COLOR` (#1122).
+
 - `[plugins.github]` gives `run-new` agents a synchronous GitHub API client on the host,
   using `GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`. It supports `GH_HOST`, describes the
   workspace's origin repository, pins pure-Python dependencies, and wraps endpoint operations

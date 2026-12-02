@@ -4,6 +4,8 @@ use outrig::harness::{Answer, Question, Settle};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Position, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Line;
 
 use super::chooser::List;
 use super::editor::Editor;
@@ -296,43 +298,13 @@ impl Dialogs {
         let p = &mut self.open[index];
         let width = usize::from(width).max(1);
         let mut list = List::default();
-        list.rows.extend(render::wrap(&p.question.text, width));
-        if let Some(context) = &p.question.context {
-            list.rows.extend(render::wrap(&context.description, width));
-            for r in &context.references {
-                let at = r.line.map_or(String::new(), |n| format!(":{n}"));
-                let end = r.end_line.map_or(String::new(), |n| format!("-{n}"));
-                list.rows.extend(render::wrap(
-                    &format!("{}{at}{end} {}", r.path, r.description),
-                    width,
-                ));
-            }
-        }
-        for (n, c) in p.question.choices.iter().enumerate() {
-            if n == p.focus {
-                list.focus = list.rows.len();
-            }
-            let marker = if n == p.focus { ">" } else { " " };
-            let selected = if p.selected[n] { "x" } else { " " };
-            list.rows.extend(render::wrap(
-                &format!(
-                    "{marker} [{selected}] {}. {}{}",
-                    n + 1,
-                    c.label,
-                    if c.description.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" -- {}", c.description)
-                    }
-                ),
-                width,
-            ));
-        }
+        (list.rows, list.focus) =
+            render::question_rows(&p.question, width, Some(p.focus), &p.selected);
         if p.question.other && !p.question.choices.is_empty() {
             if p.focus == p.selected.len() {
                 list.focus = list.rows.len();
             }
-            list.rows.extend(render::wrap(
+            list.rows.extend(render::question_row(
                 &format!(
                     "{} Other{}",
                     if p.focus == p.selected.len() {
@@ -343,6 +315,12 @@ impl Dialogs {
                     p.other.as_ref().map_or(String::new(), |t| format!(": {t}"))
                 ),
                 width,
+                0,
+                if p.focus == p.selected.len() {
+                    Style::new().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::new()
+                },
             ));
         }
         if let Some(field) = &p.field {
@@ -356,7 +334,7 @@ impl Dialogs {
             );
             let layout = render::field_layout(&field.editor, width as u16);
             let start = list.rows.len();
-            list.rows.extend(layout.rows);
+            list.rows.extend(layout.rows.into_iter().map(Line::raw));
             list.focus = start + layout.cursor.0;
             list.cursor = Some((list.focus, layout.cursor.1));
         }
@@ -408,13 +386,22 @@ impl View {
         if area.height <= 1 || area.width == 0 {
             return None;
         }
-        let style = ratatui::style::Style::default();
+        let style = Style::new().add_modifier(Modifier::DIM);
         buf.set_stringn(
             area.x,
             area.y + 1,
-            &self.title,
+            "─".repeat(usize::from(area.width)),
             usize::from(area.width),
             style,
+        );
+        buf.set_stringn(
+            area.x,
+            area.y + 1,
+            format!("─ {} ", self.title),
+            usize::from(area.width),
+            Style::new()
+                .add_modifier(Modifier::BOLD)
+                .remove_modifier(Modifier::DIM),
         );
         if area.height <= 2 {
             return None;
@@ -828,12 +815,111 @@ mod tests {
         view.draw(&mut buf);
         let rows = super::super::rows_of(&buf);
         assert_eq!(rows[0], "", "status is drawn separately");
-        assert_eq!(rows[1], "Question 1 of 1 · main · #1");
+        assert!(rows[1].starts_with("─ Question 1 of 1 · main · #1 ─"));
         assert_eq!(rows[2], "Which?");
         assert!(rows[3].starts_with("> [x] 1. one"));
-        assert!(rows[4].starts_with("  [ ] 2. two"));
-        assert!(rows[5].starts_with("Esc aside"));
-        assert!(rows[5..].join(" ").contains("Ctrl-N not relevant"));
+        assert_eq!(rows[4], "    first");
+        assert!(rows[5].starts_with("  [ ] 2. two"));
+        assert_eq!(rows[6], "    second");
+        assert!(rows[7].starts_with("Esc aside"));
+        assert!(rows[7..].join(" ").contains("Ctrl-N not relevant"));
+    }
+
+    #[test]
+    fn dialog_buffer_has_hierarchy_and_focus_without_color() {
+        use outrig::harness::{QuestionContext, QuestionReference};
+        let mut question = q(true, false);
+        question.text = "Which?\nChoose carefully".into();
+        question.context = Some(QuestionContext {
+            description: "Background".into(),
+            references: vec![QuestionReference {
+                path: "src/main.rs".into(),
+                line: Some(3),
+                end_line: Some(7),
+                description: "Read this".into(),
+            }],
+        });
+        let mut d = opened(question);
+        for focused in [0, 1] {
+            let view = d.view(80).unwrap();
+            // Enough room to inspect the entire body independently of the height budget.
+            let mut buf = Buffer::empty(Rect::new(2, 3, 80, 15));
+            view.draw(&mut buf);
+            let rows = super::super::rows_of(&buf);
+            assert!(rows[1].starts_with("─ Question"));
+            let check = |text: &str, column: u16, modifier: Modifier| {
+                let y = rows.iter().position(|r| r.contains(text)).unwrap() as u16 + 3;
+                let cell = &buf[(2 + column, y)];
+                assert_eq!(cell.modifier, modifier, "{text}");
+                assert_eq!(cell.fg, ratatui::style::Color::Reset);
+                assert_eq!(cell.bg, ratatui::style::Color::Reset);
+            };
+            check("Question", 2, Modifier::BOLD);
+            check("Which?", 0, Modifier::BOLD);
+            check("Choose carefully", 0, Modifier::BOLD);
+            check("Background", 2, Modifier::DIM);
+            check("src/main.rs:3-7 Read this", 2, Modifier::DIM);
+            check(
+                "1. one",
+                2,
+                if focused == 0 {
+                    Modifier::REVERSED
+                } else {
+                    Modifier::empty()
+                },
+            );
+            check(
+                "2. two",
+                2,
+                if focused == 1 {
+                    Modifier::REVERSED
+                } else {
+                    Modifier::empty()
+                },
+            );
+            check("first", 4, Modifier::DIM);
+            check("second", 4, Modifier::DIM);
+            check("Esc aside", 0, Modifier::DIM);
+            assert!(rows.iter().any(|r| r.starts_with("> [ ]")));
+            d.key(key(KeyCode::Down));
+        }
+    }
+
+    #[test]
+    fn long_labels_and_details_wrap_on_separate_styled_rows() {
+        let mut question = q(true, true);
+        question.choices[0].label = "abcdefghij".repeat(4);
+        question.choices[0].description = "detail".repeat(6);
+        let mut d = opened(question);
+        for width in [1, 2, 5, 13, 80] {
+            let view = d.view(width).unwrap();
+            let rows = &view.list.rows;
+            assert!(rows.iter().all(|r| r.width() <= usize::from(width)));
+            let label = rows
+                .iter()
+                .position(|r| r.style.add_modifier.contains(Modifier::REVERSED))
+                .unwrap();
+            let detail = rows
+                .iter()
+                .position(|r| r.style.add_modifier.contains(Modifier::DIM))
+                .unwrap();
+            assert!(label < detail);
+            assert!(
+                rows[label..detail]
+                    .iter()
+                    .all(|r| r.style.add_modifier.contains(Modifier::REVERSED))
+            );
+            let mut buf = Buffer::empty(Rect::new(0, 0, width, rows.len() as u16));
+            view.list
+                .draw(&mut buf, Rect::new(0, 0, width, rows.len() as u16));
+            assert!(buf[(0, label as u16)].modifier.contains(Modifier::REVERSED));
+            let indent = 4.min(width - 1);
+            assert!(
+                buf[(indent, detail as u16)]
+                    .modifier
+                    .contains(Modifier::DIM)
+            );
+        }
     }
 
     #[test]
@@ -887,7 +973,7 @@ mod tests {
             view.list
                 .rows
                 .iter()
-                .any(|row| row.contains("> [ ] 1. one"))
+                .any(|row| row.to_string().contains("> [ ] 1. one"))
         );
     }
 }

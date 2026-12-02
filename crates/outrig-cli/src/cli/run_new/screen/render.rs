@@ -210,10 +210,25 @@ pub(super) fn entry_lines(
         for row in wrap(title, width) {
             lines.push(Line::styled(row, style));
         }
-        &INDENT[..MARGIN.min(width.saturating_sub(1))]
+        // Structured question details may need two cells for a wide grapheme,
+        // even before their own indentation is applied.
+        let text_cells = if entry.question.is_some() { 2 } else { 1 };
+        &INDENT[..MARGIN.min(width.saturating_sub(text_cells))]
     } else {
         ""
     };
+    if let Some(question) = &entry.question {
+        for mut line in question_rows(question, width.saturating_sub(indent.len()), None, &[]).0 {
+            if dim {
+                line.style = line.style.patch(theme.dim());
+            }
+            if !indent.is_empty() {
+                line.spans.insert(0, Span::raw(indent));
+            }
+            lines.push(line);
+        }
+        return lines;
+    }
     if entry.text.is_empty() {
         return lines;
     }
@@ -231,6 +246,97 @@ pub(super) fn entry_lines(
         lines.push(Line::from(vec![Span::raw(indent), Span::styled(row, body)]));
     }
     lines
+}
+
+/// Wrap a semantic question row, retaining its indentation on every continuation.
+/// Reduce indentation to leave room for the widest visible grapheme.
+pub(super) fn question_row(
+    text: &str,
+    width: usize,
+    indent: usize,
+    style: Style,
+) -> Vec<Line<'static>> {
+    // Expanding a tab can change grapheme boundaries (for example, a following
+    // spacing mark may join the last inserted space). Measure what wrap draws,
+    // with tab stops reset at each newline, not the unexpanded source.
+    let text_cells = text
+        .split('\n')
+        .map(|line| {
+            visible(&expand_tabs(line))
+                .map(|(_, cells)| cells)
+                .max()
+                .unwrap_or(1)
+        })
+        .max()
+        .unwrap_or(1);
+    let indent = " ".repeat(indent.min(width.saturating_sub(text_cells)));
+    wrap(text, width.saturating_sub(indent.len()))
+        .into_iter()
+        .map(|row| Line::styled(format!("{indent}{row}"), style))
+        .collect()
+}
+
+/// The same plain-text hierarchy in the modal chooser and the transcript.
+/// Only the modal has focus and selection markers; none of the styles needs color.
+pub(super) fn question_rows(
+    q: &outrig::harness::Question,
+    width: usize,
+    focus: Option<usize>,
+    selected: &[bool],
+) -> (Vec<Line<'static>>, usize) {
+    let normal = Style::new();
+    let dim = normal.add_modifier(Modifier::DIM);
+    let mut rows = question_row(&q.text, width, 0, normal.add_modifier(Modifier::BOLD));
+    if let Some(context) = &q.context {
+        if !context.description.is_empty() {
+            rows.extend(question_row(&context.description, width, 2, dim));
+        }
+        for r in &context.references {
+            let at = r.line.map_or(String::new(), |n| format!(":{n}"));
+            let end = r.end_line.map_or(String::new(), |n| format!("-{n}"));
+            rows.extend(question_row(
+                &format!("{}{at}{end} {}", r.path, r.description),
+                width,
+                2,
+                dim,
+            ));
+        }
+    }
+    let mut focused_row = 0;
+    for (n, c) in q.choices.iter().enumerate() {
+        let focused = focus == Some(n);
+        if focused {
+            focused_row = rows.len();
+        }
+        let prefix = if focus.is_some() {
+            format!(
+                "{} [{}] ",
+                if focused { ">" } else { " " },
+                if selected.get(n) == Some(&true) {
+                    "x"
+                } else {
+                    " "
+                }
+            )
+        } else {
+            String::new()
+        };
+        let style = if focused {
+            normal.add_modifier(Modifier::REVERSED)
+        } else {
+            normal
+        };
+        rows.extend(question_row(
+            &format!("{prefix}{}. {}", n + 1, c.label),
+            width,
+            0,
+            style,
+        ));
+        if !c.description.is_empty() {
+            rows.extend(question_row(&c.description, width, 4, dim));
+        }
+    }
+    (rows, focused_row)
 }
 
 /// The input box laid out: its rows, and the row and column of the cursor in
@@ -553,6 +659,142 @@ mod tests {
                 "{width}: {rows:?}"
             );
         }
+    }
+
+    #[test]
+    fn indented_wide_question_details_remain_visible_at_narrow_widths() {
+        use outrig::harness::{Choice, Question, QuestionContext};
+        for text in ["日", "🦀", "a日🦀b", "\t\u{ff9e}", "a\n\t\u{ff9e}"] {
+            let question = Question {
+                text: "Q".into(),
+                choices: vec![Choice {
+                    label: "A".into(),
+                    description: text.into(),
+                }],
+                multiple: false,
+                other: false,
+                context: Some(QuestionContext {
+                    description: text.into(),
+                    references: vec![],
+                }),
+            };
+            for width in 2..12 {
+                for modal in [true, false] {
+                    let lines = if modal {
+                        question_rows(&question, width, Some(0), &[false]).0
+                    } else {
+                        entry_lines(
+                            &Entry::asked("Question".into(), question.clone()),
+                            width as u16,
+                            Theme::plain(),
+                            false,
+                        )
+                    };
+                    let mut buf = Buffer::empty(Rect::new(0, 0, width as u16, lines.len() as u16));
+                    for (y, line) in lines.iter().enumerate() {
+                        assert!(line.width() <= width, "{width}: {line:?}");
+                        buf.set_line(0, y as u16, line, width as u16);
+                    }
+                    let details: String = rows_of(&buf)
+                        .iter()
+                        .enumerate()
+                        .filter(|(y, _)| lines[*y].style.add_modifier.contains(Modifier::DIM))
+                        .flat_map(|(_, row)| row.chars().filter(|c| !c.is_whitespace()))
+                        .collect();
+                    let expected: String = text
+                        .repeat(2)
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect();
+                    assert_eq!(details, expected, "width {width}, modal {modal}");
+                    for y in 0..buf.area.height {
+                        for x in 0..buf.area.width {
+                            if ["日", "🦀"].contains(&buf[(x, y)].symbol()) {
+                                assert!(buf[(x, y)].modifier.contains(Modifier::DIM));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn asked_question_scrollback_keeps_plain_text_hierarchy_in_both_themes() {
+        use outrig::harness::{Choice, Question, QuestionContext, QuestionReference};
+        let entry = Entry::asked(
+            "Question #1 · main".into(),
+            Question {
+                text: "Which?\n**Literal text**".into(),
+                choices: vec![Choice {
+                    label: "Option".into(),
+                    description: "Explanation".into(),
+                }],
+                multiple: false,
+                other: false,
+                context: Some(QuestionContext {
+                    description: "Background".into(),
+                    references: vec![QuestionReference {
+                        path: "src/main.rs".into(),
+                        line: Some(2),
+                        end_line: None,
+                        description: "Reference".into(),
+                    }],
+                }),
+            },
+        );
+        for theme in [Theme::plain(), Theme { color: true }] {
+            let lines = entry_lines(&entry, 80, theme, false);
+            let mut buf = Buffer::empty(Rect::new(0, 0, 80, lines.len() as u16));
+            for (n, line) in lines.iter().enumerate() {
+                buf.set_line(0, n as u16, line, 80);
+            }
+            assert_eq!(
+                rows_of(&buf),
+                [
+                    "Question #1 · main",
+                    "  Which?",
+                    "  **Literal text**",
+                    "    Background",
+                    "    src/main.rs:2 Reference",
+                    "  1. Option",
+                    "      Explanation",
+                ]
+            );
+            for (y, x, modifier) in [
+                (0, 0, Modifier::BOLD),
+                (1, 2, Modifier::BOLD),
+                (2, 2, Modifier::BOLD),
+                (3, 4, Modifier::DIM),
+                (4, 4, Modifier::DIM),
+                (5, 2, Modifier::empty()),
+                (6, 6, Modifier::DIM),
+            ] {
+                assert_eq!(buf[(x, y)].modifier, modifier);
+                if !theme.color {
+                    assert_eq!(buf[(x, y)].fg, Color::Reset);
+                }
+            }
+            for width in 1..30 {
+                let lines = entry_lines(&entry, width, theme, false);
+                assert!(lines.iter().all(|l| l.width() <= usize::from(width)));
+            }
+        }
+        let settled = Entry::titled(Kind::Question, "Question #1 settled", "Answered: Option");
+        let lines = entry_lines(&settled, 80, Theme::plain(), false);
+        assert_eq!(
+            texts_of(&lines),
+            ["Question #1 settled", "  Answered: Option"]
+        );
+        assert!(
+            !lines[1]
+                .spans
+                .last()
+                .unwrap()
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
     }
 
     #[test]

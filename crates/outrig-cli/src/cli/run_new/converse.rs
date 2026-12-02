@@ -441,7 +441,7 @@ async fn drive(
                             let asker = if item.chain.is_empty() { item.sender } else { item.chain.join(" -> ") };
                             match view {
                                 Frontend::Screen(screen) => {
-                                    screen.question_entry(format!("Question #{} · {}", id, asker), format_question_body(&question));
+                                    screen.asked_question_entry(format!("Question #{} · {}", id, asker), question.clone());
                                     screen.question(id, asker, question.clone());
                                 }
                                 Frontend::Lines(_) => {
@@ -1155,22 +1155,6 @@ fn format_question(id: u64, q: &outrig::harness::Question) -> String {
     lines.join("\n")
 }
 
-fn format_question_body(q: &Question) -> String {
-    let mut text = q.text.clone();
-    for (n, c) in q.choices.iter().enumerate() {
-        text.push_str(&format!("\n{}. {} -- {}", n + 1, c.label, c.description));
-    }
-    if let Some(context) = &q.context {
-        text.push_str(&format!("\n{}", context.description));
-        for r in &context.references {
-            let at = r.line.map_or(String::new(), |n| format!(":{n}"));
-            let end = r.end_line.map_or(String::new(), |n| format!("-{n}"));
-            text.push_str(&format!("\n{}{at}{end} {}", r.path, r.description));
-        }
-    }
-    text
-}
-
 fn format_settlement(outcome: &outrig::harness::Settlement) -> String {
     use outrig::harness::Settlement;
     match outcome {
@@ -1434,7 +1418,6 @@ mod question_tests {
             format_settlement(&Settlement::Replied(reply)),
             "Answered: one · typed 123"
         );
-        assert!(format_question_body(&question()).contains("1. a -- first"));
     }
 
     #[test]

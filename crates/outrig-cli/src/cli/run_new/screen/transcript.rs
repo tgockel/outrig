@@ -49,6 +49,9 @@ pub(super) struct Entry {
     pub(super) kind: Kind,
     pub(super) title: Option<String>,
     pub(super) text: String,
+    /// Asked questions retain their structure instead of flattening into `text`, so
+    /// wrapping and emphasis survive transcript resizing. Settlements use `text`.
+    pub(super) question: Option<outrig::harness::Question>,
 }
 
 impl Entry {
@@ -63,6 +66,14 @@ impl Entry {
             kind,
             title: None,
             text,
+            question: None,
+        }
+    }
+
+    pub(super) fn asked(title: String, question: outrig::harness::Question) -> Self {
+        Self {
+            question: Some(question),
+            ..Self::titled(Kind::Question, title, "")
         }
     }
 
@@ -199,7 +210,21 @@ impl Entry {
     }
 
     fn size(&self) -> usize {
-        self.text.len() + self.title.as_ref().map_or(0, String::len)
+        let question_bytes = self.question.as_ref().map_or(0, |q| {
+            q.text.len()
+                + q.choices
+                    .iter()
+                    .map(|c| c.label.len() + c.description.len())
+                    .sum::<usize>()
+                + q.context.as_ref().map_or(0, |c| {
+                    c.description.len()
+                        + c.references
+                            .iter()
+                            .map(|r| r.path.len() + r.description.len())
+                            .sum::<usize>()
+                })
+        });
+        self.text.len() + self.title.as_ref().map_or(0, String::len) + question_bytes
     }
 }
 
@@ -284,6 +309,40 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn structured_questions_count_all_their_text_toward_the_transcript_bound() {
+        use outrig::harness::{Choice, Question, QuestionContext, QuestionReference};
+        let entry = Entry::asked(
+            "Title".into(),
+            Question {
+                text: "Ask".into(),
+                choices: vec![Choice {
+                    label: "Label".into(),
+                    description: "Detail".into(),
+                }],
+                multiple: false,
+                other: false,
+                context: Some(QuestionContext {
+                    description: "Context".into(),
+                    references: vec![QuestionReference {
+                        path: "path".into(),
+                        line: Some(1),
+                        end_line: None,
+                        description: "Reference".into(),
+                    }],
+                }),
+            },
+        );
+        let size = "TitleAskLabelDetailContextpathReference".len();
+        assert_eq!(entry.size(), size);
+        let mut transcript = Transcript::default();
+        transcript.push(entry, Theme::plain());
+        assert_eq!(transcript.bytes, size);
+        transcript.push(Entry::new(Kind::Agent, "x".repeat(BOUND)), Theme::plain());
+        assert_eq!(transcript.bytes, BOUND);
+        assert!(transcript.entries.iter().all(|e| e.question.is_none()));
+    }
 
     #[test]
     fn thinking_retains_the_whole_event_once_in_the_bounded_detail_transcript() {
