@@ -317,16 +317,16 @@ impl Target<'_> {
         if writer.vendor != self.vendor() {
             return Err(Omission::OtherVendor);
         }
-        let blob = |api: &Api| native.is_some_and(|native| native.reasoning_blob(api).is_some());
+        let blob = |wire: Wire| native.is_some_and(|native| wire.has_blob(native));
         match self.wire {
-            Wire::Messages if reasoning && !blob(&ANTHROPIC_API) => Err(Omission::Unsigned),
+            Wire::Messages if reasoning && !blob(Wire::Messages) => Err(Omission::Unsigned),
             Wire::Messages if reasoning && stale => Err(Omission::Stale),
             Wire::Responses if writer.imported => Err(Omission::OtherSession),
             // The ciphertext is bound to the account that wrote it, which rig
             // does not compare: two rows can share a model identifier and
             // answer for different accounts.
             Wire::Responses if writer.model != self.model => Err(Omission::OtherRow),
-            Wire::Responses if reasoning && !blob(&RESPONSES_API) => Err(Omission::Unsigned),
+            Wire::Responses if reasoning && !blob(Wire::Responses) => Err(Omission::Unsigned),
             _ => Ok(()),
         }
     }
@@ -386,12 +386,30 @@ impl Wire {
         Self::ALL.into_iter().find(|wire| wire.style() == style)
     }
 
+    /// Whether the item holds this protocol's reasoning signature. Read the
+    /// wire item rather than Rig's `blob_slot`: imported conversations carry
+    /// the provider JSON, not Rig's reply-fold metadata.
+    fn has_blob(self, native: &Native) -> bool {
+        let keys: &[&str] = match self {
+            Wire::Messages => &["signature", "data"],
+            Wire::Responses => &["encrypted_content"],
+            Wire::ChatCompletions => &[],
+        };
+        keys.iter().any(|key| {
+            native
+                .item
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|blob| !blob.is_empty())
+        })
+    }
+
     /// The protocol whose provider items `native` is one of: Anthropic's,
     /// Responses', or Chat Completions' for an item of neither.
     pub(crate) fn of_native(native: Option<&Native>) -> Wire {
         match native {
-            Some(native) if native.reasoning_blob(&ANTHROPIC_API).is_some() => Wire::Messages,
-            Some(native) if native.reasoning_blob(&RESPONSES_API).is_some() => Wire::Responses,
+            Some(native) if Wire::Messages.has_blob(native) => Wire::Messages,
+            Some(native) if Wire::Responses.has_blob(native) => Wire::Responses,
             _ => Wire::ChatCompletions,
         }
     }
@@ -1000,6 +1018,47 @@ mod tests {
         assert_eq!(Wire::Messages.reported_input(&usage), 100);
         // A count nobody gave reads as zero.
         assert_eq!(Wire::Messages.reported_input(&Usage::new()), 0);
+    }
+
+    #[test]
+    fn reasoning_blobs_are_recognized_without_rigs_reply_fold_metadata() {
+        use rig::completion::message::Reasoning;
+        use serde_json::json;
+
+        for (wire, item) in [
+            (
+                Wire::Messages,
+                json!({"type": "thinking", "signature": "sig"}),
+            ),
+            (
+                Wire::Messages,
+                json!({"type": "redacted_thinking", "data": "sealed"}),
+            ),
+            (
+                Wire::Responses,
+                json!({"type": "reasoning", "encrypted_content": "sealed"}),
+            ),
+        ] {
+            let part = AssistantContent::Reasoning(Reasoning::new("hm")).with_native(item);
+            let AssistantContent::Reasoning(reasoning) = &part else {
+                unreachable!()
+            };
+            let native = reasoning.native.as_ref().unwrap();
+            assert!(native.blob_slot.is_none(), "as in an imported conversation");
+            assert_eq!(Wire::of_native(Some(native)), wire);
+            assert!(wire.has_blob(native));
+            assert!(!Wire::ChatCompletions.has_blob(native));
+        }
+        for item in [json!({"signature": ""}), json!({"data": 1}), json!({})] {
+            let part = AssistantContent::Reasoning(Reasoning::new("hm")).with_native(item);
+            let AssistantContent::Reasoning(reasoning) = &part else {
+                unreachable!()
+            };
+            assert_eq!(
+                Wire::of_native(reasoning.native.as_ref()),
+                Wire::ChatCompletions
+            );
+        }
     }
 
     /// A call takes reasoning, and a provider's own items, only from the model

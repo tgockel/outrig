@@ -1097,9 +1097,9 @@ fn anthropic_model(
             ANTHROPIC_FALLBACK_MAX_TOKENS
         }
     };
+    model.wire.default_max_tokens = Some(max_tokens);
     model.wire = model
         .wire
-        .with_default_max_tokens(max_tokens)
         .with_prompt_caching()
         .with_tool_input_streaming(ToolInputStreaming::Off);
     (model, u32::try_from(max_tokens).unwrap_or(u32::MAX))
@@ -2207,6 +2207,62 @@ impl OutrigPromptHook {
         }
         source(&self.undo)
     }
+
+    /// A tool outcome, normalized before repeat and steer bookkeeping.
+    fn tool_outcome(&self, event: OutcomeEvent<'_>) -> OutcomeAction {
+        let Some(tool_name) = event.tool_name() else {
+            return OutcomeAction::Proceed;
+        };
+        // Rig contains handler panics as raw reports and converts them to tool
+        // failures only after this hook. Normalize them here so the breaker
+        // and the parent's steers see the same failed result the model will.
+        // Keep the engine's terminal reports terminal, and denials refused.
+        let normalized = match event.outcome {
+            Err(report) => {
+                use rig::error::ErrorKind;
+                if matches!(
+                    report.kind,
+                    ErrorKind::Cancelled | ErrorKind::HandlerUnavailable | ErrorKind::Divergence
+                ) {
+                    return OutcomeAction::Proceed;
+                }
+                let report = if report.kind == ErrorKind::Denied {
+                    report.clone().refused()
+                } else {
+                    report.clone()
+                };
+                Some(Ok(rig::effect::Answered::ToolResult {
+                    result: rig::tool::ToolResult::failed(report.into()),
+                }))
+            }
+            _ => None,
+        };
+        let event = OutcomeEvent {
+            outcome: normalized.as_ref().unwrap_or(event.outcome),
+            ..event
+        };
+        let Some(result) = event.tool_result() else {
+            return OutcomeAction::Proceed;
+        };
+        // A skipped call neither failed nor succeeded.
+        let note = self.repeat_note(
+            tool_name,
+            event.tool_args().unwrap_or_default(),
+            result.is_error() || result.is_refused(),
+        );
+        // After the verdict, which can stop the round at its next model call
+        // and so leave this result for no model to read.
+        let notes: Vec<String> = note.into_iter().chain(self.steers_for_result()).collect();
+        if notes.is_empty() {
+            return normalized.map_or(OutcomeAction::Proceed, OutcomeAction::Replace);
+        }
+        // The rewrite keeps the result's disposition: a failed call stays
+        // failed to the model, its note under it.
+        OutcomeAction::rewrite_tool_result(
+            &event,
+            format!("{}\n\n{}", result.output().render(), notes.join("\n\n")),
+        )
+    }
 }
 
 impl AgentHook for OutrigPromptHook {
@@ -2351,27 +2407,7 @@ impl AgentHook for OutrigPromptHook {
     }
 
     async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        let (Some(tool_name), Some(result)) = (event.tool_name(), event.tool_result()) else {
-            return OutcomeAction::Proceed;
-        };
-        // A skipped call neither failed nor succeeded.
-        let note = self.repeat_note(
-            tool_name,
-            event.tool_args().unwrap_or_default(),
-            result.is_error() || result.is_refused(),
-        );
-        // After the verdict, which can stop the round at its next model call
-        // and so leave this result for no model to read.
-        let notes: Vec<String> = note.into_iter().chain(self.steers_for_result()).collect();
-        if notes.is_empty() {
-            return OutcomeAction::Proceed;
-        }
-        // The rewrite keeps the result's disposition: a failed call stays
-        // failed to the model, its note under it.
-        OutcomeAction::rewrite_tool_result(
-            &event,
-            format!("{}\n\n{}", result.output().render(), notes.join("\n\n")),
-        )
+        self.tool_outcome(event)
     }
 }
 
@@ -2414,6 +2450,76 @@ fn finish_agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_tool_reports_bypass_repeat_and_steer_bookkeeping() {
+        use rig::effect::{EffectId, EffectKind};
+        use rig::error::{ErrorKind, ErrorReport};
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let source = deliveries.clone();
+        let hook = OutrigPromptHook::for_subagent(
+            10,
+            "probe",
+            Arc::new(move |_| {
+                source.fetch_add(1, Ordering::SeqCst);
+                vec!["steer".to_string()]
+            }),
+        );
+        let kind = EffectKind::ToolCall {
+            name: "panics".into(),
+            args: "{}".into(),
+        };
+        for kind_of_error in [
+            ErrorKind::Cancelled,
+            ErrorKind::HandlerUnavailable,
+            ErrorKind::Divergence,
+        ] {
+            hook.batch_left.store(1, Ordering::SeqCst);
+            let outcome = Err(ErrorReport::new(kind_of_error, "terminal"));
+            for _ in 0..4 {
+                let action = hook.tool_outcome(OutcomeEvent {
+                    id: EffectId::from_raw(1),
+                    kind: &kind,
+                    outcome: &outcome,
+                    turn: 1,
+                    call_id: None,
+                    context: None,
+                });
+                assert!(matches!(action, OutcomeAction::Proceed));
+            }
+            assert_eq!(hook.batch_left.load(Ordering::SeqCst), 1);
+            assert!(hook.pending_stop().is_none());
+        }
+        assert_eq!(deliveries.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn raw_tool_reports_keep_their_failure_and_refusal_dispositions() {
+        use rig::effect::{Answered, EffectId, EffectKind};
+        use rig::error::{ErrorKind, ErrorReport};
+        let hook = OutrigPromptHook::new(10);
+        let kind = EffectKind::ToolCall {
+            name: "tool".into(),
+            args: "{}".into(),
+        };
+        for error_kind in [ErrorKind::Internal, ErrorKind::Denied] {
+            let outcome = Err(ErrorReport::new(error_kind, "raw failure"));
+            let action = hook.tool_outcome(OutcomeEvent {
+                id: EffectId::from_raw(1),
+                kind: &kind,
+                outcome: &outcome,
+                turn: 1,
+                call_id: None,
+                context: None,
+            });
+            let OutcomeAction::Replace(Ok(Answered::ToolResult { result })) = action else {
+                panic!("a nonterminal report must become a failed result");
+            };
+            assert_eq!(result.is_refused(), error_kind == ErrorKind::Denied);
+            assert!(result.is_error() || result.is_refused());
+            assert!(result.output().render().contains("raw failure"));
+        }
+    }
 
     /// A candidate on `provider`, with only the fields these tests read.
     fn candidate(name: &str, provider: ResolvedProvider) -> ResolvedCandidate {

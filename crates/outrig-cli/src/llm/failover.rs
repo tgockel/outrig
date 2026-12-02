@@ -72,7 +72,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rig::completion::message::{Api, AssistantContent};
+use rig::completion::message::AssistantContent;
 use rig::completion::{
     CompletionRequest, CompletionResponse, Message, ModelRef, PromptError, ProviderCapabilities,
 };
@@ -138,9 +138,6 @@ pub(crate) trait Candidate: Send + Sync {
         Box<dyn Future<Output = Result<CompletionResponse, ProviderError>> + Send + '_>,
     >;
 }
-
-/// The wire format whose reasoning items carry `encrypted_content`.
-const RESPONSES_API: Api = Api::from_static("openai.responses");
 
 /// A [`Candidate`] over a provider's model, its wire erased.
 ///
@@ -400,7 +397,11 @@ impl FailoverModel {
                 let takes = |part: &AssistantContent| match part {
                     AssistantContent::Reasoning(reasoning) => {
                         own && reasoning.native.as_ref().is_some_and(|native| {
-                            native.reasoning_blob(&RESPONSES_API).is_some()
+                            // Stored history has the wire item, not necessarily
+                            // Rig's reply-fold `blob_slot` metadata.
+                            native.item.get("encrypted_content")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|blob| !blob.is_empty())
                         })
                     }
                     _ => true,
@@ -1042,7 +1043,7 @@ mod tests {
     impl std::error::Error for Refused {}
 
     fn transport_failure() -> ProviderError {
-        ProviderError::Http(Arc::new(rig::http_client::Error::instance(Transport)))
+        ProviderError::Http(Arc::new(rig::http_client::Error::transient(Transport)))
     }
 
     /// A non-success status, as rig classifies one the HTTP loop handed back:

@@ -414,9 +414,9 @@ pub(crate) fn anthropic_model(
             u64::from(ANTHROPIC_FALLBACK_MAX_TOKENS)
         }
     };
+    model.wire.default_max_tokens = Some(max_tokens);
     model.wire = model
         .wire
-        .with_default_max_tokens(max_tokens)
         .with_prompt_caching()
         .with_tool_input_streaming(ToolInputStreaming::Off);
     (model, u32::try_from(max_tokens).unwrap_or(u32::MAX))

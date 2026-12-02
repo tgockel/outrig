@@ -284,6 +284,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Updated the agent stack from Rig 0.45 to 0.47 (locked to 0.47.2), retaining the existing
+  retry, failover, reasoning-replay, prompt-caching, and output-token limits. Rig now contains
+  tool-handler panics as tool errors, so a subagent can recover instead of losing its task.
+
 - **The docs describe both agent loops.** MCP is one way an agent acts, beside writing Python:
   the trust-model page, retitled "Trust Model", covers the container boundary for both, with the
   rule that an agent cannot grow its own environment; `outrig mcp self` lists it under that title,
@@ -377,6 +381,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lockfile loses the several hundred crates that only `--features local-llm` pulled in.
 
 ### Fixed
+
+- A contained host-tool panic counts toward a subagent's repeated-failure breaker and carries
+  accepted parent steers on its result into the next model call. Terminal dispatch failures
+  still end the run rather than becoming model-visible tool failures.
 
 - `render-session.py` no longer links a rejected `submit_python` call to an execution run by
   a sibling with the same source. Rejected calls show their error instead; older logs without

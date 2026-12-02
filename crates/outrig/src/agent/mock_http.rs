@@ -857,7 +857,7 @@ impl std::error::Error for Link {
 /// A transport failure as reqwest raises one: the outer text says only that
 /// sending failed, and the cause is in its `source()`.
 pub(super) fn transport_failure() -> rig::error::ProviderError {
-    rig::error::ProviderError::Http(std::sync::Arc::new(rig::http_client::Error::instance(
+    rig::error::ProviderError::Http(std::sync::Arc::new(rig::http_client::Error::transient(
         Link(
             "error sending request",
             Some(Box::new(Link("Connection refused", None))),

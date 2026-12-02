@@ -1211,6 +1211,10 @@ without touching each other, from one ensured image. [The container facade besid
 
 ### Changed
 
+- Updated the agent stack from Rig 0.45 to 0.47 (locked to 0.47.2), retaining the existing
+  retry, failover, reasoning-replay, prompt-caching, and output-token limits. Rig now contains
+  tool-handler panics as tool errors rather than unwinding the agent loop.
+
 - **Breaking (events): `turn.committed` and `model.call`'s `opening` carry OutRig's own form of a
   message** (`harness::history::Message`), in place of rig's JSON, which changed with each rig
   release: `{role, parts}`, each part tagged by `type`, a reply naming its `origin`. The session

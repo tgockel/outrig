@@ -675,10 +675,7 @@ impl AgentHook for RoundHook {
     fn observes(&self, kind: StepEventKind) -> bool {
         matches!(
             kind,
-            StepEventKind::CompletionCall
-                | StepEventKind::ModelTurnFinished
-                | StepEventKind::CompletionDispatch
-                | StepEventKind::ToolDispatch
+            StepEventKind::CompletionDispatch | StepEventKind::ToolDispatch
         )
     }
 

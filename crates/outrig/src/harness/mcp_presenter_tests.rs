@@ -253,13 +253,13 @@ async fn a_block_this_build_does_not_model_crosses_as_one() {
     let said = output(
         &session,
         "import json\nr = vid.video()\no = r.content[1]\n\
-         print(type(o).__name__, o.kind, o.raw, json.dumps(r.text))",
+         print(type(o).__name__, o.kind, json.dumps(o.raw, sort_keys=True), json.dumps(r.text))",
     )
     .await;
     assert_eq!(
         said,
         format!(
-            "McpOther video {{'type': 'video', 'data': 'dmlk'}} {}\n",
+            "McpOther video {{\"data\": \"dmlk\", \"type\": \"video\"}} {}\n",
             serde_json::to_string(&unmodeled().render_text()).expect("encodes")
         )
     );

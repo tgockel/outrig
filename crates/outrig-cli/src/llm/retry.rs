@@ -364,24 +364,17 @@ impl AnsweredBody {
 }
 
 impl HttpClientExt for RetryingHttpClient {
-    fn send<T, U>(
+    fn send(
         &self,
-        req: Request<T>,
-    ) -> impl Future<Output = rig::http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes>,
-        T: WasmCompatSend,
-        U: From<Bytes>,
-        U: WasmCompatSend + 'static,
+        req: Request<Bytes>,
+    ) -> impl Future<Output = rig::http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
     {
         let client = self.inner.clone();
         // Cloned, not copied: the policy carries the chain's shared deadline
         // handle, and the clone shares it rather than duplicating it.
         let policy = self.policy.clone();
         let (parts, body) = req.into_parts();
-        // Converted once: `Bytes::clone` is a refcount bump, so replaying the
-        // body on each attempt costs nothing.
-        let body: Bytes = body.into();
+        // `Bytes::clone` is a refcount bump, so replaying the body costs nothing.
         let answered = self.answered.clone();
         send_with_retry(
             client,
@@ -394,13 +387,10 @@ impl HttpClientExt for RetryingHttpClient {
         )
     }
 
-    fn send_multipart<U>(
+    fn send_multipart(
         &self,
         req: Request<MultipartForm>,
-    ) -> impl Future<Output = rig::http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes>,
-        U: WasmCompatSend + 'static,
+    ) -> impl Future<Output = rig::http_client::Result<Response<LazyBody>>> + WasmCompatSend + 'static
     {
         // No retry: a multipart form is not cloneable, so there is no body to
         // replay. outrig has no multipart path today; a future one would need
@@ -408,12 +398,10 @@ impl HttpClientExt for RetryingHttpClient {
         self.transport.send_multipart(req)
     }
 
-    fn send_streaming<T>(
+    fn send_streaming(
         &self,
-        req: Request<T>,
+        req: Request<Bytes>,
     ) -> impl Future<Output = rig::http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
     {
         // No retry: outrig never streams -- every turn is a non-streaming
         // completion, so nothing reaches here. A streaming provider would need
@@ -778,7 +766,7 @@ fn responses_word(status: Option<&str>, incomplete_reason: Option<&str>) -> Opti
 
 /// The retry loop. A free function rather than a method because the future
 /// `send` returns is `'static` and so may not borrow `&self`.
-async fn send_with_retry<U>(
+async fn send_with_retry(
     client: reqwest::Client,
     policy: RetryPolicy,
     answered_body: AnsweredBody,
@@ -786,9 +774,7 @@ async fn send_with_retry<U>(
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
-) -> rig::http_client::Result<Response<LazyBody<U>>>
-where
-    U: From<Bytes> + WasmCompatSend + 'static,
+) -> rig::http_client::Result<Response<LazyBody>>
 {
     let url = uri.to_string();
     // `tokio::time::Instant`, not `std`, so `start_paused` tests see the
@@ -830,7 +816,7 @@ where
                         answered_body.set(bytes.clone());
                         return ready_lazy_response(status, headers, bytes);
                     }
-                    Err(error) => (HttpError::Instance(Box::new(error)), None),
+                    Err(error) => (HttpError::transient(error), None),
                 }
             }
             Ok(response) => {
@@ -868,7 +854,7 @@ where
             // often it is sent, so it is final at once rather than spending the
             // budget -- and with it a failover chain's -- on replays.
             Err(error) if is_permanent(&error) => {
-                return Err(HttpError::instance(error));
+                return Err(HttpError::permanent(error));
             }
             // Read timeouts, connection resets, and the like -- all
             // retry-worthy, and none of them carry a `Retry-After`.
@@ -876,7 +862,7 @@ where
                 // Read here because the box below erases the concrete type, so
                 // this is the only place a connect failure is still knowable.
                 answered |= !error.is_connect();
-                (HttpError::instance(error), None)
+                (HttpError::transient(error), None)
             }
         };
 
@@ -919,19 +905,17 @@ where
 /// retried there (#379), so by the time this runs it is already bytes in hand
 /// -- the `LazyBody` future the trait signature still requires is `async` only
 /// in name, and resolves on its first poll.
-fn ready_lazy_response<U>(
+fn ready_lazy_response(
     status: StatusCode,
     headers: HeaderMap,
     bytes: Bytes,
-) -> rig::http_client::Result<Response<LazyBody<U>>>
-where
-    U: From<Bytes> + WasmCompatSend + 'static,
+) -> rig::http_client::Result<Response<LazyBody>>
 {
     let mut res = Response::builder().status(status);
     if let Some(hs) = res.headers_mut() {
         *hs = headers;
     }
-    let body: LazyBody<U> = Box::pin(async move { Ok(U::from(bytes)) });
+    let body: LazyBody = Box::pin(async move { Ok(bytes) });
     res.body(body).map_err(HttpError::Protocol)
 }
 
@@ -1034,7 +1018,7 @@ fn status_label(status: StatusCode) -> String {
 fn failure_label(err: &HttpError) -> String {
     match err {
         HttpError::InvalidStatusCodeWithDetails { status, .. } => status_label(*status),
-        HttpError::Instance(inner) => {
+        HttpError::Transient(inner) | HttpError::Permanent(inner) => {
             format!("connection error: {}", with_innermost_cause(inner.as_ref()))
         }
         other => other.to_string(),
@@ -1066,7 +1050,7 @@ fn with_innermost_cause(err: &(dyn std::error::Error + 'static)) -> String {
 /// behind `HttpError:` and drops the cause. `None` for anything else.
 fn transport_label(err: &ProviderError) -> Option<String> {
     match err {
-        ProviderError::Http(http) if matches!(&**http, HttpError::Instance(_)) => {
+        ProviderError::Http(http) if matches!(&**http, HttpError::Transient(_) | HttpError::Permanent(_)) => {
             Some(failure_label(http))
         }
         _ => None,
@@ -1111,9 +1095,7 @@ fn one_line(text: &str) -> String {
 fn is_transient(err: &HttpError) -> bool {
     match err {
         HttpError::InvalidStatusCodeWithDetails { status, .. } => is_retryable_status(*status),
-        HttpError::Instance(inner) => !inner
-            .downcast_ref::<reqwest::Error>()
-            .is_some_and(is_permanent),
+        HttpError::Transient(_) => true,
         _ => false,
     }
 }
@@ -1270,7 +1252,7 @@ mod tests {
 
     /// A transport failure, as rig wraps one the HTTP loop handed back.
     fn transport(error: impl std::error::Error + Send + Sync + 'static) -> ProviderError {
-        ProviderError::Http(Arc::new(HttpError::instance(error)))
+        ProviderError::Http(Arc::new(HttpError::transient(error)))
     }
 
     fn at(text: &str) -> jiff::Timestamp {
@@ -1285,6 +1267,21 @@ mod tests {
 
     /// The only 4xx statuses that retry; the tables below split 4xx on it.
     const RETRYABLE_4XX: [u16; 3] = [408, 425, 429];
+
+    #[test]
+    fn transport_retry_class_is_preserved_without_downcasting() {
+        for (permanent, recoverable) in [(false, true), (true, false)] {
+            let source = std::io::Error::other("transport refused");
+            let http = if permanent {
+                HttpError::permanent(source)
+            } else {
+                HttpError::transient(source)
+            };
+            let err = ProviderError::Http(Arc::new(http));
+            assert_eq!(is_recoverable(&err), recoverable);
+            assert_eq!(candidate_failure_label(&err), "connection error: transport refused");
+        }
+    }
 
     #[test]
     fn retryable_status_codes_are_transient() {
@@ -2053,7 +2050,7 @@ mod tests {
     /// rather than of the clock.
     async fn spend_the_budget(port: u16) -> (Duration, String) {
         let started = tokio::time::Instant::now();
-        let result = send_with_retry::<Bytes>(
+        let result = send_with_retry(
             test_client(),
             loop_policy(),
             AnsweredBody::default(),
@@ -2219,7 +2216,7 @@ mod tests {
             drop(listener);
         });
 
-        let result = send_with_retry::<Bytes>(
+        let result = send_with_retry(
             test_client(),
             loop_policy(),
             AnsweredBody::default(),
@@ -2245,7 +2242,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_url_reqwest_refuses_is_final_at_once() {
         let started = tokio::time::Instant::now();
-        let err = send_with_retry::<Bytes>(
+        let err = send_with_retry(
             test_client(),
             loop_policy(),
             AnsweredBody::default(),
@@ -2261,7 +2258,7 @@ mod tests {
         .expect("reqwest refuses an htps:// URL");
 
         assert_eq!(started.elapsed(), Duration::ZERO, "no wait was taken");
-        let HttpError::Instance(inner) = &err else {
+        let HttpError::Permanent(inner) = &err else {
             panic!("a transport error: {err}")
         };
         assert!(
@@ -2338,7 +2335,8 @@ mod tests {
         let sent = reqwest::Client::new().get("ftp://example.invalid/").send().await;
         let source = sent.expect_err("reqwest refuses a scheme other than http(s)");
         assert!(is_permanent(&source), "premise: this failure is permanent");
-        let err = transport(source);
+        let err = ProviderError::Http(Arc::new(HttpError::permanent(source)));
+        assert!(!is_recoverable(&err));
         let label = candidate_failure_label(&err);
         assert!(label.starts_with("connection error: "), "{label}");
         assert!(label.contains("scheme"), "{label}");

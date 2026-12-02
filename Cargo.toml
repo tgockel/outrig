@@ -26,7 +26,7 @@ categories    = ["command-line-utilities", "development-tools"]
 # than two. Locked 0.52.0 speaks format 57, which nightly emitted from 2025-11-22
 # (`rustdoc-types` 0.57.0) until 2026-06-24 (0.58.0). Moving either pin usually moves both.
 # Within that window the nightly must also satisfy every dependency's `rust-version`, which
-# cargo enforces for dependencies as for the workspace: rig 0.45 wants 1.97.1, which rules out
+# cargo enforces for dependencies as for the workspace: rig 0.47 wants 1.97.1, which rules out
 # the 1.97.0 nightlies before 2026-05-28.
 #
 # `toolchain-rustc` is the identity check, and it is load-bearing: `cargo-public-api` selects
@@ -89,7 +89,7 @@ regex              = { version = "1.12.4",  default-features = false }
 reqwest            = { version = "0.13.4",  default-features = false }
 # The `rig` facade over rig-core, rig-agent and rig-reqwest: `agent` is the runner and its
 # hooks, `reqwest` the HTTP transport. Neither crate uses `derive`.
-rig                = { version = "0.45.0",  default-features = false, features = ["agent", "reqwest", "rustls"] }
+rig                = { version = "0.47.0",  default-features = false, features = ["agent", "reqwest", "rustls"] }
 rmcp               = { version = "3.4.1",   default-features = false }
 # Read, not configured: a URL MCP service's failed TLS handshake is told apart by rustls's own
 # certificate error, found among reqwest's sources. reqwest builds the TLS stack.

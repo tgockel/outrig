@@ -1564,10 +1564,9 @@ mod tests {
         }
     }
 
-    /// A session tool whose call panics, which unwinds out of the round that
-    /// made it: the one way a subagent's task ends on its own (#385). Rig runs a
-    /// tool inline in the agent loop, so this is the path a panic in a real
-    /// tool, or in the loop itself, takes.
+    /// A session tool whose call panics. Rig 0.47 contains handler panics and
+    /// returns an internal tool error to the model rather than unwinding the
+    /// subagent's task.
     struct PanickingTool;
 
     impl crate::session_tool::OutrigTool for PanickingTool {
@@ -2844,91 +2843,94 @@ mod tests {
         );
     }
 
-    /// #385: a panic is the one way a subagent's task ends on its own, and
-    /// tokio contains it. Nothing then published and no sender dropped -- the
-    /// registry's entry holds it -- so a parent blocked reading or waiting on
-    /// the subagent waited until Ctrl-C, while `send` already called it dead.
-    /// Both now wake with the news, and every later one gets it at once, since
-    /// nothing is coming.
+    /// A handler panic is a tool error in Rig 0.47, not the task ending (#385).
+    /// The call is answered and the model can recover and publish a report.
     #[tokio::test]
-    async fn a_task_that_panics_ends_the_read_and_the_wait_on_it() {
+    async fn a_tool_panic_is_answered_and_the_subagent_can_report() {
         let mut provider = ScriptedProvider::start().await;
         let (registry, log_dir) =
             launch_probe_with(&provider, 4, vec![SessionTool::new(PanickingTool)]).await;
         let names = vec!["probe".to_string()];
-
-        // Both are polled before the script answers the round's model call with
-        // the call that panics, so both are blocked when it does.
         let script = async {
-            provider.next_call().await.call_tools(&[("panics", "{}")]);
+            let call = provider.next_call().await;
+            steer(&registry);
+            call.call_tools(&[("panics", "{}")]);
+            let next = provider.next_call().await;
+            next.assert_tool_calls_answered();
+            assert_eq!(next.mentions("injected tool panic"), 1);
+            assert_eq!(
+                next.mentions(STEER),
+                1,
+                "the immediate next call carries the steer"
+            );
+            next.set_result("recovered");
+            provider.next_call().await.reply("done");
         };
         let (read, wait, ()) = tokio::join!(
             tokio::time::timeout(WAIT_TIMEOUT, registry.get_result("probe")),
             tokio::time::timeout(WAIT_TIMEOUT, registry.wait_results(&names, 1)),
             script
         );
-        let message = match read.expect("a read blocked on the subagent is woken") {
-            Ok(Outcome::Error(message)) => message,
-            other => panic!("the end reads as an error, got: {other:?}"),
-        };
-        assert!(message.contains("ended unexpectedly"), "got: {message}");
         assert_eq!(
-            wait.expect("a wait blocked on the subagent is woken"),
-            Ok(names.clone())
+            read.expect("read ends"),
+            Ok(Outcome::Result("recovered".to_string()))
         );
-
-        // Neither waits for something that cannot come, and the wait does not
-        // find "nothing to wait for".
-        assert_eq!(
-            futures_util::FutureExt::now_or_never(registry.get_result("probe")),
-            Some(Ok(Outcome::Error(message)))
-        );
-        assert_eq!(
-            futures_util::FutureExt::now_or_never(registry.wait_results(&names, 1)),
-            Some(Ok(names))
-        );
-        let err = registry
-            .send("probe", "hello".to_string())
-            .expect_err("it can run no prompt");
-        assert!(err.contains("no longer running"), "got: {err}");
-
-        // Written in the same poll that woke the reads, on this one-thread
-        // runtime.
-        let transcript = probe_transcript(&log_dir).await;
+        assert_eq!(wait.expect("wait ends"), Ok(names));
+        probe_went_idle(&registry).await;
         assert!(
-            transcript.contains("\n--- task ended ---\n"),
-            "the transcript records where the task stopped, got: {transcript}"
+            !probe_transcript(&log_dir)
+                .await
+                .contains("\n--- task ended ---\n")
         );
+        assert!(registry.send("probe", "hello".to_string()).is_ok());
     }
 
-    /// The end is not a publish, which would replace a report the parent has
-    /// not collected (#310): the report is read first, then the error, and the
-    /// error every time after.
+    /// Containing a tool panic does not displace the report the parent has not
+    /// collected (#310), and the same task can take another prompt afterward.
     #[tokio::test]
-    async fn a_task_that_panics_after_reporting_keeps_the_report() {
+    async fn a_tool_panic_after_reporting_keeps_the_report_and_the_task() {
         let mut provider = ScriptedProvider::start().await;
         let (registry, _log_dir) =
             launch_probe_with(&provider, 4, vec![SessionTool::new(PanickingTool)]).await;
 
         provider.next_call().await.set_result("findings");
         provider.next_call().await.call_tools(&[("panics", "{}")]);
-
-        let mut reads = Vec::new();
-        for _ in 0..3 {
-            reads.push(
-                tokio::time::timeout(WAIT_TIMEOUT, registry.get_result("probe"))
-                    .await
-                    .expect("every read ends")
-                    .expect("readable"),
-            );
-        }
-        assert_eq!(reads[0], Outcome::Result("findings".to_string()));
-        assert!(
-            matches!(&reads[1], Outcome::Error(message) if message.contains("ended unexpectedly")),
-            "got: {:?}",
-            reads[1]
+        let next = provider.next_call().await;
+        next.assert_tool_calls_answered();
+        assert_eq!(next.mentions("injected tool panic"), 1);
+        next.reply("done");
+        probe_went_idle(&registry).await;
+        assert_eq!(
+            registry.get_result("probe").await,
+            Ok(Outcome::Result("findings".to_string()))
         );
-        assert_eq!(reads[2], reads[1], "and says so again");
+        registry
+            .send("probe", FOLLOW_UP.to_string())
+            .expect("the task is live");
+        provider.next_call().await.set_result("after recovery");
+        provider.next_call().await.reply("done");
+        assert_eq!(
+            registry.get_result("probe").await,
+            Ok(Outcome::Result("after recovery".to_string()))
+        );
+    }
+
+    /// Contained handler panics count as identical failed calls, not successes
+    /// or outcomes that can bypass the four-failure breaker until the tool cap.
+    #[tokio::test]
+    async fn repeated_tool_panics_trip_the_breaker_before_the_tool_cap() {
+        let mut provider = ScriptedProvider::start().await;
+        let (registry, _log_dir) =
+            launch_probe_with(&provider, 10, vec![SessionTool::new(PanickingTool)]).await;
+        for _ in 0..4 {
+            provider.next_call().await.call_tools(&[("panics", "{}")]);
+        }
+        let outcome = tokio::time::timeout(WAIT_TIMEOUT, registry.get_result("probe"))
+            .await
+            .expect("the breaker stops without a fifth model call");
+        assert_eq!(outcome, Ok(Outcome::Error(
+            "subagent stopped before reporting: panics failed 4 times in a row with identical arguments".to_string()
+        )));
     }
 
     /// Release and shutdown end a task by aborting it, which drops its future
