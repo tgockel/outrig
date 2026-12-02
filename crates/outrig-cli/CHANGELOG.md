@@ -5,20 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.4](https://github.com/tgockel/outrig/releases/tag/outrig-cli-v0.2.4) - 2026-12-02
+
+The fourth patch release since 0.2.0, all fixes. Several refuse what used to go ahead. `run` and
+`mcp` refuse a session directory, a session registry entry, or a session path reached through a
+symlink that lies in an image's build context, before anything is built (#909, #919, #920, #921).
+Session containers now run under podman's `--init`, so the host needs a working init binary, and a
+workspace or mount covering `/run/podman-init` is refused (#941). `init`, `image init` and
+`image add` keep a file that appears while they prompt and report the conflict instead of replacing
+it (#793, #966, #1085, #1086), and `image add` aborts if the repo config changed meanwhile, even
+with `--force` (#1087). `discard` keeps a session whose state podman cannot report (#877).
+`outrig build` now cancels on SIGINT, SIGTERM and SIGHUP and removes its temporary tag (#990).
+`mcp --listen unix:<path>` takes a `<path>.lock` beside the socket (#928), and a global config with
+a hard link draws a warning (#622). Build cache keys now cover hard links and the routes `COPY`
+takes through symlinked directories, so some images rebuild once after upgrading. One known issue
+remains: at the line editor, a byte that is not UTF-8 ends the session (#516). Piped and redirected
+input is unaffected.
 
 ### Fixed
 
-- `image add` now aborts without publishing either file if the repo config changed during
-  its prompts, even with `--force`. Config writers coordinate comparison and publication
-  with a private per-config sibling lock; contention reports a retry error instead of blocking.
-  Bare config filenames, filesystem-equivalent spellings, and write/search-only directories
-  are supported. External editors
-  are checked but do not honor the lock. Locks support exclusive hard-link publication where
-  no-replace rename flags are unavailable, recover verified orphan staging aliases after a
-  publisher exits, and preserve correct read-only ignore files. Generated repo ignore rules
-  keep locks out of commits.
-  (#1087)
+- `image add` now aborts without publishing either file if the repo config changed during its
+  prompts, even with `--force`. Config writers coordinate comparison and publication with a
+  private per-config sibling lock; contention reports a retry error instead of blocking. Bare
+  config filenames, filesystem-equivalent spellings, and write/search-only directories are
+  supported. External editors are checked but do not honor the lock. Locks support exclusive
+  hard-link publication where no-replace rename flags are unavailable, recover verified orphan
+  staging aliases after a publisher exits, and preserve correct read-only ignore files. Generated
+  repo ignore rules keep locks out of commits. (#1087)
 
 - `image add` without `--force` now preserves a Dockerfile created during its prompts
   and reports the conflict without changing the repo config. (#1086)

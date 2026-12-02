@@ -46,7 +46,7 @@ Install the CLI package to get the `outrig` command:
 ```sh
 $ cargo install outrig-cli
 $ outrig --version
-outrig 0.2.3
+outrig 0.2.4
 ```
 
 ## Try it before configuring anything

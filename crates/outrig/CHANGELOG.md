@@ -5,7 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.4](https://github.com/tgockel/outrig/releases/tag/outrig-v0.2.4) - 2026-12-02
+
+The fourth patch release since 0.2.0, nearly all fixes. Every change to the public surface is
+additive, and no requirement moves: `image::with_build_cleanup` (#990),
+`image::refuse_session_dir_in_build_context` and
+`image::refuse_session_registry_entry_in_build_context` with three new
+`OutrigError::Session*InBuildContext` variants (#909, #919, #921), and
+`McpStartupFailure::stderr_may_be_lost` (#727). Several fixes change what a consumer sees without
+asking. Session containers now run under podman's `--init`, so the engine host needs a working init
+binary, and a bind covering `/run/podman-init` is refused (#941). `NetworkInterceptor::attach`
+refuses a borrowed container whose bounding set holds `CAP_NET_ADMIN` (#887), and `Container::pid()`
+errors once its container has exited (#630). A running-state probe that cannot query podman returns
+the error rather than reporting the container stopped (#877). A build whose context was edited and
+put back while it ran is refused as `BuildContextChanged` (#734). Build cache keys now cover hard
+links and the routes `COPY` takes through symlinked directories, so some contexts rebuild once after
+upgrading. The rest are fixes, each described below.
 
 ### Added
 
@@ -18,10 +33,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remains searchable. Named children can still be copied through an unlistable directory, so a
   fixed marker could reuse a stale image after edits. Unsearchable optional roots retain the
   terminal-only COPY accommodation. (#1127)
-
-- Confirmed that absolute directory links beneath an alias preserve the outer written COPY route
-  when a relative link is reached further down. Regression tests cover ignored target edits,
-  build-time stamps, and cycle-safe transitive route sensitivity. (#1119)
 
 - Build cache keys and stamps now also walk the directory selected when a copied symlink is an
   intermediate path component. Nested links retain the written COPY route even when physical
@@ -55,9 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   use only ignore sources loaded by the context's Git file listing. Admission's cached, ignore,
   and source probes use the entered hasher trees' effective Git routing, including relative
   worktree, Git-directory, and index paths. Cached ancestor checks retain outer-tree inputs while
-  gitlinks and real embedded repositories delegate safely. Whole-tree vetoes observed while temporary probe
-  directories exist remain binding after cleanup. Overlapping directory routes from unmerged
-  indexes must each exclude session writes; unchecked gitlinks do not grant exemptions. (#1026)
+  gitlinks and real embedded repositories delegate safely. Whole-tree vetoes observed while
+  temporary probe directories exist remain binding after cleanup. Overlapping directory routes
+  from unmerged indexes must each exclude session writes; unchecked gitlinks do not grant
+  exemptions. (#1026)
 
 - Session-path build-context refusals outside Git now offer only relocation, rather than
   ineffective `.gitignore` advice. Git contexts retain their ignore remedies. (#1022)
@@ -99,11 +111,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   These refusals explain why an existing ignore rule is ineffective and advise moving the path
   outside the context or retaining a non-ignored input in the affected tree. (#920)
 
-- Registry-entry build-context errors now advise moving `--session-root` or ignoring
-  its file-shaped entries, rather than suggesting the ineffective `--session-dir` remedy. (#919)
-
-- The session build-context guard now supports file-shaped registry entries,
-  without treating directory-only ignore rules as excluding symlinks. (#919)
+- The session build-context guard now supports file-shaped registry entries, without treating
+  directory-only ignore rules as excluding symlinks. Its errors advise moving `--session-root` or
+  ignoring those entries, rather than suggesting the ineffective `--session-dir` remedy. (#919)
 
 - **Canceled builds retain their cleanup retries after the CLI exits.** The detached
   working-container and temporary-tag removals retry in order in their own process,
@@ -196,9 +206,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the build is refused as `BuildContextChanged` if any of them differ afterward. Change times
   cannot be set back, so the undo shows. The Dockerfile and the context directory are also stamped
   through every symlink buildah follows to open them, and so is each link a context symlink is
-  resolved through, even one under an ignored directory. Touching a keyed file without changing it, or adding
-  and removing a file in a keyed directory, during a build is refused the same way; writes under
-  an ignored directory are not. (#734)
+  resolved through, even one under an ignored directory. Touching a keyed file without changing
+  it, or adding and removing a file in a keyed directory, during a build is refused the same way;
+  writes under an ignored directory are not. (#734)
 
 - **The network interceptor's redirect table goes into the namespace its attach was armed
   against, or nowhere.** The nft apply ran as `nsenter -t <pid> ... nft`, and `nsenter` resolves
