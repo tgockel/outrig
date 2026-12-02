@@ -3808,6 +3808,7 @@ impl<'a> TreeHasher<'a> {
             let terminal = hasher.finalize();
             let mut expanded = blake3::Hasher::new_derive_key("outrig intermediate directory link");
             expanded.update(terminal.as_bytes());
+            let referent_path = self.ctx.join(&referent);
             let result = (|| {
                 let Some((mode, digest)) = self.referent_routed(referent.clone(), rel)? else {
                     return Ok(false);
@@ -3819,11 +3820,17 @@ impl<'a> TreeHasher<'a> {
                 Ok(true) => return Ok(expanded.finalize()),
                 Ok(false) => return Ok(terminal),
                 Err(OutrigError::Path { source, .. })
-                    if source.kind() == ErrorKind::PermissionDenied =>
+                    if source.kind() == ErrorKind::PermissionDenied
+                        && std::fs::symlink_metadata(referent_path.join("."))
+                            .is_err_and(|err| err.kind() == ErrorKind::PermissionDenied) =>
                 {
-                    // A terminal-only COPY need not read this directory. Its
-                    // path is stamped, and a separate domain distinguishes it
-                    // from every readable referent, including an empty one.
+                    // A terminal-only COPY need not read this directory. Only
+                    // accommodate an unsearchable root: a searchable directory
+                    // can expose named children even when listing it (or walking
+                    // a descendant) fails. Its incomplete digest cannot be reused.
+                    // Looking up `.` tests search permission, including ACLs,
+                    // rather than inferring it from mode bits. The root is stamped,
+                    // and a separate domain distinguishes it from readable trees.
                     let mut inaccessible = blake3::Hasher::new_derive_key(
                         "outrig inaccessible intermediate directory link",
                     );

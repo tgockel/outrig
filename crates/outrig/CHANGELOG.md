@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Build cache keys now refuse incomplete optional intermediate-directory walks when the root
+  remains searchable. Named children can still be copied through an unlistable directory, so a
+  fixed marker could reuse a stale image after edits. Unsearchable optional roots retain the
+  terminal-only COPY accommodation. (#1127)
+
 - Confirmed that absolute directory links beneath an alias preserve the outer written COPY route
   when a relative link is reached further down. Regression tests cover ignored target edits,
   build-time stamps, and cycle-safe transitive route sensitivity. (#1119)

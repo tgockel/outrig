@@ -1717,16 +1717,11 @@ async fn intermediate_alias_session_paths_are_refused() {
 }
 
 /// Buildah can COPY only the terminal directory, so an inaccessible optional
-/// intermediate directory must not abort the key. Changing its permissions
-/// must still change the key or invalidate the pre-build stamps.
+/// intermediate directory that cannot be searched must not abort the key.
+/// Changing its permissions must still change the key or invalidate the stamps.
 #[tokio::test]
 async fn intermediate_alias_unreadable_directory_is_stamped() {
-    for (mode, routed) in [
-        (0o000, false),
-        (0o100, false),
-        (0o400, false),
-        (0o000, true),
-    ] {
+    for (mode, routed) in [(0o000, false), (0o400, false), (0o000, true)] {
         let ctx = make_ctx(&[
             ("Dockerfile", "FROM scratch\nCOPY meta /out\n"),
             (".gitignore", "/real/\n/sessions/\n"),
@@ -1814,6 +1809,73 @@ async fn intermediate_alias_unreadable_directory_is_stamped() {
             Err(OutrigError::Path { source, .. })
                 if source.kind() == std::io::ErrorKind::PermissionDenied
         ));
+    }
+}
+
+/// Search permission lets COPY read a named child without listing its parent.
+/// An incomplete optional walk must not hide those bytes behind a fixed marker.
+#[tokio::test]
+async fn intermediate_alias_searchable_incomplete_directory_refuses_key() {
+    for (nested, routed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let ctx = make_ctx(&[
+            ("Dockerfile", "FROM scratch\nCOPY meta/payload /out\n"),
+            (".gitignore", "/real/\n"),
+            ("real/logical/keep", "terminal"),
+            ("real/holder/keep", ""),
+            ("real/actual/sub/keep", ""),
+            ("real/actual/logical/payload", "before"),
+            ("real/actual/logical/locked/keep", "inaccessible"),
+        ]);
+        std::os::unix::fs::symlink("actual/sub", ctx.path().join("real/dir")).unwrap();
+        if routed {
+            std::os::unix::fs::symlink("real/holder", ctx.path().join("meta")).unwrap();
+            std::os::unix::fs::symlink(
+                "/real/dir/../logical",
+                ctx.path().join("real/holder/alias"),
+            )
+            .unwrap();
+            std::fs::write(
+                ctx.path().join("Dockerfile"),
+                "FROM scratch\nCOPY meta/alias/payload /out\n",
+            )
+            .unwrap();
+        } else {
+            std::os::unix::fs::symlink("real/dir/../logical", ctx.path().join("meta")).unwrap();
+        }
+        git_init(ctx.path());
+        let root = ctx.path().join("real/actual/logical");
+        let locked = if nested {
+            root.join("locked")
+        } else {
+            root.clone()
+        };
+        struct Unlock(std::path::PathBuf);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _unlock = Unlock(locked.clone());
+        std::fs::set_permissions(
+            &locked,
+            std::fs::Permissions::from_mode(if nested { 0o000 } else { 0o100 }),
+        )
+        .unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            eprintln!("skipping: permissions are not enforced for this user");
+            return;
+        }
+        let payload = root.join("payload");
+        assert_eq!(std::fs::read_to_string(&payload).unwrap(), "before");
+        let cfg = build_cfg(ctx.path());
+        for content in ["before", "after"] {
+            std::fs::write(&payload, content).unwrap();
+            assert!(matches!(
+                compute_tag_for("coding", &cfg, Path::new("")).await,
+                Err(OutrigError::Path { source, .. })
+                    if source.kind() == std::io::ErrorKind::PermissionDenied
+            ));
+        }
     }
 }
 
