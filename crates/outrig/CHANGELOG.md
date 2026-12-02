@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Confirmed that absolute directory links beneath an alias preserve the outer written COPY route
+  when a relative link is reached further down. Regression tests cover ignored target edits,
+  build-time stamps, and cycle-safe transitive route sensitivity. (#1119)
+
 - Build cache keys and stamps now also walk the directory selected when a copied symlink is an
   intermediate path component. Nested links retain the written COPY route even when physical
   traversal before `..` selects a different directory than terminal resolution. Session admission

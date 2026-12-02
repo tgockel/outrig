@@ -1844,6 +1844,98 @@ fn intermediate_alias_sensitivity_caches_the_positive_path() {
     }
 }
 
+/// An absolute link below an alias must not discard the outer written route:
+/// COPY cleans the final ../../x against meta/bridge, selecting root x (#1119).
+#[tokio::test]
+async fn absolute_bridge_preserves_outer_route_in_key_and_stamps() {
+    let ctx = make_ctx(&[
+        (
+            "Dockerfile",
+            "FROM scratch\nCOPY meta/bridge/selected /selected\n",
+        ),
+        (".gitignore", "/real/\n/deep/\n/x\n"),
+        ("x", "lexical-v1"),
+        ("real/x", "outer-physical"),
+        ("deep/x", "inner-physical"),
+        ("real/sub/.keep", ""),
+        ("deep/a/dir/.keep", ""),
+    ]);
+    for (target, link) in [
+        ("real/sub", "meta"),
+        ("/deep/a/dir", "real/sub/bridge"),
+        ("../../x", "deep/a/dir/selected"),
+    ] {
+        std::os::unix::fs::symlink(target, ctx.path().join(link)).unwrap();
+    }
+    git_init(ctx.path());
+    for rel in ["x", "real/x", "deep/x"] {
+        assert_ignored(ctx.path(), rel);
+    }
+
+    let cfg = build_cfg(ctx.path());
+    let args = BTreeMap::new();
+    let tag = compute_tag_for("coding", &cfg, Path::new(""))
+        .await
+        .unwrap();
+    let stamped = key_before_build("coding", &cfg, Path::new(""), &args, &tag)
+        .await
+        .unwrap();
+    assert!(stamped.walked.contains_key(&ctx.path().join("x")));
+    ensure_key_still_holds("coding", &cfg, Path::new(""), &args, &tag, &stamped)
+        .await
+        .unwrap();
+
+    std::thread::sleep(TIMESTAMP_TICK);
+    std::fs::write(ctx.path().join("x"), "lexical-v2").unwrap();
+    assert_ne!(
+        tag,
+        compute_tag_for("coding", &cfg, Path::new(""))
+            .await
+            .unwrap()
+    );
+    std::fs::write(ctx.path().join("x"), "lexical-v1").unwrap();
+    assert_eq!(
+        tag,
+        compute_tag_for("coding", &cfg, Path::new(""))
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        ensure_key_still_holds("coding", &cfg, Path::new(""), &args, &tag, &stamped).await,
+        Err(OutrigError::BuildContextChanged { .. })
+    ));
+}
+
+/// Absolute-link cycles terminate without caching a partial negative result.
+/// A relative link reachable from any cycle member makes all of them sensitive.
+#[test]
+fn absolute_bridge_sensitivity_is_transitive_and_cycle_safe() {
+    let ctx = make_ctx(&[("a/.keep", ""), ("b/.keep", ""), ("c/.keep", "")]);
+    for (target, link) in [("/b", "a/next"), ("/c", "b/next"), ("/a", "c/next")] {
+        std::os::unix::fs::symlink(target, ctx.path().join(link)).unwrap();
+    }
+    let dirs = ["a", "b", "c"];
+    let mut tree = TreeHasher::new(ctx.path());
+    assert!(!tree.is_route_sensitive(Path::new("a")).unwrap());
+    for dir in dirs {
+        assert_eq!(tree.route_sensitive.get(Path::new(dir)), Some(&false));
+    }
+
+    std::os::unix::fs::symlink("missing", ctx.path().join("c/relative")).unwrap();
+    // Each root gets a fresh scan; cached negatives belong to the old tree.
+    for root in dirs {
+        let mut tree = TreeHasher::new(ctx.path());
+        assert!(tree.is_route_sensitive(Path::new(root)).unwrap());
+        for dir in dirs {
+            assert!(
+                tree.is_route_sensitive(Path::new(dir)).unwrap(),
+                "{root}: {dir}"
+            );
+            assert_eq!(tree.route_sensitive.get(Path::new(dir)), Some(&true));
+        }
+    }
+}
+
 /// The alias route and the physical route are separate slots of a nested
 /// link's key. With equal content and mode, which of the two referents
 /// exists must still change the key: `COPY meta/selected` reads only the
