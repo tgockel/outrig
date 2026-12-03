@@ -1149,12 +1149,18 @@ its asker, text, choices, and position among outstanding questions (`Question 1 
 have a draft, it stays intact: the status line names the asker and counts the questions instead.
 Sending your message sends it to the user channel as usual, then opens the oldest question.
 
-- **Esc** sets the dialog aside without answering or cancelling it. It returns after your next
-  message, or with **Ctrl-Q** (also available while a draft is present; the draft is preserved).
+- **Esc** sets the dialog aside without answering or cancelling it, except while editing a
+  suggested choice (see below). It returns after your next message, or with **Ctrl-Q** (also
+  available while a draft is present; the draft is preserved).
 - With choices, **Up/Down** moves focus (`>`). Single choices use radio markers, `( )` / `(*)`:
   **Enter** picks the focused choice and **1-9** picks directly; Space does not toggle them.
   Multi-select choices use `[ ]` / `[x]`: **Space** and **1-9** toggle, and **Enter** confirms,
   including no selections. Use arrows for choices beyond nine.
+- **Ctrl-E**, on a focused suggested choice, opens a text field prefilled with its label, only
+  when Other is allowed. Edit and confirm to send text rather than select that choice. In a
+  multi-select, the text accompanies the ticked choices: Enter accepts the edit, then Enter
+  confirms the combined answer. **Esc** or **Ctrl-B** discards the edit and returns to the
+  unchanged list.
 - **Other**, when offered, opens a text field. Enter accepts its text; in a multi-select, Enter
   then confirms the combined choices and text. An empty Other edit removes previously accepted
   text without changing the selections. A free-form question starts in the text field.

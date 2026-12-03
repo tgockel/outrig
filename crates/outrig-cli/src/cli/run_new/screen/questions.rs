@@ -33,12 +33,15 @@ struct Pending {
 }
 struct Field {
     decline: bool,
+    /// A seeded suggestion edit: Esc discards it instead of setting the dialog aside.
+    editing_choice: bool,
     editor: Editor,
 }
 impl Pending {
     fn new(id: u64, asker: String, question: Question) -> Self {
         let field = question.choices.is_empty().then(|| Field {
             decline: false,
+            editing_choice: false,
             editor: Editor::default(),
         });
         Self {
@@ -154,6 +157,12 @@ impl Dialogs {
         }
         let index = self.open.iter().position(|p| Some(p.id) == self.active)?;
         if key.code == KeyCode::Esc {
+            let p = &mut self.open[index];
+            if p.field.as_ref().is_some_and(|f| f.editing_choice) {
+                p.field = None;
+                p.browse = 0;
+                return None;
+            }
             self.active = None;
             self.aside = true;
             return None;
@@ -204,6 +213,7 @@ impl Dialogs {
                 KeyCode::Char('r') => {
                     p.field = Some(Field {
                         decline: true,
+                        editing_choice: false,
                         editor: Editor::default(),
                     });
                     return None;
@@ -218,6 +228,7 @@ impl Dialogs {
             {
                 p.field = p.question.choices.is_empty().then(|| Field {
                     decline: false,
+                    editing_choice: false,
                     editor: Editor::default(),
                 });
                 return None;
@@ -246,6 +257,20 @@ impl Dialogs {
                 None
             }
         } else {
+            if key.code == KeyCode::Char('e')
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && p.question.other
+                && let Some(choice) = p.question.choices.get(p.focus)
+            {
+                let mut editor = Editor::default();
+                editor.paste(&choice.label);
+                p.field = Some(Field {
+                    decline: false,
+                    editing_choice: true,
+                    editor,
+                });
+                return None;
+            }
             let count = p.question.choices.len() + usize::from(p.question.other);
             match key.code {
                 KeyCode::Up => {
@@ -272,6 +297,7 @@ impl Dialogs {
                     }
                     p.field = Some(Field {
                         decline: false,
+                        editing_choice: false,
                         editor,
                     });
                     None
@@ -348,7 +374,11 @@ impl Dialogs {
         p.browse = list.focus as isize - anchor as isize;
         let has_choices = !p.question.choices.is_empty();
         let mut hints = vec![
-            "Esc aside",
+            if p.field.as_ref().is_some_and(|f| f.editing_choice) {
+                "Esc choices"
+            } else {
+                "Esc aside"
+            },
             if p.field.is_some() || p.question.multiple {
                 "Enter confirm"
             } else {
@@ -369,6 +399,9 @@ impl Dialogs {
             hints.push("↑↓/1-9 choose");
             if p.question.multiple {
                 hints.push("Space toggle");
+            }
+            if p.question.other && p.focus < p.selected.len() {
+                hints.push("Ctrl-E edit");
             }
         }
         let hint = hints.join(" · ");
@@ -539,6 +572,94 @@ mod tests {
     }
 
     #[test]
+    fn focused_suggestion_can_be_edited_into_a_single_text_answer() {
+        let mut d = opened(q(false, true));
+        d.open[0].selected[0] = true; // A previous choice whose submission failed.
+        d.open[0].other = Some("old text".into());
+        d.key(key(KeyCode::Down));
+        assert!(d.key(ctrl('e')).is_none());
+        let field = d.open[0].field.as_ref().expect("editing suggestion");
+        assert_eq!(field.editor.text(), "two");
+        assert_eq!(d.view(300).unwrap().footer, [
+            "Esc choices · Enter confirm · Ctrl-N not relevant · Ctrl-R decline · Ctrl-B choices"
+        ]);
+        d.paste(" with changes");
+        let a = answer(d.key(key(KeyCode::Enter)));
+        assert!(a.choices.is_empty());
+        assert_eq!(a.text.as_deref(), Some("two with changes"));
+        assert_eq!(a.by, "user");
+    }
+
+    #[test]
+    fn edited_suggestion_joins_ticked_choices_in_a_multi_select_answer() {
+        for selected in [false, true] {
+            let mut d = opened(q(true, true));
+            if selected {
+                d.key(key(KeyCode::Char('1')));
+            }
+            d.key(key(KeyCode::Down));
+            d.key(ctrl('e'));
+            assert_eq!(d.open[0].field.as_ref().unwrap().editor.text(), "two");
+            d.paste(" with context");
+            assert!(d.key(key(KeyCode::Enter)).is_none());
+            assert!(d.open[0].field.is_none());
+            assert_eq!(d.open[0].selected, [selected, false]);
+            let a = answer(d.key(key(KeyCode::Enter)));
+            let expected = if selected { vec!["one"] } else { vec![] };
+            assert_eq!(a.choices, expected);
+            assert_eq!(a.text.as_deref(), Some("two with context"));
+        }
+    }
+
+    #[test]
+    fn cancelling_a_suggestion_edit_preserves_focus_selections_and_other_text() {
+        for multiple in [false, true] {
+            for cancel in [key(KeyCode::Esc), ctrl('b')] {
+                let mut d = opened(q(multiple, true));
+                // Preserve even a selection left behind by a failed submission.
+                d.open[0].selected[0] = true;
+                d.open[0].other = Some("earlier Other text".into());
+                d.key(key(KeyCode::Down));
+                d.key(ctrl('e'));
+                assert_eq!(d.open[0].field.as_ref().unwrap().editor.text(), "two");
+                d.paste(" discarded");
+                assert!(d.key(cancel).is_none());
+                assert!(d.visible());
+                assert!(d.open[0].field.is_none());
+                assert_eq!(d.open[0].focus, 1);
+                assert_eq!(d.open[0].selected, [true, false]);
+                assert_eq!(d.open[0].other.as_deref(), Some("earlier Other text"));
+                d.key(ctrl('e'));
+                assert_eq!(d.open[0].field.as_ref().unwrap().editor.text(), "two");
+            }
+        }
+    }
+
+    #[test]
+    fn suggestion_edit_is_only_offered_for_choices_that_allow_other() {
+        for multiple in [false, true] {
+            let mut d = opened(q(multiple, false));
+            assert!(d.key(ctrl('e')).is_none());
+            assert!(d.open[0].field.is_none());
+            assert!(!d.view(300).unwrap().footer.join(" ").contains("Ctrl-E"));
+            assert_eq!(d.open[0].focus, 0);
+            assert_eq!(d.open[0].selected, [false, false]);
+
+            let mut d = opened(q(multiple, true));
+            assert!(d.view(300).unwrap().footer.join(" ").contains("Ctrl-E edit"));
+            d.key(key(KeyCode::Down));
+            d.key(key(KeyCode::Down)); // Other is not an offered choice label.
+            assert!(d.key(ctrl('e')).is_none());
+            assert!(d.open[0].field.is_none());
+            assert!(!d.view(300).unwrap().footer.join(" ").contains("Ctrl-E"));
+            d.key(key(KeyCode::Enter));
+            d.paste("Other text");
+            d.key(ctrl('e')); // In a field this remains the editor's end-of-line key.
+            assert_eq!(d.open[0].field.as_ref().unwrap().editor.text(), "Other text");
+        }
+    }
+
+    #[test]
     fn free_form_markers_and_footer() {
         let mut question = q(false, false);
         question.choices.clear();
@@ -583,7 +704,7 @@ mod tests {
         assert_form(
             &mut d,
             &["> ( ) 1. one", "  ( ) 2. two"],
-            "Esc aside · Enter pick · Ctrl-N not relevant · Ctrl-R decline · ↑↓/1-9 choose",
+            "Esc aside · Enter pick · Ctrl-N not relevant · Ctrl-R decline · ↑↓/1-9 choose · Ctrl-E edit",
         );
         d.key(key(KeyCode::Down));
         d.key(key(KeyCode::Down));
@@ -625,7 +746,7 @@ mod tests {
         assert_form(
             &mut d,
             &["> [ ] 1. one", "  [ ] 2. two"],
-            "Esc aside · Enter confirm · Ctrl-N not relevant · Ctrl-R decline · ↑↓/1-9 choose · Space toggle",
+            "Esc aside · Enter confirm · Ctrl-N not relevant · Ctrl-R decline · ↑↓/1-9 choose · Space toggle · Ctrl-E edit",
         );
         d.key(key(KeyCode::Char('1')));
         d.key(key(KeyCode::Down));
@@ -641,7 +762,7 @@ mod tests {
         assert_form(
             &mut d,
             &["> [x] 1. one", "  [ ] 2. two"],
-            "Esc aside · Enter confirm · Ctrl-N not relevant · Ctrl-R decline · ↑↓/1-9 choose · Space toggle",
+            "Esc aside · Enter confirm · Ctrl-N not relevant · Ctrl-R decline · ↑↓/1-9 choose · Space toggle · Ctrl-E edit",
         );
     }
 

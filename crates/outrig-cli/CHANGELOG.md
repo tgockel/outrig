@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `run-new` question dialogs offer Ctrl-E to edit a suggested choice into a free-text answer
+  when Other is allowed. Multi-select keeps ticked choices alongside the text; Esc or Ctrl-B
+  discards the edit (#1126).
+
 - `run-new` question dialogs use a terminal-height budget of their own, leaving conversation
   visible. Clipped dialogs show the visible row range in the title and a PgUp/PgDn hint;
   both disappear when the question fits (#1123).
