@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `run-new` question dialogs use a terminal-height budget of their own, leaving conversation
+  visible. Clipped dialogs show the visible row range in the title and a PgUp/PgDn hint;
+  both disappear when the question fits (#1123).
+
 - `run-new` question dialogs have a separating rule, bold questions, dim indented details,
   and reversed focused choices. Asked questions keep the same hierarchy in scrollback,
   including with `NO_COLOR` (#1122).

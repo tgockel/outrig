@@ -11,16 +11,26 @@ pub(super) struct List {
     pub cursor: Option<(usize, usize)>,
 }
 impl List {
+    /// The body rows that drawing will show, shared with clipping indicators.
+    pub fn visible_range(&self, height: u16) -> std::ops::Range<usize> {
+        let height = usize::from(height);
+        if height == 0 {
+            return 0..0;
+        }
+        let first = self
+            .focus
+            .saturating_sub(height - 1)
+            .min(self.rows.len().saturating_sub(height));
+        first..(first + height).min(self.rows.len())
+    }
     /// Keep the focused row visible, even after a resize or a wrapped label.
     pub fn draw(&self, buf: &mut Buffer, area: Rect) -> Option<Position> {
         if area.width == 0 || area.height == 0 {
             return None;
         }
-        let height = usize::from(area.height);
-        let first = self
-            .focus
-            .saturating_sub(height - 1)
-            .min(self.rows.len().saturating_sub(height));
+        let range = self.visible_range(area.height);
+        let first = range.start;
+        let height = range.len();
         for (n, row) in self.rows.iter().skip(first).take(height).enumerate() {
             buf.set_line(area.x, area.y + n as u16, row, area.width);
         }

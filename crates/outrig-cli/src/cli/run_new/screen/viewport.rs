@@ -195,16 +195,25 @@ impl Viewport {
     /// Find the viewport again after the terminal changed size, from where
     /// the cursor ended up: terminals move what is on screen as they resize,
     /// each its own way. A terminal that does not say where its cursor is
-    /// gets the bottom rows.
-    pub(super) fn resized<B: Backend>(&mut self, backend: &mut B) -> Result<(), B::Error> {
-        self.screen = backend.size()?;
-        let height = fit(self.area().height, self.screen);
+    /// gets the bottom rows. The caller supplies the new size and its final
+    /// layout height. Shrink before relocating, but grow through `set_height`
+    /// afterward so conversation is scrolled out of the way, not cleared.
+    pub(super) fn resized<B: Backend>(
+        &mut self,
+        backend: &mut B,
+        screen: Size,
+        height: u16,
+    ) -> Result<(), B::Error> {
+        self.screen = screen;
+        let target = fit(height, self.screen);
+        let height = fit(self.area().height.min(target), self.screen);
         backend.flush()?;
         let top = match backend.get_cursor_position() {
             Ok(at) => at.y.saturating_sub(self.cursor_row),
             Err(_) => self.screen.height - height,
         };
-        self.relocate(backend, top.min(self.screen.height - height), height)
+        self.relocate(backend, top.min(self.screen.height - height), height)?;
+        self.set_height(backend, target)
     }
 
     /// Draw it all again: Ctrl-L, or after something else wrote over it.
@@ -460,9 +469,104 @@ mod tests {
         backend
             .set_cursor_position(Position::new(3, 4))
             .expect("moved");
-        viewport.resized(&mut backend).expect("found");
-        assert_eq!(viewport.area(), Rect::new(0, 3, 12, 2));
+        viewport
+            .resized(&mut backend, Size::new(12, 8), 4)
+            .expect("found");
+        assert_eq!(viewport.area(), Rect::new(0, 3, 12, 4));
         assert_eq!(viewport.screen(), Size::new(12, 8));
+    }
+
+    #[test]
+    fn a_shrinking_dialog_preserves_conversation_without_pending_output() {
+        use outrig::harness::{Choice, Question};
+
+        use super::super::questions::Dialogs;
+
+        let conversation: Vec<String> = (0..12).map(|n| format!("conversation {n}")).collect();
+        let rows: Vec<&str> = conversation.iter().map(String::as_str).collect();
+        let mut backend = terminal(80, 50, &rows);
+        let mut dialogs = Dialogs::default();
+        dialogs.asked(
+            1,
+            "main".into(),
+            Question {
+                text: "Question background\n".repeat(40),
+                choices: vec![Choice {
+                    label: "Continue".into(),
+                    description: String::new(),
+                }],
+                multiple: false,
+                other: false,
+                context: None,
+            },
+            true,
+        );
+        let view = dialogs.view(80).expect("question");
+        assert_eq!(view.height(50), 25);
+        let mut viewport = Viewport::open(&mut backend, view.height(50)).expect("opened");
+        viewport.draw(&mut backend, |buf| view.draw(buf)).expect("drawn");
+        assert_eq!(viewport.area(), Rect::new(0, 12, 80, 25));
+
+        // The terminal keeps the conversation and the dialog's anchor in place.
+        // No insert follows: relocation itself must preserve those rows.
+        backend.resize(80, 24);
+        backend.set_cursor_position(Position::new(0, 12)).expect("moved");
+        let view = dialogs.view(80).expect("resized question");
+        assert_eq!(view.height(24), 12);
+        viewport
+            .resized(&mut backend, Size::new(80, 24), view.height(24))
+            .expect("found");
+        viewport.draw(&mut backend, |buf| view.draw(buf)).expect("redrawn");
+        assert_eq!(viewport.area(), Rect::new(0, 12, 80, 12));
+        assert_eq!(&screen(&backend)[..12], conversation);
+        assert!(history(&backend).is_empty());
+    }
+
+    #[test]
+    fn a_width_only_resize_scrolls_conversation_before_growing_the_input() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        use super::super::{editor::Editor, render, status::Shown};
+
+        let conversation: Vec<String> = (0..22).map(|n| format!("conversation {n}")).collect();
+        let rows: Vec<&str> = conversation.iter().map(String::as_str).collect();
+        let mut backend = terminal(80, 24, &rows);
+        let mut editor = Editor::default();
+        editor.paste(&"x".repeat(60));
+        editor.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        let status = Shown {
+            text: "ready".into(),
+            busy: false,
+        };
+        let input = render::layout(&editor, 80);
+        assert_eq!(render::viewport_height(Some(&input)), 2);
+        let mut viewport = Viewport::open(&mut backend, 2).expect("opened");
+        viewport
+            .draw(&mut backend, |buf| {
+                render::draw_viewport(buf, &status, 0, "", Some(&input), render::Theme::plain())
+            })
+            .expect("drawn");
+        assert_eq!(viewport.area(), Rect::new(0, 22, 80, 2));
+
+        // Vertical positions survive this width-only resize, including the
+        // caret on the first input row. No new conversation is inserted.
+        // TestBackend::resize reshapes its flat cell storage, rather than
+        // preserving rows. Rebuild the terminal to model preserved positions.
+        backend = terminal(40, 24, &rows);
+        backend.set_cursor_position(Position::new(2, 23)).expect("moved");
+        let input = render::layout(&editor, 40);
+        assert_eq!(render::viewport_height(Some(&input)), 3);
+        viewport
+            .resized(&mut backend, Size::new(40, 24), render::viewport_height(Some(&input)))
+            .expect("resized");
+        viewport
+            .draw(&mut backend, |buf| {
+                render::draw_viewport(buf, &status, 0, "", Some(&input), render::Theme::plain())
+            })
+            .expect("redrawn");
+        assert_eq!(viewport.area(), Rect::new(0, 21, 40, 3));
+        assert_eq!(&screen(&backend)[..21], &conversation[1..]);
+        assert_eq!(history(&backend), conversation[..1]);
     }
 
     #[test]

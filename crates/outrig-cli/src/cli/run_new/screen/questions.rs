@@ -345,6 +345,11 @@ impl Dialogs {
         // Store the clamped offset as well. A resize can reduce the bounds even
         // with no paging key, and must not leave reverse-navigation debt.
         p.browse = list.focus as isize - anchor as isize;
+        let hint = if p.field.is_some() {
+            "Esc aside · Enter confirm · Tab next · Ctrl-N not relevant · Ctrl-R decline · Ctrl-B choices"
+        } else {
+            "Esc aside · Enter confirm · Tab next · Ctrl-N not relevant · Ctrl-R decline · ↑↓/1-9 choose · Space toggle"
+        };
         Some(View {
             title: format!(
                 "Question {} of {} · {} · #{}",
@@ -353,14 +358,8 @@ impl Dialogs {
                 safe(&p.asker),
                 p.id
             ),
-            footer: render::wrap(
-                if p.field.is_some() {
-                    "Esc aside · Enter confirm · Tab next · Ctrl-N not relevant · Ctrl-R decline · Ctrl-B choices"
-                } else {
-                    "Esc aside · Enter confirm · Tab next · Ctrl-N not relevant · Ctrl-R decline · ↑↓/1-9 choose · Space toggle · PgUp/PgDn scroll"
-                },
-                width,
-            ),
+            footer: render::wrap(hint, width),
+            scrolling_footer: render::wrap(&format!("PgUp/PgDn scroll · {hint}"), width),
             list,
         })
     }
@@ -374,11 +373,31 @@ fn safe(text: &str) -> String {
 pub(super) struct View {
     title: String,
     footer: Vec<String>,
+    scrolling_footer: Vec<String>,
     list: List,
 }
 impl View {
-    pub fn height(&self) -> u16 {
-        (self.list.rows.len() + 2 + self.footer.len().min(2)).min(render::BOX_ROWS + 1) as u16
+    pub fn height(&self, terminal_height: u16) -> u16 {
+        // Half the terminal, with a nine-row floor independent of the input box.
+        // Keep three conversation rows where possible; on tiny terminals prefer
+        // a status, title and body, plus the viewport's one conversation row.
+        let available = terminal_height
+            .saturating_sub(3)
+            .max(3)
+            .min(terminal_height.saturating_sub(1));
+        let budget = (terminal_height / 2).max(9).min(available);
+        (self.list.rows.len() + 2 + self.footer.len().min(2)).min(usize::from(budget)) as u16
+    }
+    fn layout(&self, height: u16) -> (&[String], u16) {
+        let max_footer = usize::from(height.saturating_sub(3)).min(2);
+        let body = height.saturating_sub(2 + self.footer.len().min(max_footer) as u16);
+        let footer = if self.list.rows.len() > usize::from(body) {
+            &self.scrolling_footer
+        } else {
+            &self.footer
+        };
+        let footer = &footer[..footer.len().min(max_footer)];
+        (footer, height.saturating_sub(2 + footer.len() as u16))
     }
     /// The caller draws the status row; this replaces only the input box.
     pub fn draw(&self, buf: &mut Buffer) -> Option<Position> {
@@ -394,10 +413,23 @@ impl View {
             usize::from(area.width),
             style,
         );
+        let (footer, body_height) = self.layout(area.height);
+        let range = self.list.visible_range(body_height);
+        let title = if !range.is_empty() && range.len() < self.list.rows.len() {
+            format!(
+                "rows {}-{} of {} · {}",
+                range.start + 1,
+                range.end,
+                self.list.rows.len(),
+                self.title
+            )
+        } else {
+            self.title.clone()
+        };
         buf.set_stringn(
             area.x,
             area.y + 1,
-            format!("─ {} ", self.title),
+            format!("─ {title} "),
             usize::from(area.width),
             Style::new()
                 .add_modifier(Modifier::BOLD)
@@ -406,14 +438,8 @@ impl View {
         if area.height <= 2 {
             return None;
         }
-        // Always leave a body row when the terminal has room for one.
-        let footer_rows = self
-            .footer
-            .len()
-            .min(2)
-            .min(usize::from(area.height.saturating_sub(3)));
-        let footer_y = area.bottom() - footer_rows as u16;
-        for (n, row) in self.footer.iter().take(footer_rows).enumerate() {
+        let footer_y = area.bottom() - footer.len() as u16;
+        for (n, row) in footer.iter().enumerate() {
             buf.set_stringn(
                 area.x,
                 footer_y + n as u16,
@@ -428,7 +454,7 @@ impl View {
                 area.x,
                 area.y + 2,
                 area.width,
-                footer_y.saturating_sub(area.y + 2),
+                body_height,
             ),
         )
     }
@@ -806,12 +832,89 @@ mod tests {
         }
     }
 
+    fn drawn(view: &View, width: u16, terminal_height: u16) -> Vec<String> {
+        let mut buf = Buffer::empty(Rect::new(0, 0, width, view.height(terminal_height)));
+        view.draw(&mut buf);
+        super::super::rows_of(&buf)
+    }
+
+    #[test]
+    fn tall_question_fits_on_a_tall_terminal_and_reflows_on_resize() {
+        let mut question = q(true, false);
+        question.text = (0..10).map(|n| format!("Question row {n}\n")).collect();
+        let mut d = opened(question);
+        let view = d.view(80).unwrap();
+        assert!(view.height(50) > 9, "not the input box's budget");
+        let rows = drawn(&view, 80, 50);
+        assert!(rows.iter().any(|r| r.contains("Question row 0")));
+        assert!(rows.iter().any(|r| r.contains("second")));
+        assert!(!rows[1].contains("rows "));
+        assert!(!rows.join(" ").contains("PgUp/PgDn"));
+
+        let rows = drawn(&view, 80, 24);
+        assert_eq!(view.height(24), 12);
+        assert!(rows[1].contains("rows "));
+        assert!(rows.join(" ").contains("PgUp/PgDn scroll"));
+
+        // Width changes rebuild the wrapped body as well as height changes.
+        let narrow = d.view(8).unwrap();
+        assert!(narrow.list.rows.len() > view.list.rows.len());
+        assert!(drawn(&narrow, 8, 50)[1].starts_with("─ rows"));
+        let wide = d.view(80).unwrap();
+        assert!(!drawn(&wide, 80, 50)[1].contains("rows "));
+    }
+
+    #[test]
+    fn clipped_title_reports_the_visible_range_at_top_middle_and_bottom() {
+        let mut d = opened(q(true, false));
+        let mut view = d.view(100).unwrap();
+        view.list.rows = (1..=20).map(|n| Line::raw(format!("row {n}"))).collect();
+        // An eight-row viewport: status, title, four body rows, two hints.
+        for (focus, first, last) in [(0, 1, 4), (8, 6, 9), (19, 17, 20)] {
+            view.list.focus = focus;
+            let rows = drawn(&view, 100, 11);
+            assert_eq!(view.height(11), 8);
+            assert!(rows[1].contains(&format!("rows {first}-{last} of 20")));
+            assert_eq!(rows[2], format!("row {first}"));
+            assert_eq!(rows[5], format!("row {last}"));
+            assert!(rows[6..].join(" ").contains("PgUp/PgDn scroll"));
+        }
+        let rows = drawn(&view, 100, 60);
+        assert!(!rows[1].contains("rows "));
+        assert!(!rows.join(" ").contains("PgUp/PgDn"));
+    }
+
+    #[test]
+    fn height_budget_preserves_conversation_and_a_body_row_on_short_terminals() {
+        let mut question = q(false, false);
+        question.choices.clear();
+        let mut d = opened(question);
+        d.paste(&"answer\n".repeat(100));
+        let view = d.view(80).unwrap();
+        for terminal_height in 0..100 {
+            let height = view.height(terminal_height);
+            assert!(height <= terminal_height.saturating_sub(1));
+            if terminal_height >= 6 {
+                assert!(height <= terminal_height - 3);
+            }
+            let mut buf = Buffer::empty(Rect::new(2, 3, 80, height));
+            let cursor = view.draw(&mut buf);
+            if terminal_height >= 4 {
+                assert!(height >= 3);
+                let cursor = cursor.expect("the focused field has a body row");
+                assert!(buf.area.contains(cursor));
+                assert!(cursor.y >= 5);
+            }
+        }
+        assert!(drawn(&view, 80, 24).join(" ").contains("PgUp/PgDn scroll"));
+    }
+
     #[test]
     fn modal_layout_separates_title_body_and_hints_without_color() {
         let mut d = opened(q(true, false));
         d.key(key(KeyCode::Char('1')));
         let view = d.view(80).unwrap();
-        let mut buf = Buffer::empty(Rect::new(0, 0, 80, view.height()));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, view.height(24)));
         view.draw(&mut buf);
         let rows = super::super::rows_of(&buf);
         assert_eq!(rows[0], "", "status is drawn separately");
@@ -930,7 +1033,7 @@ mod tests {
         d.paste("界e\u{301} 123456789");
         for width in [1, 2, 10, 80] {
             let view = d.view(width).unwrap();
-            let mut buf = Buffer::empty(Rect::new(0, 0, width, view.height()));
+            let mut buf = Buffer::empty(Rect::new(0, 0, width, view.height(24)));
             let cursor = view.draw(&mut buf).expect("field cursor");
             assert!(buf.area.contains(cursor));
             assert!(cursor.y >= 2);
@@ -951,7 +1054,7 @@ mod tests {
         }
         for width in [0, 1, 7, 30, 80, 140] {
             let view = d.view(width).unwrap();
-            assert!(view.height() <= render::BOX_ROWS as u16 + 1);
+            assert!(view.height(24) <= 12);
             for height in 0..12 {
                 let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
                 if let Some(at) = view.draw(&mut buf) {

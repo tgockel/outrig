@@ -1167,13 +1167,17 @@ Sending your message sends it to the user channel as usual, then opens the oldes
   the text-field cursor returns it to view. Choices use `>` and `[x]`, not color alone.
 - **Ctrl-C**, **Ctrl-O**, **Ctrl-L**, and **Ctrl-Z** still stop, open detail, redraw, and suspend.
 
-The dialog uses the input box's height budget; long lists scroll inside it and resize with the
-terminal. Agent messages continue above it. Questions and their answers, declines, or cancellations
-remain labeled entries in the conversation and Ctrl-O detail. A cancellation request removes a
-question even mid-answer, discarding that partial answer and showing the next question or the input
-box. The note records a cancellation request, not a final outcome: an answer already on its way to
-the agent may still be accepted, in which case its accepted answer is recorded afterward.
-Questions have no answer timeout. Explicit `/answer` commands remain available on the screen too.
+The dialog can use half the terminal's height, with a nine-row minimum budget when space allows.
+It leaves at least three conversation rows visible, except on very short terminals, where a body row
+and the status take priority. Long questions scroll inside it; the title shows the visible range
+(`rows 4-12 of 20`) and the footer offers a PgUp/PgDn hint only when content is clipped. Resizing
+recomputes the budget, wrapping, and range. Agent messages continue above it.
+Questions and their answers, declines, or cancellations remain labeled entries in the conversation
+and Ctrl-O detail. A cancellation request removes a question even mid-answer, discarding that
+partial answer and showing the next question or the input box. The note records a cancellation
+request, not a final outcome: an answer already on its way to the agent may still be accepted, in
+which case its accepted answer is recorded afterward. Questions have no answer timeout. Explicit
+`/answer` commands remain available on the screen too.
 
 #### Line mode and pipes
 

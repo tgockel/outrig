@@ -1016,7 +1016,7 @@ impl Terminal {
                     detail.resized = true;
                     self.reopen_detail()?;
                 }
-                None => self.viewport.resized(&mut self.out)?,
+                None => self.resize_viewport()?,
             }
             self.dirty = true;
         }
@@ -1052,7 +1052,7 @@ impl Terminal {
             &mut self.out,
             dialog.as_ref().map_or_else(
                 || render::viewport_height(input.as_ref()),
-                questions::View::height,
+                |dialog| dialog.height(self.viewport.screen().height),
             ),
         )?;
         let mut shown = self.status.shown(Instant::now());
@@ -1078,6 +1078,24 @@ impl Terminal {
         self.out.flush()?;
         drop(drawn);
         Ok(())
+    }
+
+    /// Relocate only after computing the layout for the new terminal size.
+    /// Using the old dialog height here can clear conversation that the new,
+    /// shorter dialog would leave visible, even with no pending output.
+    fn resize_viewport(&mut self) -> io::Result<()> {
+        let size = self.out.size()?;
+        let height = {
+            let mut held = lock(&self.input);
+            match held.as_mut() {
+                Some(input) => input.questions.view(size.width).map_or_else(
+                    || render::viewport_height(Some(&render::layout(&input.editor, size.width))),
+                    |dialog| dialog.height(size.height),
+                ),
+                None => render::viewport_height(None),
+            }
+        };
+        self.viewport.resized(&mut self.out, size, height)
     }
 
     /// Put what waits into the conversation. Returns what went in, to drop
@@ -1146,7 +1164,7 @@ impl Terminal {
         // The main screen comes back as it was left, unless the terminal
         // changed size meanwhile.
         if self.detail.take().is_some_and(|detail| detail.resized) {
-            self.viewport.resized(&mut self.out)?;
+            self.resize_viewport()?;
         }
         self.dirty = true;
         Ok(())
