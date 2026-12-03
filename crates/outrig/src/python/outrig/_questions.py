@@ -64,12 +64,16 @@ class Question:
     `context` optionally carries a QuestionContext: longer background text and file references,
     included in the same size bound. There is no answer timeout: cancel a question you give
     up on. A child asks its parent; a primary asks the session owner.
+    Give `name` a short, descriptive kebab-case name, such as "target-branch". This spelling
+    is a recommendation, not a requirement. Omit it for a random ID. Duplicate names get
+    a suffix; surrounding whitespace is ignored. Names must not contain control characters.
     """
     text: str
     choices: list[Choice] = field(default_factory=list)
     multiple: bool = False
     other: bool = True
     context: QuestionContext | None = None
+    name: str | None = None
 
     def __post_init__(self):
         self.choices = [Choice(c) if type(c) is str else c for c in self.choices]
@@ -79,6 +83,11 @@ class Question:
         from dataclasses import asdict
         if type(self.text) is not str or not self.text.strip():
             raise ValueError("a Question needs nonempty text")
+        if self.name is not None:
+            if type(self.name) is not str:
+                raise TypeError("Question.name must be str or None")
+            if any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in self.name):
+                raise ValueError("Question.name must not contain control characters")
         if type(self.multiple) is not bool or type(self.other) is not bool:
             raise TypeError("Question.multiple and other must be bool")
         if len(self.choices) > QUESTION_CHOICES_MAX:

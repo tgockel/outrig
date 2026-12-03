@@ -296,6 +296,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `run-new` uses an agent-supplied question name when present, adding a suffix on collision.
+  `/answer` and line-mode output support JSON-quoted names containing spaces or punctuation;
+  unnamed questions retain random IDs.
+
+- `run-new` questions use opaque IDs such as `q-7k3f` in dialogs, scrollback, and line mode.
+  `/answer q-7k3f ...` answers that question; numeric request handles are no longer question
+  labels. Dialogs still show their position among open questions (#1124).
+
 - Updated the agent stack from Rig 0.45 to 0.47 (locked to 0.47.2), retaining the existing
   retry, failover, reasoning-replay, prompt-caching, and output-token limits. Rig now contains
   tool-handler panics as tool errors, so a subagent can recover instead of losing its task.

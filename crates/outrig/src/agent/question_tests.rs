@@ -14,6 +14,7 @@ async fn questions_settle_independently_and_invalid_answers_stay_open() {
 import outrig
 qs = [outrig.Question('free', context=outrig.QuestionContext(description='longer background', references=[outrig.QuestionReference('src/parser.rs', line=12, end_line=18, description='existing parser')])), outrig.Question('single', choices=['a', 'b'], other=False),
       outrig.Question('multi', choices=['a', 'b'], multiple=True)]
+qs[0].name = qs[1].name = 'owner-question-test'
 hs = [runtime.ask(q) for q in qs]
 print('open', len(hs))
 for h in hs:
@@ -28,11 +29,23 @@ for h in hs:
     .await;
     let root = constructed(&tree, holder(&[])).await;
     let mut ids = Vec::new();
+    let mut question_ids = Vec::new();
     for _ in 0..3 {
         let Some(QuestionNotice::Asked(item)) = within(notices.recv()).await else {
             panic!("not asked")
         };
         ids.push(item.request.unwrap());
+        let label = item.question_id.expect("question id");
+        match ids.len() {
+            1 => assert_eq!(label, "owner-question-test"),
+            2 => assert_eq!(label, "owner-question-test-2"),
+            _ => {
+                assert!(label.starts_with("q-"));
+                assert_eq!(label.len(), 6);
+            }
+        }
+        assert!(!question_ids.contains(&label));
+        question_ids.push(label);
         if ids.len() == 1 {
             assert_eq!(item.body["context"]["description"], "longer background");
             assert_eq!(
@@ -77,6 +90,22 @@ for h in hs:
         exec_outputs(&events, &subject).concat(),
         "open 3\n[] hello user\n['b'] None user\n['a', 'b'] also user\n"
     );
+    let asked = data_of(&events, "agent.question.asked", &subject);
+    for (event, request) in asked.iter().zip(&ids) {
+        assert_eq!(event["request"], request.get());
+    }
+    assert_eq!(
+        asked
+            .iter()
+            .map(|d| d["question"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        question_ids.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    for kind in ["agent.question.answered", "agent.question.refused"] {
+        for event in data_of(&events, kind, &subject) {
+            assert!(question_ids.iter().any(|id| event["question"] == *id));
+        }
+    }
     assert_eq!(data_of(&events, "agent.question.asked", &subject).len(), 3);
     assert_eq!(
         data_of(&events, "agent.question.answered", &subject).len(),
@@ -587,7 +616,7 @@ async fn child_questions_escalate_through_two_parents_to_the_owner() {
     let (backend, mut notices) = QuestionBackend::new();
     let grandchild = r#"
 import outrig
-answer = await runtime.ask(outrig.Question('pick', choices=['a', 'b'], other=False,
+answer = await runtime.ask(outrig.Question('pick', name='escalated-question-test', choices=['a', 'b'], other=False,
     context=outrig.QuestionContext(description='from grandchild')))
 await runtime.complete(answer)
 "#;
@@ -631,6 +660,7 @@ print(a.choices, a.by, a.chain)
         .await
         .unwrap();
     let ch = tree.session.channel(QUESTION_CHANNEL).unwrap();
+    let owner_question;
     {
         let round = tree.session.round();
         tokio::pin!(round);
@@ -641,6 +671,7 @@ print(a.choices, a.by, a.chain)
             },
             result = &mut round => panic!("round ended before escalating: {result:?}"),
         };
+        owner_question = item.question_id.unwrap();
         assert_eq!(item.chain, vec!["c2", "c1", "primary"]);
         assert_eq!(item.body["context"]["description"], "from grandchild");
         within(ch.settle(
@@ -670,6 +701,23 @@ print(a.choices, a.by, a.chain)
     assert_eq!(
         data_of(&events, "agent.question.answered", "agent/c2").len(),
         1
+    );
+    let original = &data_of(&events, "agent.question.asked", "agent/c2")[0]["question"];
+    let middle = &data_of(&events, "agent.question.asked", "agent/c1")[0]["question"];
+    let first_hop = &data_of(&events, "agent.question.escalated", "agent/c1")[0];
+    let second_hop = &data_of(&events, "agent.question.escalated", "agent/primary")[0];
+    assert_eq!(*original, "escalated-question-test");
+    assert_eq!(*middle, "escalated-question-test-2");
+    assert_eq!(owner_question, "escalated-question-test-3");
+    assert_ne!(original, middle);
+    assert_ne!(middle, &json!(owner_question));
+    assert_eq!(first_hop["question"], *original);
+    assert_eq!(first_hop["hop"], *middle);
+    assert_eq!(second_hop["question"], *middle);
+    assert_eq!(second_hop["hop"], owner_question);
+    assert_eq!(
+        data_of(&events, "agent.question.answered", "agent/c2")[0]["question"],
+        *original
     );
 }
 
@@ -866,15 +914,31 @@ print(await worker.submit({{}}, result=str))
             gate.py()
         );
         let delegator = r#"
-import outrig
+import outrig, __main__ as engine
 expert = await runtime.spawn('expert', prompt='ROLE expert', inputs={'gate': gate},
     requests={'q': (outrig.Question, outrig.Answer)})
 asker = await runtime.spawn('asker', prompt='ROLE asker')
 h = asker.submit({}, result=outrig.Answer)
 d = await runtime.questions.receive()
+# Keep the target in its pre-publication holding state until the host has heard the hop.
+with expert._child.lock:
+    expert._child.holding = True
+async def send_held():
+    # WAIT_FOR_HOST
+    with expert._child.lock:
+        queued = list(expert._child.queue)
+        expert._child.queue.clear()
+        expert._child.holding = False
+        for work in queued:
+            engine._sent(work)
+unhold = asyncio.create_task(send_held())
 relay = asyncio.create_task(d.forward(expert.channels['q']))
 await asyncio.sleep(0)
-"#;
+"#
+        .replace(
+            "    # WAIT_FOR_HOST",
+            &super::instance_tests::indented(&gate.awaited(), 4),
+        );
         let expert = format!(
             "import outrig\nd = await runtime.channels['q'].receive()\n{}\nawait d.reply(outrig.Answer(text='terminal wake'))",
             gate.awaited()
@@ -882,7 +946,7 @@ await asyncio.sleep(0)
         let (tree, _app) = holding(
             "OUTRIG_TEST_DELEGATOR_WAKE_KEY",
             vec![("ROLE inbox", serving(&parent)),
-                 ("ROLE delegator", serving_each(vec![delegator.into(),
+                 ("ROLE delegator", serving_each(vec![delegator,
                     "await relay; await runtime.complete((await h).text)".into()])),
                  ("ROLE expert", serving(&expert)),
                  ("ROLE asker", serving("import outrig; a = await runtime.ask(outrig.Question('help')); await runtime.complete(a)"))],
@@ -902,10 +966,39 @@ await asyncio.sleep(0)
             }
         })
         .await;
+        {
+            let so_far = tree.events.lock().expect("events");
+            let forwarded = &data_of(&so_far, "agent.question.forwarded", "agent/c2")[0];
+            let request = forwarded["hop_request"]
+                .as_u64()
+                .expect("transport request id");
+            let target = format!("agent/{}", forwarded["target"].as_str().unwrap());
+            assert!(
+                !data_of(&so_far, "agent.request.sent", &target)
+                    .iter()
+                    .any(|event| event["request"] == request),
+                "the target must still hold the request"
+            );
+        }
         gate.raise();
         within(root.ready()).await.unwrap();
         let subject = format!("agent/{}", root.agent().unwrap());
         let (_, events, _) = tree.end().await;
+        let forwarded = &data_of(&events, "agent.question.forwarded", "agent/c2")[0];
+        let request = forwarded["hop_request"]
+            .as_u64()
+            .expect("transport request id");
+        let target = format!("agent/{}", forwarded["target"].as_str().unwrap());
+        assert!(
+            data_of(&events, "agent.request.sent", &target)
+                .iter()
+                .any(|event| event["request"] == request && event["channel"] == "q")
+        );
+        assert!(
+            data_of(&events, "agent.request.ended", &target)
+                .iter()
+                .any(|event| event["request"] == request && event["outcome"] == "accepted")
+        );
         assert!(
             exec_outputs(&events, &subject)
                 .concat()

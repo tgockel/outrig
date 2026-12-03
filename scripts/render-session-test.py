@@ -642,9 +642,9 @@ def every_event() -> list[tuple[str, dict, str | None]]:
             {"request": 5, "channel": "asks", "outcome": "failed", "reason": "no"},
             a,
         ),
-        ("agent.question.asked", {"question": 17, "body": '{"text":"pick", "choices":[{"label":"A", "description":"first"}]}'}, a),
-        ("agent.question.escalated", {"question": 17, "hop": 20, "target": "user", "chain": ["c1", "primary"]}, a),
-        ("agent.question.forwarded", {"question": 17, "hop": 21, "target": "c2", "chain": ["c1", "primary"]}, a),
+        ("agent.question.asked", {"question": 17, "request": 17, "body": '{"text":"pick", "choices":[{"label":"A", "description":"first"}]}'}, a),
+        ("agent.question.escalated", {"question": 17, "hop": 20, "hop_request": 20, "target": "user", "chain": ["c1", "primary"]}, a),
+        ("agent.question.forwarded", {"question": 17, "hop": 21, "hop_request": 21, "target": "c2", "chain": ["c1", "primary"]}, a),
         ("agent.question.answered", {"question": 17, "answer": {"choices": ["A"], "text": None, "by": "user", "chain": []}}, a),
         ("agent.question.declined", {"question": 18, "reason": "not relevant"}, a),
         ("agent.question.cancelled", {"question": 19, "reason": "closed"}, a),
@@ -1750,7 +1750,7 @@ class RenderSession(unittest.TestCase):
     def test_questions_are_rendered_where_asked_with_outcomes_and_open_time(self) -> None:
         a = "agent/primary"
         asked = []
-        for qid in range(1, 5):
+        for qid in ("q-7k3f", "q-9h2m", "q-0azx", "q-v4jp"):
             asked.append(("agent.question.asked", {
                 "question": qid,
                 "body": json.dumps({"text": "<script>pick</script>", "choices": [
@@ -1762,22 +1762,51 @@ class RenderSession(unittest.TestCase):
                                                 "end_line": 18, "description": "current parser"}]}}),
             }, a))
         asked += [
-            ("agent.question.answered", {"question": 1, "answer": {
+            ("agent.question.answered", {"question": "q-7k3f", "answer": {
                 "choices": ["A"], "text": "also", "by": "user", "chain": []}}, a),
-            ("agent.question.declined", {"question": 2, "reason": "not relevant"}, a),
-            ("agent.question.cancelled", {"question": 3, "reason": "closed"}, a),
-            ("agent.question.refused", {"question": 3, "reason": "late answer"}, a),
+            ("agent.question.declined", {"question": "q-9h2m", "reason": "not relevant"}, a),
+            ("agent.question.cancelled", {"question": "q-0azx", "reason": "closed"}, a),
+            ("agent.question.refused", {"question": "q-0azx", "reason": "late answer"}, a),
         ]
         events = ordinary()
         html = self.page(events[:4] + asked + events[4:])
-        for phrase in ("question 1 asked by", "first option", "second option", "answered",
+        for phrase in ("question q-7k3f asked by", "first option", "second option", "answered",
                        "declined", "cancelled", "still open when the record ended",
                        "not relevant", "late answer", "open for", "also", "user",
                        "Longer &lt;script&gt;background&lt;/script&gt;", "src/parser.rs:12-18",
                        "current parser"):
             self.assertIn(phrase, html)
+        self.assertIn('id="question-q-7k3f"', html)
+        self.assertIn('href="#question-q-7k3f"', html)
+        self.assertNotIn("Question #", html)
         self.assertNotIn("<script>pick</script>", html)
         self.assertIn("&lt;script&gt;pick&lt;/script&gt;", html)
+
+    def test_named_questions_have_safe_unique_links(self) -> None:
+        events = ordinary()
+        names = ["target-branch", "Target branch / 🦀", '<script>name</script>', "17"]
+        for name in names:
+            events[1:1] = [
+                ("agent.question.asked", {"question": name, "body": '{"text":"pick"}'}, "agent/primary"),
+                ("agent.question.answered", {"question": name, "answer": {"text": "yes"}}, "agent/primary"),
+            ]
+        html = self.page(events)
+        for name in names:
+            anchor = "question-name-" + name.encode().hex()
+            self.assertIn(f'id="{anchor}"', html)
+            self.assertIn(f'href="#{anchor}"', html)
+        self.assertIn("question Target branch / 🦀", html)
+        self.assertNotIn("<script>name</script>", html)
+
+    def test_legacy_numeric_question_ids_remain_linkable(self) -> None:
+        events = ordinary()
+        events[1:1] = [
+            ("agent.question.asked", {"question": 17, "body": '{"text":"pick"}'}, "agent/primary"),
+            ("agent.question.answered", {"question": 17, "answer": {"text": "yes"}}, "agent/primary"),
+        ]
+        html = self.page(events)
+        self.assertIn('id="question-17"', html)
+        self.assertIn('href="#question-17"', html)
 
     def test_an_outbound_requests_send_is_its_own(self) -> None:
         """What became of an outbound request's send is the request's: it is on the request's
@@ -1879,22 +1908,44 @@ class RenderSession(unittest.TestCase):
         self.assertIn("backend (from alice) -&gt; none on inbox: first", session_section)
         self.assertIn("channel inbox closed: peer gone", session_section)
 
+    def test_question_transport_mapping_survives_delayed_request_publication(self) -> None:
+        events = ordinary()
+        a = "agent/primary"
+        events[1:1] = [
+            ("agent.question.asked", {"question": "target-branch", "request": 71,
+                                       "body": '{"text":"which?"}'}, "agent/c1"),
+            ("agent.question.forwarded", {"question": "target-branch", "hop": "target-branch-2",
+                "hop_request": 74, "target": "c3", "chain": ["c1", "primary"]}, a),
+            ("agent.request.sent", {"request": 73, "channel": "other", "sender": a,
+                                     "body": '"unrelated"', "attempts_max": 3}, "agent/c2"),
+            ("agent.request.sent", {"request": 74, "channel": "q", "sender": a,
+                                     "body": '{"text":"which?"}', "attempts_max": 3}, "agent/c3"),
+            ("agent.request.ended", {"request": 74, "outcome": "accepted", "attempts": 1,
+                                      "rounds": [2]}, "agent/c3"),
+        ]
+        html = self.page(events)
+        self.assertIn("forwarded to c3 as target-branch-2", html)
+        self.assertIn('transport request</div><pre>71</pre>', html)
+        self.assertIn('delegated transport request</div><pre>74</pre>', html)
+        self.assertIn('id="req-74"', html)
+        self.assertIn("request 74: accepted", html)
+
     def test_child_question_hops_show_chain_and_outcome(self) -> None:
         events = ordinary()
         a = "agent/primary"
         events[1:1] = [
-            ("agent.question.asked", {"question": 71, "body": '{"text":"which?"}',
+            ("agent.question.asked", {"question": "q-7k3f", "body": '{"text":"which?"}',
                                       "chain": ["c2", "c1"]}, a),
-            ("agent.question.escalated", {"question": 71, "hop": 72, "target": "user",
+            ("agent.question.escalated", {"question": "q-7k3f", "hop": "q-9h2m", "target": "user",
                                           "chain": ["c2", "c1", "primary"]}, a),
-            ("agent.question.forwarded", {"question": 73, "hop": 74, "target": "c3",
+            ("agent.question.forwarded", {"question": "q-0azx", "hop": "q-v4jp", "target": "c3",
                                           "chain": ["c2", "primary"]}, a),
-            ("agent.question.answered", {"question": 71, "answer": {"text": "yes",
+            ("agent.question.answered", {"question": "q-7k3f", "answer": {"text": "yes",
                                           "by": "user", "chain": ["c2", "c1", "primary"]}}, a),
         ]
         html = self.page(events)
-        for expected in ["asker chain", "c2 -&gt; c1 -&gt; primary", "escalated to user as 72",
-                         "forwarded to c3 as 74", "question 71: answered"]:
+        for expected in ["asker chain", "c2 -&gt; c1 -&gt; primary", "escalated to user as q-9h2m",
+                         "forwarded to c3 as q-v4jp", "question q-7k3f: answered"]:
             self.assertIn(expected, html)
 
     def test_a_message_uncertain_at_the_close_is_in_the_shutdown_summary(self) -> None:

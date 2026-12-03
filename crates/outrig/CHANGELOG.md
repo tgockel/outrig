@@ -1211,6 +1211,15 @@ without touching each other, from one ensured image. [The container facade besid
 
 ### Changed
 
+- Questions accept an optional `name`, recommended in kebab-case but not restricted to it.
+  Names become display IDs with collision suffixes across live sessions; omitted or blank
+  names keep random IDs. Names and assigned IDs survive delegation and late refusals.
+
+- Question events use opaque string IDs such as `q-7k3f` instead of numeric request handles,
+  including delegated hop IDs. `Outbound::question_id` supplies the display ID to question
+  backends; `request` remains the settlement handle. IDs are reserved across live sessions in
+  one process and retained until the session ends (#1124).
+
 - Updated the agent stack from Rig 0.45 to 0.47 (locked to 0.47.2), retaining the existing
   retry, failover, reasoning-replay, prompt-caching, and output-token limits. Rig now contains
   tool-handler panics as tool errors rather than unwinding the agent loop.
@@ -1453,6 +1462,15 @@ without touching each other, from one ensured image. [The container facade besid
   remove the spelling.
 
 ### Fixed
+
+- Repeated question names advance a shared suffix cursor instead of rescanning earlier
+  reservations. Explicit suffix collisions are still checked, and cursor state is released
+  with the last reservation for its normalized name.
+
+- Question events retain explicit links to numeric transport requests: `request` on asks and
+  `hop_request` on delegated hops. Forwarded requests remain correlatable even when their target
+  defers publication. The interpreter's channel callback holds its channel table weakly, so
+  session teardown releases the table and question-ID reservations.
 
 - Interrupts end a child kernel's skill import waiting on the host, discard late answers, and
   allow a fresh import to retry, while preserving execution ownership. Retire requests before

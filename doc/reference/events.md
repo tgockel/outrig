@@ -822,20 +822,28 @@ between a child's failed rounds is in that read and has no event of its own.
   withdrawal is resolved settles as the answer says.
 ### Questions to the owner
 
-Question events carry the asker's `subject` and a `question` request-handle id. The underlying
-outbound request channel also records its normal transport events.
+Question events carry the asker's `subject` and an assigned `question` string, not a request-handle
+number. It uses the question's optional `name`, disambiguated with a suffix on collision, or a
+random fallback such as `q-7k3f`. The same id names the question through settlement and late
+refusals. Each delegated hop has its own assigned id. The underlying outbound request channel also
+records its normal transport events. `request` on an asking event and `hop_request` on a hop
+event map the assigned IDs to numeric transport handles, not question numbers. These explicit
+links work even when a target holds a forwarded request and publishes it after the hop event.
 
-- `agent.question.asked` -- a question was asked: `question`; `body`, its bounded JSON text,
+- `agent.question.asked` -- a question was asked: `question`; `request`, its transport handle;
+  `body`, its bounded JSON text,
   including `text`, `choices` (labels and descriptions), `multiple`, `other`, and optional
   `context` (longer `description` and file `references`, each with `path`, `line`, `end_line`,
-  and `description`). Context is inert data within the same question-size bound. `chain` lists
-  the originating asker and intermediary agents. The subject is the immediate asker.
+  and `description`), and optional `name`, the preferred display ID. Context is inert data within
+  the same question-size bound. `chain` lists the originating asker and intermediary agents. The
+  subject is the immediate asker.
 - `agent.question.escalated` -- a parent asked its own answerer: `question`, the original id;
-  `hop`, the new question id; `target`, the parent's agent id or `user`; `chain`, the originating
-  asker followed by intermediaries including this event's subject.
-- `agent.question.forwarded` -- a parent asked a request child: `question`, `hop`, `target`
-  (the request child's id), and `chain`, with the same meaning as on escalation. The hop is an
-  ordinary request on the target's `Question`/`Answer` channel.
+  `hop`, the new question id; `hop_request`, its transport handle; `target`, the parent's agent id
+  or `user`; `chain`, the originating asker followed by intermediaries including this event's
+  subject.
+- `agent.question.forwarded` -- a parent asked a request child: `question`, `hop`, `hop_request`,
+  `target` (the request child's id), and `chain`, with the same meaning as on escalation. The hop
+  is an ordinary request on the target's `Question`/`Answer` channel.
 - `agent.question.answered` -- it ended with an explicit answer: `question`; `answer`, with
   `choices`, `text`, `by`, and `chain`, or null when observation is disabled.
 - `agent.question.declined` -- it failed at the answerer: `question`; `reason`.

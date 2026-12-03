@@ -212,6 +212,7 @@ impl Entry {
     fn size(&self) -> usize {
         let question_bytes = self.question.as_ref().map_or(0, |q| {
             q.text.len()
+                + q.name.as_ref().map_or(0, String::len)
                 + q.choices
                     .iter()
                     .map(|c| c.label.len() + c.description.len())
@@ -323,6 +324,7 @@ mod tests {
                 }],
                 multiple: false,
                 other: false,
+                name: Some("PreferredName".into()),
                 context: Some(QuestionContext {
                     description: "Context".into(),
                     references: vec![QuestionReference {
@@ -334,7 +336,7 @@ mod tests {
                 }),
             },
         );
-        let size = "TitleAskLabelDetailContextpathReference".len();
+        let size = "TitleAskLabelDetailContextpathReferencePreferredName".len();
         assert_eq!(entry.size(), size);
         let mut transcript = Transcript::default();
         transcript.push(entry, Theme::plain());

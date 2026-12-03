@@ -1865,7 +1865,11 @@ impl Inner {
                 },
             );
             self.events_of(sender).emit(Payload::QuestionAsked {
-                question: AgentRequestId::new(id),
+                request: AgentRequestId::new(id),
+                question: self
+                    .settings
+                    .channels
+                    .name_question(id, line["question_name"].as_str()),
                 body: line["body"].as_str().unwrap_or_default().to_string(),
                 chain,
             });
@@ -1910,13 +1914,20 @@ impl Inner {
         if let Some(q) = self.state().questions.get_mut(&id) {
             q.delegated = true;
         }
-        let (question, hop) = (AgentRequestId::new(id), AgentRequestId::new(hop));
+        let hop_request = AgentRequestId::new(hop);
+        let (question, hop) = (
+            self.settings.channels.question_id(id),
+            self.settings
+                .channels
+                .name_question(hop, line["question_name"].as_str()),
+        );
         let target = text(&line["target"]);
         let chain = serde_json::from_value(line["chain"].clone()).unwrap_or_default();
         self.events_of(agent).emit(if kind.ends_with("escalated") {
             Payload::QuestionEscalated {
                 question,
                 hop,
+                hop_request,
                 target,
                 chain,
             }
@@ -1924,6 +1935,7 @@ impl Inner {
             Payload::QuestionForwarded {
                 question,
                 hop,
+                hop_request,
                 target,
                 chain,
             }
@@ -2197,7 +2209,7 @@ impl Inner {
             (ended.0, ended.1, ended.2, asker)
         };
         if let Some(asker) = asker {
-            let question = AgentRequestId::new(id);
+            let question = self.settings.channels.question_id(id);
             let event = match outcome {
                 RequestEnd::Accepted => Payload::QuestionAnswered {
                     question,

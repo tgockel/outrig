@@ -673,6 +673,7 @@ mod tests {
                 }],
                 multiple: false,
                 other: false,
+                name: None,
                 context: Some(QuestionContext {
                     description: text.into(),
                     references: vec![],
@@ -723,7 +724,7 @@ mod tests {
     fn asked_question_scrollback_keeps_plain_text_hierarchy_in_both_themes() {
         use outrig::harness::{Choice, Question, QuestionContext, QuestionReference};
         let entry = Entry::asked(
-            "Question #1 · main".into(),
+            "Question q-7k3f · main".into(),
             Question {
                 text: "Which?\n**Literal text**".into(),
                 choices: vec![Choice {
@@ -732,6 +733,7 @@ mod tests {
                 }],
                 multiple: false,
                 other: false,
+                name: None,
                 context: Some(QuestionContext {
                     description: "Background".into(),
                     references: vec![QuestionReference {
@@ -752,7 +754,7 @@ mod tests {
             assert_eq!(
                 rows_of(&buf),
                 [
-                    "Question #1 · main",
+                    "Question q-7k3f · main",
                     "  Which?",
                     "  **Literal text**",
                     "    Background",
@@ -780,11 +782,11 @@ mod tests {
                 assert!(lines.iter().all(|l| l.width() <= usize::from(width)));
             }
         }
-        let settled = Entry::titled(Kind::Question, "Question #1 settled", "Answered: Option");
+        let settled = Entry::titled(Kind::Question, "Question q-7k3f settled", "Answered: Option");
         let lines = entry_lines(&settled, 80, Theme::plain(), false);
         assert_eq!(
             texts_of(&lines),
-            ["Question #1 settled", "  Answered: Option"]
+            ["Question q-7k3f settled", "  Answered: Option"]
         );
         assert!(
             !lines[1]

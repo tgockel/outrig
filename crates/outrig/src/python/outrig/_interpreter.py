@@ -7180,6 +7180,7 @@ class QuestionDelivery(Delivery):
             work.delegated = handle
             _notify({"t": "agent.question." + kind, "agent": kernel.agent,
                      "request": work.id, "hop": handle.id, "target": to,
+                     "question_name": work.body.name,
                      "chain": work.chain + [kernel.agent]})
         async def relay():
             try:
@@ -7283,7 +7284,8 @@ class _ParentQuestions(Endpoint):
                 _notify({"t": "agent.request", "agent": self._sender.agent, "request": work.id,
                          "child": self.id, "channel": "__child_questions", "attempts": 3,
                          "body": json.dumps(dataclasses.asdict(body), ensure_ascii=False)
-                         if _observing else None, "question": True, "chain": work.chain})
+                         if _observing else None, "question": True, "chain": work.chain,
+                         "question_name": body.name})
         if closed:
             work.end("closed", error=_agents.AgentReleased("the asker has ended"))
             return QuestionHandle(work)

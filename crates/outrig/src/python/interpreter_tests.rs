@@ -9080,6 +9080,31 @@ for h in hs:
 }
 
 #[test]
+fn question_names_cross_unobserved_child_and_forwarded_requests() {
+    let mut k = Interpreter::start();
+    k.output(
+        1,
+        "import __main__ as engine; import outrig; engine._observing = False",
+    );
+    k.spawn_as(2, "w = await runtime.spawn('w', prompt='p')", "c1");
+    k.spawn_as(3, "r = await runtime.spawn('r', prompt='p', requests={'q': (outrig.Question, outrig.Answer)})", "c2");
+    let (_, notices) = k.noted(
+        "c1",
+        4,
+        "import outrig; h = runtime.ask(outrig.Question('pick', name='Target branch / 🦀'))",
+    );
+    let asked = notice(&notices, "agent.request");
+    assert_eq!(asked["question_name"], "Target branch / 🦀");
+    assert!(asked["body"].is_null());
+    let (_, notices) = k.noted(PRIMARY, 5,
+        "d = await runtime.questions.receive(); relay = asyncio.create_task(d.forward(r.channels['q'])); await asyncio.sleep(0)");
+    assert_eq!(
+        notice(&notices, "agent.question.forwarded")["question_name"],
+        "Target branch / 🦀"
+    );
+}
+
+#[test]
 fn child_questions_forward_decline_cancel_and_close() {
     let mut k = Interpreter::start();
     k.output(1, "import outrig");

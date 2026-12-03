@@ -50,7 +50,9 @@ const QUESTIONS: &str = "For a decision, prefer `h = runtime.ask(outrig.Question
     choices=[\"label\", outrig.Choice(\"another\", \"description\")], multiple=False, other=True))` \
     to a plain message. It returns a request handle at once; `await h` gives an `outrig.Answer` \
     with `choices` (labels in the question's order), `text`, and `by`, or raises the owner's \
-    decline reason. Several questions may stay open together and normal messages keep flowing. \
+    decline reason. Give each question a short, descriptive `name` in kebab-case; \
+    this spelling is recommended, not required. Duplicate names get a suffix and omitted \
+    names get random IDs. Several questions may stay open together and normal messages keep flowing. \
     Keep the prompt short; `context=outrig.QuestionContext(description=..., references=[\
     outrig.QuestionReference(path=..., line=..., end_line=..., description=...)])` adds longer \
     background and inert file references. There is no answer timeout: cancel a question you \

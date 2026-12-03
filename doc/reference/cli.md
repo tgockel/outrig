@@ -1145,8 +1145,9 @@ reaches a container unless an MCP server's `env` or `--env` names it; see
 #### Interactive screen
 
 A question opens a modal dialog in place of an **empty** input box, without a keypress. It shows
-its asker, text, choices, and position among outstanding questions (`Question 1 of 3`). If you
-have a draft, it stays intact: the status line names the asker and counts the questions instead.
+its asker, text, choices, and position among outstanding questions (`main · q-7k3f · 1 of 3`).
+If you have a draft, it stays intact: the status line names the asker and counts the questions
+instead.
 Sending your message sends it to the user channel as usual, then opens the oldest question.
 
 - **Esc** sets the dialog aside without answering or cancelling it, except while editing a
@@ -1196,27 +1197,35 @@ the agent sends on the user channel. A pipe is a supported answerer, not a reaso
 The stable line format is:
 
 ```text
-[outrig.question] 42 "Which branch?"
-[outrig.choice] 42 1 "main" ""
-[outrig.choice] 42 2 "release" "the affected version"
+[outrig.question] q-7k3f "Which branch?"
+[outrig.choice] q-7k3f 1 "main" ""
+[outrig.choice] q-7k3f 2 "release" "the affected version"
 ```
 
 When present, longer background follows as `[outrig.context] <id> <JSON description>`, then
 one `[outrig.reference] <id> <JSON object>` per file reference, with `path`, `line`, `end_line`,
 and `description`. No referenced file is opened automatically.
 
-Text fields are JSON strings, escaping newlines and control characters. IDs are decimal request
-IDs; choice numbers are one-based in display order. Structured drivers can instead read
-`agent.question.asked` in the session's events. Answer explicitly:
+Text fields are JSON strings, escaping newlines and control characters. Question IDs use the
+asker's optional `name`, with a suffix such as `-2` on duplicates. Omitted or blank names get
+opaque IDs, normally `q-` followed by four base32 characters. IDs are distinct across live sessions
+in one OutRig process and remain reserved until their session ends. Choice numbers are one-based
+in display order. Drivers can read `agent.question.asked` in the session's events.
+Answer explicitly:
 
 ```text
-/answer 42 2
-/answer 42 1,2
-/answer 42 some free text
-/answer 42 1,2 and also this
-/answer 42 --decline I do not know
-/answer 42 --not-relevant
+/answer q-7k3f 2
+/answer q-7k3f 1,2
+/answer q-7k3f some free text
+/answer q-7k3f 1,2 and also this
+/answer q-7k3f --decline I do not know
+/answer q-7k3f --not-relevant
+/answer target-branch 2
+/answer "Target branch" 2
 ```
+
+Names containing whitespace or starting with `"` are JSON-quoted in the line format and must be
+quoted the same way in `/answer`. Kebab-case names need no quoting.
 
 A leading comma-separated list of numbers selects choices, with remaining text as additional
 text. For a multi-select question, `/answer <id>` selects nothing. For a free-form question,

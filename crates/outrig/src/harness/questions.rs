@@ -2,8 +2,9 @@
 use super::Positions;
 use super::channels::*;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use tokio::sync::mpsc;
 
 /// Reserved outbound channel used by `runtime.ask`.
@@ -14,6 +15,139 @@ pub const QUESTIONS_MAX: usize = 32;
 pub const QUESTION_CHOICES_MAX: usize = 32;
 /// Maximum encoded question size, in bytes.
 pub const QUESTION_BYTES_MAX: usize = 65536;
+
+// Reservations span all live sessions in this process, not just one agent's asks.
+// Retain a session's IDs through settlement so a late answer cannot name a new question.
+static QUESTION_IDS: LazyLock<Mutex<Reservations>> = LazyLock::new(Default::default);
+
+#[derive(Default)]
+struct Reservations {
+    ids: HashSet<Arc<str>>,
+    names: HashMap<Arc<str>, NameState>,
+}
+
+struct NameState {
+    next_suffix: u64,
+    users: usize,
+    #[cfg(test)]
+    probes: usize,
+}
+
+impl Default for NameState {
+    fn default() -> Self {
+        Self {
+            next_suffix: 2,
+            users: 0,
+            #[cfg(test)]
+            probes: 0,
+        }
+    }
+}
+
+struct Reservation {
+    id: Arc<str>,
+    // Share long normalized names between reservations instead of copying them per ask.
+    name: Option<Arc<str>>,
+}
+
+impl Reservations {
+    fn reserve(&mut self, name: Option<&str>) -> Reservation {
+        if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
+            let name = self
+                .names
+                .get_key_value(name)
+                .map(|(key, _)| Arc::clone(key))
+                .unwrap_or_else(|| Arc::from(name));
+            let state = self.names.entry(Arc::clone(&name)).or_default();
+            let mut candidate = Arc::clone(&name);
+            // Always prefer the bare name when it is free, but never rescan suffixes
+            // already considered while this normalized name has live reservations.
+            let mut suffix = state.next_suffix;
+            loop {
+                #[cfg(test)]
+                {
+                    state.probes += 1;
+                }
+                if self.ids.insert(Arc::clone(&candidate)) {
+                    break;
+                }
+                candidate = Arc::from(format!("{name}-{suffix}"));
+                suffix += 1;
+                state.next_suffix = suffix;
+            }
+            state.users += 1;
+            return Reservation {
+                id: candidate,
+                name: Some(name),
+            };
+        }
+        // Normally four base32 characters. Grow rather than exhaust the namespace
+        // if a process has an exceptional number of questions in live sessions.
+        let mut width = 4;
+        while self.ids.len() as u64 >= (1_u64 << (width * 5)) / 2 {
+            width += 1;
+        }
+        loop {
+            let mut bits = rand::random::<u64>();
+            let mut id = String::from("q-");
+            for _ in 0..width {
+                id.push(b"0123456789abcdefghjkmnpqrstvwxyz"[(bits & 31) as usize] as char);
+                bits >>= 5;
+            }
+            let id: Arc<str> = Arc::from(id);
+            if self.ids.insert(Arc::clone(&id)) {
+                return Reservation { id, name: None };
+            }
+        }
+    }
+
+    fn release(&mut self, reservation: &Reservation) {
+        self.ids.remove(&reservation.id);
+        if let Some(name) = &reservation.name {
+            let state = self.names.get_mut(name.as_ref()).expect("reserved name");
+            state.users -= 1;
+            if state.users == 0 {
+                self.names.remove(name.as_ref());
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct QuestionIds(Mutex<HashMap<u64, Reservation>>);
+
+impl QuestionIds {
+    pub(crate) fn get(&self, request: u64) -> String {
+        self.asked(request, None)
+    }
+
+    pub(crate) fn asked(&self, request: u64, name: Option<&str>) -> String {
+        let mut ids = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        ids.entry(request)
+            .or_insert_with(|| {
+                QUESTION_IDS
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .reserve(name)
+            })
+            .id
+            .to_string()
+    }
+}
+
+impl Drop for QuestionIds {
+    fn drop(&mut self) {
+        let mut reserved = QUESTION_IDS.lock().unwrap_or_else(PoisonError::into_inner);
+        for reservation in self
+            .0
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+        {
+            reserved.release(reservation);
+        }
+    }
+}
 
 /// One offered choice, identified by its label.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -65,6 +199,9 @@ pub struct Question {
     /// Optional longer background and file references, within the question-size bound.
     #[serde(default)]
     pub context: Option<QuestionContext>,
+    /// Preferred display id. Short kebab-case names are recommended, not required.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 /// An explicit answer, with choices in the question's order.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,6 +223,13 @@ impl Question {
                 "question exceeds size limit {QUESTION_BYTES_MAX} bytes"
             ));
         }
+        if self
+            .name
+            .as_ref()
+            .is_some_and(|name| name.chars().any(char::is_control))
+        {
+            return Err("question name must not contain control characters".into());
+        }
         if self.text.trim().is_empty() {
             return Err("question text must not be empty".into());
         }
@@ -94,7 +238,7 @@ impl Question {
                 "question exceeds choices limit {QUESTION_CHOICES_MAX}"
             ));
         }
-        let mut labels = std::collections::HashSet::new();
+        let mut labels = HashSet::new();
         for choice in &self.choices {
             if choice.label.trim().is_empty() || !labels.insert(&choice.label) {
                 return Err("choice labels must be nonempty and unique".into());
@@ -122,7 +266,7 @@ impl Question {
         }
         let mut answer: Answer =
             serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-        let mut labels = std::collections::HashSet::new();
+        let mut labels = HashSet::new();
         for label in &answer.choices {
             if !self.choices.iter().any(|c| &c.label == label) || !labels.insert(label.clone()) {
                 return Err(format!("unknown or duplicate choice {label:?}"));
@@ -219,4 +363,144 @@ pub(crate) fn definition() -> ChannelDefinition {
         .description(
             "Questions to the session owner; prefer runtime.ask(question). No answer timeout.",
         )
+}
+
+#[cfg(test)]
+mod id_tests {
+    use super::*;
+
+    #[test]
+    fn preferred_names_are_advisory_unique_and_stable() {
+        let first = QuestionIds::default();
+        let second = QuestionIds::default();
+        let base = "Named Question / registry test 🦀";
+        assert_eq!(first.asked(1, Some(base)), base);
+        assert_eq!(second.asked(1, Some(base)), format!("{base}-2"));
+        assert_eq!(
+            first.asked(2, Some(&format!("{base}-3"))),
+            format!("{base}-3")
+        );
+        assert_eq!(second.asked(2, Some(base)), format!("{base}-4"));
+        assert_eq!(first.get(1), base);
+        assert_eq!(first.asked(1, Some("different")), base);
+        assert_eq!(
+            first.asked(3, Some(" trimmed-name-test ")),
+            "trimmed-name-test"
+        );
+        assert!(first.asked(4, Some("   ")).starts_with("q-"));
+        assert!(second.asked(3, None).starts_with("q-"));
+    }
+
+    #[test]
+    fn repeated_long_names_across_sessions_take_linear_reservation_probes() {
+        let sessions: Vec<_> = (0..4).map(|_| QuestionIds::default()).collect();
+        let name = format!("shared-cursor-test-{}", "x".repeat(60 * 1024));
+        let padded = format!(" {name} ");
+        let requests = 128;
+        for request in 0..requests {
+            let session = &sessions[request as usize % sessions.len()];
+            let assigned = session.asked(
+                request,
+                Some(if request % 2 == 0 { &name } else { &padded }),
+            );
+            if request == 0 {
+                assert!(assigned == name);
+            } else {
+                assert!(assigned.ends_with(&format!("-{}", request + 1)));
+            }
+        }
+        let probes = QUESTION_IDS
+            .lock()
+            .unwrap()
+            .names
+            .get(name.as_str())
+            .map(|state| state.probes);
+        // One bare-name attempt per ask, and one suffix attempt per duplicate.
+        assert_eq!(probes, Some((2 * requests - 1) as usize));
+    }
+
+    #[test]
+    fn shared_cursors_still_skip_exact_explicit_suffix_collisions() {
+        let first = QuestionIds::default();
+        let second = QuestionIds::default();
+        let explicit = QuestionIds::default();
+        let name = "explicit-collision-cursor-test";
+        assert_eq!(first.asked(1, Some(name)), name);
+        for suffix in [2, 4] {
+            let named = format!("{name}-{suffix}");
+            assert_eq!(explicit.asked(suffix, Some(&named)), named);
+        }
+        assert_eq!(second.asked(1, Some(name)), format!("{name}-3"));
+        assert_eq!(first.asked(2, Some(name)), format!("{name}-5"));
+        assert_eq!(second.asked(2, Some(name)), format!("{name}-6"));
+        drop(explicit);
+        // Holes do not make us rescan the suffix range the shared cursor has passed.
+        assert_eq!(second.asked(3, Some(name)), format!("{name}-7"));
+        let probes = QUESTION_IDS
+            .lock()
+            .unwrap()
+            .names
+            .get(name)
+            .map(|state| state.probes);
+        assert_eq!(probes, Some(11));
+    }
+
+    #[test]
+    fn suffix_cursors_live_until_the_last_reservation_not_the_first_session_ends() {
+        let first = QuestionIds::default();
+        let second = QuestionIds::default();
+        let name = "cursor-lifetime-test";
+        assert_eq!(first.asked(1, Some(name)), name);
+        assert_eq!(second.asked(1, Some(name)), format!("{name}-2"));
+        assert_eq!(first.asked(2, Some(name)), format!("{name}-3"));
+        drop(first);
+        let users = QUESTION_IDS
+            .lock()
+            .unwrap()
+            .names
+            .get(name)
+            .map(|state| state.users);
+        assert_eq!(users, Some(1));
+        // The freed bare name is usable, while the suffix cursor remains shared.
+        assert_eq!(second.asked(2, Some(name)), name);
+        assert_eq!(second.asked(3, Some(name)), format!("{name}-4"));
+        drop(second);
+        let has_cursor = QUESTION_IDS.lock().unwrap().names.contains_key(name);
+        assert!(!has_cursor, "unused normalized names must not accumulate");
+        let next = QuestionIds::default();
+        assert_eq!(next.asked(1, Some(name)), name);
+        assert_eq!(next.asked(2, Some(name)), format!("{name}-2"));
+    }
+
+    #[test]
+    fn concurrent_sessions_reserve_distinct_stable_nonsequential_ids() {
+        let sessions: Vec<_> = (0..4).map(|_| Arc::new(QuestionIds::default())).collect();
+        let workers: Vec<_> = sessions
+            .iter()
+            .map(|session| {
+                let session = Arc::clone(session);
+                std::thread::spawn(move || {
+                    (0..2048)
+                        .map(|request| {
+                            let id = session.get(request);
+                            assert_eq!(id, session.get(request));
+                            assert_eq!(id.len(), 6);
+                            assert!(id.starts_with("q-"));
+                            assert!(
+                                id[2..]
+                                    .bytes()
+                                    .all(|b| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&b))
+                            );
+                            id
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let ids: Vec<_> = workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect();
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
+    }
 }

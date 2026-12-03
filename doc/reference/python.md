@@ -466,6 +466,7 @@ class Question:
     multiple: bool = False
     other: bool = True
     context: QuestionContext | None = None
+    name: str | None = None
 ```
 
 A decision for your parent (the session owner for a primary), asked with `runtime.ask`.
@@ -477,6 +478,9 @@ Strings in choices become Choice(label). At ask, the limits are 32 choices,
 `context` optionally carries a QuestionContext: longer background text and file references,
 included in the same size bound. There is no answer timeout: cancel a question you give
 up on. A child asks its parent; a primary asks the session owner.
+Give `name` a short, descriptive kebab-case name, such as "target-branch". This spelling
+is a recommendation, not a requirement. Omit it for a random ID. Duplicate names get
+a suffix; surrounding whitespace is ignored. Names must not contain control characters.
 
 ### `outrig.Choice`
 

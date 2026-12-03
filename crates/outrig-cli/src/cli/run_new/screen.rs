@@ -160,6 +160,7 @@ enum ToScreen {
     Question(
         outrig::harness::event::AgentRequestId,
         String,
+        String,
         outrig::harness::Question,
     ),
     QuestionClosed(u64),
@@ -328,10 +329,11 @@ impl Screen {
     pub(super) fn question(
         &self,
         id: outrig::harness::event::AgentRequestId,
+        label: String,
         asker: String,
         q: outrig::harness::Question,
     ) {
-        let _ = self.queue.send(ToScreen::Question(id, asker, q));
+        let _ = self.queue.send(ToScreen::Question(id, label, asker, q));
     }
     pub(super) fn question_closed(&self, id: u64) {
         let _ = self.queue.send(ToScreen::QuestionClosed(id));
@@ -931,11 +933,15 @@ impl Terminal {
             };
             match item {
                 ToScreen::Entry(entry, place) => self.record(entry, place),
-                ToScreen::Question(id, asker, q) => {
+                ToScreen::Question(id, label, asker, q) => {
                     if let Some(input) = lock(&self.input).as_mut() {
-                        input
-                            .questions
-                            .asked(id.get(), asker, q, input.editor.text().is_empty());
+                        input.questions.asked(
+                            id.get(),
+                            label,
+                            asker,
+                            q,
+                            input.editor.text().is_empty(),
+                        );
                     }
                     self.dirty = true;
                 }
@@ -1395,7 +1401,7 @@ mod tests {
     fn modal_answers_break_the_consecutive_interrupt_sequence_like_typed_answers() {
         for input in [
             InputEvent::Answer(1, outrig::harness::Settle::Fail("not relevant".into())),
-            InputEvent::Line("/answer 1 --not-relevant".into()),
+            InputEvent::Line("/answer q-7k3f --not-relevant".into()),
         ] {
             assert!(input.is_activity());
         }
@@ -1412,6 +1418,7 @@ mod tests {
             multiple: false,
             other: true,
             context: None,
+            name: None,
         }
     }
 
@@ -1423,9 +1430,13 @@ mod tests {
             let mut held = lock(&keyboard.input);
             let input = held.as_mut().unwrap();
             input.editor.paste("my draft");
-            input
-                .questions
-                .asked(7, "main".into(), question(), input.editor.text().is_empty());
+            input.questions.asked(
+                7,
+                "q-7k3f".into(),
+                "main".into(),
+                question(),
+                input.editor.text().is_empty(),
+            );
             assert!(!input.questions.visible());
         }
         keyboard.key(ctrl('q'));
@@ -1464,11 +1475,13 @@ mod tests {
     fn modal_control_keys_keep_their_meaning_and_paste_outside_fields_is_ignored() {
         let (queue, _) = mpsc::unbounded_channel();
         let (mut keyboard, mut typed, mut interrupts, ui) = keyboard(&queue);
-        lock(&keyboard.input)
-            .as_mut()
-            .unwrap()
-            .questions
-            .asked(1, "main".into(), question(), true);
+        lock(&keyboard.input).as_mut().unwrap().questions.asked(
+            1,
+            "q-7k3f".into(),
+            "main".into(),
+            question(),
+            true,
+        );
         keyboard.key(ctrl('c'));
         assert!(interrupts.try_recv().is_ok());
         keyboard.key(ctrl('l'));

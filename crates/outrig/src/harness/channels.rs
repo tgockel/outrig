@@ -678,6 +678,8 @@ pub struct Outbound {
     /// For a request, the session's id for it: what [`Channel::settle`] and
     /// [`ChannelBackend::withdrawn`] name it by.
     pub request: Option<AgentRequestId>,
+    /// Assigned display id for a question; the request id remains the settlement handle.
+    pub question_id: Option<String>,
     /// The type the channel's contract gives it: `str`, `JSON`, or a
     /// `module:Name`.
     pub body_type: String,
@@ -1197,6 +1199,7 @@ pub(crate) type RoundOf = Box<dyn Fn(&str) -> Option<u32> + Send + Sync>;
 pub(crate) struct Channels(Arc<Table>);
 
 struct Table {
+    question_ids: super::questions::QuestionIds,
     events: Events,
     lifecycle: Arc<Lifecycle>,
     catalog: Option<Arc<Catalog>>,
@@ -1958,6 +1961,14 @@ enum Push {
 }
 
 impl Channels {
+    pub(crate) fn question_id(&self, request: u64) -> String {
+        self.0.question_ids.get(request)
+    }
+
+    pub(crate) fn name_question(&self, request: u64, name: Option<&str>) -> String {
+        self.0.question_ids.asked(request, name)
+    }
+
     /// The channels `declared`, each with its backend, for `interpreter`'s
     /// session: nothing is told the interpreter until [`Channels::declare`].
     /// `catalog` holds the session's skills, which an item may name.
@@ -2001,6 +2012,7 @@ impl Channels {
             })
             .collect();
         let table = Arc::new(Table {
+            question_ids: Default::default(),
             events: lifecycle.events().clone(),
             lifecycle: Arc::clone(lifecycle),
             catalog,
@@ -2059,8 +2071,14 @@ impl Channels {
         if entries.is_empty() {
             return Ok(());
         }
-        let hook = Arc::clone(&self.0);
-        interpreter.attach_channels(Arc::new(move |line: Value| hook.line(line)));
+        // The table's downgraded interpreter weakens stdin, not its callback table.
+        // A strong capture here would retain both tables, including question IDs.
+        let hook = Arc::downgrade(&self.0);
+        interpreter.attach_channels(Arc::new(move |line: Value| {
+            if let Some(table) = hook.upgrade() {
+                table.line(line);
+            }
+        }));
         let schemas = interpreter
             .declare_channels(Value::Array(entries), bound)
             .await
@@ -3007,7 +3025,8 @@ impl Table {
             && let Some(id) = waiter.request()
         {
             events.emit_with(|| Payload::QuestionAsked {
-                question: AgentRequestId::new(id),
+                request: AgentRequestId::new(id),
+                question: self.question_ids.asked(id, body["name"].as_str()),
                 body: body.to_string(),
                 chain: chain.clone(),
             });
@@ -3028,6 +3047,9 @@ impl Table {
                 Some(_) => ItemKind::Request,
             },
             request,
+            question_id: request
+                .filter(|_| channel == super::QUESTION_CHANNEL)
+                .map(|id| self.question_ids.asked(id.get(), body["name"].as_str())),
             body_type,
             sender: agent.to_string(),
             chain,
@@ -3491,17 +3513,17 @@ impl Table {
             }
             let payload = match end {
                 RequestEnd::Accepted => Payload::QuestionAnswered {
-                    question: request,
+                    question: self.question_ids.get(id),
                     answer: line.get("answer").filter(|v| !v.is_null()).cloned(),
                 },
                 RequestEnd::Cancelled | RequestEnd::Closed | RequestEnd::Released => {
                     Payload::QuestionCancelled {
-                        question: request,
+                        question: self.question_ids.get(id),
                         reason: format!("{end:?}").to_lowercase(),
                     }
                 }
                 _ => Payload::QuestionDeclined {
-                    question: request,
+                    question: self.question_ids.get(id),
                     reason: message.clone(),
                 },
             };
@@ -3768,7 +3790,7 @@ impl Table {
             }
             Some(Err(reason)) => {
                 self.events_of(Some(agent)).emit(Payload::QuestionRefused {
-                    question: id,
+                    question: self.question_ids.get(id.get()),
                     reason: reason.clone(),
                 });
                 Err(SettleError::InvalidAnswer(reason))
@@ -3848,7 +3870,7 @@ impl Table {
     fn refused_settle(&self, name: &str, id: AgentRequestId, end: RequestEnd, agent: Option<&str>) {
         if name == super::QUESTION_CHANNEL {
             self.events_of(agent).emit(Payload::QuestionRefused {
-                question: id,
+                question: self.question_ids.get(id.get()),
                 reason: format!("question already ended: {end:?}"),
             });
         }
@@ -4143,5 +4165,46 @@ fn refused(name: &str, refusal: PostRefusal) -> DeliverError {
         Some("unknown") => DeliverError::UnknownChannel(name.to_string()),
         _ if !refusal.problems.is_empty() => DeliverError::Contract(refusal.problems),
         _ => DeliverError::Contract(vec![refusal.message]),
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use crate::harness::{DEFAULT_DRAIN, QUESTION_CHANNEL, QuestionBackend, SessionBuilder};
+    use crate::python::testing::within;
+
+    #[tokio::test]
+    async fn shutdown_releases_channels_and_question_ids_while_the_interpreter_table_lives() {
+        let config = crate::config::Config::load_from_str("").expect("empty config");
+        let (backend, _notices) = QuestionBackend::new();
+        let session = within(
+            SessionBuilder::new(config, None, None)
+                .no_primary()
+                .question_backend(backend)
+                .start_on_host(),
+        )
+        .await
+        .expect("session");
+        let interpreter = session.interpreter().downgrade();
+        let channel = session.channel(QUESTION_CHANNEL).expect("question channel");
+        let table = Arc::downgrade(&channel.table);
+        let name = channel
+            .table
+            .question_ids
+            .asked(1, Some("channel-shutdown-reservation-test"));
+        drop(channel);
+        within(session.shutdown(DEFAULT_DRAIN)).await;
+        assert!(
+            table.upgrade().is_none(),
+            "the interpreter callback retained the channel table"
+        );
+        let next = super::super::questions::QuestionIds::default();
+        assert_eq!(
+            next.asked(1, Some(&name)),
+            name,
+            "the reservation was not released"
+        );
+        drop(interpreter);
     }
 }

@@ -488,6 +488,7 @@ mod tests {
         let mut dialogs = Dialogs::default();
         dialogs.asked(
             1,
+            "q-7k3f".into(),
             "main".into(),
             Question {
                 text: "Question background\n".repeat(40),
@@ -498,6 +499,7 @@ mod tests {
                 multiple: false,
                 other: false,
                 context: None,
+                name: None,
             },
             true,
         );

@@ -22,6 +22,7 @@ pub(super) struct Dialogs {
 }
 struct Pending {
     id: u64,
+    label: String,
     asker: String,
     question: Question,
     focus: usize,
@@ -38,7 +39,7 @@ struct Field {
     editor: Editor,
 }
 impl Pending {
-    fn new(id: u64, asker: String, question: Question) -> Self {
+    fn new(id: u64, label: String, asker: String, question: Question) -> Self {
         let field = question.choices.is_empty().then(|| Field {
             decline: false,
             editing_choice: false,
@@ -46,6 +47,7 @@ impl Pending {
         });
         Self {
             id,
+            label,
             asker,
             selected: vec![false; question.choices.len()],
             question,
@@ -90,11 +92,11 @@ impl Pending {
     }
 }
 impl Dialogs {
-    pub fn asked(&mut self, id: u64, asker: String, q: Question, draft_empty: bool) {
+    pub fn asked(&mut self, id: u64, label: String, asker: String, q: Question, draft_empty: bool) {
         if self.open.iter().any(|p| p.id == id) {
             return;
         }
-        self.open.push(Pending::new(id, asker, q));
+        self.open.push(Pending::new(id, label, asker, q));
         self.present(draft_empty);
     }
     pub fn closed(&mut self, id: u64, draft_empty: bool) {
@@ -407,11 +409,11 @@ impl Dialogs {
         let hint = hints.join(" · ");
         Some(View {
             title: format!(
-                "Question {} of {} · {} · #{}",
-                index + 1,
-                outstanding,
+                "{} · {} · {} of {}",
                 safe(&p.asker),
-                p.id
+                safe(&p.label),
+                index + 1,
+                outstanding
             ),
             footer: render::wrap(&hint, width),
             scrolling_footer: render::wrap(&format!("PgUp/PgDn scroll · {hint}"), width),
@@ -503,15 +505,8 @@ impl View {
                 style,
             );
         }
-        self.list.draw(
-            buf,
-            Rect::new(
-                area.x,
-                area.y + 2,
-                area.width,
-                body_height,
-            ),
-        )
+        self.list
+            .draw(buf, Rect::new(area.x, area.y + 2, area.width, body_height))
     }
 }
 
@@ -535,6 +530,7 @@ mod tests {
             multiple,
             other,
             context: None,
+            name: None,
         }
     }
     fn key(code: KeyCode) -> KeyEvent {
@@ -545,7 +541,7 @@ mod tests {
     }
     fn opened(question: Question) -> Dialogs {
         let mut d = Dialogs::default();
-        d.asked(1, "main".into(), question, true);
+        d.asked(1, "q-7k3f".into(), "main".into(), question, true);
         d
     }
     fn answer(result: Option<(u64, Settle)>) -> Answer {
@@ -769,14 +765,16 @@ mod tests {
     #[test]
     fn next_question_hint_requires_another_answerable_question() {
         let mut d = opened(q(false, false));
-        d.asked(2, "child".into(), q(false, false), true);
+        d.asked(2, "q-9h2m".into(), "child".into(), q(false, false), true);
         assert_form(
             &mut d,
             &["> ( ) 1. one", "  ( ) 2. two"],
             "Esc aside · Enter pick · Tab next · Ctrl-N not relevant · Ctrl-R decline · ↑↓/1-9 choose",
         );
+        assert_eq!(d.view(80).unwrap().title, "main · q-7k3f · 1 of 2");
         d.key(key(KeyCode::Tab));
         assert_eq!(d.active, Some(2));
+        assert_eq!(d.view(80).unwrap().title, "child · q-9h2m · 2 of 2");
         d.key(key(KeyCode::Enter));
         assert_form(
             &mut d,
@@ -788,14 +786,14 @@ mod tests {
     #[test]
     fn arrival_respects_drafts_and_aside_until_submit_or_explicit_reopen() {
         let mut d = Dialogs::default();
-        d.asked(1, "main".into(), q(false, false), false);
+        d.asked(1, "q-7k3f".into(), "main".into(), q(false, false), false);
         assert!(!d.visible());
         assert!(d.hint().unwrap().contains("main has asked 1 question"));
         d.sent();
         assert!(d.visible());
         d.key(key(KeyCode::Esc));
         assert!(!d.visible());
-        d.asked(2, "main".into(), q(false, false), true);
+        d.asked(2, "q-9h2m".into(), "main".into(), q(false, false), true);
         assert!(
             !d.visible(),
             "another question must not steal the keyboard after Esc"
@@ -881,7 +879,13 @@ mod tests {
     #[test]
     fn cancellation_drops_a_half_answer_and_moves_on_but_does_not_reopen_aside() {
         let mut d = opened(q(true, true));
-        d.asked(2, "child via main".into(), q(true, false), true);
+        d.asked(
+            2,
+            "q-9h2m".into(),
+            "child via main".into(),
+            q(true, false),
+            true,
+        );
         d.key(ctrl('r'));
         d.paste("half an answer");
         d.closed(1, true);
@@ -896,14 +900,14 @@ mod tests {
     #[test]
     fn cancelling_the_recalled_modal_advances_even_with_a_preserved_draft() {
         let mut d = Dialogs::default();
-        d.asked(1, "main".into(), q(false, false), false);
-        d.asked(2, "main".into(), q(false, false), false);
+        d.asked(1, "q-7k3f".into(), "main".into(), q(false, false), false);
+        d.asked(2, "q-9h2m".into(), "main".into(), q(false, false), false);
         d.sent();
         d.closed(1, false);
         assert_eq!(d.active, Some(2));
         d.key(key(KeyCode::Esc));
         d.closed(2, false);
-        d.asked(3, "main".into(), q(false, false), true);
+        d.asked(3, "q-0azx".into(), "main".into(), q(false, false), true);
         assert_eq!(d.active, Some(3), "aside ends when its questions are gone");
     }
 
@@ -1204,7 +1208,7 @@ mod tests {
         view.draw(&mut buf);
         let rows = super::super::rows_of(&buf);
         assert_eq!(rows[0], "", "status is drawn separately");
-        assert!(rows[1].starts_with("─ Question 1 of 1 · main · #1 ─"));
+        assert!(rows[1].starts_with("─ main · q-7k3f · 1 of 1 ─"));
         assert_eq!(rows[2], "Which?");
         assert!(rows[3].starts_with("> [x] 1. one"));
         assert_eq!(rows[4], "    first");
@@ -1235,7 +1239,7 @@ mod tests {
             let mut buf = Buffer::empty(Rect::new(2, 3, 80, 15));
             view.draw(&mut buf);
             let rows = super::super::rows_of(&buf);
-            assert!(rows[1].starts_with("─ Question"));
+            assert!(rows[1].starts_with("─ main · q-7k3f · 1 of 1"));
             let check = |text: &str, column: u16, modifier: Modifier| {
                 let y = rows.iter().position(|r| r.contains(text)).unwrap() as u16 + 3;
                 let cell = &buf[(2 + column, y)];
@@ -1243,7 +1247,7 @@ mod tests {
                 assert_eq!(cell.fg, ratatui::style::Color::Reset);
                 assert_eq!(cell.bg, ratatui::style::Color::Reset);
             };
-            check("Question", 2, Modifier::BOLD);
+            check("main · q-7k3f", 2, Modifier::BOLD);
             check("Which?", 0, Modifier::BOLD);
             check("Choose carefully", 0, Modifier::BOLD);
             check("Background", 2, Modifier::DIM);

@@ -615,19 +615,28 @@ For a decision rather than a plain message, a primary agent uses:
 
 ```python
 h = runtime.ask(outrig.Question(
-    "Which branch?", choices=["main", outrig.Choice("release", "the affected version")],
+    "Which branch?", name="target-branch",
+    choices=["main", outrig.Choice("release", "the affected version")],
     multiple=False, other=True,
 ))
 answer = await h
 print(answer.choices, answer.text, answer.by)
 ```
 
-`Question(text, choices=[], multiple=False, other=True, context=None)` is data. Strings in
-`choices` become
+`Question(text, choices=[], multiple=False, other=True, context=None, name=None)` is data.
+Strings in `choices` become
 `Choice(label, description="")`. No choices means free-form text; otherwise `multiple=False`
 allows one choice, and `multiple=True` allows zero or more. With choices, `other=False` forbids
 text. An `Answer(choices=[], text=None, by="application", chain=[])` names choices by label;
 OutRig returns them in the question's order, not the order the answerer selected them.
+
+Give `name` a short, descriptive kebab-case name. This is advice, not a spelling restriction:
+spaces, Unicode, and punctuation are accepted, but control characters are not. OutRig trims
+surrounding whitespace and uses the name as the display ID, adding `-2`, `-3`, etc. on collisions
+across live sessions in one process. Omitted or blank names get a random ID such as `q-7k3f`.
+Assigned IDs remain reserved until the session ends, including after a question settles, so late
+answers cannot name a new question. Each delegated hop receives its own assigned ID. Names are
+identification metadata: they remain in events even when observation of question bodies is disabled.
 
 Keep `text` short; optional context carries longer background and references:
 

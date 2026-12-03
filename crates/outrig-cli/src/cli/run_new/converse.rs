@@ -437,18 +437,19 @@ async fn drive(
                 use outrig::harness::QuestionNotice;
                 match notice {
                     QuestionNotice::Asked(item) => {
-                        if let (Some(id), Ok(question)) = (item.request, serde_json::from_value::<outrig::harness::Question>(item.body)) {
+                        if let (Some(id), Some(label), Ok(question)) = (item.request, item.question_id, serde_json::from_value::<outrig::harness::Question>(item.body)) {
                             let asker = if item.chain.is_empty() { item.sender } else { item.chain.join(" -> ") };
                             match view {
                                 Frontend::Screen(screen) => {
-                                    screen.asked_question_entry(format!("Question #{} · {}", id, asker), question.clone());
-                                    screen.question(id, asker, question.clone());
+                                    screen.asked_question_entry(format!("Question {label} · {asker}"), question.clone());
+                                    screen.question(id, label.clone(), asker, question.clone());
                                 }
                                 Frontend::Lines(_) => {
                                     term.note(&format!("[outrig] question from {asker}"));
-                                    term.note(&format_question(id.get(), &question));
+                                    term.note(&format_question(&label, &question));
                                 }
                             }
+                            questions_state.labels.insert(id.get(), label);
                             questions_state.ids.insert(id.get(), id);
                             questions_state.open.insert(id.get(), question);
                         }
@@ -463,9 +464,9 @@ async fn drive(
                         match view {
                             Frontend::Screen(screen) => {
                                 screen.question_closed(notice.request.get());
-                                screen.question_entry(format!("Question #{} settled", notice.request), format_settlement(&notice.outcome));
+                                screen.question_entry(format!("Question {} settled", questions_state.label(notice.request.get())), format_settlement(&notice.outcome));
                             }
-                            Frontend::Lines(_) => term.note(&format!("[outrig.question.closed] {}", notice.request)),
+                            Frontend::Lines(_) => term.note(&format!("[outrig.question.closed] {}", question_label(questions_state.label(notice.request.get())))),
                         }
                     }
                     _ => {}
@@ -565,7 +566,9 @@ async fn drive(
                     let result = parse_answer(raw, &questions_state);
                     match result {
                         Ok((id, settle)) => {
-                            answers.push(settle_answer(&question_channel, id, settle));
+                            if let Some(request) = questions_state.ids.get(&id) {
+                                answers.push(settle_answer(&question_channel, *request, settle));
+                            }
                         }
                         Err(e) => term.note(&format!("[outrig] {e}")),
                     }
@@ -941,6 +944,7 @@ impl Terminal<'_> {
 struct Questions {
     open: BTreeMap<u64, Question>,
     ids: BTreeMap<u64, AgentRequestId>,
+    labels: BTreeMap<u64, String>,
     /// Which authoritative outcomes have been shown, never provisional cancel requests.
     reported: HashSet<u64>,
     /// Cancellation is a request to withdraw, not the kernel's final outcome.
@@ -948,6 +952,13 @@ struct Questions {
 }
 
 impl Questions {
+    fn label(&self, id: u64) -> &str {
+        self.labels
+            .get(&id)
+            .map(String::as_str)
+            .unwrap_or("unknown")
+    }
+
     fn finish(&mut self, id: u64) -> bool {
         self.close(id);
         self.cancellation_requested.remove(&id);
@@ -976,17 +987,20 @@ impl Questions {
                 screen.question_closed(id);
                 if cancelled {
                     screen.question_entry(
-                        format!("Question #{id} cancellation requested"),
+                        format!("Question {} cancellation requested", self.label(id)),
                         "Asking agent requested cancellation".into(),
                     );
                 } else {
                     screen.question_entry(
-                        format!("Question #{id} closed"),
+                        format!("Question {} closed", self.label(id)),
                         "Asking agent released or session closed".into(),
                     );
                 }
             }
-            Frontend::Lines(out) => out.line(&format!("[outrig.question.closed] {id}")),
+            Frontend::Lines(out) => out.line(&format!(
+                "[outrig.question.closed] {}",
+                question_label(self.label(id))
+            )),
         }
     }
 
@@ -1063,7 +1077,7 @@ impl AnswerReceipt {
                     Settle::Cancel(reason) => format!("Cancelled: {reason}"),
                     _ => format!("{submitted:?}"),
                 };
-                screen.question_entry(format!("Question #{id} settled"), text);
+                screen.question_entry(format!("Question {} settled", state.label(id)), text);
             }
         } else if let Frontend::Screen(screen) = view {
             if state.open.contains_key(&id) {
@@ -1119,8 +1133,18 @@ fn question_text(text: &str) -> String {
         .collect()
 }
 
+/// Keep simple names bare, and JSON-quote names that the /answer parser must delimit.
+fn question_label(id: &str) -> String {
+    if id.starts_with('"') || id.chars().any(char::is_whitespace) {
+        question_text(id)
+    } else {
+        id.to_string()
+    }
+}
+
 /// JSON strings keep untrusted text on one physical line without terminal escapes.
-fn format_question(id: u64, q: &outrig::harness::Question) -> String {
+fn format_question(id: &str, q: &outrig::harness::Question) -> String {
+    let id = question_label(id);
     let mut lines = vec![format!("[outrig.question] {id} {}", question_text(&q.text))];
     for (n, c) in q.choices.iter().enumerate() {
         lines.push(format!(
@@ -1187,23 +1211,37 @@ fn answer_command(line: &str, skill: bool) -> Option<&str> {
     }
 }
 
-fn parse_answer(
-    raw: &str,
-    questions: &Questions,
-) -> std::result::Result<(AgentRequestId, Settle), String> {
+fn parse_answer(raw: &str, questions: &Questions) -> std::result::Result<(u64, Settle), String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("usage: /answer <id> <answer>".into());
     }
-    let (id, rest) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
-    let id: u64 = id.parse().map_err(|_| "invalid question id")?;
-    let request = *questions.ids.get(&id).ok_or("no question with that id")?;
+    let (label, rest) = if raw.starts_with('"') {
+        let mut strings = serde_json::Deserializer::from_str(raw).into_iter::<String>();
+        let label = strings
+            .next()
+            .ok_or("invalid question id")?
+            .map_err(|_| "invalid quoted question id")?;
+        let rest = &raw[strings.byte_offset()..];
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return Err("expected whitespace after quoted question id".into());
+        }
+        (label, rest.trim_start())
+    } else {
+        let (label, rest) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
+        (label.to_string(), rest)
+    };
+    let id = questions
+        .labels
+        .iter()
+        .find_map(|(request, known)| (known == &label).then_some(*request))
+        .ok_or("no question with that id")?;
     let Some(question) = questions.open.get(&id) else {
         // Keep only IDs after closure. The backend refuses this late settlement
         // before reading its body, preserving its lifecycle event and diagnostic.
-        return Ok((request, Settle::Fail("late answer".into())));
+        return Ok((id, Settle::Fail("late answer".into())));
     };
-    Ok((request, answer_value(rest, question)?))
+    Ok((id, answer_value(rest, question)?))
 }
 
 fn answer_value(
@@ -1352,13 +1390,14 @@ mod question_tests {
             multiple: true,
             other: true,
             context: None,
+            name: None,
         }
     }
     #[test]
     fn questions_have_stable_safe_physical_lines() {
         assert_eq!(
-            format_question(42, &question()),
-            "[outrig.question] 42 \"pick\\n\\u001b[31m\\u009b\"\n[outrig.choice] 42 1 \"a\" \"first\"\n[outrig.choice] 42 2 \"b\" \"second\""
+            format_question("q-7k3f", &question()),
+            "[outrig.question] q-7k3f \"pick\\n\\u001b[31m\\u009b\"\n[outrig.choice] q-7k3f 1 \"a\" \"first\"\n[outrig.choice] q-7k3f 2 \"b\" \"second\""
         );
     }
 
@@ -1375,12 +1414,12 @@ mod question_tests {
                 description: "parser\u{1b}".into(),
             }],
         });
-        let shown = format_question(42, &q);
+        let shown = format_question("q-7k3f", &q);
         assert!(
-            shown.contains("[outrig.context] 42 \"longer\\nbackground\""),
+            shown.contains("[outrig.context] q-7k3f \"longer\\nbackground\""),
             "{shown}"
         );
-        assert!(shown.contains("[outrig.reference] 42 {"), "{shown}");
+        assert!(shown.contains("[outrig.reference] q-7k3f {"), "{shown}");
         assert!(shown.contains("src/parser.rs"), "{shown}");
         assert!(!shown.contains('\u{1b}'), "{shown}");
     }
@@ -1423,9 +1462,15 @@ mod question_tests {
     #[test]
     fn answers_are_explicit_and_a_skill_can_shadow_the_command() {
         assert_eq!(answer_command("ordinary reply", false), None);
-        assert_eq!(answer_command("/answer 42 1,2", false), Some("42 1,2"));
-        assert_eq!(answer_command("/answer 42 1,2", true), None);
-        assert_eq!(answer_command("//answer 42 1,2", true), Some("42 1,2"));
+        assert_eq!(
+            answer_command("/answer q-7k3f 1,2", false),
+            Some("q-7k3f 1,2")
+        );
+        assert_eq!(answer_command("/answer q-7k3f 1,2", true), None);
+        assert_eq!(
+            answer_command("//answer q-7k3f 1,2", true),
+            Some("q-7k3f 1,2")
+        );
         assert_eq!(answer_command("/answer", false), Some(""));
         assert_eq!(answer_command("/answering 42", false), None);
     }
@@ -1461,8 +1506,58 @@ mod question_tests {
     }
 
     #[test]
+    fn named_answers_allow_spaces_quotes_and_punctuation_without_ambiguous_prefixes() {
+        let mut state = Questions::default();
+        for (id, label) in [
+            (1, "Target branch / 🦀"),
+            (2, "branch"),
+            (3, "branch 2"),
+            (4, "\"quoted\""),
+        ] {
+            state.labels.insert(id, label.into());
+            state.open.insert(id, question());
+            let shown = question_label(label);
+            assert_eq!(parse_answer(&format!("{shown} 2"), &state).unwrap().0, id);
+            assert!(
+                format_question(label, &question())
+                    .starts_with(&format!("[outrig.question] {shown} "))
+            );
+        }
+        assert_eq!(parse_answer("branch 2", &state).unwrap().0, 2);
+        assert_eq!(parse_answer("\"branch 2\" 1", &state).unwrap().0, 3);
+        assert!(parse_answer("\"branch 2\"extra 1", &state).is_err());
+        assert!(parse_answer("\"unfinished 1", &state).is_err());
+        state.finish(3);
+        assert_eq!(
+            parse_answer("\"branch 2\" 1", &state),
+            Ok((3, Settle::Fail("late answer".into())))
+        );
+    }
+
+    #[test]
+    fn answer_uses_opaque_id_and_retains_the_late_refusal_path() {
+        let mut state = Questions::default();
+        state.labels.insert(42, "q-7k3f".into());
+        state.open.insert(42, question());
+        let (id, answer) = parse_answer("q-7k3f 2", &state).unwrap();
+        assert_eq!(id, 42);
+        assert!(matches!(answer, Settle::Reply(_)));
+        assert_eq!(
+            parse_answer("q-zzzz 2", &state).unwrap_err(),
+            "no question with that id"
+        );
+        assert!(parse_answer("42 2", &state).is_err());
+        state.finish(42);
+        assert_eq!(
+            parse_answer("q-7k3f 2", &state),
+            Ok((42, Settle::Fail("late answer".into())))
+        );
+    }
+
+    #[test]
     fn completed_questions_drop_bodies_but_invalid_answers_keep_them() {
         let mut state = Questions::default();
+        state.labels.insert(42, "q-7k3f".into());
         for id in 0..1000 {
             state.open.insert(id, question());
             assert!(state.answered(id, Ok(())).is_none());
@@ -1492,6 +1587,7 @@ mod question_tests {
         ] {
             let (screen, mut updates) = Screen::capture_questions();
             let mut state = Questions::default();
+            state.labels.insert(42, "q-7k3f".into());
             state.open.insert(42, question());
             state.open.insert(43, question());
             let submitted = answer_value(raw, &question()).unwrap();
@@ -1513,7 +1609,7 @@ mod question_tests {
                 Settle::Fail(reason) => format!("Declined: {reason}"),
                 _ => unreachable!(),
             };
-            assert_eq!(shown[1], format!("Question #42 settled:{expected}"));
+            assert_eq!(shown[1], format!("Question q-7k3f settled:{expected}"));
             // Repeated receipts or a late terminal notice cannot duplicate an entry.
             AnswerReceipt {
                 id: 42,
@@ -1533,6 +1629,7 @@ mod question_tests {
             for raw in ["1 typed answer", "--decline not now"] {
                 let (screen, mut updates) = Screen::capture_questions();
                 let mut state = Questions::default();
+                state.labels.insert(42, "q-7k3f".into());
                 state.open.insert(42, question());
                 if withdrawal_first {
                     state.withdrawn(42, WithdrawEnd::Cancelled, Frontend::Screen(&screen));
@@ -1545,7 +1642,7 @@ mod question_tests {
                         updates(),
                         [
                             "closed:42",
-                            "Question #42 cancellation requested:Asking agent requested cancellation"
+                            "Question q-7k3f cancellation requested:Asking agent requested cancellation"
                         ]
                     );
                     // A repeat cannot duplicate the provisional note either.
@@ -1564,7 +1661,7 @@ mod question_tests {
                 let shown = updates();
                 assert_eq!(shown.len(), 2);
                 assert_eq!(shown[0], "closed:42");
-                assert!(shown[1].starts_with("Question #42 settled:"));
+                assert!(shown[1].starts_with("Question q-7k3f settled:"));
                 assert!(shown[1].contains(if raw.starts_with("--decline") {
                     "Declined: not now"
                 } else {
@@ -1586,6 +1683,7 @@ mod question_tests {
         use outrig::harness::WithdrawEnd;
         let (screen, mut updates) = Screen::capture_questions();
         let mut state = Questions::default();
+        state.labels.insert(42, "q-7k3f".into());
         state.open.insert(42, question());
         state.withdrawn(42, WithdrawEnd::Cancelled, Frontend::Screen(&screen));
         assert!(state.open.is_empty());
@@ -1594,7 +1692,7 @@ mod question_tests {
             updates(),
             [
                 "closed:42",
-                "Question #42 cancellation requested:Asking agent requested cancellation"
+                "Question q-7k3f cancellation requested:Asking agent requested cancellation"
             ]
         );
         // Release, unlike a cancel request, reports a request that already ended.
@@ -1604,7 +1702,7 @@ mod question_tests {
             updates(),
             [
                 "closed:42",
-                "Question #42 closed:Asking agent released or session closed"
+                "Question q-7k3f closed:Asking agent released or session closed"
             ]
         );
     }
@@ -1613,6 +1711,7 @@ mod question_tests {
     fn invalid_owner_receipts_retry_without_an_answer_entry_and_can_later_succeed() {
         let (screen, mut updates) = Screen::capture_questions();
         let mut state = Questions::default();
+        state.labels.insert(42, "q-7k3f".into());
         state.open.insert(42, question());
         AnswerReceipt {
             id: 42,
@@ -1641,6 +1740,7 @@ mod question_tests {
         use futures_util::stream;
         let (screen, mut updates) = Screen::capture_questions();
         let mut state = Questions::default();
+        state.labels.insert(42, "q-7k3f".into());
         state.open.insert(42, question());
         let mut acks = stream::empty();
         let mut answers = stream::iter([AnswerReceipt {
@@ -1661,7 +1761,10 @@ mod question_tests {
         assert!(state.open.is_empty());
         assert_eq!(
             updates(),
-            ["closed:42", "Question #42 settled:Declined: not relevant"]
+            [
+                "closed:42",
+                "Question q-7k3f settled:Declined: not relevant"
+            ]
         );
     }
 
@@ -1669,6 +1772,7 @@ mod question_tests {
     async fn eof_drains_a_final_answer_refusal_and_message_receipts() {
         use futures_util::stream;
         let mut state = Questions::default();
+        state.labels.insert(42, "q-7k3f".into());
         state.open.insert(42, question());
         let mut acks = stream::iter([(Ok(0), false)]);
         let mut answers = stream::iter([AnswerReceipt {

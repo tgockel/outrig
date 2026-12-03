@@ -951,6 +951,24 @@ fn untyped_json_takes_any_json_value_and_copies_it() {
 }
 
 #[test]
+fn question_names_are_optional_and_do_not_require_kebab_case() {
+    assert_eq!(
+        run(r#"
+        from outrig._questions import Question
+        from dataclasses import asdict
+        for name in (None, '', 'target-branch', 'Target branch / 🦀'):
+            q = Question('pick', name=name)
+            q._validate()
+            print(asdict(q)['name'])
+        for name in (42, 'bad\nname', 'bad\x1bname', 'bad\x9bname'):
+            try: Question('pick', name=name)._validate()
+            except (TypeError, ValueError) as e: print(type(e).__name__)
+        "#),
+        "None\n\ntarget-branch\nTarget branch / 🦀\nTypeError\nValueError\nValueError\nValueError\n"
+    );
+}
+
+#[test]
 fn question_future_reads_acknowledge_but_readiness_and_cancellation_do_not() {
     assert_eq!(
         run(r#"

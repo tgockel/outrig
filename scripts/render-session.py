@@ -403,6 +403,17 @@ def anchor(prefix: str, value: object) -> str:
     return "" if n is None else f"{prefix}-{n}"
 
 
+def question_anchor(value: object) -> str:
+    # Keep old numeric and opaque recordings linkable. Encode arbitrary names so
+    # untrusted event text cannot become markup or an ambiguous URL fragment.
+    if isinstance(value, str):
+        if re.fullmatch(r"q-[0123456789abcdefghjkmnpqrstvwxyz]{4,}", value):
+            return f"question-{value}"
+        if value:
+            return "question-name-" + value.encode("utf-8", "surrogatepass").hex()
+    return anchor("question", value)
+
+
 def link(to: str) -> str:
     return f"#{to}" if to else ""
 
@@ -833,6 +844,8 @@ class Builder:
         except (ValueError, TypeError, RecursionError):
             q = {}
         parts = [Part("question", text(q.get("text", body)), True), Part("question data", body)]
+        if d.get("request") is not None:
+            parts.append(Part("transport request", text(d.get("request")), True))
         if d.get("chain"):
             parts.append(Part("asker chain", " -> ".join(map(text, seq(d.get("chain")))), True))
         for n, choice in enumerate(objs(q.get("choices")), 1):
@@ -850,19 +863,21 @@ class Builder:
                 parts.append(Part("reference: " + at, text(reference.get("description")), True))
         parts.append(Part("outcome", "still open when the record ended", True))
         row = self.add(f"question {qid} asked by {self.label(self.subject)}",
-                       anchor=anchor("question", qid), parts=parts)
+                       anchor=question_anchor(qid), parts=parts)
         self.questions[qid] = (row, self.instant)
 
     def question_hop(self, d: dict, kind: str) -> None:
         qid, hop = key(d.get("question")), key(d.get("hop"))
         chain = " -> ".join(map(text, seq(d.get("chain"))))
         parts = [Part("asker chain", chain, True),
-                 Part("delegated request", hop, True)]
+                 Part("delegated question", hop, True)]
+        if d.get("hop_request") is not None:
+            parts.append(Part("delegated transport request", text(d.get("hop_request")), True))
         self.add(f"question {qid} {kind} to {text(d.get('target'))} as {hop}",
-                 href=link(anchor("question", qid)), parts=parts)
+                 href=link(question_anchor(qid)), parts=parts)
         start = self.questions.get(qid)
         if start is not None:
-            start[0].parts.append(Part(kind, f"{chain} -> {text(d.get('target'))}; request {hop}", True))
+            start[0].parts.append(Part(kind, f"{chain} -> {text(d.get('target'))}; question {hop}", True))
 
     def on_agent_question_escalated(self, d: dict) -> None:
         self.question_hop(d, "escalated")
@@ -885,7 +900,7 @@ class Builder:
             row.parts.append(Part(outcome + duration, detail, True))
             for part in row.parts:
                 if part.label == "outcome": part.body = outcome
-        self.add(f"question {qid}: {outcome}", href=link(anchor("question", qid)),
+        self.add(f"question {qid}: {outcome}", href=link(question_anchor(qid)),
                  parts=[Part(outcome, detail, True)])
 
     def on_agent_question_answered(self, d: dict) -> None:

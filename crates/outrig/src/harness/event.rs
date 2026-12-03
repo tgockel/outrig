@@ -1392,8 +1392,10 @@ pub enum Payload {
     /// The subject asked its session owner a typed question.
     #[non_exhaustive]
     QuestionAsked {
-        /// Request handle id.
-        question: AgentRequestId,
+        /// Underlying request handle, for transport-event correlation only.
+        request: AgentRequestId,
+        /// Assigned question id.
+        question: String,
         /// Question JSON, bounded as a message body is.
         body: String,
         /// Originating asker followed by intermediary agents.
@@ -1402,10 +1404,12 @@ pub enum Payload {
     /// The subject escalated a child's question to its own answerer.
     #[non_exhaustive]
     QuestionEscalated {
-        /// Original question handle id.
-        question: AgentRequestId,
-        /// The delegated request handle id.
-        hop: AgentRequestId,
+        /// Original assigned question id.
+        question: String,
+        /// The delegated assigned question id.
+        hop: String,
+        /// Underlying delegated request handle, for transport-event correlation only.
+        hop_request: AgentRequestId,
         /// Parent agent id, or `user` for the session owner.
         target: String,
         /// Originating asker followed by intermediary agents.
@@ -1414,10 +1418,12 @@ pub enum Payload {
     /// The subject forwarded a child's question to a request child.
     #[non_exhaustive]
     QuestionForwarded {
-        /// Original question handle id.
-        question: AgentRequestId,
-        /// The delegated request handle id.
-        hop: AgentRequestId,
+        /// Original assigned question id.
+        question: String,
+        /// The delegated assigned question id.
+        hop: String,
+        /// Underlying delegated request handle, for transport-event correlation only.
+        hop_request: AgentRequestId,
         /// Answering child agent id.
         target: String,
         /// Originating asker followed by intermediary agents.
@@ -1426,32 +1432,32 @@ pub enum Payload {
     /// An explicit owner answer settled a question.
     #[non_exhaustive]
     QuestionAnswered {
-        /// Request handle id.
-        question: AgentRequestId,
+        /// Assigned question id.
+        question: String,
         /// Answer JSON, when observation is enabled.
         answer: Option<Value>,
     },
     /// The owner declined a question, failing its handle.
     #[non_exhaustive]
     QuestionDeclined {
-        /// Request handle id.
-        question: AgentRequestId,
+        /// Assigned question id.
+        question: String,
         /// Why the owner declined.
         reason: String,
     },
     /// The asker cancelled, or its session closed.
     #[non_exhaustive]
     QuestionCancelled {
-        /// Request handle id.
-        question: AgentRequestId,
+        /// Assigned question id.
+        question: String,
         /// `cancelled`, `closed`, or `released`.
         reason: String,
     },
     /// A late or invalid owner answer changed nothing.
     #[non_exhaustive]
     QuestionRefused {
-        /// Request handle id.
-        question: AgentRequestId,
+        /// Assigned question id.
+        question: String,
         /// Why it was refused.
         reason: String,
     },
