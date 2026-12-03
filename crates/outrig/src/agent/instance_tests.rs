@@ -835,6 +835,9 @@ async fn a_dropped_instance_lives_until_it_is_released() {
                     del d
                     _ = gc.collect()
                     print('in flight', w() is not None)
+                    # Let the dropped handle's loop callback report the collection before
+                    # the child can answer and end the request on its own thread.
+                    await asyncio.sleep(0)
                     open({flag}, 'w').close()
                     await until(lambda: w()._outrig.child.status == 'idle'
                                 and not w()._outrig.record.unsettled)

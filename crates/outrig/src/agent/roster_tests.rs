@@ -20,8 +20,8 @@ use super::runner;
 use super::stop_tests::ready_root_with;
 use crate::harness::event::{Received, RequestEnd};
 use crate::harness::{
-    AgentKind, AgentRow, AgentState, ConstructSpec, FailureClass, Parent, RootError, RootHandle,
-    Roster, RosterState, Session, SessionBuilder,
+    AgentKind, AgentRow, AgentState, Argument, ConstructSpec, FailureClass, Parent, RootError,
+    RootHandle, Roster, RosterState, Session, SessionBuilder,
 };
 use crate::python::testing::{Flag, py, within};
 
@@ -439,18 +439,27 @@ async fn agrees(watch: Watch) {
 /// until its kernel ends.
 #[tokio::test]
 async fn a_failed_constructions_wedged_child_is_listed() {
+    let entered = Flag::new();
     let flag = Flag::new();
     let (tree, _app) = owned_watched(
         "OUTRIG_TEST_ROSTER_ORPHAN_KEY",
         "",
-        vec![("ROLE nested", scripted(child_runs("n1", &flag.blocked())))],
+        vec![(
+            "ROLE nested",
+            scripted(child_runs(
+                "n1",
+                &format!("open({}, 'w').close()\n{}", entered.py(), flag.blocked()),
+            )),
+        )],
         Watch::Unwatched,
         |builder| builder,
     )
     .await;
     let failed = within(
-        tree.session
-            .construct(ConstructSpec::new("review.agents:Nesting", "sonnet")),
+        tree.session.construct(
+            ConstructSpec::new("review.agents:Nesting", "sonnet")
+                .arg("entered", Argument::data(json!(entered.path()))),
+        ),
     )
     .await
     .expect("asked");
@@ -461,7 +470,16 @@ async fn a_failed_constructions_wedged_child_is_listed() {
         ),
         "the constructor raised"
     );
-    let roster = tree.session.roster();
+    // If ending the root cancels its still-unanswered launch, that launch releases the
+    // unheld child itself. The construction can report its failure while that release is
+    // still waiting for the child's kernel: wait for the terminal state we mean to inspect.
+    let roster = roster_until(&tree.session, |roster| {
+        roster
+            .agents
+            .iter()
+            .any(|row| row.state == Some(RosterState::Wedged))
+    })
+    .await;
     let [nested] = &roster.agents[..] else {
         panic!("the nested agent alone: {roster:?}");
     };

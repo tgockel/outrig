@@ -14,8 +14,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::children_tests::{
-    Hold, Tree, Watch, data, exec_outputs, held, kind, of_agent, opening, primary_runs, printed,
-    serving, tree_built, tree_watched,
+    Hold, Tree, Watch, child_runs, data, exec_outputs, held, kind, of_agent, opening, primary_runs,
+    printed, serving, tree_built, tree_watched,
 };
 use super::instance_tests::{launching, ready_then};
 use super::mock_http;
@@ -28,7 +28,7 @@ use crate::harness::{
     ApplicationSpec, Argument, AssessOptions, ConstructSpec, Facility, Fact, RootError, RootHandle,
     Service, SessionBuilder, SessionError, Verdict,
 };
-use crate::python::testing::{pip_env, py, wheel_links, within};
+use crate::python::testing::{Flag, pip_env, py, wheel_links, within};
 
 /// The application's `review.agents`: the classes the tests construct.
 const AGENTS: &str = r#"
@@ -243,14 +243,27 @@ class Nested(outrig.Agent):
 class Nesting(outrig.Agent):
     """ROLE nesting. You are never constructed."""
 
-    def __init__(self):
+    def __init__(self, entered):
         super().__init__()
         self.nested = Nested()
-        # Once the nested agent's launch has asked for its child -- its first step, which runs
-        # after this construction answers -- hold this kernel's loop past the host's wait for
-        # the kernel to end, so the child's kernel opens before this one has ended.
-        loop = asyncio.get_running_loop()
-        loop.call_soon(loop.call_soon, time.sleep, 4)
+        # Force the case these tests exercise: the child's code has started before this
+        # construction fails. Start the launch eagerly, rather than waiting for this synchronous
+        # constructor to return to the loop. The already-scheduled start joins that same launch,
+        # so it cannot send a second spawn. Only the fixture reaches into the attachment here.
+        attached = self.nested._outrig
+        launching = asyncio.Task(attached.launch(), loop=asyncio.get_running_loop(),
+                                 eager_start=True)
+
+        async def join_launch():
+            await launching
+
+        attached.launch = join_launch
+        from pathlib import Path
+        deadline = time.monotonic() + 15
+        while not Path(entered).exists():
+            if time.monotonic() > deadline:
+                raise TimeoutError('the nested agent never entered its code')
+            time.sleep(0.005)
         raise ValueError("after launching another")
 
     @outrig.agent
@@ -1136,25 +1149,33 @@ async fn a_request_the_owner_cancels_ends_cancelled() {
 }
 
 /// A construction that fails after its constructor launched an agent of its own releases that
-/// agent with it: its kernel ended and its place freed. The constructor holds its kernel's loop
-/// once the agent's launch has asked for its child, so the child's kernel opens while the
-/// failed root's is still ending; with `children-max = 2`, two roots fit afterward only if the
+/// agent with it: its kernel ended and its place freed. The constructor waits for the child's
+/// code to start before raising; with `children-max = 2`, two roots fit afterward only if the
 /// child's place was given back.
 #[tokio::test]
 async fn a_failed_construction_releases_what_it_launched() {
+    let entered = Flag::new();
     let (tree, _app) = owned(
         "OUTRIG_TEST_ROOT_NESTED_KEY",
         "children-max = 2",
         vec![
-            ("ROLE nested", ready_then(serving("print('never')"))),
+            (
+                "ROLE nested",
+                scripted(child_runs(
+                    "n1",
+                    &format!("open({}, 'w').close()", entered.py()),
+                )),
+            ),
             ("ROLE reviewer", reviewing(REVIEWS)),
         ],
         |builder| builder,
     )
     .await;
     let failed = within(
-        tree.session
-            .construct(ConstructSpec::new("review.agents:Nesting", "sonnet")),
+        tree.session.construct(
+            ConstructSpec::new("review.agents:Nesting", "sonnet")
+                .arg("entered", Argument::data(json!(entered.path()))),
+        ),
     )
     .await
     .expect("asked");
