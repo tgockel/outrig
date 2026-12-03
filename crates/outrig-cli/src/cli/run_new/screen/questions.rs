@@ -295,6 +295,7 @@ impl Dialogs {
         self.width = Some(width);
         let index = self.open.iter().position(|p| Some(p.id) == self.active)?;
         let outstanding = self.open.len();
+        let can_switch = self.open.iter().filter(|p| !p.submitting).count() > 1;
         let p = &mut self.open[index];
         let width = usize::from(width).max(1);
         let mut list = List::default();
@@ -345,11 +346,32 @@ impl Dialogs {
         // Store the clamped offset as well. A resize can reduce the bounds even
         // with no paging key, and must not leave reverse-navigation debt.
         p.browse = list.focus as isize - anchor as isize;
-        let hint = if p.field.is_some() {
-            "Esc aside · Enter confirm · Tab next · Ctrl-N not relevant · Ctrl-R decline · Ctrl-B choices"
-        } else {
-            "Esc aside · Enter confirm · Tab next · Ctrl-N not relevant · Ctrl-R decline · ↑↓/1-9 choose · Space toggle"
-        };
+        let has_choices = !p.question.choices.is_empty();
+        let mut hints = vec![
+            "Esc aside",
+            if p.field.is_some() || p.question.multiple {
+                "Enter confirm"
+            } else {
+                "Enter pick"
+            },
+        ];
+        if can_switch {
+            hints.push("Tab next");
+        }
+        hints.extend(["Ctrl-N not relevant", "Ctrl-R decline"]);
+        if let Some(field) = &p.field {
+            if has_choices {
+                hints.push("Ctrl-B choices");
+            } else if field.decline {
+                hints.push("Ctrl-B answer");
+            }
+        } else if has_choices {
+            hints.push("↑↓/1-9 choose");
+            if p.question.multiple {
+                hints.push("Space toggle");
+            }
+        }
+        let hint = hints.join(" · ");
         Some(View {
             title: format!(
                 "Question {} of {} · {} · #{}",
@@ -358,7 +380,7 @@ impl Dialogs {
                 safe(&p.asker),
                 p.id
             ),
-            footer: render::wrap(hint, width),
+            footer: render::wrap(&hint, width),
             scrolling_footer: render::wrap(&format!("PgUp/PgDn scroll · {hint}"), width),
             list,
         })
@@ -499,6 +521,149 @@ mod tests {
         };
         serde_json::from_value(value).unwrap()
     }
+    fn assert_form(d: &mut Dialogs, markers: &[&str], footer: &str) {
+        // Keep the footer on one line so this checks its exact text, not wrapping.
+        let view = d.view(300).unwrap();
+        let rows: Vec<_> = view.list.rows.iter().map(ToString::to_string).collect();
+        let choices: Vec<_> = rows
+            .iter()
+            .filter(|row| row.contains("1. one") || row.contains("2. two"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(choices, markers);
+        assert_eq!(view.footer, [footer]);
+        assert_eq!(
+            view.scrolling_footer,
+            [format!("PgUp/PgDn scroll · {footer}")]
+        );
+    }
+
+    #[test]
+    fn free_form_markers_and_footer() {
+        let mut question = q(false, false);
+        question.choices.clear();
+        let mut d = opened(question);
+        assert_form(
+            &mut d,
+            &[],
+            "Esc aside · Enter confirm · Ctrl-N not relevant · Ctrl-R decline",
+        );
+        d.key(ctrl('r'));
+        assert_form(
+            &mut d,
+            &[],
+            "Esc aside · Enter confirm · Ctrl-N not relevant · Ctrl-R decline · Ctrl-B answer",
+        );
+        d.key(ctrl('b'));
+        assert!(!d.open[0].field.as_ref().unwrap().decline);
+    }
+
+    #[test]
+    fn single_choice_markers_and_footer() {
+        let mut d = opened(q(false, false));
+        assert_form(
+            &mut d,
+            &["> ( ) 1. one", "  ( ) 2. two"],
+            "Esc aside · Enter pick · Ctrl-N not relevant · Ctrl-R decline · ↑↓/1-9 choose",
+        );
+        assert!(d.key(key(KeyCode::Char(' '))).is_none());
+        assert!(d.open[0].selected.iter().all(|selected| !selected));
+        assert_eq!(answer(d.key(key(KeyCode::Enter))).choices, ["one"]);
+        d.retry(1, true);
+        assert_form(
+            &mut d,
+            &["> (*) 1. one", "  ( ) 2. two"],
+            "Esc aside · Enter pick · Ctrl-N not relevant · Ctrl-R decline · ↑↓/1-9 choose",
+        );
+    }
+
+    #[test]
+    fn single_with_other_markers_and_footer() {
+        let mut d = opened(q(false, true));
+        assert_form(
+            &mut d,
+            &["> ( ) 1. one", "  ( ) 2. two"],
+            "Esc aside · Enter pick · Ctrl-N not relevant · Ctrl-R decline · ↑↓/1-9 choose",
+        );
+        d.key(key(KeyCode::Down));
+        d.key(key(KeyCode::Down));
+        d.key(key(KeyCode::Enter));
+        assert_form(
+            &mut d,
+            &["  ( ) 1. one", "  ( ) 2. two"],
+            "Esc aside · Enter confirm · Ctrl-N not relevant · Ctrl-R decline · Ctrl-B choices",
+        );
+        d.key(ctrl('b'));
+        assert!(d.open[0].field.is_none());
+    }
+
+    #[test]
+    fn multi_choice_markers_and_footer() {
+        let mut d = opened(q(true, false));
+        assert_form(
+            &mut d,
+            &["> [ ] 1. one", "  [ ] 2. two"],
+            "Esc aside · Enter confirm · Ctrl-N not relevant · Ctrl-R decline · ↑↓/1-9 choose · Space toggle",
+        );
+        d.key(key(KeyCode::Char(' ')));
+        assert_form(
+            &mut d,
+            &["> [x] 1. one", "  [ ] 2. two"],
+            "Esc aside · Enter confirm · Ctrl-N not relevant · Ctrl-R decline · ↑↓/1-9 choose · Space toggle",
+        );
+        d.key(ctrl('r'));
+        assert_form(
+            &mut d,
+            &["> [x] 1. one", "  [ ] 2. two"],
+            "Esc aside · Enter confirm · Ctrl-N not relevant · Ctrl-R decline · Ctrl-B choices",
+        );
+    }
+
+    #[test]
+    fn multi_with_other_markers_and_footer() {
+        let mut d = opened(q(true, true));
+        assert_form(
+            &mut d,
+            &["> [ ] 1. one", "  [ ] 2. two"],
+            "Esc aside · Enter confirm · Ctrl-N not relevant · Ctrl-R decline · ↑↓/1-9 choose · Space toggle",
+        );
+        d.key(key(KeyCode::Char('1')));
+        d.key(key(KeyCode::Down));
+        d.key(key(KeyCode::Down));
+        d.key(key(KeyCode::Enter));
+        assert_form(
+            &mut d,
+            &["  [x] 1. one", "  [ ] 2. two"],
+            "Esc aside · Enter confirm · Ctrl-N not relevant · Ctrl-R decline · Ctrl-B choices",
+        );
+        d.paste("another");
+        d.key(key(KeyCode::Enter));
+        assert_form(
+            &mut d,
+            &["> [x] 1. one", "  [ ] 2. two"],
+            "Esc aside · Enter confirm · Ctrl-N not relevant · Ctrl-R decline · ↑↓/1-9 choose · Space toggle",
+        );
+    }
+
+    #[test]
+    fn next_question_hint_requires_another_answerable_question() {
+        let mut d = opened(q(false, false));
+        d.asked(2, "child".into(), q(false, false), true);
+        assert_form(
+            &mut d,
+            &["> ( ) 1. one", "  ( ) 2. two"],
+            "Esc aside · Enter pick · Tab next · Ctrl-N not relevant · Ctrl-R decline · ↑↓/1-9 choose",
+        );
+        d.key(key(KeyCode::Tab));
+        assert_eq!(d.active, Some(2));
+        d.key(key(KeyCode::Enter));
+        assert_form(
+            &mut d,
+            &["> ( ) 1. one", "  ( ) 2. two"],
+            "Esc aside · Enter pick · Ctrl-N not relevant · Ctrl-R decline · ↑↓/1-9 choose",
+        );
+    }
+
     #[test]
     fn arrival_respects_drafts_and_aside_until_submit_or_explicit_reopen() {
         let mut d = Dialogs::default();

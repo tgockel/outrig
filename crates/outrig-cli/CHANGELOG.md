@@ -390,6 +390,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `run-new` question dialogs distinguish single-choice radio markers from multi-select checkboxes.
+  Key hints match the active form: no Space toggle for single choices, no choice shortcuts in
+  text fields, and no next-question hint without another answerable question (#1125).
+
 - A contained host-tool panic counts toward a subagent's repeated-failure breaker and carries
   accepted parent steers on its result into the next model call. Terminal dispatch failures
   still end the run rather than becoming model-visible tool failures.

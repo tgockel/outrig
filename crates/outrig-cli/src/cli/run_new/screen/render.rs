@@ -309,15 +309,15 @@ pub(super) fn question_rows(
             focused_row = rows.len();
         }
         let prefix = if focus.is_some() {
-            format!(
-                "{} [{}] ",
-                if focused { ">" } else { " " },
-                if selected.get(n) == Some(&true) {
-                    "x"
-                } else {
-                    " "
-                }
-            )
+            let chosen = selected.get(n) == Some(&true);
+            let marker = if q.multiple {
+                if chosen { "[x]" } else { "[ ]" }
+            } else if chosen {
+                "(*)"
+            } else {
+                "( )"
+            };
+            format!("{} {marker} ", if focused { ">" } else { " " })
         } else {
             String::new()
         };

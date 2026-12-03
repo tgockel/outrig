@@ -1151,20 +1151,24 @@ Sending your message sends it to the user channel as usual, then opens the oldes
 
 - **Esc** sets the dialog aside without answering or cancelling it. It returns after your next
   message, or with **Ctrl-Q** (also available while a draft is present; the draft is preserved).
-- **Up/Down** moves between choices. **Enter** picks a single choice; **1-9** picks directly.
-  In a multi-select, **Space** and **1-9** toggle, and **Enter** confirms, including no selections.
-  Use arrows for choices beyond nine.
+- With choices, **Up/Down** moves focus (`>`). Single choices use radio markers, `( )` / `(*)`:
+  **Enter** picks the focused choice and **1-9** picks directly; Space does not toggle them.
+  Multi-select choices use `[ ]` / `[x]`: **Space** and **1-9** toggle, and **Enter** confirms,
+  including no selections. Use arrows for choices beyond nine.
 - **Other**, when offered, opens a text field. Enter accepts its text; in a multi-select, Enter
   then confirms the combined choices and text. An empty Other edit removes previously accepted
   text without changing the selections. A free-form question starts in the text field.
   Digits and spaces are literal text there. **Ctrl-J** confirms like Enter, including typed-ahead
-  newline input. **Ctrl-B** returns from a field to the choices.
+  newline input. **Ctrl-B** returns from an Other or decline field to the choices, when there
+  are choices. In a free-form decline field it returns to the answer field instead. Free-form
+  answer fields show no choice hints; digits and Space are text, not choice shortcuts.
 - **Ctrl-N** declines immediately with `not relevant`. **Ctrl-R** opens a decline-reason field;
   Enter sends the reason as typed. These keys also work inside an answer field.
 - **Tab/Shift-Tab** steps through questions without settling them, preserving partial answers.
   After settling one, the oldest remaining question opens. **PageUp/PageDown** scrolls one row
   at a time through long text or wrapped choice labels, even on short terminals. Editing or moving
-  the text-field cursor returns it to view. Choices use `>` and `[x]`, not color alone.
+  the text-field cursor returns it to view. The footer offers Tab only when another question
+  can be answered, and choice shortcuts only while choosing, not while editing a field.
 - **Ctrl-C**, **Ctrl-O**, **Ctrl-L**, and **Ctrl-Z** still stop, open detail, redraw, and suspend.
 
 The dialog can use half the terminal's height, with a nine-row minimum budget when space allows.
