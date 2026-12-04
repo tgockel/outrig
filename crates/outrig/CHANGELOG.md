@@ -19,6 +19,11 @@ without touching each other, from one ensured image. [The container facade besid
 
 ### Added
 
+- `Session::reader()` returns a cloneable `SessionReader` for roster and plan reads while a
+  round runs. Its execution snapshots include occupied slots and an allocation watermark for
+  recovering execution boundaries after event loss. Plan snapshots retain launch names after
+  release (#1112).
+
 - Agents record TODO lists through `runtime.plans`, with awaited, host-acknowledged create,
   add, update, remove, and archive operations. Items have stable ids, statuses, acceptance
   criteria, and inert expected/reported outputs. Bounded per-agent records retain archived

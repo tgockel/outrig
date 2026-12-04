@@ -1102,6 +1102,7 @@ impl State {
 fn plan_snapshot(id: &str, node: &Node) -> crate::harness::PlanSnapshot {
     crate::harness::PlanSnapshot {
         agent: id.into(),
+        name: node.child.as_ref().map(|child| child.name.clone()),
         lifecycle: node.child.as_ref().map(|child| child.life.word().into()),
         revision: node.plans.revision,
         lists: node.plans.lists.values().cloned().collect(),

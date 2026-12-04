@@ -71,6 +71,7 @@ use self::screen::{Screen, Started};
 
 pub(crate) mod approve;
 mod converse;
+mod plans;
 mod output;
 mod screen;
 

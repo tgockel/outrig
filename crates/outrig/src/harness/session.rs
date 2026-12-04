@@ -553,7 +553,16 @@ impl Session {
         self.children.roster()
     }
 
+    /// A cloneable reader of agent records, usable while a round borrows the session.
+    pub fn reader(&self) -> SessionReader {
+        SessionReader {
+            children: self.children.clone(),
+            interpreter: self.interpreter.downgrade(),
+        }
+    }
+
     /// Read every agent with lists, released agents included, from the host's record.
+    /// Use [`Self::reader`] to read the same records while a round runs.
     /// Takes the roster's lock once, consults no event subscription, and awaits no kernel.
     /// Includes archived lists; item statuses are declarations, not observed lifecycle.
     pub fn plans(&self) -> Vec<super::PlanSnapshot> {
@@ -1533,4 +1542,49 @@ pub enum Tasks {
     },
     /// The interpreter did not say: its event loop was not turning.
     CouldNotTell,
+}
+
+/// Read-only access to host agent records while a session round runs.
+/// Reads await no interpreter and do not depend on event delivery.
+#[derive(Clone)]
+pub struct SessionReader {
+    children: Children,
+    interpreter: Interpreter,
+}
+
+/// Outstanding execution boundaries, read without waiting on an interpreter.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ExecutionSnapshot {
+    /// The last allocated execution id, including executions no longer running.
+    /// Queued submission events at or below this id cannot replace this snapshot.
+    pub through: u64,
+    /// Each occupied kernel slot: its agent id and execution id.
+    pub running: Vec<(String, super::event::ExecId)>,
+}
+
+impl SessionReader {
+    /// Execution boundaries at this moment, with a watermark for ignoring stale events.
+    /// Read this before [`Self::plans`] when recovering both after event loss, so
+    /// the plans include writes from any executions already completed here.
+    pub fn executions(&self) -> ExecutionSnapshot {
+        let (through, running) = self.interpreter.execution_snapshot();
+        ExecutionSnapshot {
+            through,
+            running: running
+                .into_iter()
+                .map(|(agent, id)| (agent, id.public()))
+                .collect(),
+        }
+    }
+
+    /// The live roster, as in [`Session::roster`].
+    pub fn roster(&self) -> Roster {
+        self.children.roster()
+    }
+
+    /// Every agent with lists, including released agents, as in [`Session::plans`].
+    pub fn plans(&self) -> Vec<super::PlanSnapshot> {
+        self.children.plans()
+    }
 }

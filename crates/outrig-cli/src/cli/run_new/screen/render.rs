@@ -916,4 +916,47 @@ mod tests {
         assert_eq!(draw_detail(&mut buf, &lines, 50, 0), 7);
         assert_eq!(rows_of(&buf)[1], "line 0");
     }
+
+    #[test]
+    fn plans_wrap_as_inert_subdued_text_above_a_separate_status_row() {
+        let text = "Migration: 1/3 done · implement\n  [!] item \u{1b}[31m **not bold**\n    Reason: waiting\n    Expected: report.txt\n    Reported: actual.txt";
+        let entry = Entry::new(Kind::Note, text);
+        for width in 1..40 {
+            let lines = entry_lines(&entry, width, Theme::plain(), false);
+            let height = lines.len() as u16;
+            let mut buf = Buffer::empty(Rect::new(0, 0, width, height + 2));
+            for (i, line) in lines.iter().enumerate() {
+                assert!(line.width() <= usize::from(width));
+                buf.set_line(0, i as u16, line, width);
+                assert!(
+                    line.style.add_modifier.contains(Modifier::DIM)
+                        || line
+                            .spans
+                            .iter()
+                            .filter(|s| !s.content.is_empty())
+                            .all(|s| s.style.add_modifier.contains(Modifier::DIM))
+                );
+            }
+            let mut footer = Buffer::empty(Rect::new(0, height, width, 2));
+            draw_viewport(
+                &mut footer,
+                &Shown {
+                    text: "doing: implement".into(),
+                    busy: false,
+                },
+                0,
+                "",
+                None,
+                Theme::plain(),
+            );
+            buf.merge(&footer);
+            assert_eq!(buf[(0, height)].symbol(), "d");
+            assert!(
+                buf.content
+                    .iter()
+                    .all(|cell| !cell.symbol().contains('\u{1b}'))
+            );
+            assert!(buf.content.iter().all(|cell| cell.fg == Color::Reset));
+        }
+    }
 }

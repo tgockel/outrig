@@ -3322,3 +3322,118 @@ async fn a_final_invalid_answer_before_eof_is_reported() {
     assert!(status.success(), "{stderr}");
     assert!(stderr.contains("unknown or duplicate choice"), "{stderr}");
 }
+
+/// /plans reads the host records while a round runs, and retains a released
+/// child's declarations. Plain stdout remains the user channel's alone.
+#[tokio::test]
+async fn plans_lists_primary_and_children_in_line_mode_while_python_runs() {
+    let worker: Responder = Arc::new(|request| {
+        if results_in(request) > 0 {
+            return text_reply("ended");
+        }
+        submit(
+            "child_plan",
+            r#"
+await runtime.plans.create("Child list", id="tasks\nforged agent [released]", items=["open child work"])
+await runtime.complete("recorded")
+"#,
+        )
+    });
+    let primary = in_order(vec![
+        submit(
+            "primary_plan",
+            r#"
+import asyncio, os
+await runtime.channels['user'].receive()
+await runtime.plans.create("Primary list", items=["open primary work"])
+first = await runtime.spawn("first worker", prompt="ROLE plan-worker")
+second = await runtime.spawn("second worker", prompt="ROLE plan-worker")
+await first.submit({}, result=str)
+await second.submit({}, result=str)
+await runtime.release([first])
+await runtime.channels['user'].send("plans ready")
+while not os.path.exists('release'):
+    await asyncio.sleep(0.01)
+"#,
+        ),
+        text_reply("plans finished"),
+    ]);
+    let (addr, _requests) =
+        start_routed_mock_http(vec![("ROLE plan-worker", worker), ("", primary)]).await;
+    let repo = repo(addr);
+    let sessions = tempfile::tempdir().unwrap();
+    let mut session = Session::start(repo.path(), sessions.path());
+    session.type_line("go").await;
+    wait_for(&session.stdout, "plans ready", TEST_TIMEOUT).await;
+    session.type_line("/plans").await;
+    wait_for(&session.stderr, "second worker (c2)", STEP_TIMEOUT).await;
+    {
+        let stderr = session.stderr.lock().unwrap();
+        assert!(
+            stderr.contains("primary [primary (owner-driven)]"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("first worker (c1) [released]"), "{stderr}");
+        assert!(!stderr.contains("\nforged agent [released]"), "{stderr}");
+        assert_eq!(
+            stderr
+                .matches("[tasks forged agent [released]; active]")
+                .count(),
+            2,
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.matches("Child list: 0/1 done").count(),
+            2,
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("[ ] open primary work (pending)"),
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.matches("[ ] open child work (pending)").count(),
+            2,
+            "{stderr}"
+        );
+    }
+    std::fs::write(repo.path().join("release"), "").unwrap();
+    wait_for(&session.stderr, "plans finished", STEP_TIMEOUT).await;
+    let (status, stdout, _) = session.exit(true).await;
+    assert!(status.success());
+    assert_eq!(stdout.trim(), "plans ready");
+}
+
+#[tokio::test]
+async fn terminal_plan_writes_coalesce_and_status_updates_immediately() {
+    let (addr, _requests) = start_mock_http(vec![
+        submit(
+            "plan",
+            r#"
+import asyncio, os
+await runtime.channels['user'].receive()
+lst = await runtime.plans.create("Migration", items=["scan"])
+for i in range(4):
+    await lst.update(lst.items[0].id, text="implement change", status="in_progress")
+while not os.path.exists('release'):
+    await asyncio.sleep(0.01)
+"#,
+        ),
+        text_reply("plan finished"),
+    ])
+    .await;
+    let repo = repo(addr);
+    let sessions = tempfile::tempdir().unwrap();
+    let mut terminal = OnTerminal::start(repo.path(), sessions.path());
+    terminal.shows("Ctrl-O detail").await;
+    terminal.press("go\r");
+    terminal.shows("doing: implement change").await;
+    assert!(!terminal.screen().contains("Migration: 0/1 done"));
+    std::fs::write(repo.path().join("release"), "").unwrap();
+    terminal.shows("plan finished").await;
+    let screen = terminal.screen();
+    assert_eq!(screen.matches("Migration: 0/1 done").count(), 1, "{screen}");
+    terminal.press("/quit\r");
+    let (status, screen) = terminal.exit().await;
+    assert!(status.success(), "{screen}");
+}

@@ -94,7 +94,20 @@ async fn plans_writes_are_acknowledged_ordered_and_retained_after_release() {
             assert runtime.plans.view() == before
         "#)),
     ], None).await, Watch::Unwatched, |builder| builder.events(stream.build())).await;
+    let reader = tree.session.reader();
     assert_eq!(round(&mut tree.session, "go").await, "done");
+    assert_eq!(reader.plans(), tree.session.plans());
+    assert_eq!(reader.roster(), tree.session.roster());
+    assert_eq!(
+        reader
+            .plans()
+            .iter()
+            .find(|p| p.agent == "c1")
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("planner")
+    );
     let children = tree.session.children();
     assert!(matches!(stalled.recv().await, Some(Received::Missed(_))));
     assert!(tree.session.plan("unknown").is_none());
@@ -288,4 +301,63 @@ async fn parent_reads_plans_during_execution_on_children_and_instances() {
             }
         }
     }
+}
+
+/// A reader must not borrow the Session or wait for the running Python. A lossy
+/// subscription can recover without the agent doing another write.
+#[tokio::test]
+async fn a_reader_recovers_plans_while_the_round_is_still_running() {
+    let mut stream = crate::events::StreamBuilder::default();
+    let mut stalled = stream.subscribe(1);
+    let mut tree = tree_watched(
+        "OUTRIG_TEST_PLAN_READER",
+        "",
+        super::mock_http::routed(
+            vec![(
+                "",
+                primary_runs(
+                    r#"
+        import asyncio, outrig
+        channel = runtime.channels['user']
+        await channel.receive()
+        lst = await runtime.plans.create("live", items=["first"])
+        for i in range(5):
+            await lst.update(lst.items[0].id, text="latest", status="in_progress")
+        await channel.send("written")
+        await channel.receive()
+    "#,
+                ),
+            )],
+            None,
+        )
+        .await,
+        Watch::Unwatched,
+        |b| b.events(stream.build()),
+    )
+    .await;
+    let reader = tree.session.reader();
+    let user = tree.session.user_channel().unwrap();
+    {
+        let running = round(&mut tree.session, "go");
+        tokio::pin!(running);
+        tokio::select! {
+            ended = &mut running => panic!("round ended before release: {ended}"),
+            message = user.receive() => assert_eq!(message.as_deref(), Some("written")),
+        }
+        assert!(matches!(stalled.recv().await, Some(Received::Missed(_))));
+        let executions = reader.executions();
+        assert_eq!(executions.running.len(), 1);
+        assert_eq!(executions.running[0].0, "primary");
+        assert!(executions.running[0].1.get() <= executions.through);
+        let plans = reader.plans();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].revision, 6);
+        assert_eq!(plans[0].lists[0].items[0].text, "latest");
+        assert_eq!(plans[0].lists[0].items[0].status, "in_progress");
+        assert_eq!(reader.roster().agents[0].id, "primary");
+        user.send("continue").await.unwrap();
+        assert_eq!(running.await, "done");
+    }
+    assert!(reader.executions().running.is_empty());
+    tree.end().await;
 }

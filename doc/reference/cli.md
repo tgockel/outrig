@@ -592,6 +592,23 @@ and the tokens spent. An idle session reads `ready`, or `last round failed` when
 ended last ended on an error, until the next round begins; why it failed is on the error line
 printed into the conversation.
 
+When one of the primary agent's TODO lists changes, a subdued line gives its title, completed
+item count out of the total, and any items now in progress. Writes to the same list within one
+Python execution produce one line at completion, not one per write. Child changes are labeled
+with their launch names and stay in Ctrl-O detail (or inline with `-v`). The status line names
+the primary's in-progress item, truncated to fit. After lost events it re-reads the primary's
+lists from the host record rather than waiting for another change.
+
+`/plans` prints every agent's lists into the conversation, grouped by agent and list. Agent
+headings include launch names and current lifecycle from the roster; a released agent no longer
+in the roster keeps its last recorded lifecycle and name. Release does not complete its open
+items. Item marks are `[ ]` pending, `[>]` in progress, `[x]` completed, `[!]` blocked, and `[-]`
+cancelled. Reasons, criteria, expected outputs, and reported outputs are shown separately.
+Counts are declarations, not measures of effort or verification. Archived lists remain visible.
+The command reads host records when invoked, even while Python runs or after lost events. It
+also works without a terminal as plain lines. Plan text is inert (not Markdown), terminal
+controls cannot style it, and status marks remain readable with `NO_COLOR`.
+
 Execution detail -- each submission's source and what it printed, retries and failovers, and log
 lines -- stays out of the conversation. Ctrl-O opens the transcript, including the thinking blocks,
 in a view of its own, scrolled with the arrow keys, PgUp and PgDn, Home and End, and closed with

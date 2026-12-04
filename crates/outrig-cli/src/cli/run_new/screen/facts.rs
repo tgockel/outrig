@@ -64,6 +64,8 @@ pub(super) enum Phase {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Fact {
     Phase(Phase),
+    /// The first in-progress item in an active primary list, or none.
+    PlanItem(Option<String>),
     AgentStarted {
         model: String,
     },
@@ -228,6 +230,7 @@ fn of_child(child: &str, fact: Fact) -> Option<Fact> {
 
 fn from_payload(payload: &Payload) -> Option<Fact> {
     let fact = match payload {
+        Payload::PlanChanged { .. } => return None,
         Payload::SessionState { state, .. } => Fact::Phase(match state {
             SessionState::Starting => Phase::Starting,
             SessionState::Idle => Phase::Ready,

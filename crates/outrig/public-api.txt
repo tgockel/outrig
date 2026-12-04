@@ -3054,6 +3054,9 @@ pub outrig::harness::EventDelivery::missed: alloc::vec::Vec<u64>
 #[non_exhaustive] pub struct outrig::harness::ExecutionOutcome
 pub outrig::harness::ExecutionOutcome::id: outrig::harness::event::ExecId
 pub outrig::harness::ExecutionOutcome::status: outrig::harness::ExecutionStatus
+#[non_exhaustive] pub struct outrig::harness::ExecutionSnapshot
+pub outrig::harness::ExecutionSnapshot::running: alloc::vec::Vec<(alloc::string::String, outrig::harness::event::ExecId)>
+pub outrig::harness::ExecutionSnapshot::through: u64
 pub struct outrig::harness::Failure(_)
 impl outrig::harness::Failure
 pub fn outrig::harness::Failure::ran_python(&self) -> bool
@@ -3258,6 +3261,7 @@ pub outrig::harness::PlanReportedOutput::note: core::option::Option<alloc::strin
 pub outrig::harness::PlanSnapshot::agent: alloc::string::String
 pub outrig::harness::PlanSnapshot::lifecycle: core::option::Option<alloc::string::String>
 pub outrig::harness::PlanSnapshot::lists: alloc::vec::Vec<outrig::harness::PlanList>
+pub outrig::harness::PlanSnapshot::name: core::option::Option<alloc::string::String>
 pub outrig::harness::PlanSnapshot::revision: u64
 #[non_exhaustive] pub struct outrig::harness::PlanSummary
 pub outrig::harness::PlanSummary::counts: alloc::collections::btree::map::BTreeMap<alloc::string::String, usize>
@@ -3455,6 +3459,7 @@ pub fn outrig::harness::Session::plans(&self) -> alloc::vec::Vec<outrig::harness
 pub async fn outrig::harness::Session::prepare(&self, outrig::harness::PrepareOptions) -> outrig::harness::Fact<outrig::harness::Preparation>
 pub fn outrig::harness::Session::python_version(&self) -> &str
 pub fn outrig::harness::Session::raise_model_request_limit(&self, &str, core::num::nonzero::NonZeroU32) -> core::result::Result<outrig::harness::ModelRequests, outrig::harness::SessionError>
+pub fn outrig::harness::Session::reader(&self) -> outrig::harness::SessionReader
 pub fn outrig::harness::Session::reset_model_requests(&self, &str, core::option::Option<core::num::nonzero::NonZeroU32>) -> core::result::Result<outrig::harness::ModelRequests, outrig::harness::SessionError>
 pub fn outrig::harness::Session::root(&self, outrig::harness::event::AgentInstanceId) -> core::option::Option<outrig::harness::RootHandle>
 pub fn outrig::harness::Session::roster(&self) -> outrig::harness::Roster
@@ -3491,6 +3496,11 @@ pub fn outrig::harness::SessionBuilder::skill_source(self, impl core::convert::I
 pub async fn outrig::harness::SessionBuilder::start(self) -> core::result::Result<outrig::harness::Session, outrig::harness::SessionError>
 pub fn outrig::harness::SessionBuilder::subscribe(&mut self) -> outrig::harness::event::Subscription
 pub fn outrig::harness::SessionBuilder::subscribe_with_capacity(&mut self, usize) -> outrig::harness::event::Subscription
+pub struct outrig::harness::SessionReader
+impl outrig::harness::SessionReader
+pub fn outrig::harness::SessionReader::executions(&self) -> outrig::harness::ExecutionSnapshot
+pub fn outrig::harness::SessionReader::plans(&self) -> alloc::vec::Vec<outrig::harness::PlanSnapshot>
+pub fn outrig::harness::SessionReader::roster(&self) -> outrig::harness::Roster
 #[non_exhaustive] pub struct outrig::harness::Settled
 pub outrig::harness::Settled::channel: alloc::string::String
 pub outrig::harness::Settled::item: core::option::Option<alloc::string::String>

@@ -113,6 +113,7 @@ impl Entry {
     /// What the transcript records of `fact`, if anything.
     pub(super) fn from_fact(fact: &Fact) -> Option<Self> {
         let entry = match fact {
+            Fact::PlanItem(_) => return None,
             Fact::Said(text) => Self::titled(Kind::Thinking, "Thinking", text.clone()),
             Fact::RoundStarted { round } => {
                 Self::titled(Kind::Detail, format!("round {round}"), "")

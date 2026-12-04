@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `run-new` shows coalesced TODO-list changes in the conversation (child changes in detail),
+  the primary's in-progress item in the status line, and `/plans` for every agent's lists and
+  lifecycle. Host reads recover the status after event loss; `/plans` also works in line mode
+  with inert text and distinct expected/reported outputs. Flatten model-chosen list IDs in
+  headings and recover live execution boundaries so event loss does not disable coalescing
+  (#1112).
+
 - `run-new` shutdown reports list each agent's TODO lists with their last revisions and item
   counts by declared status, including plans retained after release (#1111).
 

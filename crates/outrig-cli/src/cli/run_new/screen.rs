@@ -188,6 +188,7 @@ pub(super) struct Screen {
     /// What the children's launches named them, for labeling their events.
     names: Mutex<facts::Names>,
     order: Mutex<order::Order>,
+    plans: Mutex<super::plans::Changes>,
 }
 
 /// A started screen, and what it hands the loop: the lines typed, each
@@ -224,6 +225,7 @@ impl Screen {
             logs: None,
             names: Mutex::default(),
             order: Mutex::default(),
+            plans: Mutex::default(),
         };
         (screen, move || {
             let mut updates = Vec::new();
@@ -282,6 +284,7 @@ impl Screen {
                 logs: Some(logs),
                 names: Mutex::default(),
                 order: Mutex::default(),
+                plans: Mutex::default(),
             },
             typed,
             keys,
@@ -313,8 +316,35 @@ impl Screen {
         self.entry(Kind::Detail, text);
     }
 
+    /// Refresh status from host records after event loss, without replaying summaries.
+    pub(super) fn restore_plans(&self, records: &outrig::harness::SessionReader) {
+        // Read boundaries first so plans cover all writes by executions already ended here.
+        let executions = records.executions();
+        let snapshots = records.plans();
+        let mut plans = lock(&self.plans);
+        plans.restore(
+            &snapshots,
+            executions.through,
+            executions.running.into_iter().map(|(agent, exec)| (agent, exec.get())),
+        );
+        self.say(ToScreen::Fact(Fact::PlanItem(plans.current())));
+    }
+
     /// One of the session's events.
     pub(super) fn event(&self, received: &Received) {
+        {
+            let mut plans = lock(&self.plans);
+            for update in plans.observe(received) {
+                self.say(ToScreen::Fact(Fact::Note {
+                    text: update.text,
+                    inline: update.primary,
+                }));
+            }
+            if matches!(received, Received::Event(event) if matches!(event.payload, outrig::harness::event::Payload::PlanChanged { .. }))
+            {
+                self.say(ToScreen::Fact(Fact::PlanItem(plans.current())));
+            }
+        }
         let fact = {
             let mut names = lock(&self.names);
             names.observe(received);
@@ -1292,6 +1322,7 @@ mod tests {
             logs: None,
             names: Mutex::default(),
             order: Mutex::default(),
+            plans: Mutex::default(),
         };
         // The final reply was already emitted by on_model_turn_finished;
         // ended deliberately has no reply argument to accidentally replay.

@@ -85,6 +85,8 @@ fn pending() -> String {
 pub struct PlanSnapshot {
     /// The agent id used by events and the roster.
     pub agent: String,
+    /// The launch name, retained after release; None for the primary.
+    pub name: Option<String>,
     /// The last observed child lifecycle; None for the primary, as in the roster.
     /// A release never rewrites declared item statuses.
     pub lifecycle: Option<String>,

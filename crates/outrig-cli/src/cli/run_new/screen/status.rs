@@ -1,5 +1,5 @@
 //! The status line: what the session is doing right now, read from its
-//! events.
+//! events and host plan snapshots after gaps.
 //!
 //! Everything here comes from [`Fact`]s, in the order the session published
 //! them, so the line says what the session said and not what the loop
@@ -19,6 +19,7 @@ const ERROR_MAX: usize = 60;
 #[derive(Debug)]
 pub(super) struct Status {
     phase: Phase,
+    plan_item: Option<String>,
     model: Option<String>,
     /// The submission running: since when, and the wait its code is in.
     running: Option<Running>,
@@ -90,6 +91,7 @@ impl Default for Status {
     fn default() -> Self {
         Self {
             phase: Phase::Ready,
+            plan_item: None,
             model: None,
             running: None,
             failed: None,
@@ -106,6 +108,7 @@ impl Status {
     /// Read `fact`. Returns whether the line may have changed.
     pub(super) fn apply(&mut self, fact: &Fact, now: Instant) -> bool {
         match fact {
+            Fact::PlanItem(item) => self.plan_item = item.clone(),
             Fact::Phase(phase) => {
                 self.phase = *phase;
                 // A submission is running only while the session says so.
@@ -228,6 +231,7 @@ impl Status {
             // The gap may have hidden the end of a wait as well as a message;
             // the loop asks the session what is open and restores it.
             Fact::Missed(_) => {
+                self.plan_item = None;
                 self.waiting = None;
                 if let Some(running) = &mut self.running {
                     running.awaiting.clear();
@@ -310,6 +314,9 @@ impl Status {
                     parts.push(format!("still running: {running}"));
                 }
             }
+        }
+        if let Some(item) = &self.plan_item {
+            parts.insert(0, format!("doing: {item}"));
         }
         match self.waiting {
             Some(0) => {}
@@ -827,5 +834,19 @@ mod tests {
         status.apply(&wait(1, "ci_run"), now);
         status.apply(&ended(1), now);
         assert_eq!(status.shown(now).text, "Python running · execution 4 · 0.0s");
+    }
+
+    #[test]
+    fn plan_status_recovers_after_missed_and_clears_when_finished() {
+        let now = Instant::now();
+        let mut status = Status::default();
+        status.apply(&Fact::PlanItem(Some("old item".into())), now);
+        assert!(status.shown(now).text.contains("doing: old item"));
+        status.apply(&Fact::Missed(5), now);
+        assert!(!status.shown(now).text.contains("old item"));
+        status.apply(&Fact::PlanItem(Some("recovered item".into())), now);
+        assert!(status.shown(now).text.contains("doing: recovered item"));
+        status.apply(&Fact::PlanItem(None), now);
+        assert!(!status.shown(now).text.contains("doing:"));
     }
 }

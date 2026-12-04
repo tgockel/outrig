@@ -154,6 +154,7 @@ pub(super) async fn converse(
         view,
         reading: true,
         waits: session.waits(),
+        records: session.reader(),
     };
     let left = drive(
         updates, session, &mut term, typed, interrupts, failures, signals,
@@ -342,8 +343,12 @@ async fn drive(
         &[DIRECTIVE_HELP]
     });
 
+    help.push_str("\n/plans -- show every agent's TODO lists and lifecycle\n");
     help.push_str("\n/answer <id> <numbers and/or text | --decline [reason] | --not-relevant>\n//answer always invokes the built-in, even with an answer skill.\n");
 
+    if let Frontend::Screen(screen) = view {
+        screen.restore_plans(&term.records);
+    }
     let mut round: Option<Round<'_>> = None;
     // Each posted line's answer, and whether it was typed while a round ran.
     let mut acks = FuturesOrdered::new();
@@ -586,6 +591,7 @@ async fn drive(
                             return Ok(None);
                         }
                         ["help"] => term.note(&help),
+                        ["plans"] => term.note(&super::plans::render(&term.records.plans(), &term.records.roster())),
                         // The name follows the slash, and whitespace ends it: the
                         // text the agent is told to take is what comes after.
                         [name, ..] if !raw.starts_with(char::is_whitespace)
@@ -632,7 +638,7 @@ fn read_catalog(shown: &mut Subscription, term: &Terminal<'_>) -> HashSet<String
         }
         term.event(received);
     }
-    for name in ["help", "quit"] {
+    for name in ["help", "quit", "plans"] {
         if skills.remove(name) {
             term.note(&format!(
                 "[outrig] skill {name:?} is not run by /{name}, which is run-new's own command; \
@@ -768,6 +774,7 @@ struct Terminal<'a> {
     /// What lists the waits the session's agents are in, for the screen
     /// after a gap in the events.
     waits: Waits,
+    records: outrig::harness::SessionReader,
 }
 
 /// A place for one of the agent's messages, in whichever frontend shows it.
@@ -856,6 +863,7 @@ impl Terminal<'_> {
                 // open now is read back, which only the screen shows.
                 if let Received::Missed(_) = received {
                     screen.waiting(self.waits.open());
+                    screen.restore_plans(&self.records);
                 }
                 return;
             }

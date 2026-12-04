@@ -1155,11 +1155,18 @@ impl Interpreter {
 
     /// Executions holding a kernel slot now, read under the same lock that changes them.
     pub(crate) fn occupied_slots(&self) -> Vec<(String, ExecId)> {
-        lock(&self.table)
+        self.execution_snapshot().1
+    }
+
+    /// Slots and the last allocated execution id, from one hold of the table lock.
+    pub(crate) fn execution_snapshot(&self) -> (u64, Vec<(String, ExecId)>) {
+        let table = lock(&self.table);
+        let running = table
             .kernels
             .iter()
             .filter_map(|(agent, kernel)| Some((agent.to_string(), kernel.slot.as_ref()?.id)))
-            .collect()
+            .collect();
+        (table.last_id, running)
     }
 
     /// Hand each line a kernel sends about child agents to `lines`, from now

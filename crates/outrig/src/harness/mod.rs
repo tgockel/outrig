@@ -142,7 +142,9 @@ pub use self::services::{
     CallContext, MethodDescription, Service, ServiceDescription, ServiceError,
     ServiceErrorCategory, ServiceFuture, ServicePolicy,
 };
-pub use self::session::{Closer, RoundEnd, RoundOutcome, Session, StillRunning, Tasks};
+pub use self::session::{
+    Closer, ExecutionSnapshot, RoundEnd, RoundOutcome, Session, SessionReader, StillRunning, Tasks,
+};
 pub use self::skills::{DirectorySource, SkillFile, SkillSource};
 pub use self::stop::{
     AgentState, FailureClass, ModelRequests, RoundFacts, RoundSend, RoundStop, Status,
