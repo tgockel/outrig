@@ -5104,7 +5104,7 @@ class Runtime:
 
     # These and nothing else. The agent reads a runtime and never adds to one, and without this
     # `help(runtime)` spends a tenth of its bound on `__dict__` and `__weakref__`.
-    __slots__ = ("_channels", "_held", "_history", "_context", "_kernel", "_continuation")
+    __slots__ = ("_channels", "_held", "_history", "_context", "_kernel", "_continuation", "_plans")
 
     MessageAvailable = MessageAvailable
 
@@ -5119,6 +5119,7 @@ class Runtime:
         runtime._context = context
         runtime._kernel = kernel
         runtime._continuation = _Continuation(kernel)
+        runtime._plans = kernel.plans
         return runtime
 
     def __getattr__(self, name):
@@ -5135,6 +5136,11 @@ class Runtime:
                 "`await d.reply(value)`, or end it with `await d.fail(message)`"
             )
         raise AttributeError(f"'runtime' has no attribute {name!r}")
+
+    @property
+    def plans(self):
+        """Agent-owned TODO lists; see help(runtime.plans) for awaited writes and bounds."""
+        return self._plans
 
     @property
     def continuation(self):
@@ -7396,6 +7402,17 @@ class Kernel:
         self.globals["__builtins__"] = builtins
         self.globals["asyncio"] = asyncio
         self.history = History()
+        # Plans belong to the kernel, not a runtime wrapper: adoption rebuilds that wrapper,
+        # and references retained by a root's constructor must share the cache and write lock.
+        from outrig._plans import Plans
+        def plan_writable():
+            if self.ended:
+                raise RuntimeError("this agent was released; its plans are read-only")
+            calling = _CURRENT.get()
+            if calling is not None and calling.kernel is not self:
+                raise TypeError("only the owning agent writes its runtime.plans")
+            _refuse_closing()
+        self.plans = Plans(self, lambda: next(_ids), plan_writable)
         self._equip()
         sys.modules[self.module.__name__] = self.module
         # Names bound at boot are infrastructure, not the model's work. Hidden by identity, so a
@@ -9634,6 +9651,7 @@ _ROUTES = {
     "interrupt": lambda kernel, request_id, message: kernel.interrupt(
         request_id, message.get("runaway") is True
     ),
+    "plan.written": _answer_ask,
     "spawned": _answer_ask,
     "released": _answer_ask,
     "sent": _answer_ask,

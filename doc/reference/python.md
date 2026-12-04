@@ -49,6 +49,10 @@ error, and an `outrig.McpError` saying whether a call that failed reached the se
 `NotDispatched`, `MayHaveDispatched` or `ResponseReceived`: see `help(outrig.McpService)`,
 `help(outrig.McpResult)` and `help(outrig.McpError)`.
 
+An agent records TODO lists with `runtime.plans`; `outrig.Item`, `outrig.ExpectedOutput` and
+`outrig.ReportedOutput` declare their items and inert deliverables. See `help(runtime.plans)`;
+these records assert progress without checking files, criteria, or request completion.
+
 `outrig.skills` reaches the session's skills, whose code imports as `outrig_skills.<name>`: see
 `help(outrig.skills)`.
 
@@ -646,6 +650,241 @@ Ask one of your request children's channels, passing its outcome back.
 for example `expert.channels['questions']`. A reply must satisfy the original question;
 cancellation and release keep their typed errors across relays. A failure or invalid
 reply fails the original handle.
+
+## Agent plans
+
+Agent-owned TODO lists, available as `runtime.plans` only in kernels.
+
+### `outrig.Item`
+
+```python
+@dataclass(frozen=True)
+class Item:
+    text: str
+    status: str = 'pending'
+    description: str | None = None
+    reason: str | None = None
+    criteria: tuple[str, ...] = ()
+    expected: tuple[ExpectedOutput, ...] = ()
+    reported: tuple[ReportedOutput, ...] = ()
+    id: str = ''
+    revision: int = 0
+```
+
+An item declaration, or the immutable item a host-acknowledged write returns.
+
+A string is shorthand for Item(text). Status is pending, in_progress, completed, blocked
+or cancelled; the last two require a nonblank reason. Every transition is allowed, including
+reopening. Several items may be in_progress. Text never identifies an item; duplicate texts
+are distinct. The host assigns id and revision (the list revision at this item's last write).
+
+description, criteria, expected and reported are inert text, never checked or fetched.
+Expected strings mean descriptions; reported strings mean locations. Outputs can instead
+be ExpectedOutput and ReportedOutput values. id and revision cannot be supplied on add.
+
+### `outrig.ExpectedOutput`
+
+```python
+@dataclass(frozen=True)
+class ExpectedOutput:
+    description: str
+    location: str | None = None
+```
+
+An inert description and optional location of an item's expected output.
+
+Locations are text, not capabilities. OutRig never opens or checks them.
+
+### `outrig.ReportedOutput`
+
+```python
+@dataclass(frozen=True)
+class ReportedOutput:
+    location: str
+    note: str | None = None
+    expected: int | None = None
+```
+
+An inert location and optional note the agent reports leaving.
+
+expected is a zero-based index into this item's expected outputs, or None for an
+unassociated output. Replacing expected outputs must preserve or update these indices.
+Nothing verifies the location or settles a request when an item completes.
+
+### `Plans`
+
+```python
+class Plans: ...
+```
+
+This agent's TODO lists, backed by the host's session tree record.
+
+await runtime.plans.create("migration", items=["scan", "patch", "verify"]) creates a list;
+runtime.plans[id] retrieves its live handle; view() reads active immutable snapshots without
+a round trip. A child starts empty. Released agents' records stay frozen on the host.
+
+create(title, id=None, items=()) returns a live Plan handle. Strings are pending items;
+Item values add description, criteria, expected and reported outputs. On a handle lst:
+  await lst.add(item, before=item_id) inserts before an id (omitting before appends),
+  returning the assigned immutable Item;
+  await lst.update(item_id, text="new", status="completed") patches only named fields,
+  returning the new immutable Item with the list revision at that write;
+  await lst.remove(item_id) removes by id, returning the resulting PlanView;
+  await lst.archive() makes it permanently read-only, returning the final PlanView.
+lst.items, .title, .state and .revision read its latest acknowledged state. Item ids never
+match by text; duplicates are distinct and rewording preserves identity. Status is exactly
+pending, in_progress, completed, blocked or cancelled, without aliases. Blocked/cancelled
+need a nonblank reason. Every transition is allowed, including reopening; several items
+may be in_progress. Finishing all items does not archive the list. See help(lst) for details.
+
+Only the owning kernel writes. Writes are serialized even across threads; the host checks
+and acknowledges each write with ids and revisions. Refusals raise ValueError and change
+neither copy nor revision. A missing host answer raises as other kernel asks do, leaving
+the copy unchanged. Cancellation does not undo a write already sent: its acknowledgment
+still updates the copy. There is no whole-list replace. Outputs and criteria are inert;
+completed is the agent's assertion and settles nothing.
+
+Bounds (also checked by the host): 8 active lists; 64 items/list; 512 characters of item
+text or title; 1 KiB UTF-8 each for description, reason, and criteria combined; 8 expected
+plus reported outputs/item, 512 characters each (description/location or location/note
+combined); 64 KiB serialized UTF-8/list; 512 KiB serialized archived lists/agent. List ids
+are nonempty and at most 512 UTF-8 bytes. Archived ids and removed item ids are never reused.
+
+#### `Plans.view`
+
+```python
+def view(self): ...
+```
+
+Return PlansView(revision, lists), active snapshots in id order, with no host call.
+
+#### `Plans.create`
+
+```python
+async def create(self, title, *, id=None, items=()): ...
+```
+
+Create a list with initial string/Item values; return its Plan handle.
+
+Supply a unique id or let the host generate one. A taken id is refused even if archived;
+create never returns an existing list. The host assigns revision 1 and ordered item ids.
+
+### `Plan`
+
+```python
+class Plan: ...
+```
+
+A live handle to one list, including after archival. Reads use the acknowledged copy.
+
+id is never reused. items is an immutable ordered tuple; previously read items and views
+stay unchanged. Finishing every item does not archive the list. All writes are awaited.
+
+#### `Plan.id`
+
+```python
+@property
+def id(self): ...
+```
+
+The list's permanent id.
+
+#### `Plan.title`
+
+```python
+@property
+def title(self): ...
+```
+
+The list's title.
+
+#### `Plan.state`
+
+```python
+@property
+def state(self): ...
+```
+
+active or archived; archived lists remain readable and cannot be changed.
+
+#### `Plan.revision`
+
+```python
+@property
+def revision(self): ...
+```
+
+The host's last acknowledged revision of this list.
+
+#### `Plan.items`
+
+```python
+@property
+def items(self): ...
+```
+
+The ordered immutable items last acknowledged by the host, with ids and revisions.
+
+#### `Plan.add`
+
+```python
+async def add(self, item, *, before=None): ...
+```
+
+Add a string or Item at the end, or before the given item id. Return the assigned Item.
+
+#### `Plan.update`
+
+```python
+async def update(self, item_id, **changes): ...
+```
+
+Patch an item by id and return its new Item. Omitted fields stay unchanged.
+
+Fields are text, status, description, reason, criteria, expected and reported. Sequences
+replace their field, not the whole list. Use None to clear description or reason, and
+[] to clear a sequence. Any status transition is allowed; blocked/cancelled need a reason.
+
+#### `Plan.remove`
+
+```python
+async def remove(self, item_id): ...
+```
+
+Remove an item by id and return the resulting PlanView. Its id is never reused.
+
+#### `Plan.archive`
+
+```python
+async def archive(self): ...
+```
+
+Make this list permanently read-only, returning its final PlanView. No delete/unarchive.
+
+### `PlanView`
+
+```python
+@dataclass(frozen=True)
+class PlanView:
+    id: str
+    title: str
+    state: str
+    revision: int
+    items: tuple[Item, ...]
+```
+
+An immutable host-acknowledged list snapshot: id, title, state, items and revision.
+
+### `PlansView`
+
+```python
+@dataclass(frozen=True)
+class PlansView:
+    revision: int
+    lists: tuple[PlanView, ...]
+```
+
+Active list snapshots as of one agent-wide write revision, not the child roster sequence.
 
 ## Answering questions
 

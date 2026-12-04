@@ -821,3 +821,47 @@ must finish naturally, and at least one must cover the final revision. Otherwise
 remains null even if the model replied normally, and explicit reuse opens another review. A result
 is a snapshot, not a lease: later mutation invalidates it, and a capture must match the current
 revision after establishing its cut.
+
+## Agent TODO lists
+
+`runtime.plans` records the owning agent's intent, not verified progress. A child starts with no
+lists; the host retains each agent's records after release. For the full model, operations, and
+bounds, use `help(runtime.plans)` or the [Python reference](../reference/python.md#agent-plans).
+
+```python
+import outrig
+
+migration = await runtime.plans.create("migration", id="migration", items=["scan", "patch"])
+scan, patch = migration.items
+await migration.update(scan.id, status="completed")
+await migration.update(patch.id, status="blocked", reason="needs the staging token")
+report = await migration.add(outrig.Item(
+    "write the report",
+    expected=[outrig.ExpectedOutput("review findings", "reports/findings.md")],
+))
+await migration.update(report.id, status="completed", reported=[
+    outrig.ReportedOutput("reports/findings.md", expected=0),
+])
+current = runtime.plans.view()
+await migration.archive()
+assert runtime.plans["migration"].state == "archived"
+```
+
+A list has its own revision. `view()` returns immutable active-list snapshots and an agent-wide
+write revision, not the roster sequence. Reads use the last host-acknowledged copy without a host
+call. All writes are awaited, validated on both sides, and refused atomically with `ValueError`.
+Concurrent writes from the same kernel are serialized. Previously read snapshots do not change.
+`create` returns a live list handle; `add` and `update` return immutable items with their assigned
+ids and revision; `remove` and `archive` return the resulting immutable list snapshot.
+
+Items are identified only by id, never by text. Statuses are `pending`, `in_progress`, `completed`,
+`blocked`, and `cancelled`; the last two need a reason. Any transition is allowed, including
+reopening an item, and more than one item can be in progress. Finishing every item does not archive
+its list. Archival is permanent and read-only; list ids and removed item ids are never reused.
+There is no whole-list replacement.
+
+Criteria and outputs are inert text. An expected output describes a deliverable and optionally its
+location; a reported output names a location and optionally a note and the zero-based expected
+output index it answers. OutRig never opens or verifies a location or checks a criterion.
+Completing an item settles no request. Plans are not automatically sent to the model, emitted as
+events, or exposed through parent/owner reads.

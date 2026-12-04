@@ -74,6 +74,7 @@ pub(super) const PROGRAM: &str = "outrig/_interpreter.py";
 /// source for a kernel and for a program on the host.
 const PACKAGE: &[(&str, &str)] = &[
     ("outrig/__init__.py", include_str!("outrig/__init__.py")),
+    ("outrig/_plans.py", include_str!("outrig/_plans.py")),
     ("outrig/_agents.py", include_str!("outrig/_agents.py")),
     ("outrig/_questions.py", include_str!("outrig/_questions.py")),
     ("outrig/_host.py", include_str!("outrig/_host.py")),

@@ -33,6 +33,7 @@ mod history;
 mod instructions;
 pub(crate) mod ledger;
 pub(crate) mod orientation;
+mod plans;
 mod primary;
 pub(crate) mod request_limit;
 mod resolve;
@@ -700,3 +701,6 @@ mod limit_tests;
 #[cfg(test)]
 #[path = "selection_tests.rs"]
 mod selection_tests;
+
+#[cfg(test)]
+mod plans_tests;

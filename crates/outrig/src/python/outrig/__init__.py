@@ -35,11 +35,16 @@ error, and an `outrig.McpError` saying whether a call that failed reached the se
 `NotDispatched`, `MayHaveDispatched` or `ResponseReceived`: see `help(outrig.McpService)`,
 `help(outrig.McpResult)` and `help(outrig.McpError)`.
 
+An agent records TODO lists with `runtime.plans`; `outrig.Item`, `outrig.ExpectedOutput` and
+`outrig.ReportedOutput` declare their items and inert deliverables. See `help(runtime.plans)`;
+these records assert progress without checking files, criteria, or request completion.
+
 `outrig.skills` reaches the session's skills, whose code imports as `outrig_skills.<name>`: see
 `help(outrig.skills)`.
 """
 
 from . import schema, skills
+from ._plans import Item, ExpectedOutput, ReportedOutput
 from ._questions import Question, Choice, Answer, QuestionContext, QuestionReference
 from ._agents import (
     Agent,
@@ -93,6 +98,7 @@ from ._mcp import (
 from ._services import Service, ServiceError, ServiceMethod
 
 __all__ = [
+    "Item", "ExpectedOutput", "ReportedOutput",
     "Question", "Choice", "Answer", "QuestionContext", "QuestionReference",
     "schema",
     "skills",

@@ -92,6 +92,13 @@ SECTIONS = [
         ["QuestionEndpoint", "QuestionDelivery"],
     ),
     (
+        "Agent plans",
+        "Agent-owned TODO lists, available as `runtime.plans` only in kernels.",
+        "_plans.py",
+        ["outrig.Item", "outrig.ExpectedOutput", "outrig.ReportedOutput",
+         "Plans", "Plan", "PlanView", "PlansView"],
+    ),
+    (
         "Answering questions",
         "A host program reads `session.questions` independently of its events and explicitly "
         "answers, declines, or cancels each question. A normal message never answers one.",
@@ -237,7 +244,7 @@ KERNEL_ONLY = {
 }
 
 # Never constructed by a program; their constructors take internals.
-HIDDEN_CONSTRUCTORS = {"Handle", "Schema"}
+HIDDEN_CONSTRUCTORS = {"Plans", "Plan", "Handle", "Schema"}
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 

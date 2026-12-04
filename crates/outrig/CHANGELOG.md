@@ -19,6 +19,12 @@ without touching each other, from one ensured image. [The container facade besid
 
 ### Added
 
+- Agents record TODO lists through `runtime.plans`, with awaited, host-acknowledged create,
+  add, update, remove, and archive operations. Items have stable ids, statuses, acceptance
+  criteria, and inert expected/reported outputs. Bounded per-agent records retain archived
+  lists and released agents' lists; reads use immutable acknowledged snapshots. Child agents
+  start empty. Plans do not yet feed prompts, events, or owner/parent displays (#1109).
+
 - Host producers can retain bounded, agent-local state beside history. Calls carry each accepted
   revision through cuts and candidate changes without rewriting earlier request prefixes;
   `model.call` manifests and conversation exports record instance positions and revisions.

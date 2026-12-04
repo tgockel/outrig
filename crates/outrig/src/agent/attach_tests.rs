@@ -265,7 +265,7 @@ async fn a_conversation_exported_and_attached_reads_as_it_did() {
             Style::Messages
                 .submit("t1", &writes)
                 .with_redacted("sealed")
-                .with_reasoning("plan"),
+                .with_reasoning("provider-only-thought"),
             // The head fails once, and the call moves to the Chat Completions model.
             Style::Messages.failure(503),
             Style::ChatCompletions
@@ -355,7 +355,7 @@ async fn a_conversation_exported_and_attached_reads_as_it_did() {
     );
     let to_gpt = &requests[2];
     assert!(
-        !to_gpt.body.to_string().contains("plan"),
+        !to_gpt.body.to_string().contains("provider-only-thought"),
         "{:#}",
         to_gpt.body
     );
@@ -725,7 +725,7 @@ async fn a_sticky_move_across_providers_leaves_out_what_the_next_cannot_take() {
         vec![
             Style::Messages
                 .submit("t1", "print('one')")
-                .with_reasoning("plan"),
+                .with_reasoning("provider-only-thought"),
             Style::Messages.failure(503),
             Style::ChatCompletions.text("moved"),
             Style::ChatCompletions.text("stayed"),
@@ -763,7 +763,12 @@ async fn a_sticky_move_across_providers_leaves_out_what_the_next_cannot_take() {
         .collect();
     assert_eq!(to_gpt.len(), 2, "{to_gpt:#?}");
     assert!(to_gpt.iter().all(|call| call["left_out"] == left_out));
-    assert!(!requests[2].body.to_string().contains("plan"));
+    assert!(
+        !requests[2]
+            .body
+            .to_string()
+            .contains("provider-only-thought")
+    );
     assert_eq!(tool_result(&requests[2], "t1"), "one\n");
     assert_eq!(
         of_kind(&events, "model.selection.moved"),

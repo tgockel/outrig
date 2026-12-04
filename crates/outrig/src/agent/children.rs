@@ -223,6 +223,7 @@ struct Owned {
 }
 
 struct Node {
+    plans: super::plans::Plans,
     parent: Option<String>,
     depth: u32,
     /// The model it runs on, as named, which a child it launches runs on
@@ -609,6 +610,13 @@ impl Children {
         self.0.injected.push(brief);
     }
 
+    #[cfg(test)]
+    pub(super) fn plan_record(&self, agent: &str) -> Value {
+        let state = self.0.state.lock().expect("state lock");
+        let plans = &state.agents[agent].plans;
+        json!({"revision": plans.revision, "lists": plans.lists.values().collect::<Vec<_>>()})
+    }
+
     /// `agent` is a root of the tree, at `depth`, running on `model` as named,
     /// spending through `slot` and holding its conversation in `history`: the
     /// primary agent, at 1.
@@ -623,6 +631,7 @@ impl Children {
         lock(&self.0.state).agents.insert(
             agent.to_string(),
             Node {
+                plans: crate::agent::plans::Plans::default(),
                 parent: None,
                 depth,
                 model: model.to_string(),
@@ -1172,6 +1181,28 @@ impl Inner {
                     tasks.push(task);
                 }
             }
+            "agent.plan" => {
+                let result = {
+                    let mut state = self.state();
+                    if agent == OWNER || state.closed.is_some() || state.released(agent) {
+                        Err("the agent is released or the session is closing".to_string())
+                    } else {
+                        state
+                            .agents
+                            .get_mut(agent)
+                            .ok_or_else(|| "unknown agent".to_string())
+                            .and_then(|node| node.plans.write(&line))
+                    }
+                };
+                let mut answer = match result {
+                    Ok(answer) => answer,
+                    Err(error) => json!({"error": error}),
+                };
+                answer["t"] = json!("plan.written");
+                answer["agent"] = json!(agent);
+                answer["id"] = line["id"].clone();
+                self.answer(agent, answer);
+            }
             "agent.request" => self.requested(agent, &line),
             "agent.question.escalated" | "agent.question.forwarded" => {
                 self.question_hop(agent, &kind, &line);
@@ -1356,6 +1387,7 @@ impl Inner {
             state.agents.insert(
                 id.clone(),
                 Node {
+                    plans: crate::agent::plans::Plans::default(),
                     parent: Some(parent.to_string()),
                     depth,
                     model: model.clone(),
@@ -3114,6 +3146,7 @@ mod tests {
         state.agents.insert(
             id.to_string(),
             Node {
+                plans: crate::agent::plans::Plans::default(),
                 parent: parent.map(str::to_string),
                 depth,
                 model: "fast".to_string(),

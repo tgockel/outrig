@@ -68,6 +68,10 @@ const QUESTIONS: &str = "For a decision, prefer `h = runtime.ask(outrig.Question
     child's result when that child might ask you something. Cancel at the originating handle \
     to withdraw every hop.\n\n";
 
+/// The declaration API, not automatic prompt state or a completion mechanism.
+const PLANS: &str = "`runtime.plans` records your TODO lists with statuses and expected/reported \
+    outputs; see `help(runtime.plans)`.\n\n";
+
 /// What every agent is told first: how it acts.
 const ACT: &str = "You act on this project by writing Python. Your one tool, `submit_python`, runs \
                    code in a persistent interpreter inside the project's container; it is the \
@@ -265,6 +269,7 @@ pub(crate) fn preamble(
          network calls.\n\n",
     );
     text.push_str(QUESTIONS);
+    text.push_str(PLANS);
     if !holdings.channels.is_empty() {
         text.push_str(&externals(holdings.channels, !holdings.skills.is_empty()));
     }
@@ -514,6 +519,7 @@ pub(crate) fn child_preamble(
         text.push_str(&externals(external, directive));
     }
     text.push_str(QUESTIONS);
+    text.push_str(PLANS);
     let messages = announcing(external);
     // An inbound request channel of the session's owner brings requests, held to the same rule.
     let asked = external
@@ -1442,6 +1448,8 @@ mod tests {
         for brief in [ChildBrief::Work, ChildBrief::Request(&[])] {
             let text = preamble(&brief, &[]);
             assert!(!text.contains("channels[\"user\"]"), "{text}");
+            assert!(text.contains("`runtime.plans`"), "{text}");
+            assert!(text.contains("`help(runtime.plans)`"), "{text}");
         }
     }
 

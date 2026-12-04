@@ -50,6 +50,20 @@ class Verdict:
     ok: bool
 
 
+class Planner(outrig.Agent):
+    """ROLE root-planner."""
+
+    def __init__(self):
+        super().__init__()
+        self.saved_runtime = outrig.runtime._kernel.runtime
+        self.saved_plans = outrig.runtime.plans
+
+    @outrig.agent
+    async def inspect(self, question: str) -> str:
+        """Inspect the plans retained by the constructor."""
+        ...
+
+
 class Reviewer(outrig.Agent):
     """ROLE reviewer. You review the files your facilities reach."""
 
@@ -2581,4 +2595,63 @@ async fn stopped_root_preparation_is_not_a_completed_review() {
         );
     }
     tree.end().await;
+}
+
+/// Root adoption rebuilds the runtime wrapper, not the kernel's plans cache or write lock.
+#[tokio::test]
+async fn a_roots_constructor_retains_the_same_plans_across_adoption() {
+    let (tree, _app) = owned(
+        "OUTRIG_TEST_ROOT_PLANS_ADOPTION",
+        "",
+        vec![(
+            "ROLE root-planner",
+            reviewing(&py(r#"
+            import json
+            d = await runtime.channels['inspect'].receive()
+            saved = self.saved_plans
+            lst = await saved.create("migration", id="migration", items=["scan"])
+            result = {"same": saved is runtime.plans,
+                      "retained_runtime": self.saved_runtime.plans is runtime.plans,
+                      "revisions": [saved.view().revision, runtime.plans.view().revision],
+                      "visible": [x.id for x in runtime.plans.view().lists]}
+            if saved is runtime.plans:
+                def add(plans, text):
+                    async def write():
+                        return (await plans["migration"].add(text)).revision
+                    return asyncio.run(write())
+                revisions = await asyncio.gather(asyncio.to_thread(add, saved, "patch"),
+                    asyncio.to_thread(add, runtime.plans, "verify"))
+                result["writes"] = sorted(revisions)
+                result["final_revision"] = runtime.plans.view().revision
+                result["items"] = sorted(item.text for item in lst.items)
+                result["same_snapshot"] = saved.view() == runtime.plans.view()
+            await d.reply(json.dumps(result))
+        "#)),
+        )],
+        |builder| builder,
+    )
+    .await;
+    let root = within(
+        tree.session
+            .construct(ConstructSpec::new("review.agents:Planner", "fast")),
+    )
+    .await
+    .expect("root");
+    within(root.ready()).await.expect("ready");
+    let request = root.request("inspect", json!("plans")).expect("sent");
+    let reply = within(request.outcome()).await.expect("answered");
+    let text: String = serde_json::from_str(&reply).expect("string reply");
+    let result: serde_json::Value = serde_json::from_str(&text).expect("plan facts");
+    let host = tree.session.children().plan_record(&agent_of(&root));
+    tree.end().await;
+    assert_eq!(
+        result,
+        json!({
+            "same": true, "retained_runtime": true, "revisions": [1, 1],
+            "visible": ["migration"], "writes": [2, 3], "final_revision": 3,
+            "items": ["patch", "scan", "verify"], "same_snapshot": true,
+        })
+    );
+    assert_eq!(host["revision"], result["final_revision"]);
+    assert_eq!(host["lists"][0]["items"].as_array().unwrap().len(), 3);
 }

@@ -9455,3 +9455,99 @@ except outrig.{error} as e:
         }
     }
 }
+
+/// Plans read only acknowledged replies, and preflight failures never send a host request.
+#[test]
+fn plans_help_preflight_and_refused_host_writes() {
+    let mut k = Interpreter::start();
+    let help = k.output(1, "help(runtime.plans)");
+    for text in [
+        "create",
+        "view",
+        "512 KiB",
+        "blocked",
+        "in_progress",
+        "host",
+        "inert",
+    ] {
+        assert!(help.contains(text), "{text}: {help}");
+    }
+    assert!(!help.contains("[help cut at"), "{help}");
+    let output = k.output(
+        2,
+        &py(r#"
+        import outrig
+        assert runtime.plans.view().revision == 0
+        async def refused(operation):
+            before = runtime.plans.view()
+            try:
+                await operation()
+                raise AssertionError("expected refusal")
+            except (ValueError, TypeError):
+                assert runtime.plans.view() == before
+        for item in [outrig.Item("x" * 513), outrig.Item("x", status="done"),
+                     outrig.Item("x", status="blocked"), outrig.Item("x", status="cancelled"),
+                     outrig.Item("x", description="é" * 513),
+                     outrig.Item("x", reason="x" * 1025),
+                     outrig.Item("x", criteria=["x" * 600, "x" * 425]),
+                     outrig.Item("x", expected=["x"] * 9),
+                     outrig.Item("x", expected=["x" * 513]),
+                     outrig.Item("x", reported=[outrig.ReportedOutput("x", expected=0)]),
+                     outrig.Item("x", id="mine")]:
+            await refused(lambda: runtime.plans.create("invalid", items=[item]))
+        await refused(lambda: runtime.plans.create("x", id=""))
+        await refused(lambda: runtime.plans.create("x", id="é" * 257))
+        await refused(lambda: runtime.plans.create("x" * 513))
+        await refused(lambda: runtime.plans.create("x", items=["x"] * 65))
+        await refused(lambda: runtime.plans.create("x", items=[outrig.Item("x" * 512,
+            description="x" * 1024, reason="x" * 1024, criteria=["x" * 1024])] * 64))
+        _CURRENT = runtime.plans._check_owner.__globals__["_CURRENT"]
+        import types
+        token = _CURRENT.set(types.SimpleNamespace(kernel=object()))
+        try:
+            try:
+                await runtime.plans.create("wrong owner")
+                assert False
+            except TypeError as error:
+                assert "owning agent" in str(error)
+        finally:
+            _CURRENT.reset(token)
+        runtime._kernel.ended = True
+        try:
+            try:
+                await runtime.plans.create("released")
+                assert False
+            except RuntimeError as error:
+                assert "released" in str(error)
+        finally:
+            runtime._kernel.ended = False
+        print("preflight ok")
+    "#),
+    );
+    assert_eq!(output, "preflight ok\n");
+    k.send(json!({"t":"exec", "agent":PRIMARY, "id":3,
+        "src":"await refused(lambda: runtime.plans.create('host refusal'))"}));
+    let request = k.recv();
+    assert_eq!(request["t"], "agent.plan");
+    k.send(
+        json!({"t":"plan.written", "agent":PRIMARY, "id":request["id"], "error":"host refused"}),
+    );
+    let result = k.recv();
+    assert_eq!(result["status"], "ok", "{result}");
+    assert_eq!(
+        k.output(
+            4,
+            "print(runtime.plans.view().revision, runtime.plans.view().lists)"
+        ),
+        "0 ()\n"
+    );
+    k.open("c99");
+    assert_eq!(
+        k.output_in(
+            "c99",
+            5,
+            "print(runtime.plans.view().revision, runtime.plans.view().lists)"
+        ),
+        "0 ()\n"
+    );
+}
