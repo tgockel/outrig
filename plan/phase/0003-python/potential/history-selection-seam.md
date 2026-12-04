@@ -4,10 +4,11 @@
 
 One selector. The view is chosen as `history.md` describes -- the first rounds, the recent
 rounds and the promotions, filled against the token budget in a fixed priority order -- and is
-sent through `RequestPatch.history` on every model call, from `OutrigPromptHook` ("The mechanism
-exists"). The selector has no name and no version, and it is not separable from the code that
-owns the store, the round and the per-call manifest. An experiment that wants a different
-selection edits that code.
+assembled for each candidate by `View for History` in `failover.rs`. The round hook commits
+what the call answers and clears rig's history through `RequestPatch.history`; the chain then
+assembles each candidate's view. The selector has no name and no version, and it is not separable
+from the code that owns the store, the round and the per-call manifest. An experiment that wants a
+different selection edits that code.
 
 ## Alternative
 
@@ -17,7 +18,9 @@ strategy returns the ordered list of turn ids the call carries. Everything aroun
 The store stays append-only and host-authoritative, a call and its result stay paired in one
 turn, effect ownership stays with the round, usage accounting stays as it is, and the per-call
 manifest records the strategy's name and version beside the ids it chose. The shipped window is
-the first strategy; `active-intent-record.md` would be the second.
+the first strategy. Retained blocks sit outside what a selector chooses: the registry guarantees
+the current producer state, reserves its room before optional turns, and records each instance
+with the prompt that carried it. An active-intent record would be a producer, not a selector.
 
 The seam is narrow on purpose. General scheduler plugins and a second public action front end are
 not part of it.
@@ -38,5 +41,5 @@ change outside the seam, the seam is in the wrong place.
 
 ## When
 
-With the intent record, which is the first selector that would use it. A seam with one
-implementation adds a name and no capability, so nothing before then needs it.
+When an experiment needs a second turn selector. An intent record can use retained blocks
+without changing selection; a seam with one implementation adds a name and no capability.

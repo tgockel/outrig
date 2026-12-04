@@ -2250,6 +2250,7 @@ pub outrig::harness::event::ModelCall::evicted: alloc::vec::Vec<outrig::harness:
 pub outrig::harness::event::ModelCall::left_out: alloc::vec::Vec<outrig::harness::event::LeftOut>
 pub outrig::harness::event::ModelCall::opening: core::option::Option<alloc::boxed::Box<outrig::harness::history::Message>>
 pub outrig::harness::event::ModelCall::refused: alloc::vec::Vec<outrig::harness::event::RefusedTurn>
+pub outrig::harness::event::ModelCall::retained: alloc::vec::Vec<outrig::harness::event::RetainedInstance>
 pub outrig::harness::event::ModelCall::round: u32
 pub outrig::harness::event::ModelCall::withheld: alloc::vec::Vec<outrig::harness::event::Chosen>
 #[non_exhaustive] pub struct outrig::harness::event::OmittedCount
@@ -2266,6 +2267,15 @@ impl outrig::harness::event::RequestId
 pub fn outrig::harness::event::RequestId::get(self) -> u64
 impl core::fmt::Display for outrig::harness::event::RequestId
 pub fn outrig::harness::event::RequestId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub struct outrig::harness::event::RetainedInstance
+pub outrig::harness::event::RetainedInstance::appended: bool
+pub outrig::harness::event::RetainedInstance::key: alloc::string::String
+pub outrig::harness::event::RetainedInstance::message: u64
+pub outrig::harness::event::RetainedInstance::producer: alloc::string::String
+pub outrig::harness::event::RetainedInstance::revision: u64
+pub outrig::harness::event::RetainedInstance::text: alloc::string::String
+pub outrig::harness::event::RetainedInstance::tokens: u64
+pub outrig::harness::event::RetainedInstance::turn: u64
 pub struct outrig::harness::event::ServiceCallId(_)
 impl outrig::harness::event::ServiceCallId
 pub fn outrig::harness::event::ServiceCallId::get(self) -> u64

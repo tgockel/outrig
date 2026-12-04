@@ -2410,6 +2410,9 @@ pub struct ToolDefinition {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct ModelCall {
+    /// Retained state instances, in placement order. Absent when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub retained: Vec<RetainedInstance>,
     /// This assembly's place among the session's, from 0. A call moved to
     /// another model is assembled again, under the same `call_id`.
     pub call: u64,
@@ -2446,6 +2449,29 @@ pub struct ModelCall {
     /// what it kept and every turn committed since until that does not fit
     /// either.
     pub cut: Option<u64>,
+}
+
+/// One retained instance carried by a call. Text is already labeled and escaped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct RetainedInstance {
+    /// Reserved producer key, local to this agent.
+    pub key: String,
+    /// Host producer reporting this state.
+    pub producer: String,
+    /// Accepted publication revision.
+    pub revision: u64,
+    /// Turn holding this instance. For an opening,
+    /// the id its first committed turn will have.
+    pub turn: u64,
+    /// Index of the user-side message within that turn.
+    pub message: u64,
+    /// Whether this assembly appended the instance to its prompt.
+    pub appended: bool,
+    /// Labeled, escaped content, sufficient to rebuild a request from events.
+    pub text: String,
+    /// Estimated tokens, including the label.
+    pub tokens: u64,
 }
 
 /// What a call was held to, in tokens.

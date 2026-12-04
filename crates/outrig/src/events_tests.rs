@@ -175,6 +175,7 @@ fn each_event_has_exactly_its_data_fields() {
         ),
         (
             Payload::ModelCall(ModelCall {
+                retained: Vec::new(),
                 call: 0,
                 call_id: call,
                 round: 1,

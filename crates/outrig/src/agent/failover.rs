@@ -1405,6 +1405,7 @@ mod tests {
             let named = |names: &[&str]| names.contains(&budget.model.as_str());
             if named(&self.too_large_for) {
                 return Err(TooLarge {
+                    retained: Vec::new(),
                     turn: Some(3),
                     round: 1,
                     estimate: 9_000,
@@ -2489,6 +2490,7 @@ mod tests {
         assert!(!spent.retryable);
 
         let too_large = report(ProviderError::request(TooLarge {
+            retained: Vec::new(),
             turn: Some(3),
             round: 1,
             estimate: 9_000,
@@ -2552,6 +2554,7 @@ mod tests {
     #[test]
     fn each_failure_has_its_class() {
         let too_large = ProviderError::request(TooLarge {
+            retained: Vec::new(),
             turn: Some(3),
             round: 1,
             estimate: 9_000,

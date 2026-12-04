@@ -721,6 +721,7 @@ impl AgentHook for RoundHook {
             &self.history,
         );
         journal.latest = Latest::default();
+        self.history.freeze_retained();
         CompletionCallAction::Patch(RequestPatch::new().history(Vec::<Message>::new()))
     }
 

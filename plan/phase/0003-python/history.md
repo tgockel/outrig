@@ -366,3 +366,71 @@ new protocol message, and the query vocabulary becomes a surface to design and m
   ratio of the input tokens its latest answered call was reported at to what the rule estimated,
   never below the rule and at most 3x. A provider's refusal of a request as too long is still not
   parsed.
+
+
+## Retained producer state
+
+Each agent's host-side history also owns a retained-block registry. This is not a turn selector
+or a memory store: a host producer publishes already-rendered text under a reserved key, replaces
+it with a newer revision, or removes it. Nothing runs, reads a file, or fetches data during call
+assembly. Children start with their own empty registries. No interpreter API is exposed here.
+
+The round hook freezes accepted revisions after committing the turns a call answers. All of
+that call's candidates, retries, and resends use that snapshot; later publications wait for the
+next call. A view carries the current revision of every accepted block. If its selected turns
+already carry that revision, nothing is appended. Otherwise the view appends a labeled text
+part after the prompt's other parts: the opening on a first call, the latest results afterward.
+Cuts, strict-role withholding, and smaller candidate windows can each require a fresh instance.
+For a tool-results prompt, the text goes at the end of the last result's content. OpenAI would
+send a neighboring top-level text part as a separate user message after the tool messages;
+a strict gateway would read that as two user-side messages in a row. Nesting the text in the
+result adds no wire role on any provider. For an opening, the instance extends the existing
+text part: Responses would also split neighboring text parts into separate user messages.
+When a provider refuses original tool results, the view replaces those results with notices
+before applying retained overlays. Refusal resends and later withheld views therefore carry
+the accepted state in full, and reconstruction applies the same order at the original indices.
+
+An instance remains at that exact message position with its turn. A newer publication appends
+a new instance; it does not rewrite earlier context. Within an uncut round each request therefore
+begins as the previous one did, including with Anthropic thinking and moving prompt caching.
+Instances identify their producer, key, and revision, say earlier revisions are superseded, and
+say the content is reported state, not instructions. Labels and content use JSON string escaping
+plus escaped bracket delimiters; no content is evaluated. Removing a key publishes one ending
+line. Once carried, that ending needs no further publication, even after its turn leaves the view.
+
+Caps include labels and escaping: 256 estimated tokens per block, 512 total, at most four keys,
+and at most 64 bytes each for key and producer. An over-cap publication is refused whole and
+leaves the earlier revision intact. These fixed caps leave room for the bounded opening within
+`Budget::new`'s 1,024-token minimum usable room, after system/tool overhead and reply reserve.
+Only when retained state is active, an oversized opening announcement is shortened to at most
+512 estimated tokens, including an explicit notice to inspect channels and session state for
+details. Agents with no blocks keep their existing openings unchanged. This bound also applies
+when a producer publishes between opening assembly and the round hook's snapshot, before any
+request has carried that opening. The next round can therefore recover even if many channels
+or a very long channel name made its announcement large.
+
+A view reserves appended instances before admitting optional turns; carried instances count
+against their turns. If a prompt plus instances fits no candidate, the round ends `NoRoom`:
+its reason names each accepted key and estimate. Nothing trims or drops retained state to fit.
+The next round leaves out the oversized results and can carry the blocks beside its opening.
+
+Each `model.call` manifest lists every carried instance, including superseded ones, with its
+key, producer, revision, turn, message index, rendered text, estimate, and whether this assembly
+appended it. Turn records keep their original messages; the manifest overlays the instances,
+so the event log reconstructs even requests made before a turn gained a later instance. Exports
+keep the same instances in each turn's `retained` metadata. Attachment renders them into ordinary
+history, preserving their positions, and starts the registry empty: producers publish again.
+The publication counter continues after imported revisions so a new publication cannot look
+older than the attached state. Python's turn mirror keeps the original transcript; instances
+are host-owned overlays, recorded in manifests and exported turn metadata.
+Imported instances remain inert overlays beside the original messages, not text baked into the
+base transcript. Later manifests name them when their turns are carried, and their estimates
+are recomputed locally and counted once. This lets a re-export reconstruct both the original
+calls and calls made after attachment without activating any imported producer.
+
+A pending opening's instances survive candidates and resends of that call. If a failed or
+dropped first request leaves the opening uncommitted, a replacement round retires those
+instances before choosing its view; committed turns keep theirs. The abandoned call's manifest
+still holds its own rendered opening, so its request remains reconstructible.
+
+The registry is session-local and is not kept across sleep and resume.

@@ -61,6 +61,35 @@ use crate::harness::history::ModelSelection;
 use crate::harness::history::{self as format, ImportError};
 use crate::python::host::{ContextChange, Interpreter};
 
+/// Instances are parts of the prompt already present, never a new message.
+fn append_instances<'a>(
+    messages: &mut [Message],
+    instances: impl Iterator<Item = &'a event::RetainedInstance>,
+) {
+    for instance in instances {
+        let Some(Message::User { content }) = messages.get_mut(instance.message as usize) else {
+            continue;
+        };
+        // OpenAI encodes a neighboring UserContent::Text as a separate
+        // user message after its tool messages. A strict gateway reads that
+        // as user-after-user. Keep the instance inside the final result's
+        // content instead: still at the end of the existing user-side prompt,
+        // with no new wire role on any provider.
+        match content.last_mut() {
+            Some(UserContent::ToolResult(result)) => {
+                result.content.push(ToolResultContent::text(&instance.text));
+            }
+            Some(UserContent::Text(text)) => {
+                // Responses also splits neighboring text parts into separate
+                // user messages. Extend the existing text part instead.
+                text.text.push_str("\n\n");
+                text.text.push_str(&instance.text);
+            }
+            _ => content.push(UserContent::text(&instance.text)),
+        }
+    }
+}
+
 /// Which earlier rounds a model call is sent, besides the turns the agent
 /// promoted, before the budget has its say. The round in progress is always
 /// chosen.
@@ -169,6 +198,7 @@ impl fmt::Display for Adjacent {
 /// turn holds it yet.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Manifest {
+    pub(crate) retained: Vec<event::RetainedInstance>,
     /// This call's place among the agent's model calls, from 0.
     pub(crate) call: u64,
     /// The round the call belongs to.
@@ -436,6 +466,7 @@ impl Manifest {
                 .collect()
         };
         event::ModelCall {
+            retained: self.retained.clone(),
             call: self.call,
             call_id: call,
             round: self.round,
@@ -514,6 +545,7 @@ impl Why {
 /// A call that was not made, because what it answers would not fit on its own.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TooLarge {
+    pub(crate) retained: Vec<(String, u64)>,
     /// The turn, or `None` for the round's opening.
     pub(crate) turn: Option<usize>,
     pub(crate) round: u32,
@@ -545,6 +577,9 @@ impl fmt::Display for TooLarge {
                 "round {}'s opening is about {} tokens",
                 self.round, self.estimate
             )?,
+        }
+        for (key, tokens) in &self.retained {
+            write!(f, "; retained block {key:?} is about {tokens} tokens")?;
         }
         write!(
             f,
@@ -634,6 +669,41 @@ impl History {
             #[cfg(test)]
             manifests: ObserverSlot::default(),
         }
+    }
+
+    /// Freeze the publications this logical call accepts, before any candidate
+    /// assembles a view. Retries and failover never re-read the live registry.
+    pub(crate) fn freeze_retained(&self) {
+        let mut store = self.store();
+        store.accepted = store.retained.snapshot();
+        // A host publication may have arrived after open_round rendered the
+        // announcement but before this hook accepted it. No request has used
+        // that opening yet, so bounding it here changes no earlier prefix.
+        if !store.accepted.is_empty()
+            && let Some(opening) = &mut store.opening
+            && opening.tokens > super::retained::OPENING_TOKENS
+            && let Message::User { content } = &mut opening.message
+            && let Some(UserContent::Text(text)) = content.first_mut()
+        {
+            text.text = super::retained::opening(std::mem::take(&mut text.text));
+            opening.tokens = super::retained::OPENING_TOKENS;
+        }
+    }
+
+    /// Host producer surface; not exposed to the interpreter or other agents.
+    #[allow(dead_code)]
+    pub(crate) fn publish_retained(
+        &self,
+        key: &str,
+        producer: &str,
+        text: &str,
+    ) -> Result<u64, &'static str> {
+        self.store().retained.publish(key, producer, text)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn remove_retained(&self, key: &str) -> Result<(), &'static str> {
+        self.store().retained.remove(key)
     }
 
     fn store(&self) -> MutexGuard<'_, Store> {
@@ -818,6 +888,8 @@ impl History {
     /// before its agent's first round. `Err` names what is wrong and where.
     pub(crate) fn prepare(conversation: &format::Conversation) -> Result<Prepared, ImportError> {
         conversation.check()?;
+        let mut retained_revision = 0;
+        let mut retained_instances = Vec::new();
         let turns = conversation
             .turns
             .iter()
@@ -839,6 +911,39 @@ impl History {
                         })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
+                // Export keeps instances beside the unmodified messages, so
+                // older manifests still reconstruct older requests exactly.
+                // Attachment keeps the overlays as inert provenance, without
+                // baking them into the base messages or seeding the registry.
+                // Every later manifest can then name exactly what was sent.
+                if let Some(value) = turn.other.get("retained") {
+                    let mut instances: Vec<event::RetainedInstance> =
+                        serde_json::from_value(value.clone()).map_err(|err| ImportError::Turn {
+                            turn: turn.id,
+                            field: "retained".into(),
+                            why: err.to_string(),
+                        })?;
+                    for instance in &mut instances {
+                        // Imported estimates are provenance, not authority over
+                        // this session's budget. Count the overlay locally.
+                        instance.tokens = budget::tokens([&Message::user(&instance.text)]);
+                        retained_revision = retained_revision.max(instance.revision);
+                        if instance.turn != turn.id
+                            || !matches!(
+                                messages.get(instance.message as usize),
+                                Some(Message::User { .. })
+                            )
+                        {
+                            return Err(ImportError::Turn {
+                                turn: turn.id,
+                                field: "retained".into(),
+                                why: "instance must name a user-side message of its own turn"
+                                    .into(),
+                            });
+                        }
+                    }
+                    retained_instances.extend(instances);
+                }
                 let issuer = turn
                     .messages
                     .iter()
@@ -861,6 +966,8 @@ impl History {
             })
             .collect::<Result<Vec<_>, ImportError>>()?;
         Ok(Prepared {
+            retained_instances,
+            retained_revision,
             turns,
             promoted: conversation
                 .promoted
@@ -888,6 +995,8 @@ impl History {
     /// No source runs, and its turns are not recorded as `turn.committed`.
     pub(crate) fn seed(&self, prepared: Prepared, head: &Budget) {
         let Prepared {
+            retained_instances,
+            retained_revision,
             turns,
             promoted,
             carried,
@@ -914,13 +1023,18 @@ impl History {
         let mut store = self.store();
         debug_assert!(store.turns.is_empty(), "a store is seeded before any turn");
         for (id, turn) in turns.iter().enumerate() {
-            self.interpreter.push_turn(
-                id as u64,
-                mirror(turn.round, &turn.messages, turn.incomplete),
+            let mut messages = turn.messages.clone();
+            append_instances(
+                &mut messages,
+                retained_instances.iter().filter(|i| i.turn == id as u64),
             );
+            self.interpreter
+                .push_turn(id as u64, mirror(turn.round, &messages, turn.incomplete));
         }
         let ids: Vec<u64> = promoted.iter().map(|&id| id as u64).collect();
         self.interpreter.set_promoted(&ids);
+        store.instances = retained_instances;
+        store.retained.continue_after(retained_revision);
         store.start = turns.len();
         store.turns = turns;
         store.promoted = promoted;
@@ -967,7 +1081,7 @@ impl History {
                 .turns
                 .iter()
                 .enumerate()
-                .map(|(id, turn)| turn.out_as(id, Some(session)))
+                .map(|(id, _)| store.turn_out(id, Some(session)))
                 .collect(),
             promoted: store.promoted.iter().map(|&id| id as u64).collect(),
             calls: calls.iter().cloned().chain(made).collect(),
@@ -1013,6 +1127,11 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The store itself, apart from the interpreter it is mirrored into.
 #[derive(Default)]
 struct Store {
+    retained: super::retained::Registry,
+    accepted: Vec<super::retained::Block>,
+    instances: Vec<event::RetainedInstance>,
+    /// Temporary reservation while choosing a view; never part of the store.
+    appended_tokens: u64,
     /// Every committed turn, oldest first. A turn's id is its index.
     turns: Vec<Turn>,
     /// The ids of the turns the agent promoted, until it demotes them.
@@ -1067,6 +1186,8 @@ struct Carried {
 /// A conversation, checked and in the store's form, ready to seed an agent's
 /// store before its first round: see [`History::seed`].
 pub(crate) struct Prepared {
+    retained_instances: Vec<event::RetainedInstance>,
+    retained_revision: u64,
     turns: Vec<Turn>,
     promoted: BTreeSet<usize>,
     carried: Carried,
@@ -1179,9 +1300,40 @@ struct Selection {
 }
 
 impl Store {
+    fn turn_out(&self, id: usize, session: Option<&str>) -> format::Turn {
+        let mut turn = self.turns[id].out_as(id, session);
+        let instances: Vec<_> = self
+            .instances
+            .iter()
+            .filter(|i| i.turn == id as u64)
+            .collect();
+        if !instances.is_empty() && !turn.other.contains_key("retained") {
+            turn.other.insert(
+                "retained".into(),
+                serde_json::to_value(instances).expect("instances encode"),
+            );
+        }
+        turn
+    }
+
     /// See [`History::open_round`].
     fn open_round(&mut self, budget: &Budget, line: impl Fn(usize) -> String) -> Message {
-        let allowance = budget::tokens([&Message::user(line(self.turns.len()))]);
+        self.retire_opening_instances();
+        let retained = !self.retained.snapshot().is_empty();
+        let longest = budget::tokens([&Message::user(line(self.turns.len()))]);
+        let allowance = if retained {
+            longest.min(super::retained::OPENING_TOKENS)
+        } else {
+            longest
+        };
+        let line = |omitted| {
+            let text = line(omitted);
+            if retained {
+                super::retained::opening(text)
+            } else {
+                text
+            }
+        };
         // As its first call will be: see `Store::assemble`.
         let budget = budget.making_room_for(allowance);
         let omitted = self.omitted(&budget, allowance);
@@ -1196,9 +1348,19 @@ impl Store {
         self.begin(opening, tokens);
     }
 
+    /// Drop overlays whose uncommitted opening a new round replaces.
+    fn retire_opening_instances(&mut self) {
+        // No committed turn owns the pending opening's id yet. A replacement
+        // round must not inherit its overlays; candidates and resends never
+        // enter this path and keep the same pending instances.
+        let committed = self.turns.len() as u64;
+        self.instances.retain(|i| i.turn < committed);
+    }
+
     /// Start a round on `opening`, costed at `tokens` until its first turn
     /// commits. Its first call is chosen afresh.
     fn begin(&mut self, opening: Message, tokens: u64) {
+        self.retire_opening_instances();
         self.cut_out.clear();
         self.start = self.turns.len();
         self.opening = Some(Opening {
@@ -1283,7 +1445,13 @@ impl Store {
             Some(opening) => (
                 self.last_round() + 1,
                 Prompt::Opening {
-                    tokens: opening.tokens,
+                    tokens: opening.tokens
+                        + self
+                            .instances
+                            .iter()
+                            .filter(|i| i.turn == self.turns.len() as u64)
+                            .map(|i| i.tokens)
+                            .sum::<u64>(),
                 },
             ),
             None if self.turns.len() > self.start => {
@@ -1295,10 +1463,11 @@ impl Store {
 
     /// The estimated tokens of `prompt`.
     fn prompt_tokens(&self, prompt: Prompt) -> u64 {
-        match prompt {
-            Prompt::Opening { tokens } => tokens,
-            Prompt::Turn(id) => self.tokens(id),
-        }
+        self.appended_tokens
+            + match prompt {
+                Prompt::Opening { tokens } => tokens,
+                Prompt::Turn(id) => self.tokens(id),
+            }
     }
 
     /// Turn `id`'s estimated tokens as a call is sent it, before [`fit`]: its
@@ -1307,6 +1476,12 @@ impl Store {
         self.refused
             .get(&id)
             .map_or(self.turns[id].tokens, |withheld| withheld.tokens)
+            + self
+                .instances
+                .iter()
+                .filter(|i| i.turn == id as u64)
+                .map(|i| i.tokens)
+                .sum::<u64>()
     }
 
     /// Send every later call a notice in place of each result of the turn
@@ -1349,13 +1524,67 @@ impl Store {
         assembled
     }
 
+    fn select_retained(
+        &mut self,
+        budget: &Budget,
+        prompt: Prompt,
+        round: u32,
+        start: usize,
+        cut_out: &BTreeSet<usize>,
+        accepted: &[super::retained::Block],
+    ) -> Result<(Selection, Budget, Vec<super::retained::Block>), TooLarge> {
+        let placement = prompt.turn().unwrap_or(self.turns.len()) as u64;
+        // Reserve missing instances before admitting any optional turn. A cut
+        // or strict alternation can hide an instance's carrier, so repeat with
+        // a monotonically growing reservation until all accepted blocks occur.
+        let mut missing = Vec::new();
+        let (selection, budget) = loop {
+            self.appended_tokens = missing
+                .iter()
+                .map(|b: &super::retained::Block| b.tokens)
+                .sum();
+            let budget = budget.making_room_for(self.prompt_tokens(prompt));
+            let selected = self.view(start, prompt, &budget, cut_out);
+            self.appended_tokens = 0;
+            let selection = selected.map_err(|estimate| TooLarge {
+                retained: accepted.iter().map(|b| (b.key.clone(), b.tokens)).collect(),
+                turn: prompt.turn(),
+                round,
+                estimate,
+                budget: Box::new(budget.clone()),
+            })?;
+            let before = missing.len();
+            for block in accepted {
+                let present = self.instances.iter().any(|i| {
+                    i.key == block.key
+                        && i.revision == block.revision
+                        && (i.turn == placement
+                            || selection.carried.iter().any(|(id, _)| *id as u64 == i.turn))
+                });
+                if !present && !missing.iter().any(|b| b.key == block.key) {
+                    missing.push(block.clone());
+                }
+            }
+            if missing.len() == before {
+                break (selection, budget);
+            }
+        };
+        Ok((selection, budget, missing))
+    }
+
     /// What the next call is sent of what the store holds now: see
     /// [`History::assemble`].
     fn assemble_held(&mut self, budget: &Budget) -> Result<(Vec<Message>, Manifest), TooLarge> {
         let (round, prompt) = self.prompt();
-        // The call is held to its allowance, but not to a scale that would
-        // refuse a prompt the rule admits.
-        let budget = &budget.making_room_for(self.prompt_tokens(prompt));
+        let placement = prompt.turn().unwrap_or(self.turns.len()) as u64;
+        let (selection, budget, missing) = self.select_retained(
+            budget,
+            prompt,
+            round,
+            self.start,
+            &self.cut_out.clone(),
+            &self.accepted.clone(),
+        )?;
         let Selection {
             carried,
             evicted,
@@ -1363,14 +1592,47 @@ impl Store {
             tokens,
             cut,
             stale,
-        } = self
-            .view(self.start, prompt, budget, &self.cut_out)
-            .map_err(|estimate| TooLarge {
-                turn: prompt.turn(),
-                round,
-                estimate,
-                budget: Box::new(budget.clone()),
-            })?;
+        } = selection;
+        let mut retained: Vec<_> = self
+            .instances
+            .iter()
+            .filter(|i| i.turn == placement || carried.iter().any(|(id, _)| *id as u64 == i.turn))
+            .cloned()
+            .map(|mut i| {
+                i.appended = false;
+                i
+            })
+            .collect();
+        for block in missing {
+            // The same revision may have become visible again while reserving
+            // room. Keep the reservation conservative, but do not duplicate it.
+            if retained
+                .iter()
+                .any(|i| i.key == block.key && i.revision == block.revision)
+            {
+                continue;
+            }
+            let instance = event::RetainedInstance {
+                key: block.key,
+                producer: block.producer,
+                revision: block.revision,
+                turn: placement,
+                message: prompt.turn().map_or(0, |id| {
+                    self.turns[id]
+                        .messages
+                        .iter()
+                        .rposition(|m| matches!(m, Message::User { .. }))
+                        .expect("a call answers user-side results") as u64
+                }),
+                appended: true,
+                text: block.text,
+                tokens: block.tokens,
+            };
+            self.instances.push(instance.clone());
+            retained.push(instance);
+        }
+        self.retained.delivered(&self.accepted);
+        let budget = &budget;
         if cut.is_some() {
             self.cut_out = evicted.iter().map(|&(id, _)| id).collect();
         }
@@ -1380,7 +1642,14 @@ impl Store {
         let mut left_out = Vec::new();
         let mut refused = Vec::new();
         let opening = match prompt {
-            Prompt::Opening { .. } => self.opening.as_ref().map(|o| o.message.clone()),
+            Prompt::Opening { .. } => self.opening.as_ref().map(|o| {
+                let mut messages = vec![o.message.clone()];
+                append_instances(
+                    &mut messages,
+                    retained.iter().filter(|i| i.turn == placement),
+                );
+                messages.remove(0)
+            }),
             Prompt::Turn(_) => None,
         };
         // Each turn as the call's provider takes it, and a turn whose results
@@ -1393,12 +1662,33 @@ impl Store {
             stale: &stale,
         };
         let turns = carried.iter().map(|&(id, _)| {
-            let messages = fit(sending, id, &self.turns[id].messages, &mut left_out);
-            let Some(withheld) = self.refused.get(&id) else {
-                return (Some(id), messages);
-            };
-            refused.push((id, withheld.notice.clone()));
-            (Some(id), without_results(messages, &withheld.notice))
+            // Preserve the no-block path: do not clone a turn just to pass
+            // it through `fit`, which already clones what it sends.
+            let withheld = self.refused.get(&id);
+            let rendered = (withheld.is_some() || retained.iter().any(|i| i.turn == id as u64))
+                .then(|| {
+                    let mut messages = self.turns[id].messages.clone();
+                    // Notices replace original results, never retained state.
+                    // Do both before fit can remove messages and shift indices.
+                    if let Some(withheld) = withheld {
+                        messages = without_results(messages, &withheld.notice);
+                    }
+                    append_instances(
+                        &mut messages,
+                        retained.iter().filter(|i| i.turn == id as u64),
+                    );
+                    messages
+                });
+            let messages = fit(
+                sending,
+                id,
+                rendered.as_deref().unwrap_or(&self.turns[id].messages),
+                &mut left_out,
+            );
+            if let Some(withheld) = withheld {
+                refused.push((id, withheld.notice.clone()));
+            }
+            (Some(id), messages)
         });
         for (turn, messages) in turns.chain(opening.iter().map(|o| (None, vec![o.clone()]))) {
             if let (Some(before), Some(first)) = (sent.last(), messages.first())
@@ -1410,6 +1700,7 @@ impl Store {
         }
 
         let manifest = Manifest {
+            retained,
             call: self.calls,
             round,
             budget: budget.clone(),
@@ -1432,12 +1723,20 @@ impl Store {
     /// How many turns a round starting now, opening on a line of
     /// `opening_tokens`, would not send on its first call, held to `budget`.
     /// That call is chosen afresh, holding no cut.
-    fn omitted(&self, budget: &Budget, opening_tokens: u64) -> usize {
+    fn omitted(&mut self, budget: &Budget, opening_tokens: u64) -> usize {
         let prompt = Prompt::Opening {
             tokens: opening_tokens,
         };
-        match self.view(self.turns.len(), prompt, budget, &BTreeSet::new()) {
-            Ok(selection) => self.turns.len() - selection.carried.len(),
+        let blocks = self.retained.snapshot();
+        match self.select_retained(
+            budget,
+            prompt,
+            self.last_round() + 1,
+            self.turns.len(),
+            &BTreeSet::new(),
+            &blocks,
+        ) {
+            Ok((selection, _, _)) => self.turns.len() - selection.carried.len(),
             Err(_) => self.turns.len(),
         }
     }
@@ -1456,11 +1755,15 @@ impl Store {
             .carried
             .iter()
             .flat_map(|&(id, _)| {
-                let sent = as_sent(id, &self.turns[id].messages, &left_out);
-                match manifest.refused.iter().find(|(turn, _)| *turn == id) {
-                    Some((_, notice)) => without_results(sent, notice),
-                    None => sent,
+                let mut messages = self.turns[id].messages.clone();
+                if let Some((_, notice)) = manifest.refused.iter().find(|(turn, _)| *turn == id) {
+                    messages = without_results(messages, notice);
                 }
+                append_instances(
+                    &mut messages,
+                    manifest.retained.iter().filter(|i| i.turn == id as u64),
+                );
+                as_sent(id, &messages, &left_out)
             })
             .chain(manifest.opening.iter().cloned())
             .collect()

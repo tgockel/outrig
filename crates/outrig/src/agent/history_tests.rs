@@ -899,6 +899,7 @@ fn a_turn_too_large_for_the_scaled_room_says_so() {
         assert!(text.contains(needle), "{needle:?} in {text}");
     }
     let at_rule = TooLarge {
+        retained: Vec::new(),
         budget: Box::new(rule),
         ..err
     };
@@ -2257,4 +2258,452 @@ async fn what_this_outrig_does_not_know_is_kept_and_never_sent() {
         "{:?}",
         manifest.left_out
     );
+}
+
+fn publish(store: &mut Store, text: &str) {
+    store
+        .retained
+        .publish("planner/lists", "planner", text)
+        .unwrap();
+    store.accepted = store.retained.snapshot();
+}
+
+#[test]
+fn retained_instances_keep_their_positions_and_rebuild_every_revision() {
+    let mut store = Store::default();
+    store.begin_round(Message::user("opening"));
+    publish(&mut store, "first");
+    let budget = Budget::with_room("m", ROOMY);
+    let (first, one) = store.assemble(&budget, None).unwrap();
+    assert_eq!(one.retained.len(), 1);
+    assert!(one.retained[0].appended);
+    store.commit(vec![call("a", "pass"), tool_result("a", "ok")]);
+    let (second, two) = store.assemble(&budget, None).unwrap();
+    assert_eq!(&second[..first.len()], &first);
+    assert!(!two.retained[0].appended);
+    assert_eq!(two.retained[0].message, 0);
+    store.commit(vec![call("b", "pass"), tool_result("b", "ok")]);
+    publish(&mut store, "second");
+    let (third, three) = store.assemble(&budget, None).unwrap();
+    assert_eq!(&third[..second.len()], &second);
+    assert_eq!(three.retained.len(), 2);
+    assert!(three.retained[1].appended);
+    assert_eq!(three.retained[1].turn, 1);
+    assert_eq!(store.reconstruct(&one), first);
+    assert_eq!(store.reconstruct(&two), second);
+    assert_eq!(store.reconstruct(&three), third);
+    let event = serde_json::to_value(three.event(CallId::new(0))).unwrap();
+    assert_eq!(event["retained"][1]["key"], "planner/lists");
+    assert_eq!(event["retained"][1]["revision"], 2);
+}
+
+#[test]
+fn retained_blocks_survive_window_movement_promotions_cuts_and_smaller_candidates() {
+    let mut store = Store {
+        window: Window {
+            first: 1,
+            recent: 0,
+        },
+        ..Store::default()
+    };
+    let budget = Budget::with_room("large", ROOMY);
+    store.begin_round(Message::user("round one"));
+    store.commit(vec![Message::assistant("done")]);
+    store.begin_round(Message::user("round two"));
+    publish(&mut store, "state");
+    let (_, original) = store.assemble(&budget, None).unwrap();
+    store.commit(vec![Message::assistant("done")]);
+    store.begin_round(Message::user("round three"));
+    let (_, moved) = store.assemble(&budget, None).unwrap();
+    assert_eq!(moved.retained.len(), 1);
+    assert!(moved.retained[0].appended);
+    assert_ne!(original.retained[0].turn, moved.retained[0].turn);
+    store.commit(vec![
+        call("a", "pass"),
+        tool_result("a", &"x".repeat(6_000)),
+    ]);
+    store.commit(vec![call("b", "pass"), tool_result("b", "small")]);
+    promote(&mut store, &[1]);
+    let (_, promoted) = store.assemble(&budget, None).unwrap();
+    assert!(promoted.retained.iter().any(|i| i.revision == 1));
+    store.change(ContextChange::Demote(vec![1]));
+    let (_, demoted) = store.assemble(&budget, None).unwrap();
+    assert!(demoted.retained.iter().any(|i| i.revision == 1));
+    let (_, small) = store
+        .assemble(&Budget::with_room("small", 700), None)
+        .unwrap();
+    assert!(small.cut.is_some());
+    assert!(small.retained.iter().any(|i| i.appended && i.turn == 3));
+}
+
+#[test]
+fn retained_state_does_not_spoil_anthropic_thinking() {
+    for republish in [false, true] {
+        let mut store = Store::default();
+        let budget = to(Wire::Messages, "m", "m");
+        store.begin_round(Message::user("opening"));
+        publish(&mut store, "state");
+        store.assemble(&budget, None).unwrap();
+        store.commit(vec![
+            reply(vec![
+                signed("thinking"),
+                AssistantContent::tool_call("a", name(), json!({})),
+            ]),
+            tool_result("a", "ok"),
+        ]);
+        if republish {
+            publish(&mut store, "new state");
+        }
+        let (sent, manifest) = store.assemble(&budget, None).unwrap();
+        assert!(manifest.left_out.is_empty(), "{:?}", manifest.left_out);
+        assert!(sent.iter().any(|m| matches!(m, Message::Assistant(a) if a.content.iter().any(|p| matches!(p, AssistantContent::Reasoning(_))))));
+    }
+}
+
+#[test]
+fn retained_overflow_names_blocks_and_next_round_recovers() {
+    let mut store = Store::default();
+    store.begin_round(Message::user("opening"));
+    publish(&mut store, "state");
+    let budget = Budget::with_room("m", 700);
+    store.assemble(&budget, None).unwrap();
+    store.commit(vec![
+        call("a", "pass"),
+        tool_result("a", &"x".repeat(2_100)),
+    ]);
+    publish(&mut store, "new state");
+    let err = store.assemble(&budget, None).unwrap_err();
+    assert!(err.to_string().contains("planner/lists"), "{err}");
+    store.begin_round(Message::user("next round"));
+    let (_, next) = store.assemble(&budget, None).unwrap();
+    assert!(next.retained.iter().any(|i| i.revision == 2));
+}
+
+#[test]
+fn removing_retained_state_ends_it_once_even_after_a_cut() {
+    let mut store = Store::default();
+    let budget = Budget::with_room("m", ROOMY);
+    store.begin_round(Message::user("opening"));
+    publish(&mut store, "state");
+    store.assemble(&budget, None).unwrap();
+    store.commit(vec![call("a", "pass"), tool_result("a", "ok")]);
+    store.retained.remove("planner/lists").unwrap();
+    store.accepted = store.retained.snapshot();
+    let (_, ended) = store.assemble(&budget, None).unwrap();
+    assert!(ended.retained.last().unwrap().text.contains("block ended"));
+    store.commit(vec![Message::assistant("done")]);
+    store.accepted = store.retained.snapshot();
+    assert!(store.accepted.is_empty());
+    store.begin_round(Message::user("next"));
+    let (_, next) = store.assemble(&Budget::with_room("m", 40), None).unwrap();
+    assert!(next.cut.is_some());
+    assert!(next.retained.is_empty());
+}
+
+#[tokio::test]
+async fn retained_export_attaches_as_inert_history_with_an_empty_registry() {
+    let (interpreter, _fake) = Fake::connected().await;
+    let before = History::new(interpreter, Window::DEFAULT);
+    let budget = Budget::with_room("m", ROOMY);
+    before.begin_round(Message::user("opening"));
+    before
+        .publish_retained("planner/lists", "planner", "first")
+        .unwrap();
+    before.freeze_retained();
+    let (first, one) = before.assemble(&budget, CallId::new(0)).unwrap();
+    before.commit(vec![call("a", "pass"), tool_result("a", "ok")], false);
+    before
+        .publish_retained("planner/lists", "planner", "second")
+        .unwrap();
+    before.freeze_retained();
+    before.assemble(&budget, CallId::new(1)).unwrap();
+    before.commit(vec![Message::assistant("done")], false);
+    let exported = before.export("s1");
+    assert_eq!(
+        exported.turns[0].other["retained"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(before.reconstruct(&one), first);
+    let prepared = History::prepare(&exported).unwrap();
+    let (interpreter, _fake) = Fake::connected().await;
+    let after = History::new(interpreter, Window::DEFAULT);
+    after.seed(prepared, &budget);
+    assert!(after.store().retained.snapshot().is_empty());
+    assert_eq!(after.export("s2").turns, exported.turns);
+    after.begin_round(Message::user("next"));
+    after.freeze_retained();
+    let (sent, manifest) = after.assemble(&budget, CallId::new(2)).unwrap();
+    assert_eq!(manifest.retained.len(), 2);
+    assert!(manifest.retained.iter().all(|i| !i.appended));
+    let sent = serde_json::to_string(&sent).unwrap();
+    assert!(sent.contains("first"));
+    assert!(sent.contains("second"));
+    let revision = after
+        .publish_retained("planner/lists", "planner", "current")
+        .unwrap();
+    assert!(revision > 2);
+    let mut malformed = exported;
+    malformed.turns[0].other.get_mut("retained").unwrap()[0]["message"] = json!(9999);
+    assert!(History::prepare(&malformed).is_err());
+}
+
+#[test]
+fn refused_retained_publication_leaves_the_next_call_on_the_earlier_revision() {
+    let mut store = Store::default();
+    store.begin_round(Message::user("opening"));
+    publish(&mut store, "accepted");
+    assert!(
+        store
+            .retained
+            .publish("planner/lists", "planner", &"x".repeat(1000))
+            .is_err()
+    );
+    store.accepted = store.retained.snapshot();
+    let (_, manifest) = store
+        .assemble(&Budget::with_room("m", ROOMY), None)
+        .unwrap();
+    assert_eq!(manifest.retained.len(), 1);
+    assert_eq!(manifest.retained[0].revision, 1);
+    assert!(manifest.retained[0].text.contains("accepted"));
+}
+
+#[tokio::test]
+async fn retained_state_bounds_only_its_openings_and_recovers_in_the_minimum_room() {
+    let (interpreter, _fake) = Fake::connected().await;
+    let history = History::new(interpreter, Window::DEFAULT);
+    let budget = Budget::with_room("m", budget::MIN_ROOM);
+    let long = "channel-name".repeat(10_000);
+    let opening = history.open_round(&budget, |_| long.clone());
+    assert_eq!(
+        text(&opening),
+        long,
+        "no-block openings remain byte-for-byte unchanged"
+    );
+    // A publication can arrive after the announcement was built, but before
+    // the round hook freezes it. It must still recover on the first request.
+    history
+        .publish_retained("planner/lists", "planner", "state")
+        .unwrap();
+    history.freeze_retained();
+    let (sent, first) = history.assemble(&budget, CallId::new(0)).unwrap();
+    assert!(text(&sent[0]).contains("opening shortened"));
+    assert!(first.estimate <= budget::MIN_ROOM);
+    history.commit(vec![Message::assistant("done")], false);
+    let opening = history.open_round(&budget, |_| long.clone());
+    assert!(text(&opening).contains("opening shortened"));
+    history.freeze_retained();
+    let (_, next) = history.assemble(&budget, CallId::new(1)).unwrap();
+    assert!(next.estimate <= budget::MIN_ROOM);
+    assert!(next.retained.iter().any(|i| i.revision == 1));
+    assert_eq!(history.reconstruct(&first), sent);
+}
+
+#[test]
+fn refused_results_keep_retained_overlays_on_resends_and_later_calls() {
+    let mut store = Store::default();
+    let budget = Budget::with_room("m", ROOMY);
+    store.begin_round(Message::user("opening"));
+    store.commit(vec![call("a", "pass"), tool_result("a", "original-result")]);
+    publish(&mut store, "accepted-state");
+    let (original, first) = store.assemble(&budget, None).unwrap();
+    let refusal = Refused {
+        turn: 0,
+        finish_reason: "content_filter".into(),
+    };
+    let (resent, retry) = store.assemble(&budget, Some(&refusal)).unwrap();
+    let json = serde_json::to_string(&resent).unwrap();
+    assert!(!json.contains("original-result"));
+    assert_eq!(json.matches("accepted-state").count(), 1);
+    assert_eq!(retry.retained.len(), 1);
+    assert!(!retry.retained[0].appended);
+    assert_eq!(store.reconstruct(&retry), resent);
+    store.withhold(&refusal);
+    store.commit(vec![call("b", "pass"), tool_result("b", "next-result")]);
+    let (later, manifest) = store.assemble(&budget, None).unwrap();
+    let json = serde_json::to_string(&later).unwrap();
+    assert!(!json.contains("original-result"));
+    assert_eq!(json.matches("accepted-state").count(), 1);
+    assert_eq!(store.reconstruct(&manifest), later);
+    assert_eq!(store.reconstruct(&first), original);
+}
+
+/// Rebuild from exported base turns and serialized manifests alone. Do not
+/// seed a History: doing so would mask missing post-attachment provenance.
+fn rebuilt_export(
+    export: &crate::harness::history::Conversation,
+    call: &serde_json::Value,
+) -> Vec<Message> {
+    let left: Vec<_> = call["left_out"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["turn"].as_u64().unwrap() as usize,
+                p["message"].as_u64().unwrap() as usize,
+                p["part"].as_u64().unwrap() as usize,
+            )
+        })
+        .collect();
+    let retained: Vec<crate::harness::event::RetainedInstance> = call
+        .get("retained")
+        .map(|value| serde_json::from_value(value.clone()).unwrap())
+        .unwrap_or_default();
+    let mut sent = Vec::new();
+    for chosen in call["carried"].as_array().unwrap() {
+        let id = chosen["turn"].as_u64().unwrap() as usize;
+        let mut messages: Vec<_> = export.turns[id]
+            .messages
+            .iter()
+            .map(|m| super::conversation::message_in(m).unwrap())
+            .collect();
+        if let Some(refused) = call["refused"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["turn"] == id)
+        {
+            messages = without_results(messages, refused["notice"].as_str().unwrap());
+        }
+        super::append_instances(
+            &mut messages,
+            retained.iter().filter(|i| i.turn == id as u64),
+        );
+        sent.extend(super::as_sent(id, &messages, &left));
+    }
+    if !call["opening"].is_null() {
+        let opening = serde_json::from_value(call["opening"].clone()).unwrap();
+        sent.push(super::conversation::message_in(&opening).unwrap());
+    }
+    sent
+}
+
+#[tokio::test]
+async fn reexport_alone_reconstructs_calls_before_and_after_retained_attachment() {
+    let (interpreter, _fake) = Fake::connected().await;
+    let before = History::new(interpreter, Window::DEFAULT);
+    let budget = Budget::with_room("m", ROOMY);
+    let mut requests = Vec::new();
+    before.begin_round(Message::user("opening"));
+    before
+        .publish_retained("planner/lists", "planner", "first-state")
+        .unwrap();
+    before.freeze_retained();
+    requests.push(before.assemble(&budget, CallId::new(0)).unwrap().0);
+    before.commit(
+        vec![call("a", "pass"), tool_result("a", "original-result")],
+        false,
+    );
+    before
+        .publish_retained("planner/lists", "planner", "second-state")
+        .unwrap();
+    before.freeze_retained();
+    requests.push(before.assemble(&budget, CallId::new(1)).unwrap().0);
+    before.commit(vec![Message::assistant("done")], false);
+    let export = before.export("before");
+    let mut forged_estimate = export.clone();
+    forged_estimate.turns[0].other.get_mut("retained").unwrap()[0]["tokens"] = json!(0);
+    let checked = History::prepare(&forged_estimate).unwrap();
+    assert!(
+        checked.retained_instances[0].tokens > 0,
+        "imported estimates cannot bypass the budget"
+    );
+    let prepared = History::prepare(&export).unwrap();
+    let (interpreter, _fake) = Fake::connected().await;
+    let after = History::new(interpreter, Window::DEFAULT);
+    after.seed(prepared, &budget);
+    assert!(after.store().retained.snapshot().is_empty());
+    assert!(after.store().accepted.is_empty());
+    let base: Vec<_> = export.turns[0]
+        .messages
+        .iter()
+        .map(|m| super::conversation::message_in(m).unwrap())
+        .collect();
+    let overlay_tokens: u64 = export.turns[0].other["retained"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["tokens"].as_u64().unwrap())
+        .sum();
+    assert_eq!(
+        after.store().tokens(0),
+        budget::tokens(&base) + overlay_tokens
+    );
+    after.begin_round(Message::user("after attachment"));
+    after.freeze_retained();
+    let (sent, manifest) = after.assemble(&budget, CallId::new(2)).unwrap();
+    assert_eq!(manifest.retained.len(), 2);
+    assert!(manifest.retained.iter().all(|i| !i.appended));
+    for text in ["first-state", "second-state"] {
+        assert_eq!(
+            serde_json::to_string(&sent).unwrap().matches(text).count(),
+            1
+        );
+    }
+    requests.push(sent);
+    after.commit(
+        vec![call("b", "pass"), tool_result("b", "next-result")],
+        false,
+    );
+    after
+        .publish_retained("planner/lists", "planner", "current-state")
+        .unwrap();
+    after.freeze_retained();
+    // Imported inert overlays must also survive refusal notices. Their raw
+    // result is replaced, not the retained state carried beside that result.
+    let refusal = Refused {
+        turn: 0,
+        finish_reason: "content_filter".into(),
+    };
+    after.withhold(refusal);
+    requests.push(after.assemble(&budget, CallId::new(3)).unwrap().0);
+    after.commit(vec![Message::assistant("done")], false);
+    let encoded = serde_json::to_value(after.export("after")).unwrap();
+    let reexport: crate::harness::history::Conversation = serde_json::from_value(encoded).unwrap();
+    for (record, expected) in reexport.calls.iter().zip(&requests) {
+        assert_eq!(rebuilt_export(&reexport, record), *expected);
+    }
+    assert_eq!(reexport.calls.len(), requests.len());
+    assert_eq!(&reexport.turns[..export.turns.len()], &export.turns);
+}
+
+#[test]
+fn replacing_an_abandoned_opening_retires_its_retained_instances() {
+    let mut store = Store::default();
+    let budget = Budget::with_room("m", budget::MIN_ROOM);
+    let publish_full = |store: &mut Store, ch: char| {
+        for key in ["planner/a", "planner/b"] {
+            store
+                .retained
+                .publish(key, "planner", &ch.to_string().repeat(450))
+                .unwrap();
+        }
+        store.accepted = store.retained.snapshot();
+    };
+    publish_full(&mut store, 'x');
+    store.open_round(&budget, |_| "long announcement".repeat(200));
+    let (abandoned, first) = store.assemble(&budget, None).unwrap();
+    let (_, candidate) = store.assemble(&budget, None).unwrap();
+    assert!(candidate.retained.iter().all(|i| !i.appended));
+    assert_eq!(
+        store.instances.len(),
+        2,
+        "resends reuse the pending instances"
+    );
+    publish_full(&mut store, 'y');
+    store.open_round(&budget, |_| "replacement announcement".repeat(200));
+    assert!(store.instances.is_empty());
+    let (sent, next) = store.assemble(&budget, None).unwrap();
+    assert!(next.estimate <= budget::MIN_ROOM);
+    assert_eq!(next.retained.len(), 2);
+    assert!(next.retained.iter().all(|i| i.appended && i.revision > 2));
+    store.commit(vec![Message::assistant("done")]);
+    assert_eq!(store.reconstruct(&first), abandoned);
+    assert_eq!(store.reconstruct(&next), sent);
+    // Committed overlays belong to their turns and must not be retired.
+    store.begin_round(Message::user("another round"));
+    assert_eq!(store.instances.len(), 2);
 }

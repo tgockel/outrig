@@ -42,4 +42,6 @@ worth its context cost as the default.
 
 A 0.3.1 candidate. Its precondition is already a requirement of the phase: the history and view
 structures and methods are substitutable, so adding a record later breaks no API (`embedding.md`,
-`0003-19`). `history-selection-seam.md` is the mechanism that would carry it.
+`0003-19`). The retained-block registry in `history.md` is the mechanism that would carry it.
+The trial against disciplined promotion above still decides whether to adopt the record; having
+that transport is not evidence that a record improves decisions.

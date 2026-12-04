@@ -2568,6 +2568,14 @@ async fn a_failed_model_call_leaves_complete_turns_and_no_marker() {
 /// The request declares the tool, as the loop's do: rig sends the calls of a
 /// request that declares none as text.
 fn on_the_wire(style: Style, messages: Vec<rig::completion::Message>) -> Vec<serde_json::Value> {
+    on_the_wire_as(style, MODEL, messages)
+}
+
+fn on_the_wire_as(
+    style: Style,
+    model: &str,
+    messages: Vec<rig::completion::Message>,
+) -> Vec<serde_json::Value> {
     use rig::operation::Completion;
     use rig::wire::{Body, Mode, Operation, Wire};
 
@@ -2593,15 +2601,15 @@ fn on_the_wire(style: Style, messages: Vec<rig::completion::Message>) -> Vec<ser
         mock_http::conversation_of(&body)
     }
     match style {
-        Style::Messages => encoded(&AnthropicConfig::new(KEY).completion(MODEL), messages),
+        Style::Messages => encoded(&AnthropicConfig::new(KEY).completion(model), messages),
         Style::ChatCompletions => encoded(
-            &rig::providers::openai::OpenAIConfig::new(KEY).chat(MODEL),
+            &rig::providers::openai::OpenAIConfig::new(KEY).chat(model),
             messages,
         ),
         Style::Responses => encoded(
             &rig::providers::openai::responses_api::wire::Responses::new(
                 rig::providers::openai::OpenAIConfig::new(KEY),
-                MODEL,
+                model,
             ),
             messages,
         ),
@@ -4299,7 +4307,53 @@ fn rebuilt(
         .iter()
         .flat_map(|chosen| {
             let turn = place(chosen, "turn");
-            as_sent(turn, &turns[turn], &left_out)
+            let mut messages = turns[turn].clone();
+            // Replace original results before overlaying retained instances.
+            // Work on base indices, before as_sent can omit whole messages.
+            if let Some(refused) = call["refused"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|r| place(r, "turn") == turn)
+            {
+                for message in &mut messages {
+                    if let rig::completion::Message::User { content } = message {
+                        for part in content {
+                            if let rig::completion::message::UserContent::ToolResult(result) = part
+                            {
+                                result.content =
+                                    vec![rig::completion::message::ToolResultContent::text(
+                                        refused["notice"].as_str().unwrap(),
+                                    )];
+                            }
+                        }
+                    }
+                }
+            }
+            for instance in call["retained"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|i| place(i, "turn") == turn)
+            {
+                let rig::completion::Message::User { content } =
+                    &mut messages[place(instance, "message")]
+                else {
+                    panic!("retained placement")
+                };
+                let text = instance["text"].as_str().unwrap();
+                match content.last_mut() {
+                    Some(rig::completion::message::UserContent::ToolResult(result)) => result
+                        .content
+                        .push(rig::completion::message::ToolResultContent::text(text)),
+                    Some(rig::completion::message::UserContent::Text(part)) => {
+                        part.text.push_str("\n\n");
+                        part.text.push_str(text);
+                    }
+                    _ => content.push(rig::completion::message::UserContent::text(text)),
+                }
+            }
+            as_sent(turn, &messages, &left_out)
         })
         .collect();
     if !call["opening"].is_null() {
@@ -4351,7 +4405,11 @@ fn each_call_rebuilds(
         let request = &requests[next[at]];
         next[at] += 1;
         assert_eq!(
-            on_the_wire(style, rebuilt(&turns, call)),
+            on_the_wire_as(
+                style,
+                request.body["model"].as_str().expect("model"),
+                rebuilt(&turns, call)
+            ),
             conversation(style, request),
             "call {} to {model}: {call:#}",
             call["call"]
@@ -8959,3 +9017,197 @@ async fn consultation_tells_the_model_of_a_queued_limit_warning() {
 
 #[path = "continuation_tests.rs"]
 mod continuation_tests;
+
+/// Retained state is appended once, stays where its response saw it, and
+/// never spoils thinking. Publications made during assembly wait one call.
+#[tokio::test]
+async fn retained_state_preserves_wire_prefixes_and_thinking_and_rebuilds() {
+    for style in Style::ALL {
+        let var = format!(
+            "OUTRIG_TEST_RETAINED_{}",
+            style.name().to_uppercase().replace('-', "_")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (addr, mut requests) = mock_http::start_strict(vec![
+            style
+                .submit("call_a", "print('first')")
+                .with_reasoning("thinking one"),
+            style
+                .submit("call_b", "print('second')")
+                .with_reasoning("thinking two"),
+            style.text("done"),
+        ])
+        .await;
+        let mut cfg = config_in(style, addr, &var, BINDING_MODEL, "", "max-tokens = 4096");
+        strict(&mut cfg, "claude");
+        let mut agent = agent_of(&cfg, &var, events::opened(dir.path()).await).await;
+        let history = agent.primary().history.clone();
+        history
+            .publish_retained("planner/lists", "planner", "first state")
+            .unwrap();
+        let producer = history.clone();
+        history.on_manifest(move |manifest| {
+            if manifest.call == 0 {
+                producer
+                    .publish_retained("planner/lists", "planner", "second state")
+                    .unwrap();
+            }
+        });
+        assert_eq!(round(&mut agent, "go").await, "done");
+        let exported = history.export("test");
+        assert!(
+            serde_json::to_string(&exported)
+                .unwrap()
+                .contains("second state")
+        );
+        shut_down(agent).await;
+        let recorded = mock_http::drain(&mut requests);
+        assert_eq!(recorded.len(), 3);
+        for request in &recorded {
+            assert!(
+                mock_http::strict_refusal(&request.body).is_none(),
+                "{style:?}: {:#}",
+                request.body
+            );
+        }
+        assert_eq!(count(&recorded[0], "first state"), 1);
+        assert_eq!(count(&recorded[0], "second state"), 0);
+        assert_eq!(count(&recorded[1], "first state"), 1);
+        assert_eq!(count(&recorded[1], "second state"), 1);
+        assert_eq!(count(&recorded[2], "second state"), 1);
+        for pair in recorded.windows(2) {
+            let before = conversation(style, &pair[0]);
+            let after = conversation(style, &pair[1]);
+            assert_eq!(&after[..before.len()], &before, "{style:?}");
+        }
+        if style == Style::Messages {
+            assert_eq!(blocks(&recorded[1], "thinking").len(), 1);
+            assert_eq!(blocks(&recorded[2], "thinking").len(), 2);
+        }
+        let records = events::recorded(dir.path());
+        each_call_rebuilds(&records, &[("sonnet", style, &recorded)]);
+    }
+}
+
+#[tokio::test]
+async fn retained_publications_after_the_hook_wait_through_failover() {
+    let var = "OUTRIG_TEST_RETAINED_FAILOVER";
+    let (head, mut headed) = mock_http::start(vec![Style::ChatCompletions.failure(503)]).await;
+    let (tail, mut tailed) = mock_http::start(vec![
+        Style::Messages.submit("a", "print('ran')"),
+        Style::Messages.text("done"),
+    ])
+    .await;
+    let cfg = chain_config(
+        var,
+        (Style::ChatCompletions, &format!("http://{head}"), ""),
+        (Style::Messages, &format!("http://{tail}"), ""),
+    );
+    let mut agent = chained_agent(var, Events::off(), &cfg).await;
+    let history = agent.primary().history.clone();
+    history
+        .publish_retained("planner/lists", "planner", "before hook")
+        .unwrap();
+    let producer = history.clone();
+    history.on_manifest(move |manifest| {
+        if manifest.call == 0 {
+            producer
+                .publish_retained("planner/lists", "planner", "after hook")
+                .unwrap();
+        }
+    });
+    assert_eq!(round(&mut agent, "go").await, "done");
+    shut_down(agent).await;
+    let head = mock_http::drain(&mut headed);
+    let tail = mock_http::drain(&mut tailed);
+    assert_eq!(head.len(), 2);
+    assert_eq!(tail.len(), 2);
+    for request in [&head[0], &tail[0]] {
+        assert_eq!(count(request, "before hook"), 1);
+        assert_eq!(count(request, "after hook"), 0);
+    }
+    assert_eq!(count(&head[1], "after hook"), 1);
+    assert_eq!(count(&tail[1], "after hook"), 1);
+}
+
+#[tokio::test]
+async fn retained_overflow_ends_the_round_and_the_next_opening_carries_state() {
+    let (mut agent, mut requests) = agent_in(
+        Style::Messages,
+        "OUTRIG_TEST_RETAINED_NO_ROOM",
+        MODEL,
+        "context-window = 7000",
+        "max-tokens = 1024",
+        vec![submit("big", "print('x' * 60000)"), text_reply("recovered")],
+    )
+    .await;
+    agent
+        .primary()
+        .history
+        .publish_retained("planner/lists", "planner", "current state")
+        .unwrap();
+    let ended = round(&mut agent, "go").await;
+    assert!(
+        ended.starts_with("(round ended: turn 0 of round 1"),
+        "{ended}"
+    );
+    assert!(
+        ended.contains("retained block \"planner/lists\""),
+        "{ended}"
+    );
+    assert_eq!(mock_http::drain(&mut requests).len(), 1);
+    assert_eq!(round(&mut agent, "recover").await, "recovered");
+    let next = mock_http::drain(&mut requests);
+    assert_eq!(next.len(), 1);
+    assert_eq!(count(&next[0], "current state"), 1);
+    assert_eq!(count(&next[0], "xxxxxxxxxx"), 0);
+    shut_down(agent).await;
+}
+
+#[tokio::test]
+async fn retained_state_survives_refusal_resends_on_every_wire() {
+    for style in Style::ALL {
+        let var = format!(
+            "OUTRIG_TEST_RETAINED_REFUSAL_{}",
+            style.name().to_uppercase().replace('-', "_")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let split = "'the-mock-will-' + 'not-read-this'";
+        let (addr, mut requests) = mock_http::start_filtering(vec![
+            style.submit("a", &format!("print({split})")),
+            style.submit("b", "print('later')"),
+            style.text("done"),
+        ])
+        .await;
+        let mut cfg = config_in(style, addr, &var, MODEL, "", "max-tokens = 4096");
+        retrying(&mut cfg, "claude");
+        let mut agent = agent_of(&cfg, &var, events::opened(dir.path()).await).await;
+        let producer = agent.primary().history.clone();
+        agent.primary().history.on_manifest(move |manifest| {
+            if manifest.call == 0 {
+                producer
+                    .publish_retained("planner/lists", "planner", "retained-through-refusal")
+                    .unwrap();
+            }
+        });
+        assert_eq!(round(&mut agent, "go").await, "done");
+        shut_down(agent).await;
+        let recorded = mock_http::drain(&mut requests);
+        assert_eq!(recorded.len(), 4, "{style:?}");
+        assert_eq!(count(&recorded[0], "retained-through-refusal"), 0);
+        for request in &recorded[1..] {
+            assert_eq!(
+                count(request, "retained-through-refusal"),
+                1,
+                "{style:?}: {:#}",
+                request.body
+            );
+        }
+        for request in &recorded[2..] {
+            assert!(request.body.to_string().contains(NOTICE));
+            assert!(!request.body.to_string().contains(mock_http::FILTERED));
+        }
+        let records = events::recorded(dir.path());
+        each_call_rebuilds(&records, &[("sonnet", style, &recorded)]);
+    }
+}

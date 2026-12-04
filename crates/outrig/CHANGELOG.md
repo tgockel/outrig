@@ -19,6 +19,13 @@ without touching each other, from one ensured image. [The container facade besid
 
 ### Added
 
+- Host producers can retain bounded, agent-local state beside history. Calls carry each accepted
+  revision through cuts and candidate changes without rewriting earlier request prefixes;
+  `model.call` manifests and conversation exports record instance positions and revisions.
+  Oversized publications are refused atomically, and prompt overflow names the retained keys.
+  Retained-state rounds bound oversized opening announcements with an explicit notice, reserving
+  recovery room even in the minimum supported window; no-block openings are unchanged.
+
 - Agents explicitly select recovery files and copied data through
   `runtime.continuation.designate`, `withdraw`, and `designated`, shared session-wide with
   attribution. `Session::prepare` opens recorded, request-exempt preparation rounds, distinguishing
@@ -1462,6 +1469,11 @@ without touching each other, from one ensured image. [The container facade besid
   remove the spelling.
 
 ### Fixed
+
+- Retained state survives refusal resends and persisted result withholding. Imported instances
+  remain inert, separately counted overlays in later call manifests, so re-exports reconstruct
+  calls on both sides of attachment. Replacing an uncommitted opening retires its overlays
+  without charging stale state to the next round's mandatory prompt.
 
 - Repeated question names advance a shared suffix cursor instead of rescanning earlier
   reservations. Explicit suffix collisions are still checked, and cursor state is released

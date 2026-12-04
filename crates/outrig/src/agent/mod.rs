@@ -36,6 +36,7 @@ pub(crate) mod orientation;
 mod primary;
 pub(crate) mod request_limit;
 mod resolve;
+mod retained;
 mod retry;
 pub(crate) mod round;
 mod runner;
