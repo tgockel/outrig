@@ -10,6 +10,8 @@ const STATUSES: [&str; 5] = [
     "blocked",
     "cancelled",
 ];
+mod projection;
+
 const ARCHIVED_MAX: usize = 512 * 1024;
 
 #[derive(Clone, Default)]
@@ -17,6 +19,8 @@ pub(super) struct Plans {
     pub(super) revision: u64,
     pub(super) lists: BTreeMap<String, List>,
     next: u64,
+    /// Agent-wide accepted-write order, private and bounded to active items.
+    item_writes: BTreeMap<String, BTreeMap<String, u64>>,
 }
 
 fn bounded(text: &str, max: usize, label: &str) -> Result<(), String> {
@@ -110,6 +114,11 @@ impl List {
 }
 
 impl Plans {
+    /// Render once at write acceptance, never while assembling a model call.
+    pub(super) fn projection(&self) -> Option<String> {
+        projection::render(self, projection::TARGET_BYTES)
+    }
+
     /// Count declared statuses without copying item text into the shutdown report.
     pub(super) fn summary(&self) -> Vec<crate::harness::PlanSummary> {
         self.lists
@@ -252,6 +261,17 @@ impl Plans {
             return Err("archived lists exceed 512 KiB".into());
         }
         self.revision += 1;
+        if list.state == "archived" {
+            self.item_writes.remove(&id);
+        } else {
+            let writes = self.item_writes.entry(id.clone()).or_default();
+            writes.retain(|id, _| list.items.iter().any(|item| &item.id == id));
+            for item in &list.items {
+                if item.revision == list.revision {
+                    writes.insert(item.id.clone(), self.revision);
+                }
+            }
+        }
         Ok(json!({"list": list, "revision": self.revision, "item_id": item_id}))
     }
 }
@@ -267,11 +287,11 @@ mod tests {
     }
 
     fn refused(plans: &mut Plans, command: Value, message: &str) {
-        let before = json!({"revision": plans.revision, "lists": plans.lists});
+        let before = json!({"revision": plans.revision, "lists": plans.lists, "item_writes": plans.item_writes});
         let error = plans.write(&command).unwrap_err();
         assert!(error.contains(message), "{error}");
         assert_eq!(
-            json!({"revision": plans.revision, "lists": plans.lists}),
+            json!({"revision": plans.revision, "lists": plans.lists, "item_writes": plans.item_writes}),
             before
         );
     }
@@ -313,6 +333,7 @@ mod tests {
         plans
             .write(&json!({"op":"remove", "list":"migration", "item_id":"i2"}))
             .unwrap();
+        assert!(!plans.item_writes["migration"].contains_key("i2"));
         let added = plans
             .write(&json!({"op":"add", "list":"migration", "before":"i1", "item":"scan"}))
             .unwrap();
@@ -321,6 +342,7 @@ mod tests {
         plans
             .write(&json!({"op":"archive", "list":"migration"}))
             .unwrap();
+        assert!(!plans.item_writes.contains_key("migration"));
         refused(
             &mut plans,
             json!({"op":"create", "list":"migration", "title":"again", "items":[]}),

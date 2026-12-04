@@ -17,7 +17,21 @@ without touching each other, from one ensured image. [The container facade besid
 `outrig::process` is private, as it was in 0.2.1; `outrig::Transcript`, which it defines, and
 `OutrigError::Process` are unchanged, and nothing re-exports the module.
 
+### Fixed
+
+- Keep archived plan endings available to correct older projections exposed by later history
+  windows, without rewriting earlier request prefixes. Accept owning-kernel plan writes during
+  root construction and publish their staged projection before the first model call. Order
+  terminal-item detail across lists by agent-wide writes rather than list-local revisions (#1110).
+
 ### Added
+
+- Every model call carries the owning agent's active TODO lists under retained key
+  `planner/lists`, published atomically with accepted plan writes. A deterministic projection
+  drops optional detail toward a soft 2 KiB target with explicit omission counts; active/blocked
+  declarations stay whole, even above the target. Archiving the last active list ends the block.
+  Oversized mandatory plans can exceed a model's window and produce a named prompt-overflow
+  diagnostic rather than silently losing intent (#1110).
 
 - `Session::reader()` returns a cloneable `SessionReader` for roster and plan reads while a
   round runs. Its execution snapshots include occupied slots and an allocation watermark for
@@ -28,7 +42,7 @@ without touching each other, from one ensured image. [The container facade besid
   add, update, remove, and archive operations. Items have stable ids, statuses, acceptance
   criteria, and inert expected/reported outputs. Bounded per-agent records retain archived
   lists and released agents' lists; reads use immutable acknowledged snapshots. Child agents
-  start empty. Plans do not automatically feed prompts (#1109).
+  start empty (#1109).
 - Parents read `child.plans` and agent-class instances' `.plans` synchronously from the child's
   acknowledged interpreter copy, without a message or round, including after release. Rust owners
   read `Session::plans()` / `Session::plan(agent)` from the host record. Each accepted write emits

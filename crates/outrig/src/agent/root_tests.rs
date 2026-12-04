@@ -64,6 +64,22 @@ class Planner(outrig.Agent):
         ...
 
 
+class InitializingPlanner(Planner):
+    """ROLE initializing-planner."""
+
+    def __init__(self):
+        super().__init__()
+        loop = asyncio.get_running_loop()
+        previous = loop.get_task_factory()
+        loop.set_task_factory(asyncio.eager_task_factory)
+        try:
+            # Send the owning-kernel write before the constructor returns its manifest.
+            self.created = asyncio.create_task(outrig.runtime.plans.create(
+                "constructor intent", id="initial", items=["constructor item"]))
+        finally:
+            loop.set_task_factory(previous)
+
+
 class Reviewer(outrig.Agent):
     """ROLE reviewer. You review the files your facilities reach."""
 
@@ -2654,4 +2670,44 @@ async fn a_roots_constructor_retains_the_same_plans_across_adoption() {
     );
     assert_eq!(host["revision"], result["final_revision"]);
     assert_eq!(host["lists"][0]["items"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn constructor_plan_writes_are_published_before_the_first_model_call() {
+    let (tree, _app) = owned(
+        "OUTRIG_TEST_CONSTRUCTOR_PLAN_PUBLICATION",
+        "",
+        vec![(
+            "ROLE initializing-planner",
+            scripted(vec![
+                submit(
+                    "initialized",
+                    &py(r#"
+                created = await self.created
+                assert created.id == 'initial'
+                assert runtime.plans.view().revision == 1
+                assert runtime.plans['initial'].items[0].text == 'constructor item'
+            "#),
+                ),
+                text_reply("ready"),
+            ]),
+        )],
+        |builder| builder,
+    )
+    .await;
+    let root = within(tree.session.construct(ConstructSpec::new(
+        "review.agents:InitializingPlanner",
+        "fast",
+    )))
+    .await
+    .expect("root");
+    within(root.ready()).await.expect("ready");
+    let host = tree.session.children().plan_record(&agent_of(&root));
+    assert_eq!(host["revision"], 1);
+    assert_eq!(host["lists"][0]["id"], "initial");
+    let (_, _, requests) = tree.end().await;
+    let requests = of_agent(&requests, "ROLE initializing-planner");
+    let first = requests[0].body.to_string();
+    assert!(first.contains("planner/lists"), "{first}");
+    assert!(first.contains("constructor intent") && first.contains("constructor item"));
 }

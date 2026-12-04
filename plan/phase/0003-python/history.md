@@ -396,23 +396,59 @@ begins as the previous one did, including with Anthropic thinking and moving pro
 Instances identify their producer, key, and revision, say earlier revisions are superseded, and
 say the content is reported state, not instructions. Labels and content use JSON string escaping
 plus escaped bracket delimiters; no content is evaluated. Removing a key publishes one ending
-line. Once carried, that ending needs no further publication, even after its turn leaves the view.
+line. History keeps a delivered ending as a corrective tombstone. If a later selection exposes
+an older revision without the ending's carrier, it appends that same ending revision again.
+When no older state is visible and no ending awaits its first delivery, nothing is appended.
+Earlier instances and request prefixes remain unchanged.
 
-Caps include labels and escaping: 256 estimated tokens per block, 512 total, at most four keys,
-and at most 64 bytes each for key and producer. An over-cap publication is refused whole and
-leaves the earlier revision intact. These fixed caps leave room for the bounded opening within
-`Budget::new`'s 1,024-token minimum usable room, after system/tool overhead and reply reserve.
-Only when retained state is active, an oversized opening announcement is shortened to at most
-512 estimated tokens, including an explicit notice to inspect channels and session state for
-details. Agents with no blocks keep their existing openings unchanged. This bound also applies
-when a producer publishes between opening assembly and the round hook's snapshot, before any
-request has carried that opening. The next round can therefore recover even if many channels
-or a very long channel name made its announcement large.
+Ordinary-producer caps include labels and escaping: 256 estimated tokens per block, 512 total, at
+most four keys, and at most 64 bytes each for key and producer. An over-cap publication is refused
+whole and leaves the earlier revision intact. These fixed caps, without a planner block, leave room
+for the bounded opening within `Budget::new`'s 1,024-token minimum usable room, after system/tool
+overhead and reply reserve. Only when retained state is active, an oversized opening announcement is
+shortened to at most 512 estimated tokens, including an explicit notice to inspect channels and
+session state for details. Agents with no blocks keep their existing openings unchanged. This bound
+also applies when a producer publishes between opening assembly and the round hook's snapshot,
+before any request has carried that opening. Without oversized mandatory plan detail, the next round
+can therefore recover even if many channels or a very long channel name made its announcement large.
 
 A view reserves appended instances before admitting optional turns; carried instances count
 against their turns. If a prompt plus instances fits no candidate, the round ends `NoRoom`:
 its reason names each accepted key and estimate. Nothing trims or drops retained state to fit.
-The next round leaves out the oversized results and can carry the blocks beside its opening.
+Without oversized mandatory plan detail, the next round leaves out the oversized results and
+can carry the blocks beside its opening.
+
+### Planner producer (#1110)
+
+The first producer is the owning agent's active TODO lists under `planner/lists`. The session
+accepts a validated candidate write and publishes its pure, deterministic projection while holding
+the session tree lock, before emitting `plan.changed` or acknowledging the write. An owning-kernel
+task may write while a root's constructor runs, before its history exists. The node stages the
+latest rendered projection with the accepted record; history installation publishes it under the
+same lock, before the first model call. No valid initialization write is refused merely because that
+destination is not installed yet. No projection is rendered during call assembly. Children publish
+only into their own histories. A writer with no active lists removes the key; a never-declaring
+agent changes no request bytes.
+
+The projection labels the agent's own record at its plan revision, not instructions; user and agent
+instructions take precedence. List ids/titles and active/blocked item ids, text, reasons, and
+expected outputs are mandatory. Completed/cancelled totals remain per list. Optional detail is
+removed oldest-completed first, then oldest-cancelled, pending expected-output sets from the tail,
+then pending items from the tail. Private agent-wide accepted-write order defines item recency
+across lists; public item revisions remain list-local. List id and declared order break ties within
+one write. Removed items and archived lists release their private ordering records. Omission counts
+name `runtime.plans.view()` for full detail.
+
+**Size decision:** the owner chose a **soft** 2 KiB projection target. Existing planner bounds
+permit mandatory declarations far larger than 2 KiB, so a hard target, whole mandatory items,
+and writes never refused for projection size cannot all hold. List headings and mandatory item
+detail therefore remain whole above the target. The planner uses a reserved registry slot,
+outside ordinary-producer count and token caps; ordinary producers keep their existing limits.
+The planner's source remains bounded by eight active, 64 KiB serialized lists. Serialized labels
+and escaping are counted normally in the history budget, and existing `NoRoom` diagnostics name
+`planner/lists` if no candidate fits. Unlike ordinary retained state alone, a large mandatory
+plan is not guaranteed to leave recovery room in the minimum supported context window. This
+explicit tradeoff supersedes the issue's incompatible hard-cap acceptance criterion.
 
 Each `model.call` manifest lists every carried instance, including superseded ones, with its
 key, producer, revision, turn, message index, rendered text, estimate, and whether this assembly

@@ -12,13 +12,15 @@ async fn plans_writes_are_acknowledged_ordered_and_retained_after_release() {
     let mut stalled = stream.subscribe(1);
     let mut complete = stream.subscribe(4096);
     let mut tree = tree_watched("OUTRIG_TEST_PLANS", "", super::mock_http::routed(vec![
-        ("ROLE planner", scripted(child_runs("c1", r#"
-            assert runtime.plans.view().revision == 0
-            assert runtime.plans.view().lists == ()
-            own = await runtime.plans.create("child", id="migration", items=["child only"])
-            await own.update(own.items[0].id, status="completed")
-            await runtime.complete("child done")
-        "#))),
+        ("ROLE planner", scripted(vec![
+            super::mock_http::submit("c1", &crate::python::testing::py(r#"
+                assert runtime.plans.view().revision == 0
+                assert runtime.plans.view().lists == ()
+                own = await runtime.plans.create("child", id="migration", items=["child only"])
+                await own.update(own.items[0].id, status="completed")
+            "#)),
+            super::mock_http::submit("c2", "await runtime.complete('child done')"),
+        ])),
         ("", primary_runs(r#"
             import asyncio, dataclasses, json, outrig
             assert runtime.plans.view().revision == 0
@@ -195,14 +197,27 @@ async fn plans_writes_are_acknowledged_ordered_and_retained_after_release() {
     assert_eq!(child["lists"][0]["items"][0]["text"], "child only");
     assert_eq!(child["lists"][0]["items"][0]["status"], "completed");
     assert_eq!(child["lists"][0]["revision"], 2);
-    let record: Value =
-        serde_json::from_str(output.strip_prefix("RECORD ").expect(&output).trim()).unwrap();
+    let record: Value = serde_json::from_str(
+        output
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("RECORD ")
+            .expect(&output)
+            .trim(),
+    )
+    .unwrap();
     assert_eq!(record, primary);
     assert!(primary["revision"].as_u64().unwrap() > 10);
     assert_eq!(primary["lists"].as_array().unwrap().len(), 2);
     assert_eq!(primary["lists"][0]["state"], json!("archived"));
     let child_requests = of_agent(&requests, "ROLE planner");
     assert!(system_text(&child_requests[0].body).contains("`runtime.plans`"));
+    assert!(!child_requests[0].body.to_string().contains("planner/lists"));
+    let child_call = child_requests.last().unwrap().body.to_string();
+    assert!(child_call.contains("planner/lists") && child_call.contains("child only"));
+    assert!(!child_call.contains("staging token"));
+
     assert_eq!(
         children.plan_record("c1"),
         child,
@@ -360,4 +375,166 @@ async fn a_reader_recovers_plans_while_the_round_is_still_running() {
     }
     assert!(reader.executions().running.is_empty());
     tree.end().await;
+}
+
+/// Exercise the producer through Python and inspect exactly what the HTTP mock saw.
+#[tokio::test]
+async fn active_plans_outlive_their_creation_turn_and_updates_preserve_request_prefixes() {
+    use super::mock_http::{self, submit, text_reply};
+    use crate::python::testing::py;
+    let mut replies = vec![
+        text_reply("idle"),
+        text_reply("idle"),
+        submit(
+            "create",
+            &py(r#"
+        await runtime.plans.create("migration", id="work", items=["inspect source"])
+    "#),
+        ),
+        text_reply("created"),
+    ];
+    replies.extend((0..9).map(|_| text_reply("idle")));
+    replies.extend([
+        submit(
+            "update",
+            &py(r#"
+            lst = runtime.plans["work"]
+            await lst.update("i1", text="patch source", status="blocked", reason="needs token")
+        "#),
+        ),
+        submit("read", "print('another call')"),
+        text_reply("updated"),
+        submit("archive", "await runtime.plans['work'].archive()"),
+        submit("after_archive", "print('archived')"),
+        text_reply("archived"),
+    ]);
+    replies.extend((0..9).map(|_| text_reply("idle")));
+    let mut tree = tree_watched(
+        "OUTRIG_TEST_PLAN_PROJECTION",
+        "",
+        mock_http::routed(vec![("", scripted(replies))], None).await,
+        Watch::Gathered,
+        |b| b,
+    )
+    .await;
+    assert_eq!(round(&mut tree.session, "go").await, "idle");
+    assert_eq!(round(&mut tree.session, "go").await, "idle");
+    assert_eq!(round(&mut tree.session, "go").await, "created");
+    for _ in 0..9 {
+        assert_eq!(round(&mut tree.session, "go").await, "idle");
+    }
+    assert_eq!(round(&mut tree.session, "go").await, "updated");
+    assert_eq!(round(&mut tree.session, "go").await, "archived");
+    for _ in 0..9 {
+        assert_eq!(round(&mut tree.session, "go").await, "idle");
+    }
+    let (_, events, requests) = tree.end().await;
+    assert_eq!(requests.len(), 28);
+    assert!(!requests[0].body.to_string().contains("planner/lists"));
+    // The creation round (round 3, not one of the two always-carried rounds)
+    // has left the first/recent window. Only retained state carries its intent.
+    let late = requests[12].body.to_string();
+    assert!(!late.contains("await runtime.plans.create"));
+    assert!(late.contains("inspect source") && late.contains("plan revision 1"));
+    let updated = requests[14].body.to_string();
+    assert!(updated.contains("patch source") && updated.contains("needs token"));
+    assert!(updated.contains("plan revision 2"));
+    // No rewriting of any message already seen in this round.
+    for start in [13, 16] {
+        for pair in requests[start..start + 3].windows(2) {
+            let before = pair[0].body["messages"].as_array().unwrap();
+            let after = pair[1].body["messages"].as_array().unwrap();
+            assert!(after.starts_with(before));
+        }
+    }
+    assert!(requests[17].body.to_string().contains("block ended"));
+    let calls: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind() == "model.call")
+        .map(|e| serde_json::to_value(&e.payload).unwrap())
+        .collect();
+    assert_eq!(calls.len(), requests.len());
+    assert!(
+        calls[17]["retained"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["appended"] == true && i["text"].as_str().unwrap().contains("block ended"))
+    );
+    assert!(
+        !calls[18]["retained"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["appended"] == true && i["text"].as_str().unwrap().contains("block ended"))
+    );
+    assert!(
+        !requests
+            .last()
+            .unwrap()
+            .body
+            .to_string()
+            .contains("planner/lists")
+    );
+}
+
+#[tokio::test]
+async fn archived_first_round_plans_do_not_reappear_on_the_wire() {
+    use super::mock_http::{self, submit, text_reply};
+    let mut replies = vec![
+        submit(
+            "create",
+            "await runtime.plans.create('first round plan', items=['first round item'])",
+        ),
+        text_reply("created"),
+        text_reply("idle"),
+        submit("archive", "await runtime.plans['plan-1'].archive()"),
+        text_reply("archived"),
+    ];
+    replies.extend((4..=11).map(|_| text_reply("idle")));
+    let mut tree = tree_watched(
+        "OUTRIG_TEST_ARCHIVED_PLAN_WINDOW",
+        "",
+        mock_http::routed(vec![("", scripted(replies))], None).await,
+        Watch::Gathered,
+        |b| b,
+    )
+    .await;
+    assert_eq!(round(&mut tree.session, "go").await, "created");
+    assert_eq!(round(&mut tree.session, "go").await, "idle");
+    assert_eq!(round(&mut tree.session, "go").await, "archived");
+    for _ in 4..=11 {
+        assert_eq!(round(&mut tree.session, "go").await, "idle");
+    }
+    let (_, events, requests) = tree.end().await;
+    let calls: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind() == "model.call")
+        .map(|e| serde_json::to_value(&e.payload).unwrap())
+        .collect();
+    assert_eq!(requests.len(), 13);
+    for index in 4..requests.len() {
+        assert!(
+            requests[index].body.to_string().contains("block ended"),
+            "request {index}"
+        );
+        let instances = calls[index]["retained"].as_array().unwrap();
+        let latest = instances
+            .iter()
+            .filter(|i| i["key"] == "planner/lists")
+            .max_by_key(|i| i["revision"].as_u64().unwrap())
+            .unwrap();
+        assert!(latest["text"].as_str().unwrap().contains("block ended"));
+        if index == 11 {
+            assert_eq!(
+                latest["appended"], true,
+                "round 3's ending carrier has expired"
+            );
+        } else {
+            assert!(
+                index == 4 || latest["appended"] == false,
+                "unneeded repeat at {index}"
+            );
+        }
+    }
 }

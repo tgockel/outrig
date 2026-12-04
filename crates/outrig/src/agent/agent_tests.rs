@@ -9211,3 +9211,31 @@ async fn retained_state_survives_refusal_resends_on_every_wire() {
         each_call_rebuilds(&records, &[("sonnet", style, &recorded)]);
     }
 }
+
+/// Publishing an empty planner projection is byte-for-byte inert on the wire.
+#[tokio::test]
+async fn no_active_plans_leave_mock_requests_identical() {
+    for style in Style::ALL {
+        let var = format!(
+            "OUTRIG_TEST_NO_PLAN_{}",
+            style.name().to_uppercase().replace('-', "_")
+        );
+        let (addr, mut requests) =
+            mock_http::start(vec![style.text("done"), style.text("done")]).await;
+        let cfg = config_in(style, addr, &var, BINDING_MODEL, "", "max-tokens = 4096");
+        for empty_producer in [false, true] {
+            let mut agent = agent_of(&cfg, &var, Events::off()).await;
+            if empty_producer {
+                agent.primary().history.publish_plans(None).unwrap();
+            }
+            assert_eq!(round(&mut agent, "go").await, "done");
+            shut_down(agent).await;
+        }
+        let sent = mock_http::drain(&mut requests);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            serde_json::to_vec(&sent[0].body).unwrap(),
+            serde_json::to_vec(&sent[1].body).unwrap()
+        );
+    }
+}

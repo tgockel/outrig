@@ -237,6 +237,13 @@ class Plans:
     need a nonblank reason. Every transition is allowed, including reopening; several items
     may be in_progress. Finishing all items does not archive the list. See help(lst) for details.
 
+    Active lists are automatically carried in every model call as your recorded intent, not
+    instructions. The host publishes the projection with each accepted write. It targets 2 KiB,
+    dropping completed/cancelled detail, then pending outputs, then pending items with omission
+    counts. List identities and in_progress/blocked text, reasons and expected outputs stay
+    whole, even above the target; an oversized mandatory plan can cause prompt overflow.
+    view() always has the full active record. Archiving the last active list ends the block.
+
     Only the owning kernel writes. Writes are serialized even across threads; the host checks
     and acknowledges each write with ids and revisions. Refusals raise ValueError and change
     neither copy nor revision. A missing host answer raises as other kernel asks do, leaving

@@ -224,6 +224,8 @@ struct Owned {
 
 struct Node {
     plans: super::plans::Plans,
+    /// Latest accepted construction-time projection, before History exists.
+    pending_plan_projection: Option<String>,
     parent: Option<String>,
     depth: u32,
     /// The model it runs on, as named, which a child it launches runs on
@@ -670,6 +672,7 @@ impl Children {
             agent.to_string(),
             Node {
                 plans: crate::agent::plans::Plans::default(),
+                pending_plan_projection: None,
                 parent: None,
                 depth,
                 model: model.to_string(),
@@ -1240,7 +1243,17 @@ impl Inner {
                             .get_mut(agent)
                             .ok_or_else(|| "unknown agent".to_string())
                             .and_then(|node| {
-                                let answer = node.plans.write(&line)?;
+                                let mut candidate = node.plans.clone();
+                                let answer = candidate.write(&line)?;
+                                let projection = candidate.projection();
+                                if let Some(history) = &node.history {
+                                    history.publish_plans(projection.as_deref())?;
+                                } else {
+                                    // An owning-kernel task may write during construction.
+                                    // No model call can run until installation publishes it.
+                                    node.pending_plan_projection = projection;
+                                }
+                                node.plans = candidate;
                                 self.events_of(agent).emit_with(|| {
                                     let id = answer["list"]["id"].as_str().expect("list id");
                                     let list = node.plans.lists[id].clone();
@@ -1449,6 +1462,7 @@ impl Inner {
                 id.clone(),
                 Node {
                     plans: crate::agent::plans::Plans::default(),
+                    pending_plan_projection: None,
                     parent: Some(parent.to_string()),
                     depth,
                     model: model.clone(),
@@ -1786,6 +1800,11 @@ impl Inner {
             let Some(node) = state.agents.get_mut(id) else {
                 return Err(Refused::new("other", "the child was ended as it launched"));
             };
+            agent
+                .history
+                .publish_plans(node.pending_plan_projection.as_deref())
+                .map_err(|error| Refused::new("other", error))?;
+            node.pending_plan_projection = None;
             node.slot = slot;
             node.history = Some(agent.history.clone());
             let Some(child) = node.child.as_mut() else {
@@ -3208,6 +3227,7 @@ mod tests {
             id.to_string(),
             Node {
                 plans: crate::agent::plans::Plans::default(),
+                pending_plan_projection: None,
                 parent: parent.map(str::to_string),
                 depth,
                 model: "fast".to_string(),

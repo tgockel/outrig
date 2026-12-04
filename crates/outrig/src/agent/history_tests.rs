@@ -2707,3 +2707,70 @@ fn replacing_an_abandoned_opening_retires_its_retained_instances() {
     store.begin_round(Message::user("another round"));
     assert_eq!(store.instances.len(), 2);
 }
+
+#[test]
+fn oversized_mandatory_plans_are_counted_not_silently_cut_to_fit() {
+    let mut store = Store::default();
+    store.begin_round(Message::user("opening"));
+    let text = "mandatory declaration ".repeat(200);
+    store.retained.publish_plans(Some(&text)).unwrap();
+    store.accepted = store.retained.snapshot();
+    let small = Budget::with_room("small", 1024);
+    let error = store.assemble(&small, None).unwrap_err();
+    assert!(error.to_string().contains("planner/lists"), "{error}");
+    let (_, manifest) = store
+        .assemble(&Budget::with_room("large", ROOMY), None)
+        .unwrap();
+    assert_eq!(manifest.retained.len(), 1);
+    assert!(manifest.retained[0].text.contains(&text));
+    assert!(manifest.retained[0].tokens > crate::agent::retained::BLOCK_TOKENS);
+}
+
+#[test]
+fn archived_plans_stay_ended_when_the_ending_carrier_leaves_the_window() {
+    let mut store = Store {
+        window: Window::DEFAULT,
+        ..Store::default()
+    };
+    let budget = Budget::with_room("m", ROOMY);
+    for round in 1..=11 {
+        store.begin_round(Message::user(format!("round {round}")));
+        if round == 1 {
+            store
+                .retained
+                .publish_plans(Some("active plan from round one"))
+                .unwrap();
+        } else if round == 3 {
+            store.retained.publish_plans(None).unwrap();
+        }
+        store.accepted = store.retained.snapshot();
+        let (sent, manifest) = store.assemble(&budget, None).unwrap();
+        assert_eq!(store.reconstruct(&manifest), sent);
+        if round >= 3 {
+            let latest = manifest
+                .retained
+                .iter()
+                .filter(|i| i.key == "planner/lists")
+                .max_by_key(|i| i.revision)
+                .expect("first-round overlay stays visible");
+            assert!(
+                latest.text.contains("block ended"),
+                "round {round}: {latest:?}"
+            );
+        }
+        if round == 10 {
+            assert!(!manifest.carried.iter().any(|(id, _)| *id == 2));
+            assert!(
+                manifest
+                    .retained
+                    .iter()
+                    .any(|i| i.appended && i.text.contains("block ended"))
+            );
+            store.commit(vec![call("extra", "pass"), tool_result("extra", "ok")]);
+            let (next, manifest) = store.assemble(&budget, None).unwrap();
+            assert!(next.starts_with(&sent));
+            assert!(manifest.retained.iter().all(|i| !i.appended));
+        }
+        store.commit(vec![Message::assistant("done")]);
+    }
+}

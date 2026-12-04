@@ -2,14 +2,16 @@
 
 use std::collections::BTreeMap;
 
-/// Includes labels and escaping, not just the producer's text. Together with
-/// the bounded round opening this stays below budget::MIN_ROOM (1,024).
+const PLANNER_KEY: &str = "planner/lists";
+
+/// Ordinary-producer caps, including labels and escaping. The planner has a
+/// reserved slot: its mandatory declarations may exceed these caps.
 pub(crate) const BLOCK_TOKENS: u64 = 256;
 pub(crate) const TOTAL_TOKENS: u64 = 512;
 pub(crate) const BLOCKS: usize = 4;
 
 /// Only retained-state rounds bound the announcement. The registry and this
-/// allowance together fit even the smallest accepted usable window.
+/// allowance together fit the smallest window, except for mandatory plan detail.
 pub(crate) const OPENING_TOKENS: u64 = super::budget::MIN_ROOM - TOTAL_TOKENS;
 
 /// Keep the leading announcement and make the shortening explicit. Count the
@@ -71,14 +73,22 @@ impl Registry {
     }
 
     /// Refused whole: neither the earlier value nor the revision changes.
-    /// Kept host-only until a producer is wired in by a sibling issue.
     pub(crate) fn publish(
         &mut self,
         key: &str,
         producer: &str,
         content: &str,
     ) -> Result<u64, &'static str> {
-        self.put(key, producer, Some(content))
+        self.put(key, producer, Some(content), false)
+    }
+
+    /// Reserved planner slot. The caller supplies the projection of validated,
+    /// bounded plan records; projection size must never refuse a plan write.
+    pub(crate) fn publish_plans(&mut self, content: Option<&str>) -> Result<(), &'static str> {
+        if content.is_none() {
+            return self.remove(PLANNER_KEY);
+        }
+        self.put(PLANNER_KEY, "planner", content, true).map(|_| ())
     }
 
     pub(crate) fn remove(&mut self, key: &str) -> Result<(), &'static str> {
@@ -89,7 +99,8 @@ impl Registry {
             return Ok(());
         }
         let producer = block.producer.clone();
-        self.put(key, &producer, None).map(|_| ())
+        self.put(key, &producer, None, key == PLANNER_KEY)
+            .map(|_| ())
     }
 
     fn put(
@@ -97,14 +108,23 @@ impl Registry {
         key: &str,
         producer: &str,
         content: Option<&str>,
+        planner: bool,
     ) -> Result<u64, &'static str> {
-        if content.is_some_and(|text| text.len() > (BLOCK_TOKENS * 4) as usize) {
+        if !planner && content.is_some_and(|text| text.len() > (BLOCK_TOKENS * 4) as usize) {
             return Err("retained per-block token cap exceeded");
         }
         if key.is_empty() || producer.is_empty() || key.len() > 64 || producer.len() > 64 {
             return Err("retained key and producer must be 1..=64 bytes");
         }
-        if !self.blocks.contains_key(key) && self.blocks.len() >= BLOCKS {
+        if !planner
+            && !self.blocks.contains_key(key)
+            && self
+                .blocks
+                .keys()
+                .filter(|k| k.as_str() != PLANNER_KEY)
+                .count()
+                >= BLOCKS
+        {
             return Err("retained block count cap exceeded");
         }
         let revision = self
@@ -125,16 +145,16 @@ impl Registry {
             ),
         };
         let tokens = super::budget::tokens([&rig::completion::Message::user(&text)]);
-        if tokens > BLOCK_TOKENS {
+        if !planner && tokens > BLOCK_TOKENS {
             return Err("retained per-block token cap exceeded");
         }
         let total: u64 = self
             .blocks
             .values()
-            .filter(|b| b.key != key)
+            .filter(|b| b.key != key && b.key != PLANNER_KEY)
             .map(|b| b.tokens)
             .sum();
-        if total + tokens > TOTAL_TOKENS {
+        if !planner && total + tokens > TOTAL_TOKENS {
             return Err("retained total token cap exceeded");
         }
         self.blocks.insert(
@@ -156,7 +176,9 @@ impl Registry {
         self.blocks.values().cloned().collect()
     }
 
-    /// An ending is delivered once. A concurrent republication wins.
+    /// Retire an unconditional ending after delivery. History keeps its corrective
+    /// tombstone for views that later expose an older revision without this carrier.
+    /// A concurrent republication wins.
     pub(crate) fn delivered(&mut self, blocks: &[Block]) {
         for block in blocks.iter().filter(|b| b.ended) {
             if self
@@ -237,6 +259,32 @@ mod tests {
         }
         assert!(refused);
         assert!(total.snapshot().iter().map(|b| b.tokens).sum::<u64>() <= TOTAL_TOKENS);
+    }
+
+    #[test]
+    fn planner_has_a_reserved_slot_without_weakening_other_producer_caps() {
+        let mut registry = Registry::default();
+        registry.publish_plans(None).unwrap();
+        assert!(registry.snapshot().is_empty());
+        for n in 0..BLOCKS {
+            registry.publish(&n.to_string(), "p", "").unwrap();
+        }
+        let text = "🦀\n[escaped]".repeat(1000);
+        registry.publish_plans(Some(&text)).unwrap();
+        let blocks = registry.snapshot();
+        let planner = blocks.iter().find(|b| b.key == PLANNER_KEY).unwrap();
+        assert!(planner.tokens > BLOCK_TOKENS);
+        assert!(planner.text.contains("\\u005bescaped\\u005d"));
+        assert!(registry.publish("extra", "p", "").is_err());
+        assert!(registry.publish("0", "p", &"x".repeat(1000)).is_err());
+        assert_eq!(registry.snapshot(), blocks);
+        registry.publish_plans(None).unwrap();
+        let ending = registry.snapshot();
+        assert!(ending.iter().find(|b| b.key == PLANNER_KEY).unwrap().ended);
+        registry.publish_plans(None).unwrap();
+        assert_eq!(registry.snapshot(), ending);
+        registry.delivered(&ending);
+        assert_eq!(registry.snapshot().len(), BLOCKS);
     }
 
     #[test]

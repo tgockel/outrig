@@ -690,6 +690,11 @@ impl History {
         }
     }
 
+    /// Publish a validated plan projection under its reserved key, or end it.
+    pub(crate) fn publish_plans(&self, text: Option<&str>) -> Result<(), &'static str> {
+        self.store().retained.publish_plans(text)
+    }
+
     /// Host producer surface; not exposed to the interpreter or other agents.
     #[allow(dead_code)]
     pub(crate) fn publish_retained(
@@ -1129,6 +1134,9 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Store {
     retained: super::retained::Registry,
     accepted: Vec<super::retained::Block>,
+    /// Delivered endings remain available when a rebuilt view exposes older state
+    /// without its ending carrier. They are not unconditional publications.
+    endings: BTreeMap<String, super::retained::Block>,
     instances: Vec<event::RetainedInstance>,
     /// Temporary reservation while choosing a view; never part of the store.
     appended_tokens: u64,
@@ -1534,9 +1542,17 @@ impl Store {
         accepted: &[super::retained::Block],
     ) -> Result<(Selection, Budget, Vec<super::retained::Block>), TooLarge> {
         let placement = prompt.turn().unwrap_or(self.turns.len()) as u64;
+        let mut blocks: Vec<_> = accepted.iter().cloned().map(|b| (b, false)).collect();
+        blocks.extend(
+            self.endings
+                .values()
+                .filter(|end| !accepted.iter().any(|b| b.key == end.key))
+                .cloned()
+                .map(|b| (b, true)),
+        );
         // Reserve missing instances before admitting any optional turn. A cut
         // or strict alternation can hide an instance's carrier, so repeat with
-        // a monotonically growing reservation until all accepted blocks occur.
+        // a monotonically growing reservation until every required revision occurs.
         let mut missing = Vec::new();
         let (selection, budget) = loop {
             self.appended_tokens = missing
@@ -1547,21 +1563,31 @@ impl Store {
             let selected = self.view(start, prompt, &budget, cut_out);
             self.appended_tokens = 0;
             let selection = selected.map_err(|estimate| TooLarge {
-                retained: accepted.iter().map(|b| (b.key.clone(), b.tokens)).collect(),
+                retained: blocks
+                    .iter()
+                    .map(|(b, _)| (b.key.clone(), b.tokens))
+                    .collect(),
                 turn: prompt.turn(),
                 round,
                 estimate,
                 budget: Box::new(budget.clone()),
             })?;
             let before = missing.len();
-            for block in accepted {
-                let present = self.instances.iter().any(|i| {
-                    i.key == block.key
-                        && i.revision == block.revision
-                        && (i.turn == placement
-                            || selection.carried.iter().any(|(id, _)| *id as u64 == i.turn))
-                });
-                if !present && !missing.iter().any(|b| b.key == block.key) {
+            for (block, conditional) in &blocks {
+                let visible = |i: &event::RetainedInstance| {
+                    i.turn == placement
+                        || selection.carried.iter().any(|(id, _)| *id as u64 == i.turn)
+                };
+                let present = self
+                    .instances
+                    .iter()
+                    .any(|i| i.key == block.key && i.revision == block.revision && visible(i));
+                let needed = !*conditional
+                    || self
+                        .instances
+                        .iter()
+                        .any(|i| i.key == block.key && i.revision < block.revision && visible(i));
+                if needed && !present && !missing.iter().any(|b| b.key == block.key) {
                     missing.push(block.clone());
                 }
             }
@@ -1630,6 +1656,13 @@ impl Store {
             };
             self.instances.push(instance.clone());
             retained.push(instance);
+        }
+        for block in &self.accepted {
+            if block.ended {
+                self.endings.insert(block.key.clone(), block.clone());
+            } else {
+                self.endings.remove(&block.key);
+            }
         }
         self.retained.delivered(&self.accepted);
         let budget = &budget;

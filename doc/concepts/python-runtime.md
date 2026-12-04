@@ -863,7 +863,27 @@ There is no whole-list replacement.
 Criteria and outputs are inert text. An expected output describes a deliverable and optionally its
 location; a reported output names a location and optionally a note and the zero-based expected
 output index it answers. OutRig never opens or verifies a location or checks a criterion.
-Completing an item settles no request. Plans are not automatically sent to the model.
+Completing an item settles no request.
+
+Every model call carries a projection of the agent's active lists, even after their creation
+turns leave the history window. The host publishes it with each accepted write under retained
+key `planner/lists`; there is no refresh call. It labels the lists as the agent's own record at
+a revision, not instructions, subordinate to the user and the agent's instructions. A child
+carries only its own lists. No active lists means no block; archiving the last active list sends
+an ending notice. If a later history selection exposes an older projection without that notice,
+OutRig carries the same ending again so archived intent cannot become current.
+
+The projection targets 2 KiB of UTF-8 text. List ids and titles and every `in_progress` or
+`blocked` item's id, text, reason, and expected outputs stay whole. Optional detail is removed
+in a fixed order: oldest completed items, oldest cancelled items, pending expected outputs,
+then pending items from the tail. Each list retains completed/cancelled counts. An omission
+line counts removed detail and points to `runtime.plans.view()` for the full record, including
+descriptions, criteria, and reported outputs.
+
+The target is soft: mandatory declarations can exceed it and the ordinary retained-block caps.
+Projection size never refuses a plan write. If the resulting prompt fits no model candidate,
+the round ends with a prompt-overflow diagnostic naming `planner/lists`; mandatory intent is not
+silently dropped to make a model call fit.
 
 A parent reads `child.plans`, or `reviewer.plans` on an agent-class instance, synchronously.
 It reads the immutable copy last acknowledged to the child's kernel in the shared interpreter,
