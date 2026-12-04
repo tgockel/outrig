@@ -863,5 +863,24 @@ There is no whole-list replacement.
 Criteria and outputs are inert text. An expected output describes a deliverable and optionally its
 location; a reported output names a location and optionally a note and the zero-based expected
 output index it answers. OutRig never opens or verifies a location or checks a criterion.
-Completing an item settles no request. Plans are not automatically sent to the model, emitted as
-events, or exposed through parent/owner reads.
+Completing an item settles no request. Plans are not automatically sent to the model.
+
+A parent reads `child.plans`, or `reviewer.plans` on an agent-class instance, synchronously.
+It reads the immutable copy last acknowledged to the child's kernel in the shared interpreter,
+not the host's latest record: no host request, child message or child round. This deliberately
+reveals intended work before any reply says so. The snapshot has `agent`, `lifecycle`, `revision`
+(the agent-wide write counter), and `lists`, including archived lists. It survives release with
+that last revision and lifecycle `released`; open items stay open. Before an instance launches,
+its snapshot is empty and its agent id is `None`. The lifecycle is what the host last told the
+interpreter, read separately from the acknowledged declarations.
+
+The Rust owner reads `Session::plans()` for every agent with lists, released agents included,
+or `Session::plan(agent)` for one known agent (empty if it has no lists, `None` if unknown).
+These copy the host's record under the roster's lock, with no interpreter request or event
+subscription. A primary's lifecycle is absent, as in the roster. These are not an atomic read
+of the roster and the plans together. A Python host program has no plan read yet.
+
+Every accepted write publishes `plan.changed` with the entire bounded list, its revision and the
+agent-wide counter. A refused write publishes nothing. A subscriber that missed events can
+rebuild its lists from `Session::plans()`. The shutdown report's `plans` has each agent's lists,
+last revisions, and item counts by declared status; lifecycle never rewrites those statuses.

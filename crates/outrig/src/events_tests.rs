@@ -293,6 +293,7 @@ fn each_event_has_exactly_its_data_fields() {
                     survivors: Vec::new(),
                     exited: None,
                 }),
+                plans: vec![],
                 requests: vec![RequestOutcome {
                     request: AgentRequestId::new(7),
                     child: text("c1"),
@@ -351,6 +352,7 @@ fn each_event_has_exactly_its_data_fields() {
                 "services",
                 "bindings",
                 "requests",
+                "plans",
                 "channels",
                 "mcp_services",
                 "mcp_uncertain",
@@ -876,6 +878,23 @@ fn each_event_has_exactly_its_data_fields() {
             },
             "exec.abandoned",
             &["execid", "why"],
+        ),
+        (
+            Payload::PlanChanged {
+                list_id: text("p"),
+                revision: 1,
+                plan_revision: 1,
+                list: crate::harness::PlanList {
+                    id: text("p"),
+                    title: text("work"),
+                    state: text("active"),
+                    revision: 1,
+                    items: vec![],
+                    next: 0,
+                },
+            },
+            "plan.changed",
+            &["list_id", "revision", "plan_revision", "list"],
         ),
         (
             Payload::InventoryObserved {
@@ -1718,6 +1737,7 @@ fn each_event_has_exactly_its_data_fields() {
         report,
         json!({
             "closed_by": {"by": "owner"},
+            "plans": [],
             "stopped": {"state": "proven"},
             "executions": [{"execid": 3, "status": "unknown"}],
             "hosted": [{
@@ -2016,6 +2036,7 @@ async fn a_log_dropped_without_a_close_is_finished_anyway() {
 async fn off_records_nothing_and_never_waits() {
     let events = Events::off();
     assert!(!events.is_on());
+    events.emit_with(|| panic!("an unobserved payload must not be built"));
     events.emit(Payload::AgentStopped {});
     events.close().await.expect("nothing to lose");
     assert_eq!(events.tally(), Tally::default());

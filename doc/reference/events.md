@@ -267,6 +267,8 @@ three times for one call before the rejection ends it.
 - `session.report` -- what the session's shutdown found, just before `reported`:
   - `closed_by`: what closed the session to new work: `{"by": "owner"}`, or
     `{"by": "interpreter_exited", "cause": ...}`.
+  - `plans`: each agent with lists, released agents included, as `{agent, lists}`; each list
+    has `id`, its last `revision`, and `counts` for all five declared item statuses.
   - `stopped`: `{"state": "proven"}` once the container is stopped, or
     `{"state": "not_proven", "reason": ...}` when something could not be confirmed stopped.
   - `executions`: each execution running at the close, as `{execid, status}`; `status` is `ok`
@@ -550,6 +552,16 @@ three times for one call before the rejection ends it.
   output ended.
 
 ## Integration audit
+
+- `plan.changed` -- one accepted agent-owned TODO write, with the
+  agent as subject. `list_id` and `revision` identify the list and its new revision;
+  `plan_revision` is the agent-wide accepted-write counter. `list` is the whole list after the
+  write, including items, reasons, criteria and expected/reported outputs, bounded to 64 KiB
+  serialized UTF-8. Refused writes publish nothing. Payloads are built only with a subscriber.
+  The text is the model's own declaration, not verified progress: item text, descriptions,
+  reasons, criteria and outputs are **embedder** field class for audience projection. A reader
+  that loses events recovers one list at its next change, or every list with `Session::plans()`.
+
 
 Every model call the loop decides to make has a `call_id`, and every request actually sent for
 it -- a retry, a move to another of an alias's models -- an `attempt_id` of its own. Both count

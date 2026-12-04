@@ -11,6 +11,12 @@ it, `close_admission()` takes effect at once, and `shutdown(deadline)` returns a
 reconstructing anything from events. The session directory is a record that a script renders
 after the fact (`observability.md`, "The renderer"), and nothing listens on a socket.
 
+Two latest-state reads already work independently of event subscriptions: `Session::roster()`
+reads observed agent state, and `Session::plans()` reads every agent's declared lists, released
+agents included (`Session::plan(agent)` reads one). A monitor that lost `plan.changed` rebuilds
+its lists from that read. Neither promises an atomic snapshot with the other or with everything
+else in flight.
+
 ## Alternative
 
 A coalescing latest-state watch, or a snapshot on request, beside the lossy timeline: the current

@@ -40,6 +40,8 @@ pub struct ShutdownReport {
     /// Each request an agent had made of a child and not seen answered when
     /// admission closed, and how it ended.
     pub requests: Vec<RequestOutcome>,
+    /// Each agent with lists, including released agents: final revisions and declared status counts.
+    pub plans: Vec<super::AgentPlanSummary>,
     /// Each external channel the session declared, and what the close left on
     /// it.
     pub channels: Vec<ChannelClose>,

@@ -145,6 +145,19 @@ class PlansView:
     lists: tuple[PlanView, ...]
 
 
+@dataclass(frozen=True)
+class PlanSnapshot:
+    """A child's acknowledged declarations and last observed lifecycle, separately.
+
+    lists includes archived lists. revision is the agent-wide write counter, not the roster
+    sequence. Item statuses are never rewritten when an agent stops or is released.
+    """
+    agent: str | None
+    lifecycle: str
+    revision: int
+    lists: tuple[PlanView, ...]
+
+
 class Plan:
     """A live handle to one list, including after archival. Reads use the acknowledged copy.
 
@@ -261,6 +274,11 @@ class Plans:
         with self._lock:
             return PlansView(self._revision, tuple(self._lists[id] for id in sorted(self._lists)
                                                   if self._lists[id].state == "active"))
+
+    def _snapshot(self, agent, lifecycle):
+        with self._lock:
+            return PlanSnapshot(agent, lifecycle, self._revision,
+                                tuple(self._lists[id] for id in sorted(self._lists)))
 
     async def create(self, title, *, id=None, items=()):
         """Create a list with initial string/Item values; return its Plan handle.

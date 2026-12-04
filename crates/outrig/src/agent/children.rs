@@ -591,6 +591,44 @@ impl Children {
         self.0.state().roster()
     }
 
+    /// Every agent with lists, including released agents, from one hold of the tree lock.
+    pub(crate) fn plans(&self) -> Vec<crate::harness::PlanSnapshot> {
+        let state = self.0.state();
+        let mut snapshots: Vec<_> = state
+            .agents
+            .iter()
+            .filter(|(_, node)| !node.plans.lists.is_empty())
+            .map(|(id, node)| plan_snapshot(id, node))
+            .collect();
+        snapshots.sort_by(|a, b| a.agent.cmp(&b.agent));
+        snapshots
+    }
+
+    /// One agent's record, retained after release; an unknown id has none.
+    pub(crate) fn plan(&self, agent: &str) -> Option<crate::harness::PlanSnapshot> {
+        let state = self.0.state();
+        state
+            .agents
+            .get(agent)
+            .filter(|_| agent != OWNER)
+            .map(|node| plan_snapshot(agent, node))
+    }
+
+    pub(crate) fn plan_summary(&self) -> Vec<crate::harness::AgentPlanSummary> {
+        let state = self.0.state();
+        let mut summaries: Vec<_> = state
+            .agents
+            .iter()
+            .filter(|(_, node)| !node.plans.lists.is_empty())
+            .map(|(id, node)| crate::harness::AgentPlanSummary {
+                agent: id.clone(),
+                lists: node.plans.summary(),
+            })
+            .collect();
+        summaries.sort_by(|a, b| a.agent.cmp(&b.agent));
+        summaries
+    }
+
     /// How many children count against `children-max` now.
     #[cfg(test)]
     pub(crate) fn resident(&self) -> usize {
@@ -1061,6 +1099,15 @@ impl State {
     }
 }
 
+fn plan_snapshot(id: &str, node: &Node) -> crate::harness::PlanSnapshot {
+    crate::harness::PlanSnapshot {
+        agent: id.into(),
+        lifecycle: node.child.as_ref().map(|child| child.life.word().into()),
+        revision: node.plans.revision,
+        lists: node.plans.lists.values().cloned().collect(),
+    }
+}
+
 /// Agent `id`'s row of the roster, `outstanding` what each child holds: `None` for the program
 /// that owns the session, which is no agent, and for a child whose kernel is gone.
 fn row(id: &str, node: &Node, outstanding: &HashMap<&str, Outstanding>) -> Option<AgentRow> {
@@ -1191,7 +1238,20 @@ impl Inner {
                             .agents
                             .get_mut(agent)
                             .ok_or_else(|| "unknown agent".to_string())
-                            .and_then(|node| node.plans.write(&line))
+                            .and_then(|node| {
+                                let answer = node.plans.write(&line)?;
+                                self.events_of(agent).emit_with(|| {
+                                    let id = answer["list"]["id"].as_str().expect("list id");
+                                    let list = node.plans.lists[id].clone();
+                                    Payload::PlanChanged {
+                                        list_id: id.into(),
+                                        revision: list.revision,
+                                        plan_revision: node.plans.revision,
+                                        list,
+                                    }
+                                });
+                                Ok(answer)
+                            })
                     }
                 };
                 let mut answer = match result {

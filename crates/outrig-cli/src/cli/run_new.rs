@@ -1102,6 +1102,7 @@ fs    = { command = ["mcp-fs"], sidecar = "tools" }
             not_stopped: None,
             executions: Vec::new(),
             hosted: Vec::new(),
+            plans: Vec::new(),
             last_sequence: 0,
             missed: 0,
             log: None,

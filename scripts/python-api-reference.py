@@ -96,7 +96,7 @@ SECTIONS = [
         "Agent-owned TODO lists, available as `runtime.plans` only in kernels.",
         "_plans.py",
         ["outrig.Item", "outrig.ExpectedOutput", "outrig.ReportedOutput",
-         "Plans", "Plan", "PlanView", "PlansView"],
+         "Plans", "Plan", "PlanView", "PlansView", "PlanSnapshot"],
     ),
     (
         "Answering questions",

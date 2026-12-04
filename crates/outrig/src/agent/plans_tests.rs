@@ -1,12 +1,17 @@
 //! Plans through the actual Python/kernel/host/session path, without podman.
 use super::agent_tests::round;
-use super::children_tests::{child_runs, of_agent, primary_runs, printed, tree};
+use super::children_tests::{Watch, child_runs, of_agent, primary_runs, printed, tree_watched};
 use super::mock_http::{scripted, system_text};
+use crate::harness::event::{Payload, Received};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 #[tokio::test]
 async fn plans_writes_are_acknowledged_ordered_and_retained_after_release() {
-    let mut tree = tree("OUTRIG_TEST_PLANS", "", vec![
+    let mut stream = crate::events::StreamBuilder::default();
+    let mut stalled = stream.subscribe(1);
+    let mut complete = stream.subscribe(4096);
+    let mut tree = tree_watched("OUTRIG_TEST_PLANS", "", super::mock_http::routed(vec![
         ("ROLE planner", scripted(child_runs("c1", r#"
             assert runtime.plans.view().revision == 0
             assert runtime.plans.view().lists == ()
@@ -78,13 +83,97 @@ async fn plans_writes_are_acknowledged_ordered_and_retained_after_release() {
                                 key=lambda x: x["id"])}))
             child = await runtime.spawn("planner", prompt="ROLE planner")
             assert await child.submit({}, result=str) == "child done"
+            snapshot = child.plans
+            assert snapshot.agent == child.id and snapshot.revision == 2
+            assert snapshot.lists[0].items[0].status == "completed"
             await runtime.release([child])
+            assert child.plans.lifecycle == "released"
+            assert child.plans.revision == snapshot.revision
+            assert child.plans.lists == snapshot.lists
+            assert snapshot.lifecycle != "released"
             assert runtime.plans.view() == before
         "#)),
-    ]).await;
+    ], None).await, Watch::Unwatched, |builder| builder.events(stream.build())).await;
     assert_eq!(round(&mut tree.session, "go").await, "done");
     let children = tree.session.children();
-    let (_, _, requests) = tree.end().await;
+    assert!(matches!(stalled.recv().await, Some(Received::Missed(_))));
+    assert!(tree.session.plan("unknown").is_none());
+    let snapshots = tree.session.plans();
+    assert_eq!(snapshots.len(), 2);
+    for snapshot in &snapshots {
+        assert_eq!(tree.session.plan(&snapshot.agent).as_ref(), Some(snapshot));
+        assert_eq!(
+            serde_json::to_value(&snapshot.lists).unwrap(),
+            children.plan_record(&snapshot.agent)["lists"]
+        );
+        assert_eq!(
+            snapshot.revision,
+            children.plan_record(&snapshot.agent)["revision"]
+        );
+    }
+    assert_eq!(
+        tree.session.plan("c1").unwrap().lifecycle.as_deref(),
+        Some("released")
+    );
+    let (report, _, requests) = tree.end().await;
+    let mut events = Vec::new();
+    while let Some(received) = complete.recv().await {
+        match received {
+            Received::Event(event) => events.push(event),
+            Received::Missed(n) => panic!("complete subscriber lost {n} events"),
+        }
+    }
+    // An observer that lost nothing and one rebuilding after Missed hold identical lists.
+    let mut recovered = BTreeMap::new();
+    let mut counters = BTreeMap::new();
+    let mut revisions = BTreeMap::new();
+    for event in &events {
+        if let Payload::PlanChanged {
+            list_id,
+            revision,
+            plan_revision,
+            list,
+        } = &event.payload
+        {
+            let agent = event
+                .subject
+                .as_ref()
+                .unwrap()
+                .as_str()
+                .strip_prefix("agent/")
+                .unwrap()
+                .to_string();
+            let counter = counters.entry(agent.clone()).or_insert(0);
+            assert_eq!(*plan_revision, *counter + 1);
+            *counter = *plan_revision;
+            let key = (agent, list_id.clone());
+            let previous = revisions.entry(key.clone()).or_insert(0);
+            assert_eq!(*revision, *previous + 1);
+            *previous = *revision;
+            assert_eq!(*revision, list.revision);
+            recovered.insert(key, serde_json::to_value(list).unwrap());
+        }
+    }
+    let mut rebuilt = BTreeMap::new();
+    for snapshot in &snapshots {
+        assert_eq!(
+            counters[&snapshot.agent], snapshot.revision,
+            "one event per accepted write"
+        );
+        for list in &snapshot.lists {
+            rebuilt.insert(
+                (snapshot.agent.clone(), list.id.clone()),
+                serde_json::to_value(list).unwrap(),
+            );
+        }
+    }
+    assert_eq!(recovered, rebuilt);
+    assert_eq!(report.plans.len(), 2);
+    let child_summary = report.plans.iter().find(|row| row.agent == "c1").unwrap();
+    assert_eq!(child_summary.lists[0].id, "migration");
+    assert_eq!(child_summary.lists[0].revision, 2);
+    assert_eq!(child_summary.lists[0].counts["completed"], 1);
+    assert_eq!(child_summary.lists[0].counts["pending"], 0);
     let output = printed(&requests, "p1");
     assert!(output.starts_with("RECORD "), "{output}");
     let primary = children.plan_record("primary");
@@ -106,4 +195,97 @@ async fn plans_writes_are_acknowledged_ordered_and_retained_after_release() {
         child,
         "session close retains the released record"
     );
+}
+
+/// A parent needs no child round even when the child's first execution has not ended.
+#[tokio::test]
+async fn parent_reads_plans_during_execution_on_children_and_instances() {
+    use super::children_tests::{Watch, tree_watched};
+    use super::mock_http;
+    for (watch, instance) in Watch::ALL
+        .into_iter()
+        .flat_map(|watch| [(watch, false), (watch, true)])
+    {
+        let routes = vec![
+            (
+                "ROLE live-plans",
+                scripted(child_runs(
+                    "c1",
+                    r#"
+                import asyncio
+                lst = await runtime.plans.create("working", items=["still open"])
+                await lst.archive()
+                await runtime.plans.create("active", items=["next"])
+                assert runtime.plans.view().revision == 3
+                assert len(runtime.plans.view().lists) == 1
+                await asyncio.Event().wait()
+            "#,
+                )),
+            ),
+            (
+                "",
+                primary_runs(
+                    &r#"
+                import asyncio, dataclasses, outrig
+                class Planner(outrig.Agent):
+                    """ROLE live-plans"""
+                    @outrig.agent
+                    async def work(self) -> str:
+                        """Do work."""
+                PLANNER_LAUNCH
+                async with asyncio.timeout(10):
+                    while planner.plans.revision < 3:
+                        await asyncio.sleep(0.01)
+                first = planner.plans
+                assert first.agent == "c1" and first.lifecycle == "running"
+                assert len(first.lists) == 2
+                assert first.lists[0].state == "archived"
+                try:
+                    first.revision = 0
+                    assert False, "snapshot must be frozen"
+                except dataclasses.FrozenInstanceError:
+                    pass
+                for _ in range(100):
+                    assert planner.plans == first
+                PLANNER_RELEASE
+                assert planner.plans.revision == 3
+                assert planner.plans.lifecycle == "released"
+                assert planner.plans.lists == first.lists
+                assert first.lists[0].items[0].status == "pending"
+            "#.replace("PLANNER_LAUNCH", if instance { "planner = Planner()" } else {
+                "planner = await runtime.spawn(\"planner\", prompt=\"ROLE live-plans\")\n                handle = planner.submit({}, result=str)"
+            }).replace("PLANNER_RELEASE", if instance { "await planner.release()" } else {
+                "await runtime.release([planner])"
+            }),
+                ),
+            ),
+        ];
+        let mock = mock_http::routed(routes, None).await;
+        let mut tree = tree_watched("OUTRIG_TEST_LIVE_PLANS", "", mock, watch, |b| b).await;
+        assert!(tree.session.plan("primary").unwrap().lists.is_empty());
+        assert_eq!(round(&mut tree.session, "go").await, "done");
+        let snapshot = tree.session.plan("c1").unwrap();
+        assert_eq!(snapshot.revision, 3);
+        assert_eq!(snapshot.lifecycle.as_deref(), Some("released"));
+        assert_eq!(snapshot.lists[0].items[0].status, "pending");
+        let (report, events, requests) = tree.end().await;
+        assert_eq!(report.plans[0].lists[0].counts["pending"], 1);
+        assert_eq!(
+            of_agent(&requests, "ROLE live-plans").len(),
+            1,
+            "reads cause no model call or turn"
+        );
+        if matches!(watch, Watch::Gathered) {
+            for kind in ["round.started", "exec.submitted"] {
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| e.kind() == kind
+                            && e.subject.as_ref().is_some_and(|s| s.as_str() == "agent/c1"))
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
 }

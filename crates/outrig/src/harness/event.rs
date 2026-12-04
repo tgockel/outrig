@@ -191,6 +191,19 @@ fn seconds_opt<S: Serializer>(
 #[serde(untagged)]
 #[non_exhaustive]
 pub enum Payload {
+    /// An accepted plan write. Item text, reasons, criteria and outputs are embedder-class
+    /// model-authored text, not safe for a less privileged audience.
+    #[non_exhaustive]
+    PlanChanged {
+        /// The list's permanent id.
+        list_id: String,
+        /// The list's new revision.
+        revision: u64,
+        /// The agent-wide accepted-write counter.
+        plan_revision: u64,
+        /// The whole bounded list after this write, not a patch.
+        list: super::PlanList,
+    },
     // Model view: what a model call was presented, or produced.
     /// What every model call carries besides the conversation.
     #[non_exhaustive]
@@ -271,6 +284,8 @@ pub enum Payload {
         /// Each request made of a child agent that was open at the close, and
         /// how it ended.
         requests: Vec<super::RequestOutcome>,
+        /// Final declared plan counts for every agent with lists.
+        plans: Vec<super::AgentPlanSummary>,
         /// Each external channel the session declared, and what the close left
         /// on it.
         channels: Vec<super::ChannelClose>,
@@ -1930,6 +1945,7 @@ impl Payload {
             Payload::ExecInterruptSent { .. } => "exec.interrupt.sent",
             Payload::ExecProbeFailed { .. } => "exec.probe.failed",
             Payload::ExecAbandoned { .. } => "exec.abandoned",
+            Payload::PlanChanged { .. } => "plan.changed",
             Payload::InventoryObserved { .. } => "inventory.observed",
             Payload::ExecWaitStarted { .. } => "exec.wait.started",
             Payload::ExecWaitEnded { .. } => "exec.wait.ended",

@@ -553,6 +553,19 @@ impl Session {
         self.children.roster()
     }
 
+    /// Read every agent with lists, released agents included, from the host's record.
+    /// Takes the roster's lock once, consults no event subscription, and awaits no kernel.
+    /// Includes archived lists; item statuses are declarations, not observed lifecycle.
+    pub fn plans(&self) -> Vec<super::PlanSnapshot> {
+        self.children.plans()
+    }
+
+    /// Read one agent's host record, even after release. Unknown ids return None;
+    /// a known agent with no lists returns an empty snapshot. No interpreter round trip.
+    pub fn plan(&self, agent: &str) -> Option<super::PlanSnapshot> {
+        self.children.plan(agent)
+    }
+
     /// Read a stamped roster and the runtime's known calls, slots, channels, writers and loop
     /// tasks, within `options.deadline`. A kernel that does not answer is timed out, never
     /// guessed at; admission closing ends unread facts as unavailable. By default this is a
@@ -1339,6 +1352,7 @@ impl Session {
             .collect();
         let closed_by = gate.closed().unwrap_or(ClosedBy::Owner);
         let requests = children.report();
+        let plans = children.plan_summary();
         drop(children);
         if let Some(agent) = agent {
             drop(agent);
@@ -1352,6 +1366,7 @@ impl Session {
             services: service_calls.clone(),
             bindings: binding_stop.clone(),
             requests: requests.clone(),
+            plans: plans.clone(),
             channels: channel_close.clone(),
             mcp_services: mcp_services.clone(),
             mcp_uncertain: mcp_uncertain.clone(),
@@ -1379,6 +1394,7 @@ impl Session {
             services: service_calls,
             bindings: binding_stop,
             requests,
+            plans,
             channels: channel_close,
             mcp_services,
             mcp_uncertain,

@@ -38,6 +38,10 @@
 //! - **Reading the roster.** [`Session::roster`] lists the session's agents at one moment --
 //!   each with what it is, what launched it, what it is doing and the requests made of it that
 //!   have not ended -- from the same record, so it agrees with the [`ShutdownReport`] at the end.
+//! - **Reading plans.** [`Session::plans`] and [`Session::plan`] read declared TODO lists from
+//!   that record, including after release, independently of the lossy `plan.changed` timeline.
+//!   Declarations do not verify work or replace observed lifecycle; the shutdown report counts
+//!   items by their declared status without changing them.
 //! - **Stopping.** [`Session::close_admission`] refuses new work at once, and
 //!   [`Session::shutdown`] stops what is left and returns a
 //!   [`ShutdownReport`]: whether everything is proven stopped, and how each
@@ -69,7 +73,12 @@ pub mod history;
 pub(crate) mod lifecycle;
 pub(crate) mod mcp;
 pub(crate) mod mcp_placement;
+mod plans;
 mod proxy;
+pub use plans::{
+    AgentPlanSummary, PlanExpectedOutput, PlanItem, PlanList, PlanReportedOutput, PlanSnapshot,
+    PlanSummary,
+};
 mod questions;
 pub use questions::{
     Answer, Choice, QUESTION_BYTES_MAX, QUESTION_CHANNEL, QUESTION_CHOICES_MAX, QUESTIONS_MAX,

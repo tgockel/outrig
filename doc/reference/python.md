@@ -886,6 +886,22 @@ class PlansView:
 
 Active list snapshots as of one agent-wide write revision, not the child roster sequence.
 
+### `PlanSnapshot`
+
+```python
+@dataclass(frozen=True)
+class PlanSnapshot:
+    agent: str | None
+    lifecycle: str
+    revision: int
+    lists: tuple[PlanView, ...]
+```
+
+A child's acknowledged declarations and last observed lifecycle, separately.
+
+lists includes archived lists. revision is the agent-wide write counter, not the roster
+sequence. Item statuses are never rewritten when an agent stops or is released.
+
 ## Answering questions
 
 A host program reads `session.questions` independently of its events and explicitly answers,
@@ -1361,9 +1377,8 @@ marked `@outrig.agent` is one of its request channels.
     reviewer = Reviewer()
     verdict = await reviewer.review("src/main.py")
 
-The class's docstring is the first part of the child's instructions, as written. A marked
-method is an `async def` whose docstring describes its channel, whose parameters after `self`
-are each annotated, and which has a return annotation, each a type `outrig.schema` takes. A
+The class's docstring starts the child's instructions. Marked methods are `async def`s with
+channel docstrings and parameter/return annotations that `outrig.schema` takes. A
 call checks its arguments and sends them as one request -- none as `None`, one as itself,
 several as a frozen dataclass the class holds, `<Class><Method>Message` -- and returns the
 request's handle at once: await it for the reply, of the return type. The body is never run.
@@ -1436,12 +1451,21 @@ Repeated calls must not prepare or save work.
 def facilities(self): ...
 ```
 
-This agent's facilities, by name: a copy of the dict its constructor was given as
-`facilities=`, which its child's view follows, read as it stands. Read-only as an
-attribute; the dict is the agent's to change. Once the instance is attached, a binding's
-proxy in it is a reference to that binding (`outrig.Facility`). Without `facilities=`, it
-is a copy of its maker's, taken as it is attached, or `None` where its maker's view is the
-session's, every binding.
+This agent's mutable facilities dict, a copy of facilities=; the attribute is read-only.
+
+After attachment, binding proxies become outrig.Facility references. Without facilities=,
+a copy of its maker's mapping at attachment, or None when its maker sees all bindings.
+
+#### `outrig.Agent.plans`
+
+```python
+@property
+def plans(self): ...
+```
+
+The child's acknowledged intent before any reply, without a message, host call or round.
+
+Includes archived lists; survives release. Agent parents only. Before launch, agent is None.
 
 #### `outrig.Agent.ready`
 

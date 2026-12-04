@@ -17,6 +17,8 @@ pub(crate) struct Summary {
     pub(crate) executions: Vec<(u64, ExecutionStatus)>,
     /// Each call into a binding whose outcome came after the close, as a line.
     pub(crate) hosted: Vec<String>,
+    /// Final per-agent plan revisions and declared status counts.
+    pub(crate) plans: Vec<PlanRow>,
     pub(crate) last_sequence: u64,
     /// What the terminal's own subscription missed.
     pub(crate) missed: u64,
@@ -24,9 +26,30 @@ pub(crate) struct Summary {
     pub(crate) log: Option<String>,
 }
 
+/// One declared list, separated from the session's observed lifecycle.
+#[derive(Debug)]
+pub(crate) struct PlanRow {
+    agent: String,
+    id: String,
+    revision: u64,
+    counts: std::collections::BTreeMap<String, usize>,
+}
+
 pub(crate) fn summarize(report: &ShutdownReport) -> Summary {
     Summary {
         verdict: report.verdict(),
+        plans: report
+            .plans
+            .iter()
+            .flat_map(|agent| {
+                agent.lists.iter().map(|list| PlanRow {
+                    agent: agent.agent.clone(),
+                    id: list.id.clone(),
+                    revision: list.revision,
+                    counts: list.counts.clone(),
+                })
+            })
+            .collect(),
         closed: match &report.closed_by {
             harness::ClosedBy::Owner => None,
             by => Some(by.to_string()),
@@ -95,6 +118,18 @@ pub(crate) fn render_report(summary: &Summary) -> String {
     for call in &summary.hosted {
         text.push_str(&format!("[outrig]   {call}\n"));
     }
+    for list in &summary.plans {
+        let counts = list
+            .counts
+            .iter()
+            .map(|(status, count)| format!("{status}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!(
+            "[outrig]   agent {} plan {:?} revision {}: {counts}\n",
+            list.agent, list.id, list.revision
+        ));
+    }
     if summary.missed > 0 {
         text.push_str(&format!(
             "[outrig]   events: {} published; {} were not shown here\n",
@@ -151,10 +186,31 @@ mod tests {
             not_stopped: None,
             executions: Vec::new(),
             hosted: Vec::new(),
+            plans: Vec::new(),
             last_sequence: 0,
             missed: 0,
             log: None,
         }
+    }
+
+    #[test]
+    fn the_report_lists_final_plan_revisions_and_declared_counts() {
+        let text = render_report(&Summary {
+            plans: vec![PlanRow {
+                agent: "c1".into(),
+                id: "migration\nsecond line".into(),
+                revision: 7,
+                counts: [("pending".into(), 2), ("completed".into(), 1)].into(),
+            }],
+            ..summary(Verdict::Clean)
+        });
+        assert!(
+            text.contains(
+                "agent c1 plan \"migration\\nsecond line\" revision 7: completed=1, pending=2\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(text.lines().count(), 2, "list ids cannot forge report rows");
     }
 
     /// What the terminal says of each kind of report.

@@ -1130,6 +1130,15 @@ class Builder:
             + f": {text(r.get('outcome'))}"
             for r in objs(d.get("requests"))
         ]
+        # Quote IDs so embedded line breaks cannot impersonate another agent's summary.
+        plans = [
+            f"agent {text(agent.get('agent'))} plan {json.dumps(text(plan.get('id')))} "
+            f"revision {text(plan.get('revision'))}: "
+            + ", ".join(f"{text(status)}={text(count)}"
+                        for status, count in obj(plan.get("counts")).items())
+            for agent in objs(d.get("plans"))
+            for plan in objs(agent.get("lists"))
+        ]
         channels = [
             f"channel {text(c.get('channel'))}, held by "
             + (text(c.get("holder")) if c.get("holder") is not None else "no agent")
@@ -1183,6 +1192,7 @@ class Builder:
             *calls,
             *services,
             *requests,
+            *plans,
             *channels,
             *stop,
         ]

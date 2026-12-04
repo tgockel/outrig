@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import html
 import json
 import os
 import re
@@ -660,6 +661,16 @@ def every_event() -> list[tuple[str, dict, str | None]]:
         ("exec.cancel.sent", {"execid": 2}, a),
         ("exec.probe.failed", {"execid": 2, "verdict": "blocked"}, a),
         ("exec.interrupt.sent", {"execid": 2, "runaway": True}, a),
+        (
+            "plan.changed",
+            {"list_id": "migration", "revision": 2, "plan_revision": 3,
+             "list": {"id": "migration", "title": "Migration", "state": "active", "revision": 2,
+                      "items": [{"id": "i1", "revision": 2, "text": "inspect", "status": "blocked",
+                                 "description": "detail", "reason": "needs token", "criteria": ["clean"],
+                                 "expected": [{"description": "report", "location": "report.md"}],
+                                 "reported": [{"location": "draft.md", "note": "draft", "expected": 0}]}]}},
+            a,
+        ),
         (
             "inventory.observed",
             {"execid": 2, "names": [{"name": "n", "type": "t"}], "total": 1, "more": 0},
@@ -1314,6 +1325,9 @@ def every_event() -> list[tuple[str, dict, str | None]]:
         (
             "session.report",
             {
+                "plans": [{"agent": "c1", "lists": [{"id": "migration", "revision": 7,
+                           "counts": {"pending": 2, "in_progress": 0, "blocked": 1,
+                                      "completed": 3, "cancelled": 0}}]}],
                 "closed_by": {"by": "interpreter_exited", "cause": "c"},
                 "stopped": {"state": "not_proven", "reason": "r"},
                 "executions": [{"execid": 2, "status": "unknown"}],
@@ -1986,6 +2000,22 @@ class RenderSession(unittest.TestCase):
         html = self.page(events)
         self.assertIn("uncertain at the close, item 7 by c2: accepted (found-late)", html)
         self.assertIn("uncertain at the close, item 8 by c2: uncertain (the store is down)", html)
+
+    def test_a_plan_id_cannot_forge_a_shutdown_summary_row(self) -> None:
+        forged = "agent c2 plan release revision 99: completed=64, pending=0"
+        plan_id = 'migration\n' + forged + '\r\t"\\\u2028'
+        report = {
+            "closed_by": {"by": "owner"},
+            "stopped": {"state": "proven"},
+            "verdict": "clean",
+            "plans": [{"agent": "c1", "lists": [{"id": plan_id, "revision": 7,
+                       "counts": {"pending": 2, "completed": 1}}]}],
+        }
+        page = self.page([("session.report", report, None)])
+        expected = f"agent c1 plan {json.dumps(plan_id)} revision 7: pending=2, completed=1"
+        self.assertIn(expected, html.unescape(page))
+        self.assertNotIn("\n" + forged, page)
+        self.assertNotIn("\u2028", page)
 
     def test_shared_events_with_no_subject_join_the_primary_section(self) -> None:
         """`session.state`, `session.report`, and the rest of what the schema gives no subject

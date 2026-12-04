@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `run-new` shutdown reports list each agent's TODO lists with their last revisions and item
+  counts by declared status, including plans retained after release (#1111).
+
 - `run-new` question dialogs offer Ctrl-E to edit a suggested choice into a free-text answer
   when Other is allowed. Multi-select keeps ticked choices alongside the text; Esc or Ctrl-B
   discards the edit (#1126).

@@ -5890,6 +5890,7 @@ class _Child:
         self.orienting = False
         self.last = None  # the submission given to it last
         self.kernel = None
+        self.plans = None  # acknowledged lists, retained independently of the kernel
         self.released = False
         # A root child's instance id, once it has one; whether its owner -- a program on the host,
         # whose classes it rebuilt (`_rooted`) -- judges each reply to it, which is otherwise
@@ -5901,6 +5902,13 @@ class _Child:
 
     def __str__(self):
         return f"child {self.name!r}" + ("" if self.id is None else f" ({self.id})")
+
+    def plan_snapshot(self):
+        from outrig._plans import PlanSnapshot
+        with self.lock:
+            if self.plans is None:
+                return PlanSnapshot(self.id, self.state, 0, ())
+            return self.plans._snapshot(self.id, self.state)
 
     def take(self, what):
         """Count one more request unsettled on it, or raise why it takes none."""
@@ -6473,6 +6481,17 @@ class Child:
     @property
     def status(self):
         return self._child.state
+
+    @property
+    def plans(self):
+        """Read an immutable snapshot from the child's last host-acknowledged interpreter copy.
+
+        Synchronous: no host call, child message or child round, even during a long execution.
+        Includes archived lists and survives release with the last revision and lifecycle.
+        This exposes intended work before any reply says so. The lifecycle is what the host
+        last told this interpreter, not a simultaneous read of the host's record.
+        """
+        return self._child.plan_snapshot()
 
     def submit(self, inputs, *, result, attempts=3):
         """Give this work child `inputs`, a dict of names to values, to work on, its answer a
@@ -8936,6 +8955,7 @@ def _open(agent, main, child=None):
         raise
     if record is not None:
         record.kernel = kernel
+        record.plans = kernel.plans
         kernel.bind(spec["inputs"], spec["classes"], spec.get("boot", {}))
     if main:
         kernel.thread = threading.main_thread()

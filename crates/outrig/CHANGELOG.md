@@ -23,7 +23,12 @@ without touching each other, from one ensured image. [The container facade besid
   add, update, remove, and archive operations. Items have stable ids, statuses, acceptance
   criteria, and inert expected/reported outputs. Bounded per-agent records retain archived
   lists and released agents' lists; reads use immutable acknowledged snapshots. Child agents
-  start empty. Plans do not yet feed prompts, events, or owner/parent displays (#1109).
+  start empty. Plans do not automatically feed prompts (#1109).
+- Parents read `child.plans` and agent-class instances' `.plans` synchronously from the child's
+  acknowledged interpreter copy, without a message or round, including after release. Rust owners
+  read `Session::plans()` / `Session::plan(agent)` from the host record. Each accepted write emits
+  `plan.changed` with the whole bounded list; shutdown reports include final per-list revisions
+  and item counts. Declared item statuses stay separate from observed lifecycle (#1111).
 
 - Host producers can retain bounded, agent-local state beside history. Calls carry each accepted
   revision through cuts and candidate changes without rewriting earlier request prefixes;

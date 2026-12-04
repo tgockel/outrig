@@ -1896,6 +1896,11 @@ pub outrig::harness::event::Payload::ModelWithheld::model: alloc::string::String
 pub outrig::harness::event::Payload::ModelWithheld::turn: u64
 #[non_exhaustive] pub outrig::harness::event::Payload::OutputUnattributed
 pub outrig::harness::event::Payload::OutputUnattributed::text: alloc::string::String
+#[non_exhaustive] pub outrig::harness::event::Payload::PlanChanged
+pub outrig::harness::event::Payload::PlanChanged::list: outrig::harness::PlanList
+pub outrig::harness::event::Payload::PlanChanged::list_id: alloc::string::String
+pub outrig::harness::event::Payload::PlanChanged::plan_revision: u64
+pub outrig::harness::event::Payload::PlanChanged::revision: u64
 #[non_exhaustive] pub outrig::harness::event::Payload::QuestionAnswered
 pub outrig::harness::event::Payload::QuestionAnswered::answer: core::option::Option<serde_json::value::Value>
 pub outrig::harness::event::Payload::QuestionAnswered::question: alloc::string::String
@@ -1983,6 +1988,7 @@ pub outrig::harness::event::Payload::SessionReport::executions: alloc::vec::Vec<
 pub outrig::harness::event::Payload::SessionReport::hosted: alloc::vec::Vec<outrig::harness::HostedCall>
 pub outrig::harness::event::Payload::SessionReport::mcp_services: alloc::vec::Vec<outrig::harness::McpServiceStop>
 pub outrig::harness::event::Payload::SessionReport::mcp_uncertain: alloc::vec::Vec<outrig::harness::McpUncertainCall>
+pub outrig::harness::event::Payload::SessionReport::plans: alloc::vec::Vec<outrig::harness::AgentPlanSummary>
 pub outrig::harness::event::Payload::SessionReport::requests: alloc::vec::Vec<outrig::harness::RequestOutcome>
 pub outrig::harness::event::Payload::SessionReport::services: alloc::vec::Vec<outrig::harness::ServiceCall>
 pub outrig::harness::event::Payload::SessionReport::stopped: outrig::harness::Stopped
@@ -2831,6 +2837,9 @@ pub outrig::harness::WithdrawEnd::Released
 #[non_exhaustive] pub struct outrig::harness::Advice
 pub outrig::harness::Advice::agent: alloc::string::String
 pub outrig::harness::Advice::text: outrig::harness::Fact<alloc::string::String>
+#[non_exhaustive] pub struct outrig::harness::AgentPlanSummary
+pub outrig::harness::AgentPlanSummary::agent: alloc::string::String
+pub outrig::harness::AgentPlanSummary::lists: alloc::vec::Vec<outrig::harness::PlanSummary>
 #[non_exhaustive] pub struct outrig::harness::AgentRow
 pub outrig::harness::AgentRow::depth: u32
 pub outrig::harness::AgentRow::id: alloc::string::String
@@ -3222,6 +3231,38 @@ pub outrig::harness::OutstandingRequest::item: outrig::harness::event::MessageId
 pub outrig::harness::OutstandingRequest::reference: core::option::Option<alloc::string::String>
 pub outrig::harness::OutstandingRequest::request: outrig::harness::event::AgentRequestId
 pub outrig::harness::OutstandingRequest::state: outrig::harness::OutboundState
+pub struct outrig::harness::PlanExpectedOutput
+pub outrig::harness::PlanExpectedOutput::description: alloc::string::String
+pub outrig::harness::PlanExpectedOutput::location: core::option::Option<alloc::string::String>
+pub struct outrig::harness::PlanItem
+pub outrig::harness::PlanItem::criteria: alloc::vec::Vec<alloc::string::String>
+pub outrig::harness::PlanItem::description: core::option::Option<alloc::string::String>
+pub outrig::harness::PlanItem::expected: alloc::vec::Vec<outrig::harness::PlanExpectedOutput>
+pub outrig::harness::PlanItem::id: alloc::string::String
+pub outrig::harness::PlanItem::reason: core::option::Option<alloc::string::String>
+pub outrig::harness::PlanItem::reported: alloc::vec::Vec<outrig::harness::PlanReportedOutput>
+pub outrig::harness::PlanItem::revision: u64
+pub outrig::harness::PlanItem::status: alloc::string::String
+pub outrig::harness::PlanItem::text: alloc::string::String
+pub struct outrig::harness::PlanList
+pub outrig::harness::PlanList::id: alloc::string::String
+pub outrig::harness::PlanList::items: alloc::vec::Vec<outrig::harness::PlanItem>
+pub outrig::harness::PlanList::revision: u64
+pub outrig::harness::PlanList::state: alloc::string::String
+pub outrig::harness::PlanList::title: alloc::string::String
+pub struct outrig::harness::PlanReportedOutput
+pub outrig::harness::PlanReportedOutput::expected: core::option::Option<usize>
+pub outrig::harness::PlanReportedOutput::location: alloc::string::String
+pub outrig::harness::PlanReportedOutput::note: core::option::Option<alloc::string::String>
+#[non_exhaustive] pub struct outrig::harness::PlanSnapshot
+pub outrig::harness::PlanSnapshot::agent: alloc::string::String
+pub outrig::harness::PlanSnapshot::lifecycle: core::option::Option<alloc::string::String>
+pub outrig::harness::PlanSnapshot::lists: alloc::vec::Vec<outrig::harness::PlanList>
+pub outrig::harness::PlanSnapshot::revision: u64
+#[non_exhaustive] pub struct outrig::harness::PlanSummary
+pub outrig::harness::PlanSummary::counts: alloc::collections::btree::map::BTreeMap<alloc::string::String, usize>
+pub outrig::harness::PlanSummary::id: alloc::string::String
+pub outrig::harness::PlanSummary::revision: u64
 #[non_exhaustive] pub struct outrig::harness::Positions
 pub outrig::harness::Positions::acknowledged: core::option::Option<outrig::harness::InboundItem>
 pub outrig::harness::Positions::channel: alloc::string::String
@@ -3409,6 +3450,8 @@ pub fn outrig::harness::Session::interrupter(&self) -> core::option::Option<impl
 pub fn outrig::harness::Session::mcp(&self) -> &outrig::harness::McpServices
 pub fn outrig::harness::Session::model(&self) -> core::option::Option<&str>
 pub fn outrig::harness::Session::model_requests(&self, &str) -> core::option::Option<outrig::harness::ModelRequests>
+pub fn outrig::harness::Session::plan(&self, &str) -> core::option::Option<outrig::harness::PlanSnapshot>
+pub fn outrig::harness::Session::plans(&self) -> alloc::vec::Vec<outrig::harness::PlanSnapshot>
 pub async fn outrig::harness::Session::prepare(&self, outrig::harness::PrepareOptions) -> outrig::harness::Fact<outrig::harness::Preparation>
 pub fn outrig::harness::Session::python_version(&self) -> &str
 pub fn outrig::harness::Session::raise_model_request_limit(&self, &str, core::num::nonzero::NonZeroU32) -> core::result::Result<outrig::harness::ModelRequests, outrig::harness::SessionError>
@@ -3463,6 +3506,7 @@ pub outrig::harness::ShutdownReport::executions: alloc::vec::Vec<outrig::harness
 pub outrig::harness::ShutdownReport::hosted: alloc::vec::Vec<outrig::harness::HostedCall>
 pub outrig::harness::ShutdownReport::mcp_services: alloc::vec::Vec<outrig::harness::McpServiceStop>
 pub outrig::harness::ShutdownReport::mcp_uncertain: alloc::vec::Vec<outrig::harness::McpUncertainCall>
+pub outrig::harness::ShutdownReport::plans: alloc::vec::Vec<outrig::harness::AgentPlanSummary>
 pub outrig::harness::ShutdownReport::requests: alloc::vec::Vec<outrig::harness::RequestOutcome>
 pub outrig::harness::ShutdownReport::services: alloc::vec::Vec<outrig::harness::ServiceCall>
 pub outrig::harness::ShutdownReport::stopped: outrig::harness::Stopped

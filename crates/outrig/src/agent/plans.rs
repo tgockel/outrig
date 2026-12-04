@@ -1,5 +1,5 @@
 //! Agent-owned TODO records. Writes are transactional under the session tree lock.
-use serde::{Deserialize, Serialize};
+use crate::harness::{PlanItem as Item, PlanList as List};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -19,61 +19,6 @@ pub(super) struct Plans {
     next: u64,
 }
 
-#[derive(Clone, Serialize)]
-pub(super) struct List {
-    id: String,
-    title: String,
-    state: String,
-    revision: u64,
-    items: Vec<Item>,
-    #[serde(skip)]
-    next: u64,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Expected {
-    description: String,
-    #[serde(default)]
-    location: Option<String>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Reported {
-    location: String,
-    #[serde(default)]
-    note: Option<String>,
-    /// Index into this item's expected outputs, or an unassociated output.
-    #[serde(default)]
-    expected: Option<usize>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Item {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    revision: u64,
-    text: String,
-    #[serde(default = "pending")]
-    status: String,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    criteria: Vec<String>,
-    #[serde(default)]
-    expected: Vec<Expected>,
-    #[serde(default)]
-    reported: Vec<Reported>,
-}
-
-fn pending() -> String {
-    "pending".into()
-}
 fn bounded(text: &str, max: usize, label: &str) -> Result<(), String> {
     if text.len() > max {
         return Err(format!("{label} exceeds {max} UTF-8 bytes"));
@@ -165,6 +110,27 @@ impl List {
 }
 
 impl Plans {
+    /// Count declared statuses without copying item text into the shutdown report.
+    pub(super) fn summary(&self) -> Vec<crate::harness::PlanSummary> {
+        self.lists
+            .values()
+            .map(|list| {
+                let mut counts: BTreeMap<String, usize> = STATUSES
+                    .into_iter()
+                    .map(|status| (status.into(), 0))
+                    .collect();
+                for item in &list.items {
+                    *counts.get_mut(&item.status).expect("validated status") += 1;
+                }
+                crate::harness::PlanSummary {
+                    id: list.id.clone(),
+                    revision: list.revision,
+                    counts,
+                }
+            })
+            .collect()
+    }
+
     /// Apply to a candidate copy; neither ids nor revisions are spent by a refusal.
     pub(super) fn write(&mut self, command: &Value) -> Result<Value, String> {
         let mut candidate = self.clone();
