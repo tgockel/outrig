@@ -122,6 +122,12 @@ pub outrig::config::ConfigValidationError::DockerfileMissing::path: std::path::P
 pub outrig::config::ConfigValidationError::EmptyMcpCommand
 pub outrig::config::ConfigValidationError::EmptyMcpCommand::image: alloc::string::String
 pub outrig::config::ConfigValidationError::EmptyMcpCommand::server: alloc::string::String
+pub outrig::config::ConfigValidationError::GlobalMcpDependencyOverride
+pub outrig::config::ConfigValidationError::GlobalMcpDependencyOverride::dependency: alloc::string::String
+pub outrig::config::ConfigValidationError::GlobalMcpPrimary
+pub outrig::config::ConfigValidationError::GlobalMcpPrimary::server: alloc::string::String
+pub outrig::config::ConfigValidationError::GlobalMcpPrimaryView
+pub outrig::config::ConfigValidationError::GlobalMcpPrimaryView::server: alloc::string::String
 pub outrig::config::ConfigValidationError::HostGraceSecsTooLarge
 pub outrig::config::ConfigValidationError::HostGraceSecsTooLarge::max: u64
 pub outrig::config::ConfigValidationError::HostGraceSecsTooLarge::value: u64
@@ -697,6 +703,7 @@ pub outrig::config::Config::default_model: core::option::Option<alloc::string::S
 pub outrig::config::Config::events: outrig::config::EventsConfig
 pub outrig::config::Config::host: outrig::config::HostConfig
 pub outrig::config::Config::images: alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::ImageConfig>
+pub outrig::config::Config::mcp: alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::McpServerSpec>
 pub outrig::config::Config::mcp_call_timeout_secs: core::option::Option<u64>
 pub outrig::config::Config::mcp_connect_budget_secs: core::option::Option<u64>
 pub outrig::config::Config::model_concurrency_max: core::option::Option<u32>
@@ -1065,6 +1072,7 @@ pub fn outrig::container::sidecar::SidecarPlan::image_declared_by(&self) -> allo
 pub fn outrig::container::sidecar::build_primary_view_argv(&[alloc::string::String], &[alloc::string::String], &[alloc::string::String], &str, &str, &str, core::option::Option<(u32, u32)>) -> alloc::vec::Vec<alloc::string::String>
 pub fn outrig::container::sidecar::entrypoint_args<'a>(&'a outrig::config::McpServerSpec, &'a outrig::container::sidecar::SidecarPlan) -> &'a [alloc::string::String]
 pub fn outrig::container::sidecar::entrypoint_create_args(outrig::config::SidecarView, &[alloc::string::String], &[alloc::string::String], &[alloc::string::String], &std::path::Path, core::option::Option<(u32, u32)>) -> alloc::vec::Vec<alloc::string::String>
+pub fn outrig::container::sidecar::merge_global_mcp(&mut outrig::container::sidecar::SessionMcpPlan, &outrig::config::Config) -> alloc::vec::Vec<alloc::string::String>
 pub fn outrig::container::sidecar::merge_primary_labels(&mut outrig::container::sidecar::SessionMcpPlan, alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::McpServerSpec>)
 pub fn outrig::container::sidecar::merge_sidecar_labels(&mut outrig::container::sidecar::SessionMcpPlan, &str, alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::McpServerSpec>) -> outrig::error::Result<()>
 pub fn outrig::container::sidecar::plan_from_config(&outrig::config::Config, &outrig::config::ImageConfig) -> outrig::container::sidecar::SessionMcpPlan

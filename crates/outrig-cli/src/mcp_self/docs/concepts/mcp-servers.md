@@ -317,7 +317,9 @@ scoped to that sidecar: label-declared servers materialize as exec-stdio servers
 sidecar*, and repo config overrides by server name (the whole entry, placement included). The
 label adds servers to a sidecar an `[mcp]` entry already started; it cannot start one itself.
 Labels are inert on anonymous sidecars and on entrypoint hosts -- exactly the one declaring
-server runs there. Labels may not carry `args` for the same reason they may not carry placement
+server runs there. If a primary image label shadows a global entrypoint, the surviving named
+sidecar becomes an exec host and its image's label joins the session after that choice.
+Labels may not carry `args` for the same reason they may not carry placement
 keys: they describe exec-stdio servers in the image that carries them, whose arguments belong
 in `command`.
 
@@ -468,9 +470,14 @@ against the tool's schema, held to a deadline, recorded as `service.call.*` even
 A call past its deadline, interrupted, or cut off by the close or a stop sends its server
 `notifications/cancelled` and ends at once, `unknown`: the server may have done the work.
 
-A server comes from one of three places: the configuration's `[images.<name>.mcp]` entries and the
-sidecar blocks they name, and the image's `org.outrig.mcp` label under `[repo] env-allow`, as
-above; a host program's `outrig.Session(mcp=[...])`; or `SessionBuilder::mcp`. A configured
+A server comes from the global
+[`[mcp.<name>]`](../reference/config.md#mcpname-global-only) table (every configured session);
+the configuration's `[images.<name>.mcp]` entries and their sidecar blocks; the image's
+`org.outrig.mcp` label under `[repo] env-allow`, as above; a host program's
+`outrig.Session(mcp=[...])`; or `SessionBuilder::mcp`.
+An image server takes precedence over a same-named global server. Global entries can be URL or
+sidecar-hosted, never primary-hosted, and need neither approval nor `env-allow`.
+`outrig run` and `outrig mcp` ignore the global table. A configured
 server is bound under its own name, or with `-` read as `_` when that is free -- `my-fs` as
 `my_fs` -- and its events keep its own name as `server`. Each runs in one of four placements:
 

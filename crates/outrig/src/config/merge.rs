@@ -14,6 +14,8 @@ use super::Config;
 ///   declare is not this function's question: [`Config::validate_as_repo`]
 ///   refuses a repo provider that carries an `api-key` before the file gets
 ///   here, and a repo value built by hand must be held to it the same way.
+///   A repo override of a sidecar or image hosting a global MCP server is
+///   remembered for validation to refuse before a server can start.
 /// - For top-level scalars (`default-image`, `default-agent`,
 ///   `default-model`, `tool-call-max`, `tool-result-max`,
 ///   `subagent-depth-max`, `subagent-width-max`, `children-max`,
@@ -52,6 +54,7 @@ use super::Config;
 /// resolved as they were read, they come out absolute. Nothing in outrig
 /// writes a merged config back to disk.
 pub fn merge(global: Config, repo: Config) -> Config {
+    let mcp_dependency_override = global_mcp_dependency_override(&global, &repo);
     let mut providers = global.providers;
     providers.extend(repo.providers);
 
@@ -128,8 +131,34 @@ pub fn merge(global: Config, repo: Config) -> Config {
         workspace,
         images,
         sidecars,
+        mcp: global.mcp,
+        mcp_global_path: global.mcp_global_path,
+        mcp_dependency_override,
         bindings,
         plugins,
         warnings,
     }
+}
+
+/// A global server may never run in a repository's replacement host. Check
+/// before flattening, when the two definitions can still be distinguished.
+fn global_mcp_dependency_override(global: &Config, repo: &Config) -> Option<String> {
+    for spec in global.mcp.values() {
+        if let Some(sc) = spec.sidecar()
+            && repo.sidecars.contains_key(sc)
+        {
+            return Some(format!("sidecars.{sc}"));
+        }
+        let image = spec.image().or_else(|| {
+            spec.sidecar()
+                .and_then(|sc| global.sidecars.get(sc))
+                .map(|host| host.image.as_str())
+        });
+        if let Some(image) = image
+            && repo.images.contains_key(image)
+        {
+            return Some(format!("images.{image}"));
+        }
+    }
+    None
 }

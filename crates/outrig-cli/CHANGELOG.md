@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `run-new` includes global `[mcp.<name>]` servers even with repository-defined images, and
+  reports when an image server shadows one.
+
+
 - `run-new` shows coalesced TODO-list changes in the conversation (child changes in detail),
   the primary's in-progress item in the status line, and `/plans` for every agent's lists and
   lifecycle. Host reads recover the status after event loss; `/plans` also works in line mode

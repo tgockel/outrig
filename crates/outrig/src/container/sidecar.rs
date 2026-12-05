@@ -456,6 +456,56 @@ pub fn merge_primary_labels(plan: &mut SessionMcpPlan, image_mcp: BTreeMap<Strin
     }
 }
 
+/// Add the operator's servers only after the primary label has joined the plan.
+/// Both image configuration and its label take precedence by name.
+pub fn merge_global_mcp(plan: &mut SessionMcpPlan, cfg: &Config) -> Vec<String> {
+    let mut shadowed = Vec::new();
+    for (name, spec) in &cfg.mcp {
+        if plan.servers.contains_key(name) {
+            shadowed.push(name.clone());
+            continue;
+        }
+        let placement = if spec.is_url() {
+            Placement::Url
+        } else if let Some(sc) = spec.sidecar() {
+            if let Some(sidecar) = cfg.sidecars.get(sc) {
+                plan.sidecars
+                    .entry(sc.to_string())
+                    .or_insert_with(|| SidecarPlan {
+                        name: sc.to_string(),
+                        image: sidecar.image.clone(),
+                        args: sidecar.args.clone(),
+                        workspace: sidecar.workspace,
+                        view: sidecar.view,
+                        start: sidecar.start,
+                        on_failure: sidecar.on_failure,
+                        mounts: sidecar.mounts.clone(),
+                        security: sidecar.security.clone(),
+                        anonymous: false,
+                    });
+            }
+            Placement::Sidecar(sc.to_string())
+        } else if let Some(image) = spec.image() {
+            plan.sidecars.insert(
+                name.clone(),
+                SidecarPlan::anonymous(name, image, spec.view()),
+            );
+            Placement::Sidecar(name.clone())
+        } else {
+            continue; // Invalid global config is refused at load/validation.
+        };
+        plan.servers.insert(
+            name.clone(),
+            PlacedServer {
+                spec: spec.clone(),
+                source: McpDeclarationSource::ConfigToml,
+                placement,
+            },
+        );
+    }
+    shadowed
+}
+
 /// Merge a named sidecar's `org.outrig.mcp` label into the plan: its servers
 /// materialize as exec-stdio servers *in that sidecar*. Config overrides by
 /// name (whole entry, placement included). A leftover name that another
@@ -513,6 +563,70 @@ pub fn merge_sidecar_labels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_host_may_be_resolved_by_a_primary_image_label() {
+        let cfg = Config::load_from_str(
+            r#"
+[sidecars.tools]
+image = "busybox"
+[images.work]
+image-name = "busybox"
+[images.work.mcp]
+local = { command = ["serve"], sidecar = "tools" }
+[mcp.remote]
+sidecar = "tools"
+"#,
+        )
+        .unwrap();
+        cfg.validate(None).unwrap();
+        let mut plan = plan_from_config(&cfg, &cfg.images["work"]);
+        merge_primary_labels(
+            &mut plan,
+            BTreeMap::from([("remote".into(), McpServerSpec::exec(["label-server"]))]),
+        );
+        assert_eq!(merge_global_mcp(&mut plan, &cfg), ["remote"]);
+        assert_eq!(plan.servers_in("tools").count(), 1);
+        assert!(plan.servers.contains_key("local"));
+    }
+
+    #[test]
+    fn global_servers_join_an_image_from_a_repo_and_labels_shadow_them() {
+        let cfg = Config::load_from_str(
+            r#"
+[images.work]
+image-name = "busybox"
+[images.work.mcp]
+local = { url = "https://local.test/mcp" }
+[sidecars.tools]
+image = "busybox"
+[mcp]
+remote = { url = "https://remote.test/mcp" }
+tools = { sidecar = "tools" }
+local = { url = "https://ignored.test/mcp" }
+"#,
+        )
+        .unwrap();
+        cfg.validate(None).unwrap();
+        let mut plan = plan_from_config(&cfg, &cfg.images["work"]);
+        merge_primary_labels(
+            &mut plan,
+            BTreeMap::from([("remote".into(), McpServerSpec::exec(["from-label"]))]),
+        );
+        assert_eq!(merge_global_mcp(&mut plan, &cfg), ["local", "remote"]);
+        assert_eq!(
+            plan.servers["remote"].source,
+            McpDeclarationSource::ImageLabel
+        );
+        assert_eq!(
+            plan.servers["tools"].placement,
+            Placement::Sidecar("tools".into())
+        );
+        assert_eq!(
+            plan.servers["local"].spec.url(),
+            Some("https://local.test/mcp")
+        );
+    }
 
     /// Parse a whole config and plan its `x` image-config, the way
     /// production does. Sidecar blocks are top-level and shared, so a plan
