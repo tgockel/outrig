@@ -718,6 +718,164 @@ fn a_name_taken_fails_the_start() {
     assert!(error.contains("`mcp-fs`"), "{error}");
 }
 
+/// Primary image label shadowing is decided before a global entrypoint and an
+/// image exec server sharing a sidecar are checked. Without that label neither
+/// may start: both are reported as misconfigured, not silently dropped.
+#[test]
+fn a_shared_sidecar_is_checked_after_primary_label_shadowing() {
+    let configured = ConfiguredMcp {
+        sidecars: vec![ConfiguredSidecar {
+            spec: SidecarSpec::from_image("tools", "tools-image")
+                .with_server("local", vec!["local-server".into()])
+                .with_entrypoint_server("remote", Vec::<String>::new()),
+            failed: None,
+        }],
+        names: ["local".into(), "remote".into()].into(),
+        global_names: ["remote".into()].into(),
+        deferred_sidecar_labels: BTreeMap::from([(
+            "tools".into(),
+            Ok(BTreeMap::from([(
+                "extra".into(),
+                McpServerSpec::exec(["sidecar-server"]),
+            )])),
+        )]),
+        ..ConfiguredMcp::default()
+    };
+    let plan = |labels| {
+        super::mcp::Plan::new(
+            &[],
+            Some(&configured),
+            labels,
+            |_| false,
+            None,
+            Default::default(),
+            &[],
+        )
+    };
+    let unshadowed = plan(Labels::default());
+    assert_eq!(unshadowed.services.len(), 2);
+    assert!(unshadowed.services.iter().all(|s| s.name != "extra"));
+    for service in &unshadowed.services {
+        let why = service
+            .misconfigured
+            .as_deref()
+            .expect("incompatible host reported");
+        assert!(why.contains("tools"), "{why}");
+    }
+    let shadowed = plan(Labels {
+        image: "primary".into(),
+        servers: BTreeMap::from([("remote".into(), McpServerSpec::exec(["label-server"]))]),
+    });
+    assert_eq!(shadowed.services.len(), 3);
+    assert!(shadowed.services.iter().any(|s| s.name == "extra"));
+    assert!(
+        shadowed.services.iter().all(|s| s.misconfigured.is_none()),
+        "{shadowed:?}"
+    );
+    let HostPlan::Sidecar(host) = &shadowed.hosts["tools"] else {
+        panic!("missing host")
+    };
+    assert_eq!(
+        host.servers.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["extra", "local"]
+    );
+}
+
+#[test]
+fn deferred_sidecar_label_conflicting_with_primary_label_is_reported() {
+    let configured = ConfiguredMcp {
+        sidecars: vec![ConfiguredSidecar {
+            spec: SidecarSpec::from_image("tools", "tools-image")
+                .with_server("local", vec!["local-server".into()])
+                .with_entrypoint_server("remote", Vec::<String>::new()),
+            failed: None,
+        }],
+        names: ["local".into(), "remote".into()].into(),
+        global_names: ["remote".into()].into(),
+        deferred_sidecar_labels: BTreeMap::from([(
+            "tools".into(),
+            Ok(BTreeMap::from([(
+                "remote".into(),
+                McpServerSpec::exec(["sidecar-server"]),
+            )])),
+        )]),
+        ..ConfiguredMcp::default()
+    };
+    let plan = super::mcp::Plan::new(
+        &[],
+        Some(&configured),
+        Labels {
+            image: "primary".into(),
+            servers: BTreeMap::from([("remote".into(), McpServerSpec::exec(["primary-server"]))]),
+        },
+        |_| false,
+        None,
+        Default::default(),
+        &[],
+    );
+    assert_eq!(plan.services.len(), 2);
+    assert_eq!(
+        plan.services.iter().filter(|s| s.name == "remote").count(),
+        1
+    );
+    assert!(
+        plan.services
+            .iter()
+            .find(|s| s.name == "remote")
+            .unwrap()
+            .misconfigured
+            .is_none()
+    );
+    let why = plan
+        .services
+        .iter()
+        .find(|s| s.name == "local")
+        .unwrap()
+        .misconfigured
+        .as_deref()
+        .expect("sidecar conflict reported");
+    assert!(
+        why.contains("primary image label") && why.contains("sidecar"),
+        "{why}"
+    );
+}
+
+#[test]
+fn deferred_labels_do_not_resurrect_a_sidecar_without_configured_servers() {
+    let configured = ConfiguredMcp {
+        sidecars: vec![ConfiguredSidecar {
+            spec: SidecarSpec::from_image("tools", "tools-image")
+                .with_entrypoint_server("remote", Vec::<String>::new()),
+            failed: None,
+        }],
+        names: ["remote".into()].into(),
+        global_names: ["remote".into()].into(),
+        deferred_sidecar_labels: BTreeMap::from([(
+            "tools".into(),
+            Ok(BTreeMap::from([(
+                "extra".into(),
+                McpServerSpec::exec(["sidecar-server"]),
+            )])),
+        )]),
+        ..ConfiguredMcp::default()
+    };
+    let plan = super::mcp::Plan::new(
+        &[],
+        Some(&configured),
+        Labels {
+            image: "primary".into(),
+            servers: BTreeMap::from([("remote".into(), McpServerSpec::exec(["primary-server"]))]),
+        },
+        |_| false,
+        None,
+        Default::default(),
+        &[],
+    );
+    assert_eq!(plan.services.len(), 1);
+    assert_eq!(plan.services[0].name, "remote");
+    assert!(!plan.hosts.contains_key("tools"));
+}
+
 /// A configuration's block named as a sidecar the launch starts is not placed: its servers are
 /// misconfigured.
 #[test]

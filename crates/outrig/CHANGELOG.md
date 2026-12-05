@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Global `[mcp.<name>]` servers now join configured `run-new` sessions, including those using
+  repository images. Image servers shadow them; global URL entries require no approval.
+
+
 The container facade keeps the surface 0.2.1 published. Its items -- `Outrig::launch` and the
 calls on it, `image`'s functions, `LaunchSpec` and the types it takes -- keep their signatures and
 behavior on `version/0.3.x` until the first application to embed `harness` has retired the engine

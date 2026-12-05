@@ -896,29 +896,25 @@ fn plan_to_launch_parts(
         if sc.start != SidecarStart::Auto {
             continue;
         }
-        // An entrypoint host serves exactly one server, and its arguments come
-        // from the entry or the block -- `entrypoint_args` is the one place
-        // that picks between them, so the spec needs only the single slot.
-        let servers = match plan.entrypoint_server_in(sc) {
-            Some((name, placed)) => BTreeMap::from([(
-                name.clone(),
-                carry_call_timeout(
+        // Keep every declaration until the primary label has been read: it
+        // may shadow a global entrypoint server sharing this sidecar with an
+        // image-config exec server. The session checks the surviving union
+        // before it places either server, never silently dropping one.
+        let servers = plan
+            .servers_in(&sc.name)
+            .map(|(name, placed)| {
+                let server = if placed.spec.is_entrypoint_stdio() {
                     SidecarServerSpec::entrypoint(
                         sidecar::entrypoint_args(&placed.spec, sc).to_vec(),
                     )
-                    .with_env(placed.spec.env().clone()),
-                    &placed.spec,
-                ),
-            )]),
-            None => plan
-                .servers_in(&sc.name)
-                .map(|(name, placed)| {
+                    .with_env(placed.spec.env().clone())
+                } else {
                     let (command, env) = placed.spec.normalize();
-                    let server = SidecarServerSpec::exec(command).with_env(env);
-                    (name.clone(), carry_call_timeout(server, &placed.spec))
-                })
-                .collect(),
-        };
+                    SidecarServerSpec::exec(command).with_env(env)
+                };
+                (name.clone(), carry_call_timeout(server, &placed.spec))
+            })
+            .collect();
         let mounts = sc
             .mounts
             .iter()
@@ -1001,6 +997,12 @@ pub(crate) struct ConfiguredMcp {
     /// Every server name the block declares, in whatever placement: a label
     /// entry of one of them is not added.
     pub(crate) names: BTreeSet<String>,
+    /// Global entries that a primary image label may shadow.
+    pub(crate) global_names: BTreeSet<String>,
+    /// Sidecar labels read for a global entrypoint that the primary label may
+    /// shadow. Inert while the entrypoint survives; merged if it does not.
+    pub(crate) deferred_sidecar_labels:
+        BTreeMap<String, std::result::Result<BTreeMap<String, McpServerSpec>, String>>,
     /// `[repo] env-allow`: the variables a label entry may reference.
     pub(crate) env_allow: Vec<String>,
     /// The top-level `mcp-call-timeout-secs`.
@@ -1046,11 +1048,21 @@ impl ConfiguredMcp {
     /// cannot be had is kept with the reason, for its servers to be reported
     /// misconfigured rather than to fail the session.
     pub(crate) async fn from_config(config: &Config, image_name: &str, repo_root: &Path) -> Self {
-        let Some(block) = config.images.get(image_name) else {
-            return Self::default();
-        };
-        let mut plan = sidecar::plan_from_config(config, block);
+        let block = config.images.get(image_name);
+        let mut plan = block
+            .map(|block| sidecar::plan_from_config(config, block))
+            .unwrap_or_default();
+        for name in sidecar::merge_global_mcp(&mut plan, config) {
+            tracing::warn!(target: "outrig::harness", "global MCP server {name:?} shadowed by image config");
+        }
         let names = plan.servers.keys().cloned().collect();
+        let global_names: BTreeSet<String> = config
+            .mcp
+            .keys()
+            .filter(|name| !block.is_some_and(|b| b.mcp().contains_key(*name)))
+            .cloned()
+            .collect();
+        let mut deferred_sidecar_labels = BTreeMap::new();
         let mut failed: BTreeMap<String, String> = BTreeMap::new();
         let mut images: BTreeMap<String, String> = BTreeMap::new();
         let auto: Vec<String> = plan
@@ -1077,19 +1089,35 @@ impl ConfiguredMcp {
             };
         }
         for name in &auto {
-            let (Some(tag), true) = (
-                images.get(name),
-                plan.sidecar_honors_labels(&plan.sidecars[name]),
-            ) else {
+            let sc = &plan.sidecars[name];
+            let honors = plan.sidecar_honors_labels(sc);
+            // Read this named host's label even while the global entrypoint
+            // makes it inert: the primary label can shadow that entrypoint
+            // later, leaving an exec host that must honor its own label.
+            // Defer both the entries and a read failure until that choice.
+            let conditional = !sc.anonymous
+                && plan
+                    .entrypoint_server_in(sc)
+                    .is_some_and(|(server, _)| global_names.contains(server));
+            let Some(tag) = images.get(name) else {
                 continue;
             };
-            let merged = match embedded::read_embedded_mcp(&ImageTag::new(tag.clone()), None).await
-            {
-                Ok(labels) => sidecar::merge_sidecar_labels(&mut plan, name, labels),
-                Err(e) => Err(e),
-            };
-            if let Err(e) = merged {
-                failed.insert(name.clone(), e.to_string());
+            if !honors && !conditional {
+                continue;
+            }
+            let labels = embedded::read_embedded_mcp(&ImageTag::new(tag.clone()), None)
+                .await
+                .map_err(|e| e.to_string());
+            if conditional {
+                deferred_sidecar_labels.insert(name.clone(), labels);
+            } else {
+                let merged = labels.and_then(|labels| {
+                    sidecar::merge_sidecar_labels(&mut plan, name, labels)
+                        .map_err(|e| e.to_string())
+                });
+                if let Err(e) = merged {
+                    failed.insert(name.clone(), e);
+                }
             }
         }
         let from_labels = plan
@@ -1107,21 +1135,43 @@ impl ConfiguredMcp {
                     .then(|| (server.clone(), sc.to_string()))
             })
             .collect();
-        let base = block.base_dir(repo_root);
+        let base = block
+            .map(|block| block.base_dir(repo_root))
+            .unwrap_or(repo_root);
         let urls = plan
             .servers
             .iter()
             .filter(|(_, placed)| placed.placement == Placement::Url)
             .map(|(name, placed)| {
                 let spec = &placed.spec;
+                let global = !block.is_some_and(|b| b.mcp().contains_key(name))
+                    && config.mcp.contains_key(name);
+                let declared_in = if global {
+                    config.mcp_global_path().map(Path::to_path_buf)
+                } else {
+                    block.and_then(|b| b.declared_in())
+                };
+                let base = if global {
+                    config
+                        .mcp_global_path()
+                        .and_then(Path::parent)
+                        .unwrap_or(repo_root)
+                } else {
+                    base
+                };
                 let entry = ConfiguredUrl {
                     trust_anchor: spec
                         .trust_anchor()
                         .map(|path| crate::config::resolve_against(base, path)),
                     spec: spec.clone(),
-                    table: format!("images.{image_name}.mcp.{name}"),
-                    declared_in: block.declared_in(),
-                    unapproved: block.repo_declared().then(|| NOT_ASKED.to_string()),
+                    table: if global {
+                        format!("mcp.{name}")
+                    } else {
+                        format!("images.{image_name}.mcp.{name}")
+                    },
+                    declared_in,
+                    unapproved: (!global && block.is_some_and(|b| b.repo_declared()))
+                        .then(|| NOT_ASKED.to_string()),
                 };
                 (name.clone(), entry)
             })
@@ -1146,6 +1196,8 @@ impl ConfiguredMcp {
             urls,
             from_labels,
             names,
+            global_names,
+            deferred_sidecar_labels,
             env_allow: config.repo.env_allow().to_vec(),
             call_timeout_secs: config.mcp_call_timeout_secs,
         }
@@ -2257,6 +2309,36 @@ fn tool_handles(server: &str, listed: Vec<McpTool>) -> Vec<ToolHandle> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_host_keeps_both_servers_until_primary_label_precedence_is_known() {
+        let cfg = Config::load_from_str(
+            r#"
+[sidecars.tools]
+image = "busybox"
+[images.work]
+image-name = "busybox"
+[images.work.mcp]
+local = { command = ["serve"], sidecar = "tools" }
+[mcp.remote]
+sidecar = "tools"
+"#,
+        )
+        .unwrap();
+        cfg.validate(None).unwrap();
+        let mut plan = sidecar::plan_from_config(&cfg, &cfg.images["work"]);
+        sidecar::merge_global_mcp(&mut plan, &cfg);
+        let (_, sidecars) = plan_to_launch_parts(&plan, Path::new("/repo"));
+        assert_eq!(
+            sidecars[0]
+                .servers
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["local", "remote"]
+        );
+        assert!(sidecars[0].servers["remote"].is_entrypoint());
+    }
 
     /// A block's servers lower for the session's MCP table: each in the primary as declared, one
     /// in a `start = "manual"` sidecar kept aside by name, and every name the block declares
