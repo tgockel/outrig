@@ -1517,6 +1517,32 @@ Capability names may be written as `NET_RAW` or `CAP_NET_RAW`; outrig normalizes
 podman form without the `CAP_` prefix. This section does not configure seccomp, AppArmor,
 SELinux, read-only roots, mount policy, or network egress filtering.
 
+### `[mcp.<name>]` (global only)
+
+An operator can declare servers that join **every `run-new` session**, even when a repository
+replaces the global image-config. The entry syntax is the same as
+[`[images.<name>.mcp]`](#imagesnamemcp), but only `url` and sidecar placements (`image` or
+`sidecar`, with an entrypoint) are allowed. `command` and `view = "primary"` are rejected at
+load: a global server cannot depend on the selected primary image. A repository config's
+`[mcp]` is rejected, including an empty table.
+
+```toml
+[mcp.github]
+url = "https://api.githubcopilot.com/mcp/"
+headers = { Authorization = "${GITHUB_MCP_AUTH}" }
+```
+
+Global entries use the operator's environment without `[repo] env-allow`, and URL entries do
+not ask for approval. The selected image-config and primary image label win over a global entry
+of the same name; `run-new` reports the shadowed global server at startup. A repository cannot
+replace a named sidecar or image used to host a global server: doing so would pass the
+operator's credentials to repository-controlled code, so the config fails to load. `outrig run`
+and `outrig mcp` do not start these servers. Host-program sessions built from a loaded config use
+them as well; sessions built without a config do not. If a global entrypoint and an image server
+name the same sidecar, the session checks the combined host after reading the primary image label:
+a label may shadow the global entry; otherwise both servers are reported as incompatible rather
+than silently dropping one.
+
 ### `[images.<name>.mcp]`
 
 Map of MCP server entries, **keyed on server name**. Each entry is one of two shapes, told
@@ -1822,6 +1848,10 @@ outrig cannot redact what the server, or a build step, prints itself.
 See [Concepts -> MCP Servers](../concepts/mcp-servers.md).
 
 ## Resolution: which file wins
+
+The global `[mcp]` table is kept separately from images, so it survives a repository
+replacing a global image-config. A repository may not declare a top-level `[mcp]`; an image
+server (config or label) shadows a same-named global server in the session.
 
 Both files are loaded; entries are merged by name. Repo entries win over global entries. A name
 defined only once is straightforward; a name defined in both means the repo's definition is

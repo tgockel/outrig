@@ -512,6 +512,18 @@ pub enum ConfigValidationError {
     )]
     RepoNetworkPolicy { key: &'static str },
 
+    #[error(
+        "repository override of [{dependency}] would host a global MCP server; \
+         global MCP servers must use operator-controlled sidecars and images"
+    )]
+    GlobalMcpDependencyOverride { dependency: String },
+
+    #[error("[mcp.{server}] cannot use command or the primary image in global config")]
+    GlobalMcpPrimary { server: String },
+
+    #[error("[mcp.{server}] cannot use view = \"primary\" in global config")]
+    GlobalMcpPrimaryView { server: String },
+
     #[error("repo config may not set {key}; it belongs in global config")]
     RepoGlobalOnlyKey { key: &'static str },
 
@@ -992,6 +1004,8 @@ pub(super) fn validate_with_options(
         }
     }
 
+    validate_global_mcp(cfg)?;
+
     // Sidecar blocks stand on their own, so they validate before anything
     // references them -- a malformed block is reported as such rather than as
     // a broken reference from whichever image-config happened to sort first.
@@ -1043,14 +1057,15 @@ pub(super) fn validate_with_options(
             }
         }
 
-        // Only the sidecars this image-config actually names: a declared block
-        // it never references is inert here, and never starts. Every name has
-        // resolved above, so the lookup cannot miss.
-        for (_, sidecar_name) in image
+        // Only this image's declarations can be checked before its primary
+        // label is read. A global entrypoint sharing a sidecar may be shadowed
+        // by that label; check the effective union at session start instead.
+        let sidecars: BTreeSet<&str> = image
             .mcp()
-            .iter()
-            .filter_map(|(name, spec)| spec.sidecar().map(|sc| (name, sc)))
-        {
+            .values()
+            .filter_map(|spec| spec.sidecar())
+            .collect();
+        for sidecar_name in sidecars {
             let sidecar = &cfg.sidecars[sidecar_name];
             validate_sidecar_hosting(image_name, image, sidecar_name, sidecar)?;
         }
@@ -1257,6 +1272,9 @@ pub(super) fn validate_with_options(
 /// style the key goes only to that provider's `base-url`. Checked in schema
 /// order. See [`Config::validate_as_repo`](super::Config::validate_as_repo).
 pub(super) fn validate_as_repo(cfg: &Config) -> Result<(), ConfigValidationError> {
+    if !cfg.mcp.is_empty() {
+        return Err(ConfigValidationError::RepoGlobalOnlyKey { key: "[mcp]" });
+    }
     if cfg.host.python().is_some() {
         return Err(ConfigValidationError::RepoGlobalOnlyKey {
             key: "[host].python",
@@ -1286,6 +1304,77 @@ pub(super) fn validate_as_repo(cfg: &Config) -> Result<(), ConfigValidationError
             style: provider.style(),
             var: api_key.var_name().to_string(),
         });
+    }
+    Ok(())
+}
+
+/// A global server cannot depend on the session's primary image. Check this
+/// at global-file load as well as on a hand-built merged configuration.
+pub(super) fn validate_global_mcp(cfg: &Config) -> Result<(), ConfigValidationError> {
+    if let Some(dependency) = &cfg.mcp_dependency_override {
+        return Err(ConfigValidationError::GlobalMcpDependencyOverride {
+            dependency: dependency.clone(),
+        });
+    }
+    for (name, spec) in &cfg.mcp {
+        let image = "global";
+        if !is_valid_mcp_server_name(name) {
+            return Err(ConfigValidationError::InvalidMcpServerName {
+                image: image.into(),
+                server: name.clone(),
+            });
+        }
+        if name == crate::RESERVED_SERVER {
+            return Err(ConfigValidationError::ReservedMcpServerName {
+                image: image.into(),
+                server: name.clone(),
+            });
+        }
+        if spec.has_command() || (!spec.is_url() && !spec.is_placed()) {
+            return Err(ConfigValidationError::GlobalMcpPrimary {
+                server: name.clone(),
+            });
+        }
+        if spec.view() == super::SidecarView::Primary
+            || spec
+                .sidecar()
+                .and_then(|sc| cfg.sidecars.get(sc))
+                .is_some_and(|sc| sc.view == super::SidecarView::Primary)
+        {
+            return Err(ConfigValidationError::GlobalMcpPrimaryView {
+                server: name.clone(),
+            });
+        }
+        if let Some(key) = first_invalid_env_key(spec) {
+            return Err(ConfigValidationError::McpEnvKeyInvalid {
+                image: image.into(),
+                server: name.clone(),
+                key: key.to_string(),
+                declared_in: cfg.mcp_global_path().map(Path::to_path_buf),
+            });
+        }
+        validate_mcp_placement(cfg, image, name, spec)?;
+        if mcp_command_is_empty(spec) {
+            return Err(ConfigValidationError::EmptyMcpCommand {
+                image: image.into(),
+                server: name.clone(),
+            });
+        }
+        if let Some(value) = spec.call_timeout_secs() {
+            check_mcp_call_timeout_secs(&format!("mcp.{name}.call-timeout-secs"), value)?;
+        }
+    }
+    let mut global = super::ImageConfig::from_image_name("global");
+    global.mcp_mut().extend(cfg.mcp.clone());
+    for sidecar_name in cfg
+        .mcp
+        .values()
+        .filter_map(|spec| spec.sidecar())
+        .collect::<BTreeSet<_>>()
+    {
+        if let Some(sidecar) = cfg.sidecars.get(sidecar_name) {
+            validate_sidecar_hosting("global", &global, sidecar_name, sidecar)?;
+        }
     }
     Ok(())
 }
@@ -2008,8 +2097,8 @@ pub(crate) fn check_sidecar_image(
 }
 
 /// A block's `args` is its ENTRYPOINT's argv, so it needs *some* image-config
-/// to host an entrypoint-stdio server in it. Checked across the whole config
-/// rather than per image-config: a shared block used exec-stdio by one
+/// to host an entrypoint-stdio server in it, including global MCP entries.
+/// Checked across the whole config rather than per image-config: a shared block used exec-stdio by one
 /// image-config and entrypoint-stdio by another has perfectly live `args`,
 /// inert only on the exec side.
 fn validate_sidecar_args_reachable(
@@ -2020,9 +2109,13 @@ fn validate_sidecar_args_reachable(
     if sidecar.args.is_empty() {
         return Ok(());
     }
-    let reachable = cfg.images.values().any(|image| {
-        servers_hosted_in(image, sidecar_name).any(|(_, spec)| spec.is_entrypoint_stdio())
-    });
+    let reachable = cfg
+        .mcp
+        .values()
+        .any(|spec| spec.sidecar() == Some(sidecar_name) && spec.is_entrypoint_stdio())
+        || cfg.images.values().any(|image| {
+            servers_hosted_in(image, sidecar_name).any(|(_, spec)| spec.is_entrypoint_stdio())
+        });
     if reachable {
         return Ok(());
     }

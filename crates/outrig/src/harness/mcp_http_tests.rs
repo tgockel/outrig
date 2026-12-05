@@ -1194,6 +1194,33 @@ docs = { url = "https://d.test/mcp", headers = { X-Token = "${TOKEN}" }, trust-a
     assert!(configured.primary.is_empty() && configured.sidecars.is_empty());
 }
 
+#[tokio::test]
+async fn a_global_url_joins_even_when_the_repo_replaces_the_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let global = dir.path().join("global.toml");
+    let repo = dir.path().join("repo.toml");
+    std::fs::write(
+        &global,
+        r#"[mcp.github]
+url = "https://example.test/mcp"
+headers = { Authorization = "${GITHUB_MCP_AUTH}" }
+trust-anchor = "ca.pem"
+"#,
+    )
+    .unwrap();
+    std::fs::write(&repo, "[images.dev]\nimage-name = \"busybox\"\n").unwrap();
+    let cfg = crate::config::Config::load_file(&repo, dir.path(), Some(&global)).unwrap();
+    let configured = ConfiguredMcp::from_config(&cfg, "dev", dir.path()).await;
+    let github = &configured.urls["github"];
+    assert_eq!(github.table, "mcp.github");
+    assert_eq!(
+        github.trust_anchor.as_deref(),
+        Some(dir.path().join("ca.pem").as_path())
+    );
+    assert!(github.unapproved.is_none());
+    assert!(configured.global_names.contains("github"));
+}
+
 /// A real streamable-HTTP upstream is fronted over the proxy's stdio-equivalent duplex
 /// transport. Headers survive every request, tool names are namespaced, and errors and
 /// structured content survive the round trip. Closing the backing client deletes its session.

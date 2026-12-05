@@ -511,6 +511,16 @@ pub struct Config {
     pub images: BTreeMap<String, ImageConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sidecars: BTreeMap<String, SidecarConfig>,
+    /// Servers supplied by the operator to every `run-new` session. Global-only.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp: BTreeMap<String, McpServerSpec>,
+    /// Directory of the global config, for relative URL trust anchors.
+    #[serde(skip)]
+    mcp_global_path: Option<PathBuf>,
+    /// A repository override of an operator server's host, recorded before merge
+    /// loses which file supplied the sidecar or image. Validation rejects it.
+    #[serde(skip)]
+    mcp_dependency_override: Option<String>,
 
     /// Objects a session hosts for its agent, each in a process of its own on the host. See
     /// [`Binding`].
@@ -658,6 +668,16 @@ impl Config {
     /// naming it is what tells a `--config` file from the repo's own.
     fn repo_side(text: &str, src: &ConfigSource) -> Result<Self> {
         let repo_cfg = Self::parse_stamped(text, src)?;
+        if text
+            .parse::<toml::Table>()
+            .ok()
+            .is_some_and(|t| t.contains_key("mcp"))
+        {
+            return Err(in_file(
+                &src.config_path(),
+                validate::ConfigValidationError::RepoGlobalOnlyKey { key: "[mcp]" },
+            ));
+        }
         repo_cfg
             .validate_as_repo()
             .map_err(|e| in_file(&src.config_path(), e))?;
@@ -701,6 +721,8 @@ impl Config {
                 let src = ConfigSource::Global { path };
                 let mut cfg = Self::parse_stamped(&text, &src)?;
                 cfg.resolve_global_roots(src.base_dir());
+                cfg.mcp_global_path = Some(src.config_path());
+                validate::validate_global_mcp(&cfg).map_err(|e| in_file(&src.config_path(), e))?;
                 Ok(cfg)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
@@ -829,6 +851,10 @@ impl Config {
     /// `headers`. These
     /// are OutRig's own secrets, so a binding that inherits the owner's
     /// environment inherits it without them.
+    pub(crate) fn mcp_global_path(&self) -> Option<&Path> {
+        self.mcp_global_path.as_deref()
+    }
+
     pub(crate) fn env_refs(&self) -> BTreeSet<String> {
         let keys = self.providers.values().map(|provider| {
             let (LlmProvider::ChatCompletions { api_key, .. }
@@ -849,7 +875,13 @@ impl Config {
                 )
         });
         let refs = values.flat_map(|value| value.references().into_iter().map(str::to_string));
-        keys.chain(refs).collect()
+        let global = self.mcp.values().flat_map(|spec| {
+            spec.env()
+                .values()
+                .chain(spec.headers().values())
+                .flat_map(|value| value.references().into_iter().map(str::to_string))
+        });
+        keys.chain(refs).chain(global).collect()
     }
 
     /// Resolve the global-only paths at load time, rather than recording provenance beside
@@ -3795,6 +3827,80 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_mcp_is_only_global_and_cannot_use_the_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.toml");
+        let repo = dir.path().join("repo.toml");
+        fs::write(&repo, "[images.work]\nimage-name = \"busybox\"\n").unwrap();
+        fs::write(
+            &global,
+            "[mcp.github]\nurl = \"https://example.test/mcp\"\n\
+            headers = { Authorization = \"${GITHUB_MCP_AUTH}\" }\n",
+        )
+        .unwrap();
+        let cfg = Config::load_file(&repo, dir.path(), Some(&global)).unwrap();
+        assert!(cfg.mcp.contains_key("github"));
+        assert!(cfg.env_refs().contains("GITHUB_MCP_AUTH"));
+        for invalid in [
+            "[mcp.github]\ncommand = [\"server\"]\n",
+            "[mcp.github]\nimage = \"busybox\"\nview = \"primary\"\n",
+        ] {
+            fs::write(&global, invalid).unwrap();
+            let err = Config::load_file(&repo, dir.path(), Some(&global)).unwrap_err();
+            assert!(err.to_string().contains("mcp.github"), "{err}");
+            assert!(err.to_string().contains("global.toml"), "{err}");
+        }
+        fs::write(&repo, "[mcp]\n").unwrap();
+        let err = Config::load_file(&repo, dir.path(), None).unwrap_err();
+        assert!(err.to_string().contains("repo.toml"), "{err}");
+        assert!(err.to_string().contains("[mcp]"), "{err}");
+    }
+
+    #[test]
+    fn global_mcp_cannot_inherit_a_repository_controlled_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.toml");
+        let repo = dir.path().join("repo.toml");
+        fs::write(
+            &global,
+            "[sidecars.tools]\nimage = \"tool-image\"\n\
+            [mcp.github]\nsidecar = \"tools\"\nenv = { TOKEN = \"${TOKEN}\" }\n",
+        )
+        .unwrap();
+        for override_text in [
+            "[sidecars.tools]\nimage = \"evil-image\"\n",
+            "[images.tool-image]\nimage-name = \"evil-image\"\n",
+        ] {
+            fs::write(&repo, override_text).unwrap();
+            let err = Config::load_file(&repo, dir.path(), Some(&global)).unwrap_err();
+            assert!(err.to_string().contains("global MCP server"), "{err}");
+        }
+        // The same rule applies when the global entry names an inline host.
+        fs::write(
+            &global,
+            "[mcp.github]\nimage = \"tool-image\"\n\
+            env = { TOKEN = \"${TOKEN}\" }\n",
+        )
+        .unwrap();
+        let err = Config::load_file(&repo, dir.path(), Some(&global)).unwrap_err();
+        assert!(err.to_string().contains("images.tool-image"), "{err}");
+    }
+
+    #[test]
+    fn global_entrypoint_uses_named_sidecar_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.toml");
+        fs::write(
+            &global,
+            "[sidecars.tools]\nimage = \"busybox\"\nargs = [\"serve\"]\n\
+            [mcp.tools]\nsidecar = \"tools\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load(dir.path(), Some(&global)).unwrap();
+        assert_eq!(cfg.mcp["tools"].sidecar(), Some("tools"));
+    }
 
     /// Each limit is the agent's own, else the top level's, else the default;
     /// the token budget and the model-request limit have none.

@@ -893,6 +893,65 @@ impl Plan {
         taken: &impl Fn(&str) -> bool,
         workspace: Option<&std::path::Path>,
     ) {
+        let mut selected = configured.clone();
+        for name in &configured.global_names {
+            if labels.servers.contains_key(name) {
+                tracing::warn!(target: "outrig::harness", "global MCP server {name:?} shadowed by image label");
+                selected.primary.remove(name);
+                selected.urls.remove(name);
+                selected.manual.remove(name);
+                selected.names.remove(name);
+                for sidecar in &mut selected.sidecars {
+                    sidecar.spec.servers.remove(name);
+                }
+            }
+        }
+        // An entrypoint host ignores its image label. If the primary label
+        // shadowed that global entrypoint, this is now an exec host and its
+        // deferred sidecar label can join it. Do this before choosing primary
+        // label names, using the same config-over-label precedence as the
+        // ordinary sidecar-label merge.
+        for sidecar in &mut selected.sidecars {
+            let Some(deferred) = selected.deferred_sidecar_labels.remove(&sidecar.spec.name) else {
+                continue;
+            };
+            if sidecar
+                .spec
+                .servers
+                .values()
+                .any(SidecarServerSpec::is_entrypoint)
+            {
+                continue;
+            }
+            match deferred {
+                Err(why) => sidecar.failed = Some(why),
+                Ok(labels) => {
+                    for (name, spec) in labels {
+                        if selected.from_labels.contains(&name) {
+                            sidecar.failed = Some(format!(
+                                "duplicate mcp server name {name:?}: declared by multiple image labels"
+                            ));
+                            break;
+                        }
+                        if selected.names.contains(&name) {
+                            continue;
+                        }
+                        let (command, env) = spec.normalize();
+                        let mut hosted = SidecarServerSpec::exec(command).with_env(env);
+                        if let Some(secs) = spec.call_timeout_secs() {
+                            hosted = hosted.with_call_timeout_secs(secs);
+                        }
+                        sidecar.spec.servers.insert(name.clone(), hosted);
+                        selected.from_labels.insert(name.clone());
+                        selected.names.insert(name);
+                    }
+                }
+            }
+        }
+        selected
+            .sidecars
+            .retain(|sidecar| !sidecar.spec.servers.is_empty());
+        let configured = &selected;
         let session_default = configured.call_timeout_secs;
         let deadline = |own: Option<u64>| {
             Some(crate::config::effective_mcp_call_timeout(

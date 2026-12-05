@@ -440,6 +440,11 @@ pub async fn setup(args: SessionSetupArgs<'_>) -> Result<SessionSetup> {
             ));
         }
     }
+    if !cfg.mcp.is_empty() {
+        eprint_best_effort(format_args!(
+            "[outrig] top-level [mcp] is ignored by outrig run and outrig mcp\n"
+        ));
+    }
     let network_mode = args.network_mode_override.unwrap_or(cfg.network.mode());
     if attach.is_some() && matches!(network_mode, NetworkMode::Audit | NetworkMode::Filter) {
         return Err(OutrigError::Configuration(
@@ -2156,6 +2161,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn legacy_run_and_mcp_plans_ignore_global_urls_and_sidecars() {
+        let cfg = Config::load_from_str(r#"
+[images.x]
+image-name = "busybox"
+[images.x.mcp]
+local = { command = ["serve"] }
+[sidecars.tools]
+image = "busybox"
+[mcp.github]
+url = "https://example.test/mcp"
+[mcp.extra]
+sidecar = "tools"
+"#).unwrap();
+        cfg.validate(None).unwrap();
+        let plan = sidecar::plan_from_config(&cfg, &cfg.images["x"]);
+        assert_eq!(plan.servers.keys().map(String::as_str).collect::<Vec<_>>(), ["local"]);
+        assert!(plan.sidecars.is_empty());
+    }
 
     #[tokio::test]
     async fn container_connector_skips_url_servers_without_a_warning() {
