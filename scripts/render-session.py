@@ -343,6 +343,9 @@ class Section:
     blocks: list[Block] = field(default_factory=list)
     open: Block | None = None
     attempts: Counter[str] = field(default_factory=Counter)
+    plans: dict[str, dict] = field(default_factory=dict)
+    lifecycle: str = ""
+    plan_revisions: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -760,6 +763,65 @@ class Builder:
         at = list(self.instructions).index(self.subject)
         self.add(f"{len(tools)} tool(s)", href=f"#instructions-{at}")
 
+    def on_plan_changed(self, d: dict) -> None:
+        """Compare only with the last revision *recorded* for this agent and list."""
+        list_id = text(d.get("list_id"))
+        revision = text(d.get("revision"))
+        d.get("plan_revision")
+        current = obj(d.get("list"))
+        sec = self.section()
+        previous = sec.plans.get(list_id)
+        changes = []
+        if previous is None:
+            changes.append("earlier revision not recorded; whole list")
+        else:
+            if previous.get("title") != current.get("title"):
+                changes.append(f"title: {text(previous.get('title'))} -> {text(current.get('title'))}")
+            if previous.get("state") != current.get("state"):
+                changes.append(f"list {text(previous.get('state'))} -> {text(current.get('state'))}")
+            old = {text(i.get("id")): i for i in objs(previous.get("items"))}
+            new = {text(i.get("id")): i for i in objs(current.get("items"))}
+            for item_id, item in new.items():
+                name = text(item.get("text"))
+                if item_id not in old:
+                    changes.append(f"added {name}")
+                    continue
+                before = old[item_id]
+                if before.get("text") != item.get("text"):
+                    changes.append(f"reworded {text(before.get('text'))} -> {name}")
+                if before.get("status") != item.get("status"):
+                    changes.append(
+                        f"{name}: {text(before.get('status'))} -> {text(item.get('status'))}"
+                    )
+                for field in ("description", "reason", "criteria", "expected"):
+                    if before.get(field) != item.get(field):
+                        changes.append(f"{name}: {field} changed")
+                past = seq(before.get("reported"))
+                now = seq(item.get("reported"))
+                for output in now:
+                    if output not in past:
+                        changes.append(f"{name}: output reported at {text(obj(output).get('location'))}")
+                for output in past:
+                    if output not in now:
+                        changes.append(f"{name}: reported output removed at "
+                                       f"{text(obj(output).get('location'))}")
+            for item_id, item in old.items():
+                if item_id not in new:
+                    changes.append(f"removed {text(item.get('text'))}")
+            if [text(i.get("id")) for i in objs(previous.get("items"))] != [
+                text(i.get("id")) for i in objs(current.get("items"))
+            ] and not any(c.startswith(("added ", "removed ")) for c in changes):
+                changes.append("items reordered")
+        sec.plans[list_id] = current
+        sec.plan_revisions[list_id] = revision
+        # Preserve the complete recorded data on the timeline, including fields a newer writer
+        # might introduce. The page's HTML autoescape applies to this text too.
+        self.add(
+            f"{text(current.get('title')) or list_id} [{list_id}] (revision {revision}): "
+            + "; ".join(changes or ["no visible change"]),
+            parts=[Part("whole list", json.dumps(current, ensure_ascii=False, indent=2))],
+        )
+
     def on_agent_spawned(self, d: dict) -> None:
         name = text(d.get("name"))
         if name and self.subject:
@@ -768,12 +830,15 @@ class Builder:
         by = text(d.get("parent"))
         as_ = f" as {name}" if name else ""
         section = self.section(self.subject)
+        section.lifecycle = "launched"
         self.add(f"launched by {by}{as_}, a {kind} child on {text(d.get('model'))}")
         if by:
             self.add_to(by, f"launched {self.label(self.subject)}", href=link(section.anchor))
 
     def on_agent_released(self, d: dict) -> None:
         released = [text(s) for s in seq(d.get("released"))]
+        for subject in released:
+            self.section(subject).lifecycle = "released"
         ended = [text(s) for s in seq(d.get("ended"))]
         requests = [text(r) for r in seq(d.get("requests"))]
         summary = f"released {', '.join(released) or 'nothing'}"
@@ -785,6 +850,7 @@ class Builder:
         self.add(summary, parts=parts)
 
     def on_agent_wedged(self, d: dict) -> None:
+        self.section().lifecycle = "wedged"
         self.add("did not stop: its code never yielded, so its thread runs on")
 
     def on_model_limit_warned(self, d: dict) -> None:
@@ -1065,6 +1131,7 @@ class Builder:
         self.add("ready for its first request" if error is None else f"not ready: {text(error)}")
 
     def on_agent_instance_released(self, d: dict) -> None:
+        self.section().lifecycle = "released"
         requests = [text(r) for r in seq(d.get("requests"))]
         summary = f"instance released ({text(d.get('how'))})"
         if d.get("usage") is not None:
@@ -1080,6 +1147,7 @@ class Builder:
         self.add(f"a handle for request {text(d.get('request'))} was collected while it was open")
 
     def on_agent_started(self, d: dict) -> None:
+        self.section().lifecycle = "started"
         facts = {
             name.replace("_", " "): text(d.get(name))
             for name in ("model", "python", "container", "tool_call_max", "tool_result_max")
@@ -1094,6 +1162,7 @@ class Builder:
         self.add(f"{self.label(self.subject)} on {facts['model']}", parts=parts)
 
     def on_agent_stopped(self, d: dict) -> None:
+        self.section().lifecycle = "stopped"
         self.add(self.subject)
 
     def on_session_state(self, d: dict) -> None:
@@ -2396,7 +2465,7 @@ nav a { margin-right: 1rem; }
 {% endmacro %}
 <h1>OutRig session {{ title }}</h1>
 <nav>
-<a href="#health">Record</a>{% if waiting %}<a href="#waiting">Waiting</a>{% endif %}
+<a href="#health">Record</a>{% if waiting %}<a href="#waiting">Waiting</a>{% endif %}{% if sections|selectattr("plans")|list %}<a href="#plans">Plans</a>{% endif %}
 <a href="#tokens">Tokens</a><a href="#timeline">Timeline</a>
 <a href="#executions">Executions</a><a href="#messages">Messages</a>
 <a href="#requests">Requests</a>
@@ -2442,6 +2511,38 @@ agent is waiting on now.</p>
 {% for agent, items in waiting.items() %}
 <h3>{{ agent }}</h3>
 {% for i in items %}{{ row(i) }}{% endfor %}
+{% endfor %}
+{% endif %}
+
+{% if sections|selectattr("plans")|list %}
+<h2 id="plans">Plans at the end of the record</h2>
+<p>Each agent's last recorded lists, not a live query. Statuses and outputs are the agent's
+own declarations; a released or stopped agent may still have open items.</p>
+{% for sec in sections if sec.plans %}
+<h3>{{ sec.title }}{% if sec.lifecycle %} -- {{ sec.lifecycle }}{% endif %}</h3>
+{% for list_id, plan in sec.plans.items() %}
+<div class="exec">
+<h4>{{ plan.get('title') or list_id }} -- {{ plan.get('state') }}
+(revision {{ sec.plan_revisions[list_id] }})</h4>
+{% for item in plan.get('items', []) %}
+<div class="row"><strong>{{ item.get('status', 'pending') }}</strong>
+{{ item.get('text') }}
+{% if item.get('description') %}<div class="label">Description</div><pre>{{ item.description }}</pre>{% endif %}
+{% if item.get('reason') %}<div class="label">Reason</div><pre>{{ item.reason }}</pre>{% endif %}
+{% for criterion in item.get('criteria', []) %}<div class="label">Criterion</div><pre>{{ criterion }}</pre>{% endfor %}
+{% for output in item.get('expected', []) %}
+<div class="label">Expected output</div><pre>{{ output.get('description') }}
+{%- if output.get('location') %} -- {{ output.location }}{% endif %}</pre>
+{% endfor %}
+{% for output in item.get('reported', []) %}
+<div class="label">Reported output{% if output.get('expected') is not none %}
+ (expected #{{ output.expected }}){% endif %}</div>
+<pre>{{ output.get('location') }}{% if output.get('note') %} -- {{ output.note }}{% endif %}</pre>
+{% endfor %}
+</div>
+{% endfor %}
+</div>
+{% endfor %}
 {% endfor %}
 {% endif %}
 

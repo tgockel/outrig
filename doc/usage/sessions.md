@@ -384,6 +384,16 @@ name is resolved. Binding past the loopback prints a line saying so, because the
 `events.jsonl` holds -- submitted source, captured output, and message bodies -- and the server
 asks for no password.
 
+The page also shows **Plans at the end of the record**: each agent's last recorded TODO lists,
+including archived lists, with their titles, states, revisions, item statuses and reasons, and
+expected and reported outputs separately. The agent's last recorded lifecycle appears beside its
+lists. A released or stopped agent can still have open items: the renderer does not rewrite its
+declarations. Each `plan.changed` timeline row describes changes against the prior recorded
+revision of that *agent's* list -- added, removed or reworded items, status transitions, reported
+outputs and archiving. If the prior revision is missing, it shows the whole list instead. All
+plan text is model-written and HTML-escaped. These are end-of-record lists, like "Waiting now":
+they come only from `events.jsonl`, not from a running session's live plan API.
+
 Each request builds the page again, so a reload follows a session still being written. Only `/`
 is served; nothing else in the session directory is. Serving writes no file unless `--out` is
 given as well, in which case the page is written first and then served.

@@ -2890,6 +2890,61 @@ class RenderSession(unittest.TestCase):
             body = fetch(url)[2]
         self.assert_escaped(body, "SERVED")
 
+    def test_plans_show_last_recorded_lists_and_changes_per_agent(self) -> None:
+        a = {"id": "a", "title": "Build", "state": "active", "items": [
+            {"id": "i", "text": payload("ITEM"), "status": "pending",
+             "reason": payload("REASON"),
+             "expected": [{"description": payload("EXPECTED"), "location": "out"}],
+             "reported": [{"location": payload("REPORTED"), "note": payload("NOTE")}]},
+        ]}
+        first = json.loads(json.dumps(a))
+        first["items"][0]["text"] = "initial"
+        first["items"][0]["reported"] = []
+        final = json.loads(json.dumps(a))
+        final["state"] = "archived"
+        final["items"][0]["status"] = "blocked"
+        child = {"id": "b", "title": "Review", "state": "active", "items": [
+            {"id": "c", "text": "child item", "status": "in_progress"}]}
+        self.write([
+            ("agent.started", {"model": "m"}),
+            ("plan.changed", {"list_id": "a", "revision": 1, "plan_revision": 1,
+                              "list": first}),
+            ("agent.spawned", {"name": "helper", "parent": "agent/primary", "kind": "agent"}, "child/1"),
+            ("plan.changed", {"list_id": "b", "revision": 3, "plan_revision": 3,
+                              "list": child}, "child/1"),
+            ("agent.released", {"released": ["child/1"], "ended": ["child/1"]}),
+            ("plan.changed", {"list_id": "a", "revision": 2, "plan_revision": 2,
+                              "list": a}),
+            ("plan.changed", {"list_id": "a", "revision": 3, "plan_revision": 3,
+                              "list": final}),
+            ("agent.stopped", {}),
+        ])
+        result = self.run_renderer(self.dir)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        page = (self.dir / REPORT).read_text()
+        for phrase in ("Plans at the end of the record", "primary -- stopped", "helper (child/1) -- released",
+                       "revision 3", "earlier revision not recorded; whole list", "reworded",
+                       "pending -&gt; blocked", "list active -&gt; archived", "Reported output",
+                       "Expected output", "child item"):
+            self.assertIn(phrase, page)
+        for marker in ("ITEM", "REASON", "EXPECTED", "REPORTED", "NOTE"):
+            self.assert_escaped(page, marker)
+        self.assertNotIn("revision 1)</h4>", page)
+
+    def test_a_served_reload_shows_the_latest_plan(self) -> None:
+        def events(status: str) -> list:
+            return [("plan.changed", {"list_id": "x", "revision": 1 if status == "pending" else 2,
+                                      "plan_revision": 1 if status == "pending" else 2,
+                                      "list": {"id": "x", "title": "Tasks", "state": "active",
+                                               "items": [{"id": "i", "text": "work", "status": status}]}})]
+        self.write(events("pending"))
+        with self.serving("--host") as url:
+            self.assertIn("pending", fetch(url)[2])
+            self.write(events("pending") + events("completed"))
+            page = fetch(url)[2]
+            self.assertIn("pending -&gt; completed", page)
+            self.assertIn("<strong>completed</strong>", page)
+
     def test_a_served_page_carries_the_policy_as_a_header_too(self) -> None:
         self.write(ordinary())
         with self.serving("--host") as url:
