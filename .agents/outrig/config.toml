@@ -32,6 +32,22 @@ once, and passes when run alone.
 dockerfile = ".agents/outrig/images/outrig-standard/Dockerfile"
 context    = ".agents/outrig/images/outrig-standard"
 
+# Real subordinate IDs are necessary for package installs and ownership tests.
+# The Dockerfile defaults to host uid/gid 1000; override NESTED_UID/NESTED_GID
+# with build-args above for another host. The outer keep-id namespace must map
+# IDs 0..65536. See images/outrig-standard/README.md for the restart checks.
+# Opting out of no-new-privileges is intentional: newuidmap/newgidmap must
+# acquire privilege inside this outer container. This is NOT a global default.
+[images.outrig-standard.security]
+# DAC_READ_SEARCH also admits open_by_handle_at through Podman's default seccomp
+# profile (Podman 5.8 reopens exec-session pidfds this way). ALL lifts the read-only
+# cgroup mount for pause/checkpoint tests; the host must delegate that cgroup.
+# Both broaden the primary's permissions. Do not copy them to primary-view sidecars.
+cap-add = ["SYS_ADMIN", "DAC_READ_SEARCH"]
+no-new-privileges = false
+devices = ["/dev/fuse", "/dev/net/tun"]
+unmask  = ["ALL"]
+
 # Every MCP server is a `view = "primary"` sidecar: the primary image carries a Rust
 # toolchain and nothing else, and each server brings its own runtime. The published
 # filesystem image is wrapped in an image-config so that it *pulls* -- a bare registry ref

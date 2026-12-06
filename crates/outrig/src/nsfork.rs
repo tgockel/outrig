@@ -15,8 +15,9 @@
 //!
 //! A child that acts on a container's files enters it with [`UserMountNs`]: the
 //! container's user namespace first -- `setns(CLONE_NEWUSER)` grants a full
-//! capability set in the namespace it joins, so the child can then `setuid(0)`
-//! and become the container's root -- and only then its mount namespace.
+//! capability set in the namespace it joins, so the child can use mapped
+//! root (or retain its keep-id identity when 0 is unmapped) -- and only then
+//! its mount namespace.
 //! Joining the mount namespace straight from the host is `EPERM`. What runs
 //! there is this process's own code: nothing is `exec`ed, so nothing the
 //! container's image holds is ever run.
@@ -334,6 +335,7 @@ pub(crate) enum EnterStep {
 
 /// A container's user and mount namespace files, opened in the parent so
 /// that a failure to open them never involves a child at all.
+#[derive(Debug)]
 pub(crate) struct UserMountNs {
     user: File,
     mount: File,
@@ -348,18 +350,33 @@ impl UserMountNs {
         Ok(Self { user, mount })
     }
 
-    /// Join the container's namespaces as its root. Runs in the forked child:
-    /// syscalls only. A failure carries the errno of the call that failed,
-    /// read before anything else can overwrite it.
+    /// Join the container's namespaces as its root when mapped. For a rootless
+    /// podman nested under keep-id with no subordinate IDs, only the caller's
+    /// UID/GID are mapped; the image is unpacked as that user (with
+    /// ignore_chown_errors). In that case keep those IDs rather than trying to
+    /// switch to an unmapped 0. Runs in the forked child: syscalls only. A
+    /// failure carries the errno of the call that failed, before anything else
+    /// can overwrite it.
     pub(crate) fn enter(&self) -> Result<(), (EnterStep, i32)> {
         // EINVAL means the container has no user namespace of its own --
         // rootful podman -- so we are already where we need to be and are
         // already root.
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
         match setns_raw(self.user.as_raw_fd(), libc::CLONE_NEWUSER) {
             Ok(()) => {
-                // Joining granted a full capability set in that namespace;
-                // spend it on becoming the container's root, which owns /etc.
-                if unsafe { libc::setgid(0) } == -1 || unsafe { libc::setuid(0) } == -1 {
+                // Joining grants capabilities in the target namespace. Use
+                // root if mapped; EINVAL means 0 is *not* mapped, not that
+                // this caller lacks a capability (that would be EPERM). The
+                // keep-id mapping retains the caller's original ID instead.
+                if unsafe { libc::setgid(0) } == -1
+                    && (errno() != libc::EINVAL || unsafe { libc::setgid(gid) } == -1)
+                {
+                    return Err((EnterStep::SetIds, errno()));
+                }
+                if unsafe { libc::setuid(0) } == -1
+                    && (errno() != libc::EINVAL || unsafe { libc::setuid(uid) } == -1)
+                {
                     return Err((EnterStep::SetIds, errno()));
                 }
             }

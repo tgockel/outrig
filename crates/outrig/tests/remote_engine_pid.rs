@@ -28,10 +28,11 @@ use common::{ALPINE, init_tracing, pull_alpine, root_stdout, run_capture, start_
 /// leads with the container's real id, which the inspect also asks for: only
 /// the PID is the lie.
 fn install_lying_podman(dir: &Path, pid: &str) {
-    let real = String::from_utf8(run_capture(Command::new("which").arg("podman")).stdout)
-        .expect("utf-8 path")
-        .trim()
-        .to_string();
+    let real =
+        String::from_utf8(run_capture(Command::new("sh").args(["-c", "command -v podman"])).stdout)
+            .expect("utf-8 path")
+            .trim()
+            .to_string();
     let script = dir.join("podman");
     fs::write(
         &script,

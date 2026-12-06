@@ -320,25 +320,28 @@ Each line is load-bearing, and removing any one of them breaks the inner `podman
   build its tap device. A container passing through only `/dev/fuse` gets as far as pulling the
   inner image and then fails to configure its network.
 
-**`no-new-privileges` is not in that list, and does not need to be.** The usual claim is that a
-nested rootless podman calls setuid-root `newuidmap` to map its subordinate UID range, so
-`no_new_privs` must be cleared. Under `--userns=keep-id` that never happens. The primary's user
-namespace is created by the host user, so its owner is inside-UID 1000 rather than 0; the
-kernel grants capabilities in a user namespace only to a process whose effective UID *is* that
-owner, so `execve`ing `newuidmap` to euid 0 gains nothing and fails anyway. With no
-`/etc/subuid` entry, podman instead takes its rootless single-mapping path, which creates the
-namespace with a plain `unshare` -- making the caller its owner -- and never invokes
-`newuidmap` at all. That is the path the recipe above runs on, with
-`--security-opt=no-new-privileges` still applied.
+The recipe above can run in **single-ID mode** with `no-new-privileges` still enabled:
+without subordinate ranges, recent podman can map just the calling user. That is enough
+for some throwaway containers, not for a faithful test environment. Unpacking images with
+`ignore_chown_errors = "true"` collapses their owners into that one ID. Package installations
+that need another owner can fail, and tests distinguishing root-owned files from user-owned
+files no longer exercise the intended permissions.
 
-The corollary is a trap worth naming: **adding `/etc/subuid` and `/etc/subgid` entries to the
-image breaks nesting**, because podman then takes the `newuidmap` path and hits the failure
-above. Leave them out.
+A runtime that needs distinct owners must instead have subordinate UID/GID ranges and working
+mapping helpers. Those ranges refer to IDs mapped in the **outer container**, not arbitrary
+host subordinate IDs: putting a host-style `100000:65536` range in the image does not make
+those IDs available inside its parent namespace. The helpers also need permission to write
+multi-ID maps. If they acquire it through setuid or file capabilities, `no-new-privileges`
+blocks that acquisition; opting out deliberately weakens the outer container's restrictions.
+Do not make that a global default or disable the privilege drop of a primary-view sidecar.
+A new outer container is needed to change an inherited no-new-privs setting.
 
 outrig supplies the primitives; assembling them into a working nested runtime is yours to do.
 Your Dockerfile still has to install `podman`, `fuse-overlayfs`, and `passt`, select the
-`overlay` storage driver with `mount_program = "/usr/bin/fuse-overlayfs"` and
-`ignore_chown_errors = "true"`, and set `default_sysctls = []` in `containers.conf`.
+`overlay` storage driver with `mount_program = "/usr/bin/fuse-overlayfs"`, and set
+`default_sysctls = []` in `containers.conf`. Use `ignore_chown_errors = "true"` only if the
+loss of distinct file owners is acceptable. Test the actual workload, including builds and
+permission checks, rather than treating a successful `podman run` as sufficient verification.
 
 ### Using a pre-built image
 

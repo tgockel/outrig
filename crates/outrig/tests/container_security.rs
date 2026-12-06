@@ -189,9 +189,11 @@ async fn unmask_all_lifts_the_read_only_paths_too() {
     pull_alpine().await;
 
     // `mount` renders the cgroup line as `... type cgroup2 (ro,nosuid,...)`, so
-    // the leading `(rw,` is the whole signal. Counted with `wc`, like the probe
-    // above, because `sh` requires exit 0 and `grep -c` calls "no matches" 1.
-    let probe = "mount | grep ' /sys/fs/cgroup ' | grep '(rw,' | wc -l";
+    // inspect only cgroup mounts: nested crun can also put a writable tmpfs at
+    // the same path, underneath the read-only cgroup mount. Counting that tmpfs
+    // would claim the default container's cgroup is writable when it is not.
+    // Count with `wc` because `sh` requires exit 0 and `grep -c` calls no matches 1.
+    let probe = "mount | grep ' /sys/fs/cgroup ' | grep -E ' type cgroup2? \\(rw,' | wc -l";
 
     let masked = start_alpine(ContainerLaunchSpec::default()).await;
     let baseline = sh(&masked, probe);

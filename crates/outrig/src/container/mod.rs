@@ -1535,7 +1535,12 @@ impl Container {
             return Ok(());
         }
         db.replace_tail(passwd, rehome.at as u64, &rehome.tail)
-            .map_err(|e| self.bootstrap_failed(format!("rewrite {}", passwd.path()), e))?;
+            .map_err(|e| {
+                self.bootstrap_failed(
+                    format!("rewrite {}: {}", passwd.path(), e.step.label()),
+                    e.source,
+                )
+            })?;
         self.log_bootstrap(&format!(
             "home of the {} entry at uid {} moved from {} to {home}",
             passwd.path(),

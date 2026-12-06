@@ -6,8 +6,8 @@
 //! `printf` it ran -- the container image's own binaries. They ran with
 //! outrig's whole environment, in the host's network and pid namespaces, before
 //! any policy applied (#328). Nothing here `exec`s. A forked child enters the
-//! container through [`nsfork::UserMountNs`], opens the file as the container's
-//! root, and hands the descriptor back; every read and write after that is this
+//! container through [`nsfork::UserMountNs`], opens the file as the mapped
+//! identity, and hands the descriptor back; every read and write after that is this
 //! process's own code acting on that descriptor. The kernel checks permission
 //! at `open`, so the parent needs no privilege to use it.
 //!
@@ -509,7 +509,7 @@ impl Step {
     fn label(self) -> &'static str {
         match self {
             Step::SetnsUser => "enter the container's user namespace",
-            Step::SetIds => "become the container's root",
+            Step::SetIds => "use the container's mapped identity",
             Step::SetnsMount => "enter the container's mount namespace",
             Step::Lstat => "look up /etc/resolv.conf",
             Step::Stat => "follow /etc/resolv.conf",

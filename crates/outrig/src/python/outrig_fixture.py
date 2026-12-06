@@ -691,14 +691,16 @@ def make_stubborn():
     """A binding that ignores SIGTERM, with a child that ignores it too: what only SIGKILL ends.
     Set here, on the main thread, where `signal.signal` is allowed."""
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    subprocess.Popen(["sh", "-c", 'trap "" TERM; sleep 1000'])
+    # Keep sh alive too: some shells tail-exec a final foreground command.
+    subprocess.Popen(["sh", "-c", 'trap "" TERM; sleep 1000 & wait'])
     return Root()
 
 
 def make_stubborn_child():
     """A binding that SIGTERM ends, with a child that ignores it: a group whose leader is gone,
     and can be reaped, while the group is not."""
-    subprocess.Popen(["sh", "-c", 'trap "" TERM; sleep 1000'])
+    # Keep sh alive too: some shells tail-exec a final foreground command.
+    subprocess.Popen(["sh", "-c", 'trap "" TERM; sleep 1000 & wait'])
     return Root()
 
 

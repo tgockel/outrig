@@ -1,18 +1,20 @@
 //! Entering a container's namespaces from the host to bootstrap its user.
 //!
 //! A forked child joins them through [`nsfork::UserMountNs`], which owns the
-//! forced ordering: user namespace, then the container's root, then the mount
-//! namespace.
+//! forced ordering: user namespace, then the mapped identity (root where
+//! available), then the mount namespace.
 //!
-//! Two passes, because a forked child of a live tokio process must stay to
+//! Separate passes, because a forked child of a live tokio process must stay to
 //! raw syscalls (see [`crate::nsfork`]) and so cannot parse anything:
 //!
 //! 1. [`open_user_db`] hands back open descriptors for `/etc/passwd` and
-//!    `/etc/group`. The kernel checks permission at `open`, not at `write`, so
-//!    the parent can then read, append, and truncate through them with ordinary
-//!    code even though it is an unprivileged host process.
+//!    `/etc/group`. The parent can read and append through these descriptors.
+//!    Truncation additionally checks current credentials on FUSE filesystems,
+//!    so a rewrite runs in another helper inside the same namespaces.
 //! 2. [`create_home`] creates and `chown`s the home directory, which cannot be
 //!    expressed as a descriptor handed back out.
+//! 3. [`UserDb::replace_tail`] rewrites an entry from inside the namespaces
+//!    when the chosen home differs from the existing passwd entry.
 //!
 //! `/etc/shadow` is deliberately not written. Nothing in OutRig authenticates
 //! as this user, `getpwnam` never consults shadow, and the entry `useradd`
@@ -22,7 +24,7 @@
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd as _, RawFd};
 use std::path::Path;
 
 use nix::libc;
@@ -47,12 +49,14 @@ pub(super) enum NsStep {
     Mkdir = 10,
     Chown = 11,
     OpenHome = 12,
+    Truncate = 13,
+    Write = 14,
 }
 
 impl NsStep {
     /// Every step, in discriminant order -- the one place the wire codes are
     /// listed, so [`NsStep::from_code`] cannot drift from the enum.
-    const ALL: [NsStep; 12] = [
+    const ALL: [NsStep; 14] = [
         NsStep::OpenUserNsFile,
         NsStep::OpenMountNsFile,
         NsStep::Fork,
@@ -65,6 +69,8 @@ impl NsStep {
         NsStep::Mkdir,
         NsStep::Chown,
         NsStep::OpenHome,
+        NsStep::Truncate,
+        NsStep::Write,
     ];
 
     fn from_code(code: u32) -> Option<Self> {
@@ -79,7 +85,7 @@ impl NsStep {
             NsStep::OpenMountNsFile => "open /proc/<pid>/ns/mnt",
             NsStep::Fork => "fork",
             NsStep::SetnsUser => "setns(CLONE_NEWUSER)",
-            NsStep::SetIds => "setuid(0)",
+            NsStep::SetIds => "setuid/setgid in the container user namespace",
             NsStep::SetnsMount => "setns(CLONE_NEWNS)",
             NsStep::OpenPasswd => "open /etc/passwd",
             NsStep::OpenGroup => "open /etc/group",
@@ -87,6 +93,8 @@ impl NsStep {
             NsStep::Mkdir => "mkdir the home directory",
             NsStep::Chown => "chown the home directory",
             NsStep::OpenHome => "open the home directory",
+            NsStep::Truncate => "ftruncate the user database",
+            NsStep::Write => "write the user database",
         }
     }
 
@@ -169,9 +177,10 @@ impl Db {
 }
 
 /// The container's user databases, opened inside its mount namespace by a
-/// child holding container-root credentials.
+/// child holding credentials for the mapped identity.
 #[derive(Debug)]
 pub(super) struct UserDb {
+    ns: nsfork::UserMountNs,
     passwd: File,
     group: File,
 }
@@ -220,10 +229,54 @@ impl UserDb {
     /// and have it to itself. Bootstrap does this only in a container it just
     /// started, before any exec, while the container's one process is its
     /// `sleep`, and a failure there tears the container down.
-    pub(super) fn replace_tail(&self, which: Db, at: u64, tail: &[u8]) -> io::Result<()> {
-        self.file(which).set_len(at)?;
-        self.append(which, tail)
+    pub(super) fn replace_tail(&self, which: Db, at: u64, tail: &[u8]) -> Result<(), NsError> {
+        let fd = self.file(which).as_raw_fd();
+        let at = libc::off_t::try_from(at)
+            .map_err(|_| NsError::errno(NsStep::Truncate, libc::EINVAL))?;
+        let (status, _) = nsfork::fork_collect(|sock| {
+            if let Err((step, errno)) = self.ns.enter() {
+                reply_failure(sock, step.into(), errno);
+                return;
+            }
+            let status = match replace_tail_fd(fd, at, tail) {
+                Ok(()) => nsfork::Status::OK,
+                Err((step, errno)) => nsfork::Status::failed(step as u32, errno),
+            };
+            let _ = nsfork::send_status(sock, status, &[]);
+        })?;
+        check_reply(status)
     }
+}
+
+/// Rewrite through an append-mode descriptor while still in its filesystem's
+/// namespaces. FUSE permits reads/writes using the opener's credentials, but
+/// checks the current caller for setattr (including ftruncate). Passing an fd
+/// back to the outer namespace is therefore not enough. Syscalls only: this
+/// runs after fork in a multithreaded process.
+fn replace_tail_fd(fd: RawFd, at: libc::off_t, mut tail: &[u8]) -> Result<(), (NsStep, i32)> {
+    loop {
+        if unsafe { libc::ftruncate(fd, at) } == 0 {
+            break;
+        }
+        let errno = nsfork::errno();
+        if errno != libc::EINTR {
+            return Err((NsStep::Truncate, errno));
+        }
+    }
+    while !tail.is_empty() {
+        let n = unsafe { libc::write(fd, tail.as_ptr().cast(), tail.len()) };
+        if n < 0 {
+            let errno = nsfork::errno();
+            if errno != libc::EINTR {
+                return Err((NsStep::Write, errno));
+            }
+        } else if n == 0 {
+            return Err((NsStep::Write, libc::EIO));
+        } else {
+            tail = &tail[n as usize..];
+        }
+    }
+    Ok(())
 }
 
 /// Pass 1: open the container's user databases from inside its namespaces.
@@ -257,6 +310,7 @@ pub(super) fn open_user_db(pin: &ProcPin) -> Result<UserDb, NsError> {
     let mut fds = fds.into_iter();
     match (fds.next(), fds.next()) {
         (Some(passwd), Some(group)) => Ok(UserDb {
+            ns,
             passwd: File::from(passwd),
             group: File::from(group),
         }),
@@ -749,50 +803,51 @@ mod tests {
         }
     }
 
-    /// A [`UserDb`] over two tempfiles, opened the way the child opens the
-    /// real ones: read-write and append-only.
-    fn user_db_at(dir: &Path, passwd: &[u8]) -> UserDb {
-        let open = |name: &str, contents: &[u8]| {
-            let path = dir.join(name);
-            std::fs::write(&path, contents).expect("write");
-            std::fs::OpenOptions::new()
-                .read(true)
-                .append(true)
-                .open(path)
-                .expect("open")
-        };
-        UserDb {
-            passwd: open("passwd", passwd),
-            group: open("group", b"root:x:0:\n"),
-        }
-    }
-
     #[test]
     fn replace_tail_rewrites_only_from_the_offset_on_the_same_inode() {
         use std::os::unix::fs::MetadataExt as _;
 
         let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("passwd");
         let head = b"root:x:0:0:root:/root:/bin/sh\n";
-        let db = user_db_at(
-            tmp.path(),
-            &[&head[..], b"dev:*:1000:1000::/workspace:/bin/sh\n"].concat(),
-        );
-        let inode = std::fs::metadata(tmp.path().join("passwd"))
-            .expect("stat")
-            .ino();
-
+        std::fs::write(
+            &path,
+            [&head[..], b"dev:*:1000:1000::/workspace:/bin/sh\n"].concat(),
+        )
+        .expect("write");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path)
+            .expect("open");
+        let before = file.metadata().expect("stat");
         let tail = b"dev:*:1000:1000::/home/dev:/bin/sh\n";
-        db.replace_tail(Db::Passwd, head.len() as u64, tail)
-            .expect("replace_tail");
-
+        let (status, _) = nsfork::fork_collect(|sock| {
+            let status = match replace_tail_fd(file.as_raw_fd(), head.len() as libc::off_t, tail) {
+                Ok(()) => nsfork::Status::OK,
+                Err((step, errno)) => nsfork::Status::failed(step as u32, errno),
+            };
+            let _ = nsfork::send_status(sock, status, &[]);
+        })
+        .expect("fork");
+        check_reply(status).expect("replace_tail");
         assert_eq!(
-            db.read_raw(Db::Passwd).expect("read"),
+            std::fs::read(&path).expect("read"),
             [&head[..], tail].concat()
         );
-        let after = std::fs::metadata(tmp.path().join("passwd")).expect("stat");
-        assert_eq!(after.ino(), inode, "the file must not be replaced");
-        // The other database is untouched.
-        assert_eq!(db.read(Db::Group).expect("read"), "root:x:0:\n");
+        let after = file.metadata().expect("stat");
+        assert_eq!(
+            (after.ino(), after.uid(), after.gid(), after.mode()),
+            (before.ino(), before.uid(), before.gid(), before.mode())
+        );
+    }
+
+    #[test]
+    fn replace_tail_reports_the_failed_syscall() {
+        assert_eq!(
+            replace_tail_fd(-1, 0, b"tail"),
+            Err((NsStep::Truncate, libc::EBADF))
+        );
     }
 
     #[test]
