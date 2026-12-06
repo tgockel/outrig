@@ -65,9 +65,25 @@ const EXIT_WAIT: Duration = Duration::from_secs(6);
 pub struct Session {
     id: String,
     storage: Option<Arc<dyn super::Storage>>,
+    cadence: Option<super::SaveCadence>,
+    cadence_rounds: u64,
+    cadence_since: tokio::time::Instant,
+    cadence_last: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
     saves: Arc<tokio::sync::Mutex<()>>,
+    staging:
+        Arc<std::sync::Mutex<Option<tokio::sync::watch::Receiver<Option<super::SaveOutcome>>>>>,
+    publish_slots: Arc<tokio::sync::Semaphore>,
+    staged_slots: Arc<tokio::sync::Semaphore>,
+    sleep_guard: tokio::sync::Mutex<Option<save::SaveHolds>>,
+    sleep_unresolved: std::sync::atomic::AtomicBool,
     save_sequence: std::sync::atomic::AtomicU64,
-    last_save: std::sync::Mutex<Option<serde_json::Value>>,
+    last_save: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+    committed: Arc<std::sync::Mutex<Option<CommittedState>>>,
+    publications: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    publication_receivers: Arc<
+        std::sync::Mutex<std::collections::HashMap<super::Checkpoint, super::PublicationHandle>>,
+    >,
+    close_publications: Arc<std::sync::Mutex<Vec<super::Checkpoint>>>,
     /// The primary agent, when the session has one.
     agent: Option<Agent>,
     interpreter: Interpreter,
@@ -96,6 +112,165 @@ pub struct Session {
     /// Why its shutdown is to say it is not proven stopped, for a test.
     #[cfg(test)]
     fail_stop: Option<String>,
+}
+
+/// The one publication acknowledged by storage that a forced stop may rely on.
+#[derive(Clone)]
+pub(crate) struct CommittedState {
+    pub(crate) checkpoint: super::Checkpoint,
+    pub(crate) turns: std::collections::BTreeMap<String, usize>,
+    pub(crate) files: Vec<super::CapturedFile>,
+    pub(crate) designation: super::Designation,
+}
+
+fn changed_paths(
+    selections: &super::continuation::Selections,
+    state: &CommittedState,
+    now: &super::Designation,
+    cancelled: &std::sync::atomic::AtomicBool,
+    deadline: std::time::Instant,
+    unverified: &mut Vec<String>,
+) -> Vec<String> {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut changed = Vec::new();
+    for entry in &state.files {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire)
+            || std::time::Instant::now() >= deadline
+        {
+            unverified.push(entry.path.display().to_string());
+            continue;
+        }
+        let observed = (|| -> Result<String, String> {
+            let root = state
+                .designation
+                .paths
+                .iter()
+                .filter(|root| entry.path.starts_with(&root.path))
+                .max_by_key(|root| root.path.components().count())
+                .ok_or("file no longer has a designated mount")?;
+            let pinned = selections.open_selected(root)?;
+            let relative = entry
+                .path
+                .strip_prefix(&root.path)
+                .map_err(|e| e.to_string())?;
+            let mut file = if relative.as_os_str().is_empty() {
+                pinned
+            } else {
+                super::cut::open_beneath(&pinned, relative)?
+            };
+            let metadata = file.metadata().map_err(|e| e.to_string())?;
+            let mut digest = blake3::Hasher::new();
+            if entry.directory && metadata.is_dir() {
+                let mut names = std::fs::read_dir(format!("/proc/self/fd/{}", file.as_raw_fd()))
+                    .map_err(|e| e.to_string())?
+                    .take(10_001)
+                    .map(|row| row.map(|row| row.file_name()).map_err(|e| e.to_string()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if names.len() > 10_000 {
+                    return Err("directory exceeds verification bound".into());
+                }
+                names.sort();
+                for name in names {
+                    if cancelled.load(std::sync::atomic::Ordering::Acquire)
+                        || std::time::Instant::now() >= deadline
+                    {
+                        return Err("verification deadline passed".into());
+                    }
+                    digest.update(&(name.as_bytes().len() as u64).to_le_bytes());
+                    digest.update(name.as_bytes());
+                }
+            } else if !entry.directory && metadata.is_file() {
+                if metadata.len() != entry.size {
+                    return Err("selected size changed".into());
+                }
+                let mut remaining = entry.size;
+                let mut buffer = [0u8; 64 << 10];
+                while remaining > 0 {
+                    if cancelled.load(std::sync::atomic::Ordering::Acquire)
+                        || std::time::Instant::now() >= deadline
+                    {
+                        return Err("verification deadline passed".into());
+                    }
+                    let limit = remaining.min(buffer.len() as u64) as usize;
+                    let count = file.read(&mut buffer[..limit]).map_err(|e| e.to_string())?;
+                    if count == 0 {
+                        return Err("selected file shrank".into());
+                    }
+                    remaining -= count as u64;
+                    digest.update(&buffer[..count]);
+                }
+                let mut extra = [0u8];
+                if file.read(&mut extra).map_err(|e| e.to_string())? != 0 {
+                    return Err("selected file grew".into());
+                }
+            } else {
+                return Err("file kind changed".into());
+            }
+            Ok(digest.finalize().to_hex().to_string())
+        })();
+        match observed {
+            Ok(digest) if digest != entry.digest => changed.push(entry.path.display().to_string()),
+            Err(reason)
+                if matches!(
+                    reason.as_str(),
+                    "selected size changed"
+                        | "selected file shrank"
+                        | "selected file grew"
+                        | "file kind changed"
+                ) || reason.contains("No such file or directory")
+                    || reason.contains("os error 2") =>
+            {
+                changed.push(entry.path.display().to_string())
+            }
+            Err(_) => unverified.push(entry.path.display().to_string()),
+            _ => {}
+        }
+    }
+    for selected in &now.paths {
+        if !state
+            .designation
+            .paths
+            .iter()
+            .any(|saved| saved.path == selected.path && saved.host_path == selected.host_path)
+        {
+            changed.push(selected.path.display().to_string());
+        }
+    }
+    for saved in &state.designation.paths {
+        if !now
+            .paths
+            .iter()
+            .any(|selected| selected.path == saved.path && selected.host_path == saved.host_path)
+        {
+            changed.push(saved.path.display().to_string());
+        }
+    }
+    changed.sort();
+    changed.dedup();
+    unverified.sort();
+    unverified.dedup();
+    changed
+}
+
+fn unverified_paths(state: &CommittedState, now: &super::Designation) -> Vec<String> {
+    let mut paths: Vec<_> = state
+        .files
+        .iter()
+        .map(|entry| entry.path.display().to_string())
+        .chain(
+            state
+                .designation
+                .paths
+                .iter()
+                .map(|path| path.path.display().to_string()),
+        )
+        .chain(now.paths.iter().map(|path| path.path.display().to_string()))
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
 }
 
 /// What a session's child agents are made from: the configuration and the
@@ -170,12 +345,44 @@ impl Session {
             },
         );
         channels.lend(children.rounds());
+        let publication_receivers: Arc<
+            std::sync::Mutex<
+                std::collections::HashMap<super::Checkpoint, super::PublicationHandle>,
+            >,
+        > = Arc::new(std::sync::Mutex::default());
+        let close_publications = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pending = Arc::clone(&publication_receivers);
+        let closed = Arc::clone(&close_publications);
+        // Closers run before the close signal fires, so a publication only the close
+        // would settle -- a sleep waiting for its answer -- is still unsettled here.
+        lifecycle.on_close(Arc::new(move |_| {
+            let registry = pending.lock().unwrap_or_else(|e| e.into_inner());
+            let at_close: Vec<_> = registry
+                .iter()
+                .filter(|(_, handle)| handle.receiver.borrow().is_none())
+                .map(|(checkpoint, _)| checkpoint.clone())
+                .collect();
+            *closed.lock().unwrap_or_else(|e| e.into_inner()) = at_close;
+        }));
         Self {
             id,
             storage: None,
+            cadence: None,
+            cadence_rounds: 0,
+            cadence_since: tokio::time::Instant::now(),
+            cadence_last: Arc::new(std::sync::Mutex::new(None)),
             saves: Arc::new(tokio::sync::Mutex::new(())),
+            staging: Arc::new(std::sync::Mutex::new(None)),
+            publish_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            staged_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            sleep_guard: tokio::sync::Mutex::new(None),
+            sleep_unresolved: std::sync::atomic::AtomicBool::new(false),
             save_sequence: std::sync::atomic::AtomicU64::new(0),
-            last_save: std::sync::Mutex::new(None),
+            last_save: Arc::new(std::sync::Mutex::new(None)),
+            committed: Arc::new(std::sync::Mutex::new(None)),
+            publications: std::sync::Mutex::new(Vec::new()),
+            publication_receivers,
+            close_publications,
             agent: None,
             interpreter,
             container,
@@ -194,6 +401,29 @@ impl Session {
             #[cfg(test)]
             fail_stop: None,
         }
+    }
+
+    fn register_publication(
+        &self,
+        checkpoint: super::Checkpoint,
+        handle: super::PublicationHandle,
+    ) {
+        let mut registry = self
+            .publication_receivers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        registry.insert(checkpoint.clone(), handle);
+        if self.lifecycle.closed().is_some() {
+            self.close_publications
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(checkpoint);
+        }
+    }
+
+    pub(crate) fn with_cadence(mut self, cadence: Option<super::SaveCadence>) -> Self {
+        self.cadence = cadence;
+        self
     }
 
     pub(crate) fn with_storage(mut self, storage: Option<Arc<dyn super::Storage>>) -> Self {
@@ -834,7 +1064,22 @@ impl Session {
             {
                 Some(saved) => Fact::Present(saved),
                 None => Fact::Unavailable {
-                    why: "no package has been staged".into(),
+                    why: "no checkpoint has been committed".into(),
+                },
+            },
+            cadence: match self
+                .cadence_last
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                Some(value) => Fact::Present(value),
+                None => Fact::Unavailable {
+                    why: if self.cadence.is_some() {
+                        "cadence has not attempted a save yet".into()
+                    } else {
+                        "cadence is disabled".into()
+                    },
                 },
             },
             advice,
@@ -1237,7 +1482,7 @@ impl Session {
         if self.lifecycle.paused() {
             return Err(SessionError::Paused);
         }
-        match agent.round().await {
+        let result = match agent.round().await {
             Ok(None) => Ok(RoundOutcome::NothingNew),
             Ok(Some((finished, tasks))) => Ok(RoundOutcome::Ended(RoundEnd {
                 reply: finished.reply,
@@ -1256,7 +1501,37 @@ impl Session {
             Err(AgentError::Paused) => Err(SessionError::Paused),
             Err(AgentError::Closed(closed)) => Err(closed.into()),
             Err(e) => Err(SessionError::Round(Failure(e))),
+        };
+        if matches!(result, Ok(RoundOutcome::Ended(_))) {
+            self.cadence_rounds += 1;
+            if let Some(cadence) = &self.cadence {
+                let now = tokio::time::Instant::now();
+                let due_round = cadence
+                    .rounds
+                    .is_some_and(|count| self.cadence_rounds.is_multiple_of(count.get()));
+                let due_time = cadence
+                    .interval
+                    .is_some_and(|interval| now.duration_since(self.cadence_since) >= interval);
+                if due_round || due_time {
+                    let since = self.cadence_since;
+                    self.cadence_since = now;
+                    let options = super::SaveOptions {
+                        preparation: None,
+                        cadence: true,
+                        ..Default::default()
+                    };
+                    let _outcome = self.save(options).await;
+                    let mut last = self.cadence_last.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(last) = last.as_mut() {
+                        last["delayed"] =
+                            serde_json::json!(cadence.interval.is_some_and(|interval| {
+                                tokio::time::Instant::now().duration_since(since) > interval
+                            }));
+                    }
+                }
+            }
         }
+        result
     }
 
     /// Stop the session, and report what it found.
@@ -1278,6 +1553,26 @@ impl Session {
     /// bindings' grace and the container engine's own time limits, about a
     /// minute.
     pub async fn shutdown(self, deadline: Duration) -> ShutdownReport {
+        let mut open_work = self
+            .cut_deadline_blockers()
+            .into_iter()
+            .skip(1)
+            .collect::<Vec<_>>();
+        if self
+            .publications
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|job| !job.is_finished())
+        {
+            open_work.push("checkpoint publication in flight at close".into());
+        }
+        if self
+            .sleep_unresolved
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            open_work.push("sleep publication unacknowledged at forced stop".into());
+        }
         let Self {
             id: _,
             agent,
@@ -1294,15 +1589,77 @@ impl Session {
             children,
             owner: _,
             constructed: _,
-            selections: _,
+            selections,
             storage: _,
+            cadence: _,
+            cadence_rounds: _,
+            cadence_since: _,
+            cadence_last: _,
             saves: _,
+            staging: _,
+            publish_slots: _,
+            staged_slots: _,
+            sleep_guard,
+            sleep_unresolved: _,
             save_sequence: _,
             last_save: _,
+            committed,
+            publications,
+            publication_receivers,
+            close_publications,
             #[cfg(test)]
             fail_stop,
         } = self;
         lifecycle.close(ClosedBy::Owner);
+        // A close a `Closer` won on another thread may still be telling its closers, the one
+        // recording what was publishing among them; the close signal fires once all are told.
+        // Not told within the drain's time, every publication not known committed is reported
+        // instead, never the record as it stands.
+        let told = tokio::time::timeout(deadline, lifecycle.closing().cancelled())
+            .await
+            .is_ok();
+        let mut at_close = if told {
+            close_publications
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        } else {
+            publication_receivers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|(_, handle)| {
+                    !matches!(
+                        *handle.receiver.borrow(),
+                        Some(super::PublicationOutcome::Committed { .. })
+                    )
+                })
+                .map(|(checkpoint, _)| checkpoint.clone())
+                .collect()
+        };
+        at_close.sort_by(|a, b| {
+            (&a.session, a.sequence, &a.digest).cmp(&(&b.session, b.sequence, &b.digest))
+        });
+        at_close.dedup();
+        let pending_publications: Vec<_> = {
+            let registry = publication_receivers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            at_close
+                .iter()
+                .filter_map(|checkpoint| registry.get(checkpoint).cloned())
+                .collect()
+        };
+        if !at_close.is_empty()
+            && !open_work
+                .iter()
+                .any(|work| work.contains("publication in flight"))
+        {
+            open_work.push("checkpoint publication in flight at close".into());
+        }
+        if let Some(mut held) = sleep_guard.into_inner() {
+            let _ = held.release().await;
+        }
         // No child makes another model call; their requests end as the
         // interpreter hears of the close.
         children.stop();
@@ -1311,6 +1668,22 @@ impl Session {
         channels.resolve_uncertain();
         let until = tokio::time::Instant::now() + deadline;
         let events = lifecycle.events();
+        let pending = std::mem::take(&mut *publications.lock().unwrap_or_else(|e| e.into_inner()));
+        for mut publication in pending {
+            if tokio::time::timeout_at(until, &mut publication)
+                .await
+                .is_err()
+            {
+                publication.abort(); // The immutable staged package remains recoverable.
+                let _ = publication.await;
+            }
+        }
+        let publication_outcomes = futures_util::future::join_all(
+            pending_publications
+                .into_iter()
+                .map(|mut handle| async move { handle.outcome().await }),
+        )
+        .await;
         let gate = interpreter.gate();
         {
             // What the drain waits for: the executions running at the close,
@@ -1394,7 +1767,7 @@ impl Session {
         // After the report, which ends what was still in flight.
         let mcp_uncertain = services.uncertain();
         let channel_close = channels.report();
-        let stopped = match failed.is_empty() {
+        let mut stopped = match failed.is_empty() {
             true => Stopped::Proven,
             false => Stopped::NotProven {
                 reason: failed.join("; "),
@@ -1410,6 +1783,85 @@ impl Session {
             .collect();
         let closed_by = gate.closed().unwrap_or(ClosedBy::Owner);
         let requests = children.report();
+        let committed_state = committed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut verification_unproven = false;
+        let changed = if let Some(state) = committed_state.as_ref() {
+            let selected = selections.snapshot();
+            let mut unverified = Vec::new();
+            if state.files.is_empty() {
+                let changed = changed_paths(
+                    &selections,
+                    state,
+                    &selected,
+                    &std::sync::atomic::AtomicBool::new(false),
+                    until.into_std(),
+                    &mut unverified,
+                );
+                (changed, unverified)
+            } else if tokio::time::Instant::now() >= until {
+                (Vec::new(), unverified_paths(state, &selected))
+            } else {
+                let fallback = unverified_paths(state, &selected);
+                let worker_state = state.clone();
+                let worker_selections = selections.clone();
+                let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let worker_stop = Arc::clone(&cancelled);
+                let mut worker = tokio::task::spawn_blocking(move || {
+                    let mut unverified = Vec::new();
+                    let changed = changed_paths(
+                        &worker_selections,
+                        &worker_state,
+                        &selected,
+                        &worker_stop,
+                        until.into_std(),
+                        &mut unverified,
+                    );
+                    (changed, unverified)
+                });
+                match tokio::time::timeout_at(until, &mut worker).await {
+                    Ok(Ok(paths)) => paths,
+                    _ => {
+                        cancelled.store(true, std::sync::atomic::Ordering::Release);
+                        verification_unproven = !worker.is_finished();
+                        worker.abort();
+                        (Vec::new(), fallback)
+                    }
+                }
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        if verification_unproven {
+            let reason = match &stopped {
+                Stopped::Proven => "selected-state verification worker not proven stopped".into(),
+                Stopped::NotProven { reason, .. } => {
+                    format!("{reason}; selected-state verification worker not proven stopped")
+                }
+            };
+            stopped = Stopped::NotProven { reason };
+        }
+        let continuation = committed_state.map(|state| {
+            let mut turns_since = 0u64;
+            let mut turns_unknown = Vec::new();
+            for (id, history) in children.effect_histories() {
+                match history.try_len() {
+                    Some(count) => {
+                        turns_since = turns_since.saturating_add(
+                            count.saturating_sub(*state.turns.get(&id).unwrap_or(&0)) as u64,
+                        );
+                    }
+                    None => turns_unknown.push(id),
+                }
+            }
+            super::ContinuationReliance {
+                checkpoint: state.checkpoint.clone(),
+                turns_since,
+                turns_unknown,
+                changed_paths: changed.0,
+                unverified_paths: changed.1,
+                open_work,
+            }
+        });
         let plans = children.plan_summary();
         drop(children);
         if let Some(agent) = agent {
@@ -1428,6 +1880,8 @@ impl Session {
             channels: channel_close.clone(),
             mcp_services: mcp_services.clone(),
             mcp_uncertain: mcp_uncertain.clone(),
+            continuation: continuation.clone().map(Box::new),
+            publications: publication_outcomes.clone(),
             verdict: report::verdict(
                 &stopped,
                 &executions,
@@ -1435,6 +1889,7 @@ impl Session {
                 &service_calls,
                 &channel_close,
                 &mcp_uncertain,
+                &publication_outcomes,
             ),
         });
         let log = events
@@ -1456,6 +1911,8 @@ impl Session {
             channels: channel_close,
             mcp_services,
             mcp_uncertain,
+            continuation,
+            publications: publication_outcomes,
             events: EventDelivery {
                 last_sequence: tally.last,
                 missed: tally.missed,
@@ -1638,5 +2095,170 @@ impl SessionReader {
     }
 }
 
+#[cfg(test)]
+mod reliance_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn registration_after_a_close_still_reports_the_unanswered_identity() {
+        use crate::python::testing::within;
+        let session = within(
+            SessionBuilder::new(Config::default(), None, None)
+                .no_primary()
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        session.close_admission();
+        let checkpoint = super::super::Checkpoint {
+            session: "test".into(),
+            sequence: 1,
+            since: 0,
+            digest: "digest".into(),
+            resumed_from: None,
+        };
+        let (send, receiver) = tokio::sync::watch::channel(None);
+        session.register_publication(
+            checkpoint.clone(),
+            super::super::PublicationHandle {
+                receiver,
+                checkpoint: checkpoint.clone(),
+            },
+        );
+        drop(send);
+        let report = within(session.shutdown(Duration::from_millis(50))).await;
+        assert!(matches!(report.publications.as_slice(),
+            [super::super::PublicationOutcome::Uncertain { checkpoint: id, .. }]
+                if id == &checkpoint));
+    }
+
+    #[test]
+    fn changed_designated_files_are_named_and_unchanged_ones_are_not() {
+        let workspace = tempfile::tempdir().unwrap();
+        let host = workspace.path().join("state");
+        std::fs::write(&host, b"saved").unwrap();
+        let container = PathBuf::from("/workspace/state");
+        let selections = super::super::continuation::Selections::new(vec![(
+            PathBuf::from("/workspace"),
+            workspace.path().to_path_buf(),
+        )]);
+        let state = CommittedState {
+            checkpoint: super::super::Checkpoint::for_package(
+                "unused".into(),
+                1,
+                None,
+                &serde_json::from_value(serde_json::json!({
+                    "manifest": {"version": 1, "identity": "unused-1", "sequence": 1,
+                        "designation": super::super::Designation::default(), "files": [],
+                        "unsupported": [], "quiesced": [], "uncontrolled": [],
+                        "obligations": {}, "dispositions": [], "uncertainty": []},
+                    "histories": {}, "files": {}
+                }))
+                .unwrap(),
+            ),
+            turns: BTreeMap::new(),
+            designation: super::super::Designation {
+                paths: vec![super::super::DesignatedPath {
+                    path: container.clone(),
+                    host_path: host.clone(),
+                    agent: "primary".into(),
+                }],
+                ..Default::default()
+            },
+            files: vec![super::super::CapturedFile {
+                path: container.clone(),
+                host_path: host.clone(),
+                digest: blake3::hash(b"saved").to_hex().to_string(),
+                size: 5,
+                directory: false,
+            }],
+        };
+        assert!(
+            changed_paths(
+                &selections,
+                &state,
+                &state.designation,
+                &std::sync::atomic::AtomicBool::new(false),
+                std::time::Instant::now() + Duration::from_secs(1),
+                &mut Vec::new(),
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            changed_paths(
+                &selections,
+                &state,
+                &super::super::Designation::default(),
+                &std::sync::atomic::AtomicBool::new(false),
+                std::time::Instant::now() + Duration::from_secs(1),
+                &mut Vec::new(),
+            ),
+            [container.display().to_string()],
+            "withdrawn designation must be reported"
+        );
+        let mut unverified = Vec::new();
+        assert!(
+            changed_paths(
+                &selections,
+                &state,
+                &state.designation,
+                &std::sync::atomic::AtomicBool::new(false),
+                std::time::Instant::now() - Duration::from_millis(1),
+                &mut unverified
+            )
+            .is_empty()
+        );
+        assert_eq!(unverified, [container.display().to_string()]);
+        std::fs::write(&host, b"changed").unwrap();
+        assert_eq!(
+            changed_paths(
+                &selections,
+                &state,
+                &state.designation,
+                &std::sync::atomic::AtomicBool::new(false),
+                std::time::Instant::now() + Duration::from_secs(1),
+                &mut Vec::new(),
+            ),
+            [container.display().to_string()]
+        );
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&host)
+            .unwrap()
+            .set_len(1 << 33)
+            .unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            changed_paths(
+                &selections,
+                &state,
+                &state.designation,
+                &std::sync::atomic::AtomicBool::new(false),
+                std::time::Instant::now() + Duration::from_secs(1),
+                &mut Vec::new(),
+            ),
+            [container.display().to_string()]
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "size mismatch must not scan a huge sparse file"
+        );
+        std::fs::remove_file(&host).unwrap();
+        assert_eq!(
+            changed_paths(
+                &selections,
+                &state,
+                &state.designation,
+                &std::sync::atomic::AtomicBool::new(false),
+                std::time::Instant::now() + Duration::from_secs(1),
+                &mut Vec::new(),
+            ),
+            [container.display().to_string()]
+        );
+    }
+}
+
 #[path = "save.rs"]
 mod save;
+pub use save::{PausedSession, SleepOutcome, SleepPreparation};

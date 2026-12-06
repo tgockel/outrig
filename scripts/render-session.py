@@ -1168,6 +1168,13 @@ class Builder:
     def on_session_state(self, d: dict) -> None:
         self.add(text(d.get("state")))
 
+    def on_continuation_published(self, d: dict) -> None:
+        checkpoint = obj(d.get("checkpoint"))
+        acknowledged = d.get("acknowledged")
+        label = f"checkpoint {text(checkpoint.get('session'))}-{text(checkpoint.get('sequence'))}"
+        state = "acknowledged" if acknowledged is True else "not acknowledged"
+        self.add(f"{label}: {state}", parts=[Part("checkpoint", text(checkpoint))])
+
     def on_session_report(self, d: dict) -> None:
         closed, stopped = obj(d.get("closed_by")), obj(d.get("stopped"))
         self.facts["shutdown"] = text(d.get("verdict"))

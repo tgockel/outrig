@@ -36,7 +36,7 @@
 //!
 //! A typed `/name` naming one of the session's skills is a directive: it goes
 //! onto the channel naming the skill, and asks the agent to run it. `/help` and
-//! `/quit` stay this terminal's own whatever the skills are called. No other
+//! `/quit`, `/save`, and `/sleep` stay this terminal's own whatever the skills are called. No other
 //! line is taken until the directive is on the channel, and a round starts
 //! once it is, so a line typed after it cannot reach the agent first.
 //!
@@ -61,11 +61,12 @@ use futures_util::stream::{FuturesOrdered, FuturesUnordered, StreamExt};
 use futures_util::{FutureExt, Stream};
 use outrig::harness::event::{AgentRequestId, Payload, Received, Subscription};
 use outrig::harness::{
-    Question, RoundEnd, RoundOutcome, RoundStop, Session, SessionError, Settle, SettleError,
+    PublicationOutcome, Question, RoundEnd, RoundOutcome, RoundStop, SaveCancellation,
+    SaveOptions, SaveOutcome, Session, SessionError, Settle, SettleError, SleepPreparation,
     StillRunning, Tasks, Waits,
 };
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, MutexGuard, mpsc};
 
 use super::output::{self, Failures, Output, PROMPT};
 use super::screen::{self, InputEvent, Screen, Typed};
@@ -99,6 +100,20 @@ type Round<'a> =
 
 /// The session, behind a lock a round holds across its awaits.
 type Shared<'a> = Mutex<&'a mut Session>;
+
+/// `session` once the round holding it lets go, or `None` once `cancel` fires first: a
+/// `/save` or `/sleep` typed during a round waits here, where its operation has not yet
+/// started to watch its own cancellation.
+async fn unless_cancelled<'a, T>(
+    session: &'a Mutex<T>,
+    cancel: &SaveCancellation,
+) -> Option<MutexGuard<'a, T>> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        guard = session.lock() => Some(guard),
+    }
+}
 
 /// Run the session until the user leaves -- `/quit`, end of input, or a second
 /// Ctrl-C at the prompt -- or the interpreter exits. Each way the user leaves
@@ -307,6 +322,17 @@ pub(super) fn reconcile(left: Result<()>, failures: &mut Failures) -> Result<()>
     }
 }
 
+fn publication_line(outcome: &PublicationOutcome) -> String {
+    let (word, checkpoint, why) = match outcome {
+        PublicationOutcome::Committed { checkpoint } => ("committed", checkpoint, None),
+        PublicationOutcome::Failed { checkpoint, cause } => ("failed", checkpoint, Some(cause)),
+        PublicationOutcome::Uncertain { checkpoint, cause } => ("uncertain", checkpoint, Some(cause)),
+        _ => return "[outrig] unrecognized publication outcome".into(),
+    };
+    let detail = why.map_or(String::new(), |cause| format!(": {cause}"));
+    format!("[outrig] {word} checkpoint {}-{}{detail}", checkpoint.session, checkpoint.sequence)
+}
+
 /// The loop [`converse`] runs. It returns with everything it showed queued,
 /// and stdout abandoned if the user asked to go; writing the rest is
 /// [`converse`]'s to wait for. A SIGTERM or SIGHUP is returned as the signal
@@ -344,6 +370,8 @@ async fn drive(
     });
 
     help.push_str("\n/plans -- show every agent's TODO lists and lifecycle\n");
+    help.push_str("/save -- stage and publish a checkpoint without ending the session\n");
+    help.push_str("/sleep -- publish, then stop and report; failure leaves the session paused\n");
     help.push_str("\n/answer <id> <numbers and/or text | --decline [reason] | --not-relevant>\n//answer always invokes the built-in, even with an answer skill.\n");
 
     if let Frontend::Screen(screen) = view {
@@ -359,6 +387,13 @@ async fn drive(
     // line is taken until it comes.
     let mut directing: Option<BoxFuture<'static, (std::result::Result<usize, BoxError>, bool)>> =
         None;
+    // `None` from either: cancelled while it waited for a round to let go of the session.
+    let mut saving: Option<BoxFuture<'_, Option<SaveOutcome>>> = None;
+    let mut sleeping: Option<BoxFuture<'_, Option<SleepPreparation>>> = None;
+    let mut save_cancel: Option<SaveCancellation> = None;
+    let mut sleep_cancel: Option<SaveCancellation> = None;
+    let mut publishing: FuturesUnordered<BoxFuture<'static, PublicationOutcome>> =
+        FuturesUnordered::new();
     // Set once the interpreter has exited and everything it sent is taken.
     let mut gone = false;
     let mut last_was_interrupt = false;
@@ -376,7 +411,7 @@ async fn drive(
                 term.note("[outrig] the Python interpreter exited; the session is over");
                 return Ok(None);
             }
-            if !term.reading {
+            if !term.reading && saving.is_none() && sleeping.is_none() && publishing.is_empty() {
                 // Input ending is how piped input finishes, so what became of
                 // the lines typed before it, and what the agent had already
                 // sent, are shown first. An answer is waited for only so long,
@@ -417,23 +452,32 @@ async fn drive(
                 return Ok(Some(sig));
             }
             Some(()) = interrupts.recv() => {
-                if round.is_some() {
+                if last_was_interrupt && (saving.is_some() || sleeping.is_some() || round.is_none()) {
+                    term.newline();
+                    closer.close_admission();
+                    term.abandon();
+                    drop(round.take());
+                    return Ok(None);
+                }
+                if saving.is_some() || sleeping.is_some() {
+                    // Never wait on the mutex while the polled save/sleep future owns it.
+                    if let Some(cancel) = save_cancel.as_ref().or(sleep_cancel.as_ref()) {
+                        cancel.cancel();
+                    }
+                    term.note("[outrig] cancelling the checkpoint operation (Ctrl-C again exits)");
+                } else if round.is_some() {
                     if let Some(said) = interrupt() {
                         term.note(&format!("\n[outrig] {said}"));
                         continue;
                     }
                     round = None;
                     term.interrupted();
-                } else if last_was_interrupt {
-                    term.newline();
-                    closer.close_admission();
-                    term.abandon();
-                    return Ok(None);
-                } else if let Some(said) = session.lock().await.stop_held() {
-                    // No round holds the lock.
-                    term.note(&format!("\n[outrig] {said} (Ctrl-C again exits)"));
+                } else if let Ok(guard) = session.try_lock() {
+                    if let Some(said) = guard.stop_held() {
+                        term.note(&format!("\n[outrig] {said} (Ctrl-C again exits)"));
+                    } else { term.newline(); }
                 } else {
-                    term.newline();
+                    term.note("[outrig] session busy (Ctrl-C again exits)");
                 }
                 last_was_interrupt = true;
                 term.prompt();
@@ -523,6 +567,57 @@ async fn drive(
                     }
                 }
             }
+            outcome = async { saving.as_mut().expect("polled only during save").await },
+                if saving.is_some() => {
+                saving = None;
+                save_cancel = None;
+                let Some(outcome) = outcome else {
+                    term.note("[outrig] checkpoint cancelled before it started; nothing was staged");
+                    if round.is_none() { term.prompt(); }
+                    continue;
+                };
+                let identity = outcome.identity.as_deref().unwrap_or("none");
+                term.note(&format!("[outrig] {} checkpoint {identity}",
+                    if outcome.staged { "staged" } else { "failed to stage" }));
+                for blocker in &outcome.blockers { term.note(&format!("[outrig] {blocker}")); }
+                if let Some(mut publication) = outcome.publication {
+                    publishing.push(async move { publication.outcome().await }.boxed());
+                }
+                if round.is_none() { term.prompt(); }
+            }
+            Some(outcome) = publishing.next(), if !publishing.is_empty() => {
+                term.note(&publication_line(&outcome));
+                if round.is_none() { term.prompt(); }
+            }
+            sleep = async { sleeping.as_mut().expect("polled only during sleep").await },
+                if sleeping.is_some() => {
+                sleeping = None;
+                sleep_cancel = None;
+                match sleep {
+                    None => term.note("[outrig] sleep cancelled before it started; the session continues"),
+                    Some(SleepPreparation::Committed { checkpoint, .. }) => {
+                        while let Some(result) = publishing.next().await {
+                            term.note(&publication_line(&result));
+                        }
+                        term.note(&format!("[outrig] committed checkpoint {}-{}; stopping",
+                            checkpoint.session, checkpoint.sequence));
+                        term.abandon();
+                        drop(round.take());
+                        return Ok(None);
+                    }
+                    Some(SleepPreparation::Paused { cut, publication }) => {
+                        term.note(&publication_line(&publication));
+                        term.note("[outrig] session remains paused; /save retries, /quit forces a stop");
+                        for blocker in cut.blockers { term.note(&format!("[outrig] {blocker}")); }
+                    }
+                    Some(SleepPreparation::NotStaged { cut }) => {
+                        term.note("[outrig] sleep failed before staging; the session reopened");
+                        for blocker in cut.blockers { term.note(&format!("[outrig] {blocker}")); }
+                    }
+                    Some(_) => term.note("[outrig] unrecognized sleep outcome"),
+                }
+                if round.is_none() { term.prompt(); }
+            }
             Some(receipt) = answers.next() => {
                 receipt.apply(&mut questions_state, view);
                 if round.is_none() { round = Some(start(&session)); }
@@ -539,7 +634,8 @@ async fn drive(
                     round = Some(start(&session));
                 }
             }
-            line = lines.recv(), if term.reading && directing.is_none() => {
+            line = lines.recv(), if term.reading && directing.is_none()
+                && saving.is_none() && sleeping.is_none() => {
                 let Some(line) = line else {
                     if round.is_none() {
                         term.newline();
@@ -591,6 +687,28 @@ async fn drive(
                             return Ok(None);
                         }
                         ["help"] => term.note(&help),
+                        ["save"] => {
+                            term.note("[outrig] staging a checkpoint");
+                            let mut options = SaveOptions::default();
+                            options.preparation = None;
+                            save_cancel = Some(options.cancellation.clone());
+                            saving = Some(async {
+                                let guard = unless_cancelled(&session, &options.cancellation).await?;
+                                Some(guard.save(options).await)
+                            }.boxed());
+                            continue;
+                        }
+                        ["sleep"] => {
+                            term.note("[outrig] preparing sleep");
+                            let mut options = SaveOptions::default();
+                            options.preparation = None;
+                            sleep_cancel = Some(options.cancellation.clone());
+                            sleeping = Some(async {
+                                let guard = unless_cancelled(&session, &options.cancellation).await?;
+                                Some(guard.prepare_sleep(options).await)
+                            }.boxed());
+                            continue;
+                        }
                         ["plans"] => term.note(&super::plans::render(&term.records.plans(), &term.records.roster())),
                         // The name follows the slash, and whitespace ends it: the
                         // text the agent is told to take is what comes after.
@@ -638,7 +756,7 @@ fn read_catalog(shown: &mut Subscription, term: &Terminal<'_>) -> HashSet<String
         }
         term.event(received);
     }
-    for name in ["help", "quit", "plans"] {
+    for name in ["help", "quit", "plans", "save", "sleep"] {
         if skills.remove(name) {
             term.note(&format!(
                 "[outrig] skill {name:?} is not run by /{name}, which is run-new's own command; \
@@ -1298,6 +1416,25 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// A checkpoint waiting for the session a round holds is cancelled where it waits,
+    /// not once the round lets go; with nothing cancelled, it gets the session.
+    #[tokio::test]
+    async fn a_checkpoint_waiting_behind_a_round_is_cancelled_where_it_waits() {
+        let session = Mutex::new(());
+        let round = session.lock().await;
+        let cancel = SaveCancellation::new();
+        let waiting = unless_cancelled(&session, &cancel);
+        cancel.cancel();
+        let waited = tokio::time::timeout(Duration::from_secs(1), waiting).await;
+        assert!(
+            matches!(waited, Ok(None)),
+            "the checkpoint waited for the round"
+        );
+        drop(round);
+        let free = unless_cancelled(&session, &SaveCancellation::new()).await;
+        assert!(free.is_some());
+    }
 
     /// A key pressed at the screen is a Ctrl-C, as SIGINT is. The screen's
     /// keys ending is not one: every caller reads a completion as a press, so

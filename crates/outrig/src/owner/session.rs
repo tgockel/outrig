@@ -441,6 +441,17 @@ pub(crate) enum Command {
         reply: Value,
         options: crate::harness::SaveOptions,
     },
+    Sleep {
+        reply: Value,
+        options: crate::harness::SaveOptions,
+    },
+    ContinueSleep {
+        reply: Value,
+    },
+    Publication {
+        reply: Value,
+        checkpoint: crate::harness::Checkpoint,
+    },
     ReadPackage {
         reply: Value,
         identity: String,
@@ -722,12 +733,52 @@ pub(crate) async fn run(
                         let token = options.cancellation.clone();
                         let result = session.save(options).await;
                         token.cancel();
-                        let _ = answers.send(json!({"t": "session.save", "id": reply, "outcome": {
-                            "status": result.status, "identity": result.identity, "staged": result.staged, "blockers": result.blockers, "effects": result.effects,
-                            "preparation": result.preparation.map(|prepared| json!({
-                                "designation": prepared.designation, "rounds": prepared.rounds.iter().map(|round|
-                                    json!({"agent": round.agent, "text": format!("{:?}", round.text)})).collect::<Vec<_>>() }))
-                        }}));
+                        let _ = answers.send(json!({"t": "session.save", "id": reply,
+                            "outcome": save_json(result)}));
+                    });
+                }
+                Some(Command::Sleep { reply, options }) => {
+                    saving.retain(|_, token| !token.is_cancelled());
+                    saving.insert(reply.to_string(), options.cancellation.clone());
+                    let session = Arc::clone(&session);
+                    let answers = assess_tx.clone();
+                    assessments.spawn(async move {
+                        let token = options.cancellation.clone();
+                        let outcome = session.prepare_sleep(options).await;
+                        token.cancel();
+                        let result = match outcome {
+                            crate::harness::SleepPreparation::NotStaged { cut } => json!({
+                                "state": "not_staged", "cut": save_json(cut),
+                            }),
+                            crate::harness::SleepPreparation::Paused { cut, publication } => json!({
+                                "state": "paused", "cut": save_json(cut), "publication": publication,
+                            }),
+                            crate::harness::SleepPreparation::Committed { checkpoint, publication } => json!({
+                                "state": "committed", "checkpoint": checkpoint,
+                                "publication": publication,
+                            }),
+                        };
+                        let _ = answers.send(json!({"t": "session.sleep", "id": reply, "outcome": result}));
+                    });
+                }
+                Some(Command::ContinueSleep { reply }) => {
+                    let session = Arc::clone(&session);
+                    let answers = assess_tx.clone();
+                    assessments.spawn(async move {
+                        let failures = session.continue_sleep().await;
+                        let _ = answers.send(json!({"t": "session.sleep.continue", "id": reply,
+                            "failures": failures}));
+                    });
+                }
+                Some(Command::Publication { reply, checkpoint }) => {
+                    let session = Arc::clone(&session);
+                    let answers = assess_tx.clone();
+                    assessments.spawn(async move {
+                        let line = match session.publication(&checkpoint).await {
+                            Ok(outcome) => json!({"t": "session.publication", "id": reply, "outcome": outcome}),
+                            Err(error) => json!({"t": "error", "id": reply, "error": error}),
+                        };
+                        let _ = answers.send(line);
                     });
                 }
                 Some(Command::ReadPackage { reply, identity }) => {
@@ -778,7 +829,8 @@ pub(crate) async fn run(
                     let shutdowns = &context.shutdowns;
                     let ongoing = (pump, children, told, assessment_delivery);
                     let ended =
-                        shut_down(session, grace, reply, commands, &out, ongoing, shutdowns).await;
+                        shut_down(session, grace, reply, commands,
+                            ShutdownIo { out: &out, storage: &storage }, ongoing, shutdowns).await;
                     return ended.map(|report| LeftOpen { id, end: SessionEnd::ShutDown(report) });
                 }
                 None => break,
@@ -821,6 +873,11 @@ impl Drop for Asked<'_> {
     }
 }
 
+struct ShutdownIo<'a> {
+    out: &'a Out,
+    storage: &'a super::storage::Adapter,
+}
+
 /// Shut `session` down for the program, with `grace` as the drain deadline, answering an
 /// `admission.close` that arrives meanwhile, and then every shutdown asked for with the report;
 /// the program's grace is held while the shutdown runs, counted in `shutdowns`. The report, when
@@ -832,7 +889,7 @@ async fn shut_down(
     grace: Duration,
     reply: Value,
     mut commands: mpsc::UnboundedReceiver<Command>,
-    out: &Out,
+    io: ShutdownIo<'_>,
     (pump, children, told, assessment_delivery): (
         JoinHandle<()>,
         Children,
@@ -841,6 +898,7 @@ async fn shut_down(
     ),
     shutdowns: &AtomicUsize,
 ) -> Option<ShutdownReport> {
+    let ShutdownIo { out, storage } = io;
     let mut replies = vec![reply];
     let closer = session.closer();
     let live = session.live();
@@ -856,6 +914,7 @@ async fn shut_down(
                     Command::Close { reply } => close(&closer, reply, out).await,
                     Command::Agent(line) => children.owner_line(line),
                     Command::Shutdown { reply, .. } => replies.push(reply),
+                    Command::Storage(line) => storage.answer(line),
                     Command::Live(line) => {
                         if let Some(relay) = &live {
                             relay.program_line(line);
@@ -898,6 +957,7 @@ async fn shut_down(
                 let line = json!({"t": "session.shutdown", "id": reply, "report": answer});
                 out.send(line).await;
             }
+            Command::Storage(line) => storage.answer(line),
             other => refuse(other, out).await,
         }
     }
@@ -925,6 +985,22 @@ async fn refuse_the_rest(mut commands: mpsc::UnboundedReceiver<Command>, out: &O
     }
 }
 
+fn save_json(result: crate::harness::SaveOutcome) -> Value {
+    json!({
+        "status": result.status, "identity": result.identity,
+        "checkpoint": result.checkpoint, "staged": result.staged,
+        // Whether the cut was handed to the adapter: one that staged and then failed to
+        // release keeps `staged` and its checkpoint, and has no publication to await.
+        "publishing": result.publication.is_some(),
+        "blockers": result.blockers, "effects": result.effects,
+        "preparation": result.preparation.map(|prepared| json!({
+            "designation": prepared.designation, "rounds": prepared.rounds.iter().map(|round|
+                json!({"agent": round.agent, "text": format!("{:?}", round.text)}))
+                .collect::<Vec<_>>()
+        })),
+    })
+}
+
 /// Answer `command`, which the session is not running for, when it is a request: a line about
 /// the program's agent class instances that carries an id, or any other but its serving
 /// module's. A notice is not answered.
@@ -936,6 +1012,9 @@ async fn refuse(command: Command, out: &Out) {
         | Command::Inject { reply, .. }
         | Command::Export { reply, .. }
         | Command::Save { reply, .. }
+        | Command::Sleep { reply, .. }
+        | Command::ContinueSleep { reply }
+        | Command::Publication { reply, .. }
         | Command::ReadPackage { reply, .. }
         | Command::Assess { reply, .. } => reply,
         Command::Live(_) | Command::Storage(_) | Command::CancelSave { .. } => Value::Null,

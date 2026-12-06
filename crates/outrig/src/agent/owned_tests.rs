@@ -2564,7 +2564,8 @@ asyncio.run(main())
     assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
     assert_eq!(ran.json(), [json!(["staged", "owned"])]);
     assert_eq!(of_kind(&records, "continuation.cut.staged").len(), 1);
-    assert_eq!(of_kind(&records, "continuation.storage").len(), 2);
+    assert_eq!(of_kind(&records, "continuation.storage").len(), 3);
+    assert_eq!(of_kind(&records, "continuation.published").len(), 1);
 }
 
 #[tokio::test]

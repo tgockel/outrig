@@ -9,6 +9,8 @@ use outrig::harness::{
 #[derive(Debug)]
 pub(crate) struct Summary {
     pub(crate) verdict: Verdict,
+    /// Whether a resume from the last checkpoint would miss recorded work.
+    pub(crate) continuation_at_risk: bool,
     /// What closed the session, when it was not its owner: the interpreter
     /// exiting.
     pub(crate) closed: Option<String>,
@@ -17,6 +19,10 @@ pub(crate) struct Summary {
     pub(crate) executions: Vec<(u64, ExecutionStatus)>,
     /// Each call into a binding whose outcome came after the close, as a line.
     pub(crate) hosted: Vec<String>,
+    /// Checkpoint reliance and changes a resume from it will not know.
+    pub(crate) continuation: Vec<String>,
+    /// Adapter outcomes of publications pending when admission closed.
+    pub(crate) publications: Vec<String>,
     /// Final per-agent plan revisions and declared status counts.
     pub(crate) plans: Vec<PlanRow>,
     pub(crate) last_sequence: u64,
@@ -38,6 +44,10 @@ pub(crate) struct PlanRow {
 pub(crate) fn summarize(report: &ShutdownReport) -> Summary {
     Summary {
         verdict: report.verdict(),
+        continuation_at_risk: report.continuation.as_ref().is_some_and(|state|
+            state.turns_since > 0 || !state.turns_unknown.is_empty()
+            || !state.changed_paths.is_empty() || !state.unverified_paths.is_empty()
+            || !state.open_work.is_empty()),
         plans: report
             .plans
             .iter()
@@ -63,6 +73,36 @@ pub(crate) fn summarize(report: &ShutdownReport) -> Summary {
             .iter()
             .map(|execution| (execution.id.get(), execution.status))
             .collect(),
+        continuation: report.continuation.as_ref().map_or_else(Vec::new, |state| {
+            let mut lines = vec![format!("resume relies on checkpoint {:?}-{} (digest {})",
+                state.checkpoint.session, state.checkpoint.sequence, state.checkpoint.digest),
+                format!("since that checkpoint: {} committed turns", state.turns_since)];
+            for agent in &state.turns_unknown {
+                lines.push(format!("turn count unavailable for agent {agent:?}"));
+            }
+            for path in &state.changed_paths {
+                lines.push(format!("changed designated path {path:?}"));
+            }
+            for path in &state.unverified_paths {
+                lines.push(format!("unverified designated path {path:?}"));
+            }
+            for work in &state.open_work {
+                lines.push(format!("open work at close: {work:?}"));
+            }
+            lines
+        }),
+        publications: report.publications.iter().map(|outcome| {
+            use harness::PublicationOutcome as P;
+            match outcome {
+                P::Committed { checkpoint } => format!("checkpoint {:?}-{}: committed during shutdown",
+                    checkpoint.session, checkpoint.sequence),
+                P::Failed { checkpoint, cause } => format!("checkpoint {:?}-{}: failed ({cause:?})",
+                    checkpoint.session, checkpoint.sequence),
+                P::Uncertain { checkpoint, cause } => format!("checkpoint {:?}-{}: uncertain ({cause:?})",
+                    checkpoint.session, checkpoint.sequence),
+                _ => "checkpoint publication has an unrecognized outcome".into(),
+            }
+        }).collect(),
         hosted: report
             .hosted
             .iter()
@@ -93,10 +133,12 @@ pub(crate) fn summarize(report: &ShutdownReport) -> Summary {
 /// close ended, and anything its events lost.
 pub(crate) fn render_report(summary: &Summary) -> String {
     let mut text = String::from(match summary.verdict {
+        Verdict::Clean if summary.continuation_at_risk =>
+            "[outrig] session closed: stopped; resuming the last checkpoint may lose changes\n",
         Verdict::Clean => "[outrig] session closed: stopped, every outcome known\n",
         Verdict::StoppedWithUnknown => {
-            "[outrig] session closed: stopped, but some Python or binding call was cut off -- what \
-             it did may or may not have happened\n"
+            "[outrig] session closed: stopped, but some effects have unknown outcomes -- what \
+             happened may not be known\n"
         }
         _ => "[outrig] session closed: NOT proven stopped -- something it started may still be \
               running\n",
@@ -117,6 +159,12 @@ pub(crate) fn render_report(summary: &Summary) -> String {
     }
     for call in &summary.hosted {
         text.push_str(&format!("[outrig]   {call}\n"));
+    }
+    for line in &summary.continuation {
+        text.push_str(&format!("[outrig]   {line}\n"));
+    }
+    for line in &summary.publications {
+        text.push_str(&format!("[outrig]   {line}\n"));
     }
     for list in &summary.plans {
         let counts = list
@@ -182,10 +230,13 @@ mod tests {
     fn summary(verdict: Verdict) -> Summary {
         Summary {
             verdict,
+            continuation_at_risk: false,
             closed: None,
             not_stopped: None,
             executions: Vec::new(),
             hosted: Vec::new(),
+            continuation: Vec::new(),
+            publications: Vec::new(),
             plans: Vec::new(),
             last_sequence: 0,
             missed: 0,
@@ -213,6 +264,35 @@ mod tests {
         assert_eq!(text.lines().count(), 2, "list ids cannot forge report rows");
     }
 
+    #[test]
+    fn forced_stop_shows_checkpoint_reliance_and_publications() {
+        let text = render_report(&Summary {
+            continuation_at_risk: true,
+            continuation: vec![
+                "resume relies on checkpoint \"session\"-1 (digest abc)".into(),
+                "since that checkpoint: 2 committed turns".into(),
+                "changed designated path \"/workspace/state\"".into(),
+                "unverified designated path \"/workspace/unknown\"".into(),
+                "open work at close: \"pending call\"".into(),
+            ],
+            publications: vec!["checkpoint \"session\"-2: uncertain (\"lost answer\")".into()],
+            ..summary(Verdict::StoppedWithUnknown)
+        });
+        for item in ["session\"-1", "2 committed turns", "/workspace/state",
+            "/workspace/unknown",
+            "pending call", "session\"-2: uncertain"] {
+            assert!(text.contains(item), "missing {item:?}: {text}");
+        }
+        assert!(!text.contains("every outcome known"));
+        let known_stop = render_report(&Summary {
+            continuation_at_risk: true,
+            continuation: vec!["open work at close: \"sleep publication unacknowledged\"".into()],
+            ..summary(Verdict::Clean)
+        });
+        assert!(known_stop.contains("may lose changes"), "{known_stop}");
+        assert!(!known_stop.contains("every outcome known"));
+    }
+
     /// What the terminal says of each kind of report.
     #[test]
     fn the_report_says_what_stopped_and_what_was_cut_off() {
@@ -232,7 +312,7 @@ mod tests {
             ..summary(Verdict::StoppedWithUnknown)
         });
         assert!(cut.starts_with(
-            "[outrig] session closed: stopped, but some Python or binding call was cut off"
+            "[outrig] session closed: stopped, but some effects have unknown outcomes"
         ));
         assert!(cut.contains("[outrig]   execution 7: unknown\n"), "{cut}");
         assert!(

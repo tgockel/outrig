@@ -268,6 +268,14 @@ three times for one call before the rejection ends it.
 - `session.report` -- what the session's shutdown found, just before `reported`:
   - `closed_by`: what closed the session to new work: `{"by": "owner"}`, or
     `{"by": "interpreter_exited", "cause": ...}`.
+  - `publications`: adapter outcomes for saves still publishing when admission closed. The drain
+    deadline bounds each; a missing answer is `uncertain` with the checkpoint identity to query,
+    not a failed save, and its immutable staged package is retained. An `uncertain` publication
+    makes the report's verdict `stopped_with_unknown` when stopping itself was proven.
+  - `continuation`: `null` without a committed save; otherwise the last acknowledged `checkpoint`,
+    `turns_since`, `turns_unknown`, `changed_paths`, `unverified_paths` (including paths beyond
+    the stop's verification budget), and `open_work` at close. A forced stop can discard those
+    changes when resuming from the checkpoint.
   - `plans`: each agent with lists, released agents included, as `{agent, lists}`; each list
     has `id`, its last `revision`, and `counts` for all five declared item statuses.
   - `stopped`: `{"state": "proven"}` once the container is stopped, or
@@ -564,8 +572,12 @@ three times for one call before the rejection ends it.
 
 ## Integration audit
 
-- `continuation.storage` -- an owner adapter call ended: package `identity`, `method` (`stage`
-  or `read`), and `outcome` (`ok` or the failure reason). A successful stage is not publication.
+- `continuation.storage` -- an owner adapter call ended: package `identity`, `method` (`stage`,
+  `read` or `publish`), and `outcome`. A successful stage is not publication.
+- `continuation.published` -- `checkpoint` identifies the staged package by session, cut sequence,
+  stream sequence, digest and parent checkpoint; `acknowledged` says whether the adapter confirmed
+  durable publication. The returned outcome and the adapter's acknowledgement query, not this lossy
+  event, are authoritative. An older checkpoint cannot replace a newer one on the same lineage.
 - `plan.changed` -- one accepted agent-owned TODO write, with the
   agent as subject. `list_id` and `revision` identify the list and its new revision;
   `plan_revision` is the agent-wide accepted-write counter. `list` is the whole list after the

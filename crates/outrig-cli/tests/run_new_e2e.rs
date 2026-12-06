@@ -3437,3 +3437,139 @@ while not os.path.exists('release'):
     let (status, screen) = terminal.exit().await;
     assert!(status.success(), "{screen}");
 }
+
+/// A real container captures designated bytes without a model on the save itself. The
+/// CLI uses the same checkpoint adapter for two continuing saves and a committed sleep.
+#[tokio::test]
+async fn save_and_sleep_publish_designated_bytes_in_the_session_directory() {
+    let (addr, mut requests) = start_mock_http(vec![
+        submit("designate", "from pathlib import Path\nPath('/workspace/state').write_bytes(b'selected bytes')\nruntime.continuation.designate(paths=['/workspace/state'])"),
+        text_reply("ready to save"),
+    ]).await;
+    let repo = repo(addr);
+    let sessions = tempfile::tempdir().unwrap();
+    let mut session = Session::start(repo.path(), sessions.path());
+    session.type_line("designate state").await;
+    wait_for(&session.stderr, "ready to save", STEP_TIMEOUT).await;
+    session.type_line("/save").await;
+    wait_for(&session.stderr, "committed checkpoint", STEP_TIMEOUT).await;
+    session.type_line("/save").await;
+    wait_until(STEP_TIMEOUT, "second committed save", || {
+        session
+            .stderr
+            .lock()
+            .unwrap()
+            .matches("committed checkpoint")
+            .count()
+            >= 2
+    })
+    .await;
+    session.type_line("/sleep").await;
+    let (status, _stdout, stderr) = session.exit(false).await;
+    assert!(status.success(), "{status}: {stderr}");
+    assert!(
+        stderr.matches("committed checkpoint").count() >= 3,
+        "{stderr}"
+    );
+    let directory = std::fs::read_dir(sessions.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        drain_recorded(&mut requests).len(),
+        2,
+        "saving and sleeping reuse the designation without model calls"
+    );
+    for sequence in 1..=3 {
+        let package: Value = serde_json::from_reader(
+            std::fs::File::open(directory.join(format!("continuation/{sequence}/package.json")))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(package["files"]["/workspace/state"], "c2VsZWN0ZWQgYnl0ZXM=");
+        assert!(
+            directory
+                .join(format!("continuation/{sequence}/checkpoint.json"))
+                .exists()
+        );
+    }
+}
+
+/// A checkpoint operation owns the session mutex while it waits, but Ctrl-C must never
+/// wait for that mutex in the terminal's own input branch.
+#[tokio::test]
+async fn ctrl_c_during_save_or_sleep_never_traps_the_terminal() {
+    for command in ["/save", "/sleep"] {
+        let (addr, _requests) = start_mock_http(Vec::new()).await;
+        let repo = repo(addr);
+        let sessions = tempfile::tempdir().unwrap();
+        let mut session = Session::start(repo.path(), sessions.path());
+        session.type_line(command).await;
+        let started = if command == "/save" {
+            "staging a checkpoint"
+        } else {
+            "preparing sleep"
+        };
+        wait_for(&session.stderr, started, STEP_TIMEOUT).await;
+        ctrl_c(&session.pid);
+        wait_for(
+            &session.stderr,
+            "cancelling the checkpoint operation",
+            STEP_TIMEOUT,
+        )
+        .await;
+        ctrl_c(&session.pid);
+        let (status, _, stderr) = session.exit(false).await;
+        assert!(
+            status.success(),
+            "{command} never finished: {status}: {stderr}"
+        );
+    }
+}
+
+/// A checkpoint typed while a round runs waits for the session that round holds. One Ctrl-C
+/// cancels it there, before it starts: input comes back while the round runs on, and the
+/// session does not end.
+#[tokio::test]
+async fn ctrl_c_cancels_a_checkpoint_queued_behind_a_round() {
+    for command in ["/save", "/sleep"] {
+        let (addr, _requests) = start_mock_http(vec![
+            submit(
+                "toolu_hold",
+                "await runtime.channels['user'].send('holding the round')\n\
+                 import time\n\
+                 time.sleep(60)",
+            ),
+            text_reply("released"),
+        ])
+        .await;
+        let repo = repo(addr);
+        let sessions = tempfile::tempdir().unwrap();
+        let mut session = Session::start(repo.path(), sessions.path());
+        session.type_line("hold").await;
+        wait_for(&session.stdout, "holding the round", STEP_TIMEOUT).await;
+        session.type_line(command).await;
+        let started = if command == "/save" {
+            "staging a checkpoint"
+        } else {
+            "preparing sleep"
+        };
+        wait_for(&session.stderr, started, STEP_TIMEOUT).await;
+        ctrl_c(&session.pid);
+        wait_for(&session.stderr, "cancelled before it started", STEP_TIMEOUT).await;
+        session.type_line("/help").await;
+        wait_for(&session.stderr, "/sleep -- publish", STEP_TIMEOUT).await;
+        session.type_line("/quit").await;
+        let (status, _, stderr) = session.exit(false).await;
+        assert!(
+            !stderr.contains("staged checkpoint") && !stderr.contains("committed checkpoint"),
+            "{command} ran after its cancellation: {stderr}"
+        );
+        assert!(
+            status.code().is_some(),
+            "{command}: the session did not exit on its own: {status}: {stderr}"
+        );
+    }
+}

@@ -404,10 +404,32 @@ fn expand_tilde(path: &Path, home: Option<&Path>) -> PathBuf {
     }
 }
 
+/// Optional session-owned save cadence. Both limits are off unless set.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[non_exhaustive]
+pub struct ContinuationConfig {
+    /// Number of completed primary rounds between saves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rounds: Option<std::num::NonZeroU64>,
+    /// Minutes between save opportunities (checked between rounds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<std::num::NonZeroU64>,
+}
+
+impl ContinuationConfig {
+    fn is_empty(&self) -> bool {
+        self.rounds.is_none() && self.minutes.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 #[non_exhaustive]
 pub struct Config {
+    /// Session-owned automatic saves, disabled unless a cadence is configured.
+    #[serde(default, skip_serializing_if = "ContinuationConfig::is_empty")]
+    pub continuation: ContinuationConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3900,6 +3922,20 @@ mod tests {
         .unwrap();
         let cfg = Config::load(dir.path(), Some(&global)).unwrap();
         assert_eq!(cfg.mcp["tools"].sidecar(), Some("tools"));
+    }
+
+    #[test]
+    fn continuation_cadence_merges_per_key_and_is_off_by_default() {
+        assert_eq!(
+            Config::default().continuation,
+            ContinuationConfig::default()
+        );
+        let global = Config::load_from_str("[continuation]\nrounds = 4\nminutes = 10\n").unwrap();
+        let repo = Config::load_from_str("[continuation]\nrounds = 2\n").unwrap();
+        let merged = crate::config::merge::merge(global, repo);
+        assert_eq!(merged.continuation.rounds.unwrap().get(), 2);
+        assert_eq!(merged.continuation.minutes.unwrap().get(), 10);
+        assert!(Config::load_from_str("[continuation]\nrounds = 0\n").is_err());
     }
 
     /// Each limit is the agent's own, else the top level's, else the default;

@@ -1067,6 +1067,13 @@ def every_event() -> list[tuple[str, dict, str | None]]:
         ("continuation.cut.degraded", {"writers": ["subprocess 123: descendants unproven"]}, None),
         ("continuation.storage", {"identity": "s1-1", "method": "stage", "outcome": "ok"}, None),
         (
+            "continuation.published",
+            {"checkpoint": {"session": "s1", "sequence": 1, "since": 5,
+                            "digest": "checkpoint-digest-hostile-<tag>", "resumed_from": None},
+             "acknowledged": True},
+            None,
+        ),
+        (
             "history.imported",
             {
                 "version": 1,
@@ -2042,6 +2049,13 @@ class RenderSession(unittest.TestCase):
         # so no per-section heading is needed, the same as for any other single-agent session.
         self.assertNotIn('<h3 id="agent-', html)
         self.assertLess(html.rindex("Round 1 -- completed"), html.rindex("closing"))
+
+    def test_publication_event_shows_identity_and_acknowledgement_safely(self) -> None:
+        page = self.page(every_event())
+        self.assertIn("continuation.published", page)
+        self.assertIn("checkpoint-digest-hostile-&lt;tag&gt;", page)
+        self.assertIn("acknowledged", page)
+        self.assertNotIn("checkpoint-digest-hostile-<tag>", page)
 
     def test_the_sweep_covers_every_event_there_is(self) -> None:
         swept = {kind for kind, _, _ in every_event()}

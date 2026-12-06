@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -18,12 +18,158 @@ use serde_json::Value;
 /// An asynchronous call to the owner's storage, not a publication acknowledgement.
 pub type StorageFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 
+/// Stable position and content of one immutable staged package.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Checkpoint {
+    /// Session which produced this package.
+    pub session: String,
+    /// Monotonically increasing cut number in that session.
+    pub sequence: u64,
+    /// Event-stream sequence at the cut.
+    pub since: u64,
+    /// BLAKE3 digest of the serialized immutable package.
+    pub digest: String,
+    /// Checkpoint from which this session was resumed, if any.
+    pub resumed_from: Option<Box<Checkpoint>>,
+}
+
+impl Checkpoint {
+    /// Whether this checkpoint is strictly later than `older` in its session or ancestry.
+    /// Siblings resumed from one parent cannot be ordered; the owner fences them.
+    pub fn follows(&self, older: &Checkpoint) -> bool {
+        if self.session == older.session {
+            return self.sequence > older.sequence;
+        }
+        self.resumed_from
+            .as_deref()
+            .is_some_and(|parent| parent == older || parent.follows(older))
+    }
+
+    /// Identify a staged package without relying on a lossy event or a storage path.
+    pub fn for_package(
+        session: String,
+        sequence: u64,
+        resumed_from: Option<Box<Checkpoint>>,
+        package: &Package,
+    ) -> Self {
+        struct Digest(blake3::Hasher);
+        impl Write for Digest {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut digest = Digest(blake3::Hasher::new());
+        serde_json::to_writer(&mut digest, package).expect("a captured package is serializable");
+        Self {
+            session,
+            sequence,
+            since: package.manifest().sequence,
+            digest: digest.0.finalize().to_hex().to_string(),
+            resumed_from,
+        }
+    }
+}
+
+/// An adapter's definitive answer to a publish request. Transport loss is an
+/// error of the future, not an assertion that publication failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PublishAnswer {
+    /// Durably acknowledged.
+    Acknowledged,
+    /// The adapter refused an older checkpoint or a policy violation.
+    Refused,
+    /// The adapter knows publication failed and retained the staged package.
+    Failed {
+        /// Why no durable publication occurred.
+        cause: String,
+    },
+}
+
 /// Owner-provided persistence. Staging must not be confused with publication.
 pub trait Storage: Send + Sync {
     /// Keep this immutable package under its identity, without publishing it.
     fn stage<'a>(&'a self, identity: &'a str, package: Package) -> StorageFuture<'a, ()>;
     /// Read an already staged package by identity.
     fn read<'a>(&'a self, identity: &'a str) -> StorageFuture<'a, Option<Package>>;
+    /// Publish only if this checkpoint is not older than the durable latest checkpoint.
+    /// `PublishAnswer` distinguishes acknowledgement, refusal and definite failure;
+    /// `Err` means the answer or persistence is unknown. Repeated calls with the
+    /// same identity must be idempotent. Within a lineage, delayed older uploads
+    /// must never replace newer checkpoints; sibling sessions require owner fencing.
+    fn publish<'a>(
+        &'a self,
+        _checkpoint: &'a Checkpoint,
+        _package: Package,
+    ) -> StorageFuture<'a, PublishAnswer> {
+        Box::pin(async {
+            Ok(PublishAnswer::Failed {
+                cause: "storage does not support publication".into(),
+            })
+        })
+    }
+    /// Ask whether this exact identity was acknowledged, to resolve a lost reply.
+    fn acknowledged<'a>(&'a self, _checkpoint: &'a Checkpoint) -> StorageFuture<'a, bool> {
+        Box::pin(async { Err("storage does not support acknowledgement lookup".into()) })
+    }
+}
+
+/// Durable publication result, independent of the later cleanup report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PublicationOutcome {
+    /// Adapter acknowledged the checkpoint as durable.
+    Committed {
+        /// Acknowledged checkpoint.
+        checkpoint: Checkpoint,
+    },
+    /// No package could be read or a request failed before publication.
+    Failed {
+        /// Checkpoint that could not be published.
+        checkpoint: Checkpoint,
+        /// Failure reason.
+        cause: String,
+    },
+    /// Answer absent: query the adapter by this identity before retrying.
+    Uncertain {
+        /// Identity to resolve at the adapter.
+        checkpoint: Checkpoint,
+        /// Why an acknowledgement was not observed.
+        cause: String,
+    },
+}
+
+/// A staged save's asynchronous publication, shared by every caller of that save.
+#[derive(Debug, Clone)]
+pub struct PublicationHandle {
+    pub(crate) receiver: tokio::sync::watch::Receiver<Option<PublicationOutcome>>,
+    pub(crate) checkpoint: Checkpoint,
+}
+
+impl PublicationHandle {
+    /// Wait for the adapter's answer (not for cleanup or resource-stop proof).
+    pub async fn outcome(&mut self) -> PublicationOutcome {
+        loop {
+            if let Some(result) = self.receiver.borrow_and_update().clone() {
+                return result;
+            }
+            if self.receiver.changed().await.is_err() {
+                // The sender holds until it publishes a result; a dropped sender is never
+                // a durable acknowledgement. The original staged identity remains available.
+                return PublicationOutcome::Uncertain {
+                    checkpoint: self.checkpoint.clone(),
+                    cause: "publication task ended without an answer".into(),
+                };
+            }
+        }
+    }
 }
 
 /// An owner-controlled save cancellation signal, independent of the executor's token type.
@@ -43,7 +189,9 @@ impl SaveCancellation {
     pub fn is_cancelled(&self) -> bool {
         self.0.is_cancelled()
     }
-    pub(crate) async fn cancelled(&self) {
+    /// Wait until the owner cancels: for an owner whose save waits on something of its
+    /// own, such as a lock, before the save itself can look at this signal.
+    pub async fn cancelled(&self) {
         self.0.cancelled().await;
     }
 }
@@ -58,10 +206,29 @@ impl std::fmt::Debug for BeforeExecution {
     }
 }
 
+/// Optional session-owned checkpoint cadence, disabled unless the builder sets it.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct SaveCadence {
+    /// Save after each N completed primary rounds, when set.
+    pub rounds: Option<std::num::NonZeroU64>,
+    /// Save after this much wall time has elapsed between completed rounds, when set.
+    pub interval: Option<Duration>,
+}
+
+impl SaveCadence {
+    /// Configure round and elapsed-time triggers; either may be absent.
+    pub fn new(rounds: Option<std::num::NonZeroU64>, interval: Option<Duration>) -> Self {
+        Self { rounds, interval }
+    }
+}
+
 /// Options for a save. Every phase shares one deadline.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SaveOptions {
+    /// Internal origin marker for the assessment's cadence facts.
+    pub(crate) cadence: bool,
     /// Test-only callback between the initial inventory and execution stop.
     #[cfg(test)]
     pub before_execution: Option<BeforeExecution>,
@@ -82,6 +249,7 @@ pub struct SaveOptions {
 impl Default for SaveOptions {
     fn default() -> Self {
         Self {
+            cadence: false,
             #[cfg(test)]
             before_execution: None,
             preparation: Some(PrepareOptions::default()),
@@ -119,6 +287,10 @@ pub struct SaveOutcome {
     pub status: CutStatus,
     /// Package identity, once captured (not proof of publication).
     pub identity: Option<String>,
+    /// Content-addressed checkpoint position, once the package is captured.
+    pub checkpoint: Option<Checkpoint>,
+    /// Publication continues after the immutable cut releases its pause.
+    pub publication: Option<PublicationHandle>,
     /// True only after storage confirmed staging; remains true if later release fails.
     pub staged: bool,
     /// Refusals, unproven writers, or the failure/cancellation reason.
@@ -566,7 +738,16 @@ mod tests {
 #[derive(Default)]
 pub(crate) struct MemoryStorage(
     std::sync::Mutex<std::collections::BTreeMap<String, crate::harness::Package>>,
+    std::sync::Mutex<Published>,
 );
+
+#[cfg(test)]
+#[derive(Default)]
+struct Published {
+    latest: Option<Checkpoint>,
+    acknowledged: std::collections::HashSet<Checkpoint>,
+}
+
 #[cfg(test)]
 impl crate::harness::Storage for MemoryStorage {
     fn stage<'a>(
@@ -575,7 +756,16 @@ impl crate::harness::Storage for MemoryStorage {
         package: crate::harness::Package,
     ) -> crate::harness::StorageFuture<'a, ()> {
         Box::pin(async move {
-            self.0.lock().unwrap().insert(identity.into(), package);
+            let mut staged = self.0.lock().unwrap();
+            if let Some(existing) = staged.get(identity) {
+                if Checkpoint::for_package(String::new(), 0, None, existing).digest
+                    != Checkpoint::for_package(String::new(), 0, None, &package).digest
+                {
+                    return Err("staged checkpoint identity already has different bytes".into());
+                }
+            } else {
+                staged.insert(identity.into(), package);
+            }
             Ok(())
         })
     }
@@ -584,6 +774,142 @@ impl crate::harness::Storage for MemoryStorage {
         identity: &'a str,
     ) -> crate::harness::StorageFuture<'a, Option<crate::harness::Package>> {
         Box::pin(async move { Ok(self.0.lock().unwrap().get(identity).cloned()) })
+    }
+    fn publish<'a>(
+        &'a self,
+        checkpoint: &'a Checkpoint,
+        package: Package,
+    ) -> StorageFuture<'a, PublishAnswer> {
+        Box::pin(async move {
+            let identity = &package.manifest().identity;
+            if !self.0.lock().unwrap().get(identity).is_some_and(|p| {
+                *identity == format!("{}-{}", checkpoint.session, checkpoint.sequence)
+                    && Checkpoint::for_package(
+                        checkpoint.session.clone(),
+                        checkpoint.sequence,
+                        checkpoint.resumed_from.clone(),
+                        p,
+                    ) == *checkpoint
+            }) {
+                return Err("published package does not match its staged checkpoint".into());
+            }
+            let mut published = self.1.lock().unwrap();
+            match published.latest.as_ref() {
+                Some(current) if current == checkpoint => Ok(PublishAnswer::Acknowledged),
+                Some(current) if !checkpoint.follows(current) => Ok(PublishAnswer::Refused),
+                _ => {
+                    published.latest = Some(checkpoint.clone());
+                    published.acknowledged.insert(checkpoint.clone());
+                    Ok(PublishAnswer::Acknowledged)
+                }
+            }
+        })
+    }
+    fn acknowledged<'a>(&'a self, checkpoint: &'a Checkpoint) -> StorageFuture<'a, bool> {
+        Box::pin(async move { Ok(self.1.lock().unwrap().acknowledged.contains(checkpoint)) })
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+
+    fn package(identity: &str) -> Package {
+        serde_json::from_value(serde_json::json!({
+            "manifest": {"version": 1, "identity": identity, "sequence": 42,
+                "designation": Designation::default(), "files": [], "unsupported": [],
+                "quiesced": [], "uncontrolled": [], "obligations": {},
+                "dispositions": [], "uncertainty": []},
+            "histories": {}, "files": {}
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn delayed_older_publication_cannot_replace_the_latest_checkpoint() {
+        let storage = MemoryStorage::default();
+        let first = package("session-1");
+        let second = package("session-2");
+        let a = Checkpoint::for_package("session".into(), 1, None, &first);
+        let b = Checkpoint::for_package("session".into(), 2, None, &second);
+        storage.stage("session-1", first.clone()).await.unwrap();
+        storage.stage("session-2", second.clone()).await.unwrap();
+        assert_eq!(
+            storage.publish(&b, second).await.unwrap(),
+            PublishAnswer::Acknowledged
+        );
+        assert_eq!(
+            storage.publish(&a, first).await.unwrap(),
+            PublishAnswer::Refused
+        );
+        assert!(storage.acknowledged(&b).await.unwrap());
+        assert!(!storage.acknowledged(&a).await.unwrap());
+        assert_eq!(storage.1.lock().unwrap().latest.as_ref(), Some(&b));
+    }
+
+    #[tokio::test]
+    async fn a_staged_identity_cannot_change_bytes() {
+        let storage = MemoryStorage::default();
+        storage
+            .stage("session-1", package("session-1"))
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .stage("session-1", package("different-1"))
+                .await
+                .unwrap_err()
+                .contains("different bytes")
+        );
+        assert_eq!(
+            storage
+                .read("session-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .manifest()
+                .identity,
+            "session-1"
+        );
+    }
+
+    #[tokio::test]
+    async fn publication_across_a_lineage_is_ordered_and_idempotent() {
+        let storage = MemoryStorage::default();
+        let first = package("parent-1");
+        let later = package("child-1");
+        let a = Checkpoint::for_package("parent".into(), 1, None, &first);
+        let b = Checkpoint::for_package("child".into(), 1, Some(Box::new(a.clone())), &later);
+        storage.stage("parent-1", first.clone()).await.unwrap();
+        storage.stage("child-1", later.clone()).await.unwrap();
+        assert_eq!(
+            storage.publish(&a, first.clone()).await.unwrap(),
+            PublishAnswer::Acknowledged
+        );
+        assert_eq!(
+            storage.publish(&b, later.clone()).await.unwrap(),
+            PublishAnswer::Acknowledged
+        );
+        assert_eq!(
+            storage.publish(&b, later).await.unwrap(),
+            PublishAnswer::Acknowledged
+        );
+        assert_eq!(
+            storage.publish(&a, first).await.unwrap(),
+            PublishAnswer::Refused
+        );
+        assert!(storage.acknowledged(&a).await.unwrap());
+        assert!(storage.acknowledged(&b).await.unwrap());
+        let sibling = Checkpoint::for_package(
+            "sibling".into(),
+            1,
+            Some(Box::new(a.clone())),
+            &package("sibling-1"),
+        );
+        assert!(
+            !b.follows(&sibling) && !sibling.follows(&b),
+            "sibling sessions require the owner's fencing"
+        );
     }
 }
 

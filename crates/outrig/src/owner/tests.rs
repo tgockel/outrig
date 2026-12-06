@@ -3467,6 +3467,443 @@ async fn python_owner_stages_and_reads_immutable_packages() {
 }
 
 #[tokio::test]
+async fn python_owner_receives_separate_staged_and_committed_outcomes() {
+    let bed = Bed::new();
+    bed.write(
+        "publish.py",
+        r#"
+        import asyncio, json, outrig
+        class Storage:
+            def __init__(self):
+                self.packages = {}
+                self.latest = None
+            def stage(self, identity, package): self.packages[identity] = package
+            def read(self, identity): return self.packages.get(identity)
+            def publish(self, checkpoint, package):
+                assert package.manifest['identity'] in self.packages
+                if self.latest and self.latest['sequence'] > checkpoint['sequence']:
+                    return False
+                self.latest = checkpoint
+                return True
+            def acknowledged(self, checkpoint): return self.latest == checkpoint
+        async def main():
+            async with outrig.Session(storage=Storage()) as session:
+                first = await session.save(prepare=False)
+                assert first['status'] == 'staged', first
+                committed = await first.publication
+                assert committed['status'] == 'committed', committed
+                assert committed['checkpoint'] == first['checkpoint']
+                second = await session.save(prepare=False)
+                assert second['checkpoint']['sequence'] == first['checkpoint']['sequence'] + 1
+                assert (await second.publication)['status'] == 'committed'
+                print(json.dumps([first['checkpoint'], second['checkpoint']]))
+        asyncio.run(main())
+    "#,
+    );
+    let program = bed
+        .start("publish.py", bed.config("", false), bed.sessions(), |p| p)
+        .await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(ran.json().len(), 1);
+}
+
+#[tokio::test]
+async fn publication_future_survives_an_immediate_python_context_exit() {
+    let bed = Bed::new();
+    bed.write(
+        "immediate-exit.py",
+        r#"
+        import asyncio, json, outrig
+        class Storage:
+            def __init__(self): self.packages = {}
+            def stage(self, identity, package): self.packages[identity] = package
+            def read(self, identity): return self.packages.get(identity)
+            def publish(self, checkpoint, package): return True
+            def acknowledged(self, checkpoint): return True
+        async def main():
+            async with outrig.Session(storage=Storage()) as session:
+                saved = await session.save(prepare=False)
+            outcome = await saved.publication
+            assert outcome['status'] in ('committed', 'uncertain'), outcome
+            assert outcome['checkpoint'] == saved['checkpoint']
+            print(json.dumps(outcome['status']))
+        asyncio.run(main())
+    "#,
+    );
+    let program = bed
+        .start(
+            "immediate-exit.py",
+            bed.config("", false),
+            bed.sessions(),
+            |p| p,
+        )
+        .await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert!(matches!(
+        ran.json()[0].as_str(),
+        Some("committed" | "uncertain")
+    ));
+}
+
+#[tokio::test]
+async fn python_owner_sleeps_only_after_publication_and_reports_stopping() {
+    let bed = Bed::new();
+    bed.write(
+        "sleep.py",
+        r#"
+        import asyncio, json, outrig
+        class Storage:
+            def __init__(self): self.packages = {}
+            def stage(self, identity, package): self.packages[identity] = package
+            def read(self, identity): return self.packages.get(identity)
+            def publish(self, checkpoint, package): return True
+            def acknowledged(self, checkpoint): return True
+        async def main():
+            async with outrig.Session(storage=Storage()) as session:
+                result = await session.sleep(prepare=False)
+                assert result['state'] == 'committed', result
+                assert result['publication']['status'] == 'committed'
+                assert result['report'].stopped.state == 'proven'
+                assert result['report'].continuation['checkpoint'] == result['checkpoint']
+                print(json.dumps({'status': result['state'],
+                                  'stop': result['report'].stopped.state}))
+        asyncio.run(main())
+    "#,
+    );
+    let program = bed
+        .start("sleep.py", bed.config("", false), bed.sessions(), |p| p)
+        .await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(
+        ran.json(),
+        [serde_json::json!({"status": "committed", "stop": "proven"})]
+    );
+}
+
+#[tokio::test]
+async fn python_sleep_preserves_cancellation_through_committed_reply_and_shutdown() {
+    let bed = Bed::new();
+    bed.write(
+        "cancel-sleep.py",
+        r#"
+        import asyncio, json, outrig, outrig._host as host
+        class Storage:
+            def __init__(self): self.packages = {}
+            def stage(self, identity, package): self.packages[identity] = package
+            def read(self, identity): return self.packages.get(identity)
+            def publish(self, checkpoint, package): return True
+            def acknowledged(self, checkpoint): return True
+        async def one(window):
+            session = outrig.Session(storage=Storage())
+            original = host._connection.post
+            loop = asyncio.get_running_loop()
+            target = []
+            def post(kind, **fields):
+                reply = original(kind, **fields)
+                if window == 'reply' and kind == 'session.sleep':
+                    reply.add_done_callback(lambda _: loop.call_soon_threadsafe(target[0].cancel))
+                if window == 'shutdown' and kind == 'session.shutdown':
+                    loop.call_soon(target[0].cancel)
+                return reply
+            async with session:
+                host._connection.post = post
+                try:
+                    task = asyncio.create_task(session.sleep(prepare=False))
+                    target.append(task)
+                    try: await task
+                    except asyncio.CancelledError: pass
+                    else: raise AssertionError(f'{window} did not propagate cancellation')
+                    assert session.shutdown_report.stopped.state == 'proven'
+                finally: host._connection.post = original
+            return window
+        async def main():
+            assert [await one('reply'), await one('shutdown')] == ['reply', 'shutdown']
+            async with outrig.Session(storage=Storage()) as session:
+                try:
+                    async with asyncio.timeout(0.05):
+                        await session.sleep(prepare=False)
+                except TimeoutError:
+                    assert session.last_sleep_outcome['state'] == 'not_staged'
+                else: raise AssertionError('the sleep ignored the timeout')
+            print(json.dumps('cancellation propagated after cleanup'))
+        asyncio.run(main())
+    "#,
+    );
+    let program = bed
+        .start(
+            "cancel-sleep.py",
+            bed.config("", false),
+            bed.sessions(),
+            |p| p,
+        )
+        .await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(
+        ran.json(),
+        [serde_json::json!("cancellation propagated after cleanup")]
+    );
+}
+
+#[tokio::test]
+async fn python_owner_can_continue_after_a_failed_sleep_and_retry_a_save() {
+    let bed = Bed::new();
+    bed.write(
+        "retry-sleep.py",
+        r#"
+        import asyncio, json, outrig
+        class Storage:
+            def __init__(self): self.packages = {}; self.fixed = False
+            def stage(self, identity, package): self.packages[identity] = package
+            def read(self, identity): return self.packages.get(identity)
+            def publish(self, checkpoint, package):
+                if not self.fixed: return {'status': 'failed', 'cause': 'disk unavailable'}
+                return True
+            def acknowledged(self, checkpoint): return self.fixed
+        async def main():
+            store = Storage()
+            async with outrig.Session(storage=store) as session:
+                failed = await session.sleep(prepare=False)
+                assert failed['state'] == 'paused', failed
+                assert failed['publication']['status'] == 'failed', failed
+                assert await session.continue_sleep() == []
+                store.fixed = True
+                saved = await session.save(prepare=False)
+                assert (await saved.publication)['status'] == 'committed'
+                print(json.dumps([failed['state'], saved['checkpoint']['sequence']]))
+        asyncio.run(main())
+    "#,
+    );
+    let program = bed
+        .start(
+            "retry-sleep.py",
+            bed.config("", false),
+            bed.sessions(),
+            |p| p,
+        )
+        .await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(ran.json(), [serde_json::json!(["paused", 2])]);
+}
+
+/// A cut that stages and then cannot release -- its sidecar's thaw fails -- keeps `staged`
+/// and its checkpoint, but was never handed to the adapter: the Python owner sees
+/// `publishing` false and `.publication` `None`, rather than a future for a publication the
+/// engine never started.
+#[tokio::test]
+async fn a_cut_staged_before_its_release_failed_has_no_publication() {
+    let bed = Bed::new();
+    let shared = bed.dir.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    bed.write(
+        "unreleased.py",
+        r#"
+        import asyncio, json, outrig, wait
+        class Storage:
+            def __init__(self): self.packages = {}; self.published = []
+            def stage(self, identity, package): self.packages[identity] = package
+            def read(self, identity): return self.packages.get(identity)
+            def publish(self, checkpoint, package):
+                self.published.append(checkpoint)
+                return True
+            def acknowledged(self, checkpoint): return checkpoint in self.published
+        async def main():
+            store = Storage()
+            writer = outrig.McpSidecar("writer", "mcp-image", command=["fs-server"], workspace="rw")
+            async with outrig.Session(storage=store, mounts=[outrig.Mount("shared", "read-write")],
+                                      cwd="shared", mcp=[writer]) as session:
+                wait.raise_flag('entered')
+                await wait.flag('selected')
+                saved = await session.save(prepare=False)
+                print(json.dumps([saved['status'], saved['staged'], saved['publishing'],
+                                  saved['identity'] in store.packages, saved.publication is None,
+                                  store.published]))
+        asyncio.run(main())
+    "#,
+    );
+    let fake = Arc::new(crate::harness::mcp_placement::fake::Fake::default());
+    fake.fail_thaw("test thaw failure");
+    let mut sessions = Sessions {
+        no_children: true,
+        ..bed.sessions()
+    };
+    let placed = Arc::clone(&fake);
+    sessions.mcp = Some(Arc::new(move |_: &crate::harness::mcp::HostPlan| {
+        Arc::clone(&placed) as Arc<dyn crate::harness::mcp_placement::Placement>
+    }));
+    let program = bed
+        .start("unreleased.py", bed.config("", false), sessions, |p| p)
+        .await;
+    bed.raised("entered").await;
+    let interpreter = interpreter(&program, 1);
+    let file = shared.join("selected.txt");
+    let worker = interpreter.for_agent(crate::python::host::PRIMARY);
+    crate::python::testing::within(worker.open(crate::python::host::PRIMARY))
+        .await
+        .unwrap();
+    let mut execution = worker
+        .submit(&format!(
+            "from pathlib import Path\nPath({file:?}).write_text('kept')\n\
+             runtime.continuation.designate(paths=[{file:?}])"
+        ))
+        .unwrap();
+    let outcome = crate::python::testing::within(execution.outcome()).await;
+    assert!(
+        matches!(outcome, crate::python::host::Outcome::Ok(_)),
+        "{outcome:?}"
+    );
+    bed.raise("selected");
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(
+        ran.json(),
+        [serde_json::json!(["failed", true, false, true, true, []])]
+    );
+}
+
+#[tokio::test]
+async fn storage_ack_during_owner_shutdown_reaches_the_publication_waiter() {
+    let bed = Bed::new();
+    bed.write(
+        "ack-during-shutdown.py",
+        r#"
+        import asyncio, json, outrig
+        class Storage:
+            def __init__(self):
+                self.packages = {}
+                self.entered, self.release = asyncio.Event(), asyncio.Event()
+            def stage(self, identity, package): self.packages[identity] = package
+            def read(self, identity): return self.packages.get(identity)
+            async def publish(self, checkpoint, package):
+                self.entered.set()
+                await self.release.wait()
+                return True
+            def acknowledged(self, checkpoint): return self.release.is_set()
+        async def main():
+            store = Storage()
+            async with outrig.Session(storage=store) as session:
+                saved = await session.save(prepare=False)
+                await store.entered.wait()
+                async def finish():
+                    await asyncio.sleep(0.2)
+                    store.release.set()
+                later = asyncio.create_task(finish())
+            await later
+            report = session.shutdown_report
+            assert len(report.publications) == 1, report
+            assert report.publications[0]['status'] == 'committed', report
+            assert report.continuation['checkpoint'] == saved['checkpoint']
+            print(json.dumps(report.publications[0]['status']))
+        asyncio.run(main())
+    "#,
+    );
+    let program = bed
+        .start(
+            "ack-during-shutdown.py",
+            bed.config("", false),
+            bed.sessions(),
+            |p| p,
+        )
+        .await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(ran.json(), [serde_json::json!("committed")]);
+}
+
+#[tokio::test]
+async fn owner_shutdown_bounds_a_save_publication_even_with_a_python_waiter() {
+    let bed = Bed::new();
+    bed.write(
+        "close-save.py",
+        r#"
+        import asyncio, json, outrig
+        class Storage:
+            def __init__(self): self.packages = {}; self.entered = asyncio.Event()
+            def stage(self, identity, package): self.packages[identity] = package
+            def read(self, identity): return self.packages.get(identity)
+            async def publish(self, checkpoint, package):
+                self.entered.set()
+                await asyncio.Event().wait()
+            def acknowledged(self, checkpoint): return False
+        async def main():
+            store = Storage()
+            async with outrig.Session(storage=store) as session:
+                saved = await session.save(prepare=False, deadline=60)
+                await store.entered.wait()
+                assert saved['status'] == 'staged'
+            report = session.shutdown_report
+            assert len(report.publications) == 1, report
+            assert report.publications[0]['status'] == 'uncertain', report
+            assert report.verdict == 'stopped_with_unknown', report
+            print(json.dumps(report.publications[0]['status']))
+        asyncio.run(main())
+    "#,
+    );
+    let program = bed
+        .start(
+            "close-save.py",
+            bed.config("", false),
+            bed.sessions(),
+            |p| p,
+        )
+        .await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(ran.json(), [serde_json::json!("uncertain")]);
+}
+
+#[tokio::test]
+async fn owner_close_interrupts_a_sleep_waiting_for_publication_acknowledgement() {
+    let bed = Bed::new();
+    bed.write(
+        "close-sleep.py",
+        r#"
+        import asyncio, json, outrig
+        class Storage:
+            def __init__(self): self.packages = {}; self.entered = asyncio.Event()
+            def stage(self, identity, package): self.packages[identity] = package
+            def read(self, identity): return self.packages.get(identity)
+            async def publish(self, checkpoint, package):
+                self.entered.set()
+                await asyncio.Event().wait()
+            def acknowledged(self, checkpoint): return False
+        async def main():
+            store = Storage()
+            async with outrig.Session(storage=store) as session:
+                sleeping = asyncio.create_task(session.sleep(prepare=False, deadline=60))
+                await store.entered.wait()
+                await session.close_admission()
+                result = await asyncio.wait_for(sleeping, 5)
+                assert result['state'] == 'paused', result
+                assert result['publication']['status'] == 'uncertain'
+            assert len(session.shutdown_report.publications) == 1
+            assert session.shutdown_report.publications[0]['status'] == 'uncertain'
+            print(json.dumps({'stop': session.shutdown_report.stopped.state,
+                              'last': session.shutdown_report.continuation}))
+        asyncio.run(main())
+    "#,
+    );
+    let program = bed
+        .start(
+            "close-sleep.py",
+            bed.config("", false),
+            bed.sessions(),
+            |p| p,
+        )
+        .await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(
+        ran.json(),
+        [serde_json::json!({"stop": "proven", "last": null})]
+    );
+}
+
+#[tokio::test]
 async fn a_live_call_at_the_cut_is_named_without_cancelling_or_replaying_it() {
     let bed = Bed::new();
     bed.write(

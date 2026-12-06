@@ -183,8 +183,10 @@ pub struct Assessment {
     pub loops: Vec<LoopTasks>,
     /// The standing explicit selection, including its latest mutation/review time.
     pub designation: Fact<Value>,
-    /// The latest successful save, when the later capture facility exists.
+    /// The latest acknowledged save, if any.
     pub last_save: Fact<Value>,
+    /// Last cadence attempt, including delay or failed publication; unavailable when disabled.
+    pub cadence: Fact<Value>,
     /// The model's advice, if requested; not a verified fact.
     pub advice: Vec<Advice>,
 }
@@ -241,6 +243,7 @@ impl Assessment {
             "live_objects": self.live_objects,
             "designation": fact(&self.designation),
             "last_save": fact(&self.last_save),
+            "cadence": fact(&self.cadence),
             "hosted": self.hosted.iter().map(|call| json!({"id": call.id.get(),
                 "agent": call.agent, "binding": call.binding, "live": call.live,
                 "operation": call.operation, "member": call.member, "target": call.target,

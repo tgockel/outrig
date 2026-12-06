@@ -71,8 +71,9 @@ pub(crate) mod cut;
 mod error;
 mod execution_hold;
 pub use cut::{
-    CapturedFile, CutStatus, Manifest, Package, PreparationEffects, SaveCancellation, SaveOptions,
-    SaveOutcome, Storage, StorageFuture, WriteAttempt,
+    CapturedFile, Checkpoint, CutStatus, Manifest, Package, PreparationEffects, PublicationHandle,
+    PublicationOutcome, PublishAnswer, SaveCadence, SaveCancellation, SaveOptions, SaveOutcome,
+    Storage, StorageFuture, WriteAttempt,
 };
 pub mod event;
 pub mod history;
@@ -135,9 +136,9 @@ pub use self::registry::{
     SentInRound, UncertainItem,
 };
 pub use self::report::{
-    BindingStop, ChannelClose, ChannelRequestAtClose, EventDelivery, ExecutionOutcome,
-    ExecutionStatus, HostedCall, LogLoss, McpUncertainCall, RequestOutcome, SendAtClose,
-    ServiceCall, ShutdownReport, Stopped, UncertainAtClose, Verdict,
+    BindingStop, ChannelClose, ChannelRequestAtClose, ContinuationReliance, EventDelivery,
+    ExecutionOutcome, ExecutionStatus, HostedCall, LogLoss, McpUncertainCall, RequestOutcome,
+    SendAtClose, ServiceCall, ShutdownReport, Stopped, UncertainAtClose, Verdict,
 };
 pub use self::root::{
     Argument, ConstructSpec, Facility, Problem, RequestChannel, RequestHandle, RootError,
@@ -149,7 +150,8 @@ pub use self::services::{
     ServiceErrorCategory, ServiceFuture, ServicePolicy,
 };
 pub use self::session::{
-    Closer, ExecutionSnapshot, RoundEnd, RoundOutcome, Session, SessionReader, StillRunning, Tasks,
+    Closer, ExecutionSnapshot, PausedSession, RoundEnd, RoundOutcome, Session, SessionReader,
+    SleepOutcome, SleepPreparation, StillRunning, Tasks,
 };
 pub use self::skills::{DirectorySource, SkillFile, SkillSource};
 pub use self::stop::{

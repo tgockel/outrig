@@ -53,8 +53,30 @@ pub struct ShutdownReport {
     /// done what it asked. One makes the verdict
     /// [`Verdict::StoppedWithUnknown`].
     pub mcp_uncertain: Vec<McpUncertainCall>,
+    /// Publications in flight at admission close, resolved until the drain deadline.
+    pub publications: Vec<super::PublicationOutcome>,
+    /// What continuing from the last committed checkpoint would omit, if one exists.
+    pub continuation: Option<ContinuationReliance>,
     /// How the session's events reached its subscriptions and its log.
     pub events: EventDelivery,
+}
+
+/// A forced stop's reliance on the last acknowledged checkpoint, not on staging.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct ContinuationReliance {
+    /// Last durable checkpoint the owner can resume from.
+    pub checkpoint: super::Checkpoint,
+    /// Turns committed since its capture (not necessarily lost if separately stored).
+    pub turns_since: u64,
+    /// Agents whose turn count could not be read at the stop.
+    pub turns_unknown: Vec<String>,
+    /// Selected paths whose observed digest differs or whose current bytes cannot be verified.
+    pub changed_paths: Vec<String>,
+    /// Selected paths whose current bytes could not be verified within the shutdown budget.
+    pub unverified_paths: Vec<String>,
+    /// Work still open when admission was closed.
+    pub open_work: Vec<String>,
 }
 
 impl ShutdownReport {
@@ -67,6 +89,7 @@ impl ShutdownReport {
             &self.services,
             &self.channels,
             &self.mcp_uncertain,
+            &self.publications,
         )
     }
 }
@@ -78,6 +101,7 @@ pub(crate) fn verdict(
     services: &[ServiceCall],
     channels: &[ChannelClose],
     mcp_uncertain: &[McpUncertainCall],
+    publications: &[super::PublicationOutcome],
 ) -> Verdict {
     let unknown = executions
         .iter()
@@ -94,7 +118,10 @@ pub(crate) fn verdict(
                 .iter()
                 .any(|send| send.outcome == ItemOutcome::Uncertain)
         })
-        || !mcp_uncertain.is_empty();
+        || !mcp_uncertain.is_empty()
+        || publications
+            .iter()
+            .any(|outcome| matches!(outcome, super::PublicationOutcome::Uncertain { .. }));
     match stopped {
         Stopped::NotProven { .. } => Verdict::NotProvenStopped,
         Stopped::Proven if unknown => Verdict::StoppedWithUnknown,

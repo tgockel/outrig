@@ -24,7 +24,7 @@
 //! written, the session directory is held by a lock instead, so nothing else
 //! starts a session in it meanwhile.
 //!
-//! It leaves through the session's report: `/quit`, end of input, or a second
+//! It leaves through the session's report: acknowledged `/sleep`, `/quit`, end of input, or a second
 //! Ctrl-C at the prompt close the session to new work, stop it, print what the
 //! report found, and exit with the status the report decides. A conversation
 //! that fails, or a record that cannot be written, closes the session the same
@@ -38,6 +38,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use clap::Parser;
@@ -74,6 +75,7 @@ mod converse;
 mod plans;
 mod output;
 mod screen;
+mod storage;
 
 /// How long what the start said is waited for before the screen takes the
 /// terminal. The screen draws on `/dev/tty` apart from `Output`'s writers, so
@@ -216,6 +218,13 @@ pub async fn execute(
         .repo_root(&repo_root)
         .approver(approve::TerminalApprover)
         .progress(progress_lines(say.clone()));
+    if cfg.continuation.rounds.is_some() || cfg.continuation.minutes.is_some() {
+        builder = builder.save_cadence(harness::SaveCadence::new(
+            cfg.continuation.rounds,
+            cfg.continuation.minutes.map(|minutes|
+                Duration::from_secs(minutes.get().saturating_mul(60))),
+        ));
+    }
     for (name, source) in super::skills::sources(&repo_root) {
         builder = builder.skill_source(name, source);
     }
@@ -254,6 +263,12 @@ pub async fn execute(
     // Held until this returns: the directory is this invocation's from here.
     let reserved = reserve_session_dir(&store, SessionId::new, args.session_dir.as_deref())?;
     let sid = reserved.sid.clone();
+    let (checkpoint_dir, exposed) = continuation_placement(
+        &reserved.dir, &workspace, &cfg, &pinned_mounts, &repo_root,
+    )?;
+    builder = builder.storage(Arc::new(
+        storage::DirectoryStorage::new(&checkpoint_dir).exposed_to_agent(exposed)
+    ));
     let log_dir = reserved.log_dir.clone();
 
     let mut session = Session {
@@ -742,6 +757,30 @@ fn reserve_session_dir(
     })
 }
 
+/// The checkpoint store must not be reachable through any agent mount. Resolve the
+/// *created* directory as well as every mount; a failed resolution refuses the launch.
+fn continuation_placement(
+    dir: &Path,
+    workspace: &Path,
+    cfg: &Config,
+    pinned: &[PinnedMount],
+    repo_root: &Path,
+) -> Result<(PathBuf, bool)> {
+    let dir = std::fs::canonicalize(dir).path_ctx("resolve", dir)?;
+    let paths = std::iter::once(workspace.to_path_buf())
+        .chain(pinned.iter().map(|mount| mount.host().to_path_buf()))
+        .chain(cfg.workspace.mounts.iter().map(|mount| mount.resolved_host_path(repo_root)))
+        .chain(cfg.sidecars.values().flat_map(|sidecar| &sidecar.mounts)
+            .map(|mount| mount.resolved_host_path(repo_root)));
+    for path in paths {
+        let canonical = std::fs::canonicalize(&path).path_ctx("resolve", &path)?;
+        if dir.starts_with(&canonical) || canonical.starts_with(&dir) {
+            return Ok((dir, true));
+        }
+    }
+    Ok((dir, false))
+}
+
 /// Create `dir`'s `logs/`.
 fn create_logs(dir: &Path) -> Result<()> {
     let log_dir = dir.join(session::LOGS_DIR);
@@ -1099,10 +1138,13 @@ fs    = { command = ["mcp-fs"], sidecar = "tools" }
     fn summary(verdict: Verdict) -> Summary {
         Summary {
             verdict,
+            continuation_at_risk: false,
             closed: None,
             not_stopped: None,
             executions: Vec::new(),
             hosted: Vec::new(),
+            continuation: Vec::new(),
+            publications: Vec::new(),
             plans: Vec::new(),
             last_sequence: 0,
             missed: 0,
@@ -1249,6 +1291,30 @@ fs    = { command = ["mcp-fs"], sidecar = "tools" }
     /// The rule `run`'s `--session-dir` follows: a directory that is not there
     /// yet is created, with its parents, and one that holds anything is
     /// refused -- a record by what it is, anything else by name.
+    #[test]
+    fn continuation_placement_resolves_relative_and_symlinked_session_roots() {
+        let cwd = std::env::current_dir().unwrap();
+        let base = tempfile::tempdir_in(&cwd).unwrap();
+        let workspace = base.path().join("workspace");
+        let directory = workspace.join(".sessions/one");
+        std::fs::create_dir_all(&directory).unwrap();
+        let relative = directory.strip_prefix(&cwd).unwrap();
+        let (resolved, exposed) = continuation_placement(relative, &workspace,
+            &Config::default(), &[], &workspace).unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&directory).unwrap());
+        assert!(exposed);
+        let alias = base.path().join("alias");
+        std::os::unix::fs::symlink(&workspace, &alias).unwrap();
+        assert!(continuation_placement(&alias.join(".sessions/one"), &workspace,
+            &Config::default(), &[], &workspace).unwrap().1);
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert!(!continuation_placement(&outside, &workspace,
+            &Config::default(), &[], &workspace).unwrap().1);
+        assert!(continuation_placement(&outside.join("missing"), &workspace,
+            &Config::default(), &[], &workspace).is_err());
+    }
+
     #[test]
     fn a_session_dir_is_created_if_absent_and_must_be_empty() {
         let root = tempfile::tempdir().expect("a root");

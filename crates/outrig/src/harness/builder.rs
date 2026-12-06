@@ -88,6 +88,7 @@ pub enum Progress {
 /// ```
 pub struct SessionBuilder {
     storage: Option<Arc<dyn super::Storage>>,
+    cadence: Option<super::SaveCadence>,
     config: Config,
     agent: Option<String>,
     model: Option<String>,
@@ -181,6 +182,7 @@ impl SessionBuilder {
         Self {
             config,
             storage: None,
+            cadence: None,
             agent: agent.map(str::to_string),
             model: model.map(str::to_string),
             container: None,
@@ -230,7 +232,14 @@ impl SessionBuilder {
         }
     }
 
-    /// Supply the owner's staging and read-back adapter. No publication is implied.
+    /// Take ordinary saves on a session-owned round/time cadence. Off by default.
+    /// The standing designation is reused without a new model preparation round.
+    pub fn save_cadence(mut self, cadence: super::SaveCadence) -> Self {
+        self.cadence = Some(cadence);
+        self
+    }
+
+    /// Supply the owner's staging, publication, acknowledgement and read-back adapter.
     pub fn storage(mut self, storage: Arc<dyn super::Storage>) -> Self {
         self.storage = Some(storage);
         self
@@ -1017,7 +1026,8 @@ impl SessionBuilder {
             channels,
             setup,
         )
-        .with_storage(self.storage.take());
+        .with_storage(self.storage.take())
+        .with_cadence(self.cadence.take());
         #[cfg(test)]
         let session = session.failing(self.fail_stop.take());
         let wait = self.import_wait();
@@ -1334,6 +1344,7 @@ impl SessionBuilder {
             setup,
         )
         .with_storage(self.storage.take())
+        .with_cadence(self.cadence.take())
         .failing(self.fail_stop.take());
         let wait = self.import_wait();
         assemble(

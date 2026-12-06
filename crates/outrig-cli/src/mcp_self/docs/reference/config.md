@@ -492,6 +492,24 @@ override this setting for one fresh session. `--network audit` and `--network fi
 rejected with `outrig mcp --attach` because borrowed containers are not retrofitted with a new
 interceptor.
 
+## `[continuation]`
+
+Automatic saves are off by default. `rounds` is a positive integer number of completed primary
+rounds between saves; `minutes` is a positive number of minutes between save opportunities.
+Either or both may be set. They use OutRig's ordinary save, reuse the standing designation
+without another preparation round, and publish through the same adapter as `/save`. A save
+triggered by a long-running round may be delayed while its cut waits for unfinished execution;
+the assessment's `cadence` fact names its last attempt, whether it was delayed and its publication
+outcome. `last_save` names the latest adapter-acknowledged checkpoint, not a staged package.
+Between rounds no model call is started solely to meet a timer; the time trigger is checked at the
+next completed round. The repo's keys override the global keys individually.
+
+```toml
+[continuation]
+rounds = 2
+minutes = 10
+```
+
 ## `[events]`
 
 Whether `outrig run-new` records what its agent did. Off by default:

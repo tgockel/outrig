@@ -697,6 +697,7 @@ pub fn outrig::config::ChatCompletionsOptions::with_role_alternation(self, outri
 pub outrig::config::Config::agents: alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::Agent>
 pub outrig::config::Config::bindings: alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::Binding>
 pub outrig::config::Config::children_max: core::option::Option<u32>
+pub outrig::config::Config::continuation: outrig::config::ContinuationConfig
 pub outrig::config::Config::default_agent: core::option::Option<alloc::string::String>
 pub outrig::config::Config::default_image: core::option::Option<alloc::string::String>
 pub outrig::config::Config::default_model: core::option::Option<alloc::string::String>
@@ -765,6 +766,9 @@ impl core::convert::From<&outrig::config::ContainerSecurity> for outrig::contain
 pub fn outrig::container::ContainerCapabilities::from(&outrig::config::ContainerSecurity) -> Self
 impl core::default::Default for outrig::config::ContainerSecurity
 pub fn outrig::config::ContainerSecurity::default() -> Self
+#[non_exhaustive] pub struct outrig::config::ContinuationConfig
+pub outrig::config::ContinuationConfig::minutes: core::option::Option<core::num::nonzero::NonZeroU64>
+pub outrig::config::ContinuationConfig::rounds: core::option::Option<core::num::nonzero::NonZeroU64>
 pub struct outrig::config::EnvSecrets
 impl outrig::config::Secrets for outrig::config::EnvSecrets
 pub fn outrig::config::EnvSecrets::resolve(&self, &str) -> core::result::Result<alloc::string::String, outrig::config::ApiKeyError>
@@ -1656,6 +1660,9 @@ pub outrig::harness::event::Payload::ContinuationDesignated::refusals: alloc::ve
 pub outrig::harness::event::Payload::ContinuationDesignated::refusals_omitted: u64
 pub outrig::harness::event::Payload::ContinuationDesignated::reviewed_at: core::option::Option<f64>
 pub outrig::harness::event::Payload::ContinuationDesignated::revision: u64
+#[non_exhaustive] pub outrig::harness::event::Payload::ContinuationPublished
+pub outrig::harness::event::Payload::ContinuationPublished::acknowledged: bool
+pub outrig::harness::event::Payload::ContinuationPublished::checkpoint: outrig::harness::Checkpoint
 #[non_exhaustive] pub outrig::harness::event::Payload::ContinuationStorage
 pub outrig::harness::event::Payload::ContinuationStorage::identity: alloc::string::String
 pub outrig::harness::event::Payload::ContinuationStorage::method: alloc::string::String
@@ -2005,11 +2012,13 @@ pub outrig::harness::event::Payload::ServiceDescribed::unchecked: alloc::vec::Ve
 pub outrig::harness::event::Payload::SessionReport::bindings: core::option::Option<outrig::harness::BindingStop>
 pub outrig::harness::event::Payload::SessionReport::channels: alloc::vec::Vec<outrig::harness::ChannelClose>
 pub outrig::harness::event::Payload::SessionReport::closed_by: outrig::harness::ClosedBy
+pub outrig::harness::event::Payload::SessionReport::continuation: core::option::Option<alloc::boxed::Box<outrig::harness::ContinuationReliance>>
 pub outrig::harness::event::Payload::SessionReport::executions: alloc::vec::Vec<outrig::harness::ExecutionOutcome>
 pub outrig::harness::event::Payload::SessionReport::hosted: alloc::vec::Vec<outrig::harness::HostedCall>
 pub outrig::harness::event::Payload::SessionReport::mcp_services: alloc::vec::Vec<outrig::harness::McpServiceStop>
 pub outrig::harness::event::Payload::SessionReport::mcp_uncertain: alloc::vec::Vec<outrig::harness::McpUncertainCall>
 pub outrig::harness::event::Payload::SessionReport::plans: alloc::vec::Vec<outrig::harness::AgentPlanSummary>
+pub outrig::harness::event::Payload::SessionReport::publications: alloc::vec::Vec<outrig::harness::PublicationOutcome>
 pub outrig::harness::event::Payload::SessionReport::requests: alloc::vec::Vec<outrig::harness::RequestOutcome>
 pub outrig::harness::event::Payload::SessionReport::services: alloc::vec::Vec<outrig::harness::ServiceCall>
 pub outrig::harness::event::Payload::SessionReport::stopped: outrig::harness::Stopped
@@ -2715,6 +2724,20 @@ pub outrig::harness::PreparationKind::Sleep
 #[non_exhaustive] pub enum outrig::harness::Progress
 pub outrig::harness::Progress::Finished(outrig::harness::Step)
 pub outrig::harness::Progress::Started(outrig::harness::Step)
+#[non_exhaustive] pub enum outrig::harness::PublicationOutcome
+pub outrig::harness::PublicationOutcome::Committed
+pub outrig::harness::PublicationOutcome::Committed::checkpoint: outrig::harness::Checkpoint
+pub outrig::harness::PublicationOutcome::Failed
+pub outrig::harness::PublicationOutcome::Failed::cause: alloc::string::String
+pub outrig::harness::PublicationOutcome::Failed::checkpoint: outrig::harness::Checkpoint
+pub outrig::harness::PublicationOutcome::Uncertain
+pub outrig::harness::PublicationOutcome::Uncertain::cause: alloc::string::String
+pub outrig::harness::PublicationOutcome::Uncertain::checkpoint: outrig::harness::Checkpoint
+#[non_exhaustive] pub enum outrig::harness::PublishAnswer
+pub outrig::harness::PublishAnswer::Acknowledged
+pub outrig::harness::PublishAnswer::Failed
+pub outrig::harness::PublishAnswer::Failed::cause: alloc::string::String
+pub outrig::harness::PublishAnswer::Refused
 #[non_exhaustive] pub enum outrig::harness::QuestionNotice
 pub outrig::harness::QuestionNotice::Asked(outrig::harness::Outbound)
 pub outrig::harness::QuestionNotice::Settled(outrig::harness::Settled)
@@ -2830,6 +2853,26 @@ pub outrig::harness::Settlement::Refused
 pub outrig::harness::Settlement::Refused::ended: outrig::harness::event::RequestEnd
 pub outrig::harness::Settlement::Released
 pub outrig::harness::Settlement::Replied(serde_json::value::Value)
+#[non_exhaustive] pub enum outrig::harness::SleepOutcome
+pub outrig::harness::SleepOutcome::NotStaged
+pub outrig::harness::SleepOutcome::NotStaged::cut: alloc::boxed::Box<outrig::harness::SaveOutcome>
+pub outrig::harness::SleepOutcome::NotStaged::session: alloc::boxed::Box<outrig::harness::Session>
+pub outrig::harness::SleepOutcome::Paused
+pub outrig::harness::SleepOutcome::Paused::publication: outrig::harness::PublicationOutcome
+pub outrig::harness::SleepOutcome::Paused::session: alloc::boxed::Box<outrig::harness::PausedSession>
+pub outrig::harness::SleepOutcome::Stopped
+pub outrig::harness::SleepOutcome::Stopped::checkpoint: outrig::harness::Checkpoint
+pub outrig::harness::SleepOutcome::Stopped::publication: outrig::harness::PublicationOutcome
+pub outrig::harness::SleepOutcome::Stopped::report: alloc::boxed::Box<outrig::harness::ShutdownReport>
+#[non_exhaustive] pub enum outrig::harness::SleepPreparation
+pub outrig::harness::SleepPreparation::Committed
+pub outrig::harness::SleepPreparation::Committed::checkpoint: outrig::harness::Checkpoint
+pub outrig::harness::SleepPreparation::Committed::publication: outrig::harness::PublicationOutcome
+pub outrig::harness::SleepPreparation::NotStaged
+pub outrig::harness::SleepPreparation::NotStaged::cut: outrig::harness::SaveOutcome
+pub outrig::harness::SleepPreparation::Paused
+pub outrig::harness::SleepPreparation::Paused::cut: outrig::harness::SaveOutcome
+pub outrig::harness::SleepPreparation::Paused::publication: outrig::harness::PublicationOutcome
 #[non_exhaustive] pub enum outrig::harness::Step
 pub outrig::harness::Step::Bindings
 pub outrig::harness::Step::Container
@@ -2918,6 +2961,7 @@ pub fn outrig::harness::AssessOptions::default() -> Self
 pub outrig::harness::Assessment::advice: alloc::vec::Vec<outrig::harness::Advice>
 pub outrig::harness::Assessment::at: std::time::SystemTime
 pub outrig::harness::Assessment::bindings_group: outrig::harness::Fact<core::option::Option<alloc::vec::Vec<alloc::string::String>>>
+pub outrig::harness::Assessment::cadence: outrig::harness::Fact<serde_json::value::Value>
 pub outrig::harness::Assessment::child_requests: alloc::vec::Vec<outrig::harness::ChildRequest>
 pub outrig::harness::Assessment::designation: outrig::harness::Fact<serde_json::value::Value>
 pub outrig::harness::Assessment::hosted: alloc::vec::Vec<outrig::harness::HostedInFlight>
@@ -3017,6 +3061,15 @@ pub outrig::harness::ChannelSnapshot::unacknowledged: alloc::vec::Vec<outrig::ha
 pub outrig::harness::ChannelSnapshot::uncertain: alloc::vec::Vec<outrig::harness::UncertainItem>
 pub outrig::harness::ChannelSnapshot::unread: alloc::vec::Vec<outrig::harness::InboundItem>
 pub outrig::harness::ChannelSnapshot::wake: outrig::harness::Wake
+#[non_exhaustive] pub struct outrig::harness::Checkpoint
+pub outrig::harness::Checkpoint::digest: alloc::string::String
+pub outrig::harness::Checkpoint::resumed_from: core::option::Option<alloc::boxed::Box<outrig::harness::Checkpoint>>
+pub outrig::harness::Checkpoint::sequence: u64
+pub outrig::harness::Checkpoint::session: alloc::string::String
+pub outrig::harness::Checkpoint::since: u64
+impl outrig::harness::Checkpoint
+pub fn outrig::harness::Checkpoint::follows(&self, &outrig::harness::Checkpoint) -> bool
+pub fn outrig::harness::Checkpoint::for_package(alloc::string::String, u64, core::option::Option<alloc::boxed::Box<outrig::harness::Checkpoint>>, &outrig::harness::Package) -> Self
 #[non_exhaustive] pub struct outrig::harness::ChildRequest
 pub outrig::harness::ChildRequest::agent: alloc::string::String
 pub outrig::harness::ChildRequest::channel: core::option::Option<alloc::string::String>
@@ -3050,6 +3103,13 @@ pub outrig::harness::Consumed::reference: core::option::Option<alloc::string::St
 #[non_exhaustive] pub struct outrig::harness::ContainerSpec
 pub outrig::harness::ContainerSpec::left_out: alloc::vec::Vec<alloc::string::String>
 pub outrig::harness::ContainerSpec::spec: outrig::LaunchSpec
+#[non_exhaustive] pub struct outrig::harness::ContinuationReliance
+pub outrig::harness::ContinuationReliance::changed_paths: alloc::vec::Vec<alloc::string::String>
+pub outrig::harness::ContinuationReliance::checkpoint: outrig::harness::Checkpoint
+pub outrig::harness::ContinuationReliance::open_work: alloc::vec::Vec<alloc::string::String>
+pub outrig::harness::ContinuationReliance::turns_since: u64
+pub outrig::harness::ContinuationReliance::turns_unknown: alloc::vec::Vec<alloc::string::String>
+pub outrig::harness::ContinuationReliance::unverified_paths: alloc::vec::Vec<alloc::string::String>
 #[non_exhaustive] pub struct outrig::harness::DesignatedDatum
 pub outrig::harness::DesignatedDatum::agent: alloc::string::String
 pub outrig::harness::DesignatedDatum::name: alloc::string::String
@@ -3292,6 +3352,12 @@ impl serde_core::ser::Serialize for outrig::harness::Package
 pub fn outrig::harness::Package::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
 impl<'de> serde_core::de::Deserialize<'de> for outrig::harness::Package
 pub fn outrig::harness::Package::deserialize<D: serde_core::de::Deserializer<'de>>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
+pub struct outrig::harness::PausedSession
+impl outrig::harness::PausedSession
+pub async fn outrig::harness::PausedSession::continue_session(self) -> (outrig::harness::Session, alloc::vec::Vec<alloc::string::String>)
+pub fn outrig::harness::PausedSession::cut(&self) -> &outrig::harness::SaveOutcome
+pub fn outrig::harness::PausedSession::session(&self) -> &outrig::harness::Session
+pub async fn outrig::harness::PausedSession::stop(self, core::time::Duration) -> outrig::harness::ShutdownReport
 pub struct outrig::harness::PlanExpectedOutput
 pub outrig::harness::PlanExpectedOutput::description: alloc::string::String
 pub outrig::harness::PlanExpectedOutput::location: core::option::Option<alloc::string::String>
@@ -3357,6 +3423,9 @@ impl outrig::harness::ProgramExit
 pub fn outrig::harness::ProgramExit::code(&self) -> i32
 pub fn outrig::harness::ProgramExit::left_open(&self) -> &[outrig::harness::LeftOpen]
 pub fn outrig::harness::ProgramExit::status(&self) -> std::process::ExitStatus
+pub struct outrig::harness::PublicationHandle
+impl outrig::harness::PublicationHandle
+pub async fn outrig::harness::PublicationHandle::outcome(&mut self) -> outrig::harness::PublicationOutcome
 #[non_exhaustive] pub struct outrig::harness::Query
 pub outrig::harness::Query::channel: alloc::string::String
 pub outrig::harness::Query::item: outrig::harness::event::MessageId
@@ -3453,9 +3522,15 @@ impl outrig::harness::RunningProgram
 pub fn outrig::harness::RunningProgram::interrupt(&self)
 pub fn outrig::harness::RunningProgram::terminate(&self)
 pub async fn outrig::harness::RunningProgram::wait(&mut self) -> core::result::Result<outrig::harness::ProgramExit, outrig::error::OutrigError>
+#[non_exhaustive] pub struct outrig::harness::SaveCadence
+pub outrig::harness::SaveCadence::interval: core::option::Option<core::time::Duration>
+pub outrig::harness::SaveCadence::rounds: core::option::Option<core::num::nonzero::NonZeroU64>
+impl outrig::harness::SaveCadence
+pub fn outrig::harness::SaveCadence::new(core::option::Option<core::num::nonzero::NonZeroU64>, core::option::Option<core::time::Duration>) -> Self
 pub struct outrig::harness::SaveCancellation(_)
 impl outrig::harness::SaveCancellation
 pub fn outrig::harness::SaveCancellation::cancel(&self)
+pub async fn outrig::harness::SaveCancellation::cancelled(&self)
 pub fn outrig::harness::SaveCancellation::is_cancelled(&self) -> bool
 pub fn outrig::harness::SaveCancellation::new() -> Self
 #[non_exhaustive] pub struct outrig::harness::SaveOptions
@@ -3469,9 +3544,11 @@ impl core::default::Default for outrig::harness::SaveOptions
 pub fn outrig::harness::SaveOptions::default() -> Self
 #[non_exhaustive] pub struct outrig::harness::SaveOutcome
 pub outrig::harness::SaveOutcome::blockers: alloc::vec::Vec<alloc::string::String>
+pub outrig::harness::SaveOutcome::checkpoint: core::option::Option<outrig::harness::Checkpoint>
 pub outrig::harness::SaveOutcome::effects: core::option::Option<outrig::harness::PreparationEffects>
 pub outrig::harness::SaveOutcome::identity: core::option::Option<alloc::string::String>
 pub outrig::harness::SaveOutcome::preparation: core::option::Option<outrig::harness::Preparation>
+pub outrig::harness::SaveOutcome::publication: core::option::Option<outrig::harness::PublicationHandle>
 pub outrig::harness::SaveOutcome::staged: bool
 pub outrig::harness::SaveOutcome::status: outrig::harness::CutStatus
 #[non_exhaustive] pub struct outrig::harness::SendAtClose
@@ -3524,6 +3601,15 @@ impl core::default::Default for outrig::harness::ServicePolicy
 pub fn outrig::harness::ServicePolicy::default() -> Self
 pub struct outrig::harness::Session
 impl outrig::harness::Session
+pub async fn outrig::harness::Session::acknowledged_checkpoint(&self, &outrig::harness::Checkpoint) -> core::result::Result<bool, alloc::string::String>
+pub async fn outrig::harness::Session::continue_sleep(&self) -> alloc::vec::Vec<alloc::string::String>
+pub async fn outrig::harness::Session::prepare_sleep(&self, outrig::harness::SaveOptions) -> outrig::harness::SleepPreparation
+pub async fn outrig::harness::Session::publication(&self, &outrig::harness::Checkpoint) -> core::result::Result<outrig::harness::PublicationOutcome, alloc::string::String>
+pub async fn outrig::harness::Session::publish_checkpoint(&self, outrig::harness::Checkpoint, core::time::Duration) -> outrig::harness::PublicationOutcome
+pub async fn outrig::harness::Session::read_package(&self, &str) -> core::result::Result<core::option::Option<outrig::harness::Package>, alloc::string::String>
+pub async fn outrig::harness::Session::save(&self, outrig::harness::SaveOptions) -> outrig::harness::SaveOutcome
+pub async fn outrig::harness::Session::sleep(self, outrig::harness::SaveOptions) -> outrig::harness::SleepOutcome
+impl outrig::harness::Session
 pub fn outrig::harness::Session::application(&self) -> core::option::Option<&outrig::harness::ApplicationIdentity>
 pub async fn outrig::harness::Session::assess(&self, outrig::harness::AssessOptions) -> outrig::harness::Assessment
 pub fn outrig::harness::Session::channel(&self, &str) -> core::option::Option<outrig::harness::Channel>
@@ -3555,9 +3641,6 @@ pub async fn outrig::harness::Session::start(outrig::config::Config, core::optio
 pub fn outrig::harness::Session::stop_held(&self) -> core::option::Option<alloc::string::String>
 pub fn outrig::harness::Session::user_channel(&self) -> core::option::Option<outrig::harness::UserChannel>
 pub fn outrig::harness::Session::waits(&self) -> outrig::harness::Waits
-impl outrig::harness::Session
-pub async fn outrig::harness::Session::read_package(&self, &str) -> core::result::Result<core::option::Option<outrig::harness::Package>, alloc::string::String>
-pub async fn outrig::harness::Session::save(&self, outrig::harness::SaveOptions) -> outrig::harness::SaveOutcome
 pub struct outrig::harness::SessionBuilder
 impl outrig::harness::SessionBuilder
 pub fn outrig::harness::SessionBuilder::application(self, outrig::harness::ApplicationSpec) -> Self
@@ -3578,6 +3661,7 @@ pub fn outrig::harness::SessionBuilder::progress(self, impl core::ops::function:
 pub fn outrig::harness::SessionBuilder::question_backend(self, alloc::sync::Arc<dyn outrig::harness::ChannelBackend>) -> Self
 pub fn outrig::harness::SessionBuilder::record_events(self) -> Self
 pub fn outrig::harness::SessionBuilder::repo_root(self, impl core::convert::Into<std::path::PathBuf>) -> Self
+pub fn outrig::harness::SessionBuilder::save_cadence(self, outrig::harness::SaveCadence) -> Self
 pub fn outrig::harness::SessionBuilder::secrets(self, impl outrig::config::Secrets + 'static) -> Self
 pub fn outrig::harness::SessionBuilder::serve(self, impl core::convert::Into<alloc::string::String>, alloc::sync::Arc<dyn outrig::harness::Service>) -> Self
 pub fn outrig::harness::SessionBuilder::service_policy(self, outrig::harness::ServicePolicy) -> Self
@@ -3601,12 +3685,14 @@ pub outrig::harness::Settled::request: outrig::harness::event::AgentRequestId
 pub outrig::harness::ShutdownReport::bindings: core::option::Option<outrig::harness::BindingStop>
 pub outrig::harness::ShutdownReport::channels: alloc::vec::Vec<outrig::harness::ChannelClose>
 pub outrig::harness::ShutdownReport::closed_by: outrig::harness::ClosedBy
+pub outrig::harness::ShutdownReport::continuation: core::option::Option<outrig::harness::ContinuationReliance>
 pub outrig::harness::ShutdownReport::events: outrig::harness::EventDelivery
 pub outrig::harness::ShutdownReport::executions: alloc::vec::Vec<outrig::harness::ExecutionOutcome>
 pub outrig::harness::ShutdownReport::hosted: alloc::vec::Vec<outrig::harness::HostedCall>
 pub outrig::harness::ShutdownReport::mcp_services: alloc::vec::Vec<outrig::harness::McpServiceStop>
 pub outrig::harness::ShutdownReport::mcp_uncertain: alloc::vec::Vec<outrig::harness::McpUncertainCall>
 pub outrig::harness::ShutdownReport::plans: alloc::vec::Vec<outrig::harness::AgentPlanSummary>
+pub outrig::harness::ShutdownReport::publications: alloc::vec::Vec<outrig::harness::PublicationOutcome>
 pub outrig::harness::ShutdownReport::requests: alloc::vec::Vec<outrig::harness::RequestOutcome>
 pub outrig::harness::ShutdownReport::services: alloc::vec::Vec<outrig::harness::ServiceCall>
 pub outrig::harness::ShutdownReport::stopped: outrig::harness::Stopped
@@ -3699,6 +3785,8 @@ pub fn outrig::harness::DirectorySource::files(&self, &str) -> std::io::error::R
 pub fn outrig::harness::DirectorySource::read(&self, &str, &str) -> std::io::error::Result<alloc::vec::Vec<u8>>
 pub fn outrig::harness::DirectorySource::skills(&self) -> std::io::error::Result<alloc::vec::Vec<alloc::string::String>>
 pub trait outrig::harness::Storage: core::marker::Send + core::marker::Sync
+pub fn outrig::harness::Storage::acknowledged<'a>(&'a self, &'a outrig::harness::Checkpoint) -> outrig::harness::StorageFuture<'a, bool>
+pub fn outrig::harness::Storage::publish<'a>(&'a self, &'a outrig::harness::Checkpoint, outrig::harness::Package) -> outrig::harness::StorageFuture<'a, outrig::harness::PublishAnswer>
 pub fn outrig::harness::Storage::read<'a>(&'a self, &'a str) -> outrig::harness::StorageFuture<'a, core::option::Option<outrig::harness::Package>>
 pub fn outrig::harness::Storage::stage<'a>(&'a self, &'a str, outrig::harness::Package) -> outrig::harness::StorageFuture<'a, ()>
 pub async fn outrig::harness::container_spec(&outrig::config::Config, &str, core::option::Option<&outrig::image::ImageTag>, &std::path::Path, std::path::PathBuf) -> core::result::Result<outrig::harness::ContainerSpec, outrig::error::OutrigError>

@@ -341,6 +341,8 @@ fn each_event_has_exactly_its_data_fields() {
                     failure: Some(McpFailureKind::Transport),
                     reason: None,
                 }],
+                continuation: None,
+                publications: Vec::new(),
                 verdict: Verdict::StoppedWithUnknown,
             },
             "session.report",
@@ -356,6 +358,8 @@ fn each_event_has_exactly_its_data_fields() {
                 "channels",
                 "mcp_services",
                 "mcp_uncertain",
+                "continuation",
+                "publications",
                 "verdict",
             ],
         ),
@@ -1738,6 +1742,8 @@ fn each_event_has_exactly_its_data_fields() {
         json!({
             "closed_by": {"by": "owner"},
             "plans": [],
+            "continuation": null,
+            "publications": [],
             "stopped": {"state": "proven"},
             "executions": [{"execid": 3, "status": "unknown"}],
             "hosted": [{

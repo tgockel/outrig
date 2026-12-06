@@ -609,6 +609,21 @@ The command reads host records when invoked, even while Python runs or after los
 also works without a terminal as plain lines. Plan text is inert (not Markdown), terminal
 controls cannot style it, and status marks remain readable with `NO_COLOR`.
 
+`/save` stages the agent's standing designated files and data without another model call, then
+publishes a checkpoint while the session continues. The terminal prints `staged` with its
+identity, then `committed`, `failed` (including refusal), or `uncertain` after the storage
+adapter answers.
+Checkpoints live under `<session dir>/continuation/<sequence>/`; staging and `latest.json` are
+kept under `continuation/` too. A second save does not remove the first. `/sleep` stages with the
+same adapter but stays paused through publication. Only a `committed` sleep closes admission and
+stops with the shutdown report's exit status. A failed or uncertain sleep stays paused: `/save`
+explicitly resumes and retries, while `/quit` forces a stop whose report names the last committed
+checkpoint, changed or unverified designated paths, and what a resume from it would not know.
+Neither command treats a staged package or an event as durable acknowledgement. If
+`--session-dir` overlaps a workspace or another mounted host path, saving refuses rather than
+trusting checkpoint bytes the agent can rewrite. Choose a session directory outside the agent's
+mounts for preservation.
+
 Execution detail -- each submission's source and what it printed, retries and failovers, and log
 lines -- stays out of the conversation. Ctrl-O opens the transcript, including the thinking blocks,
 in a view of its own, scrolled with the arrow keys, PgUp and PgDn, Home and End, and closed with

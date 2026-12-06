@@ -274,6 +274,35 @@ pub(crate) async fn serve(
                     out.refuse(id, why).await;
                 }
             }
+            Some("session.sleep.continue") => {
+                if let Err(why) = route(
+                    &sessions,
+                    &request,
+                    Command::ContinueSleep { reply: id.clone() },
+                ) {
+                    out.refuse(id, why).await;
+                }
+            }
+            Some("session.publication") => {
+                let result = request
+                    .get("checkpoint")
+                    .cloned()
+                    .ok_or_else(|| "publication needs a checkpoint".to_string())
+                    .and_then(|value| serde_json::from_value(value).map_err(|e| e.to_string()))
+                    .and_then(|checkpoint| {
+                        route(
+                            &sessions,
+                            &request,
+                            Command::Publication {
+                                reply: id.clone(),
+                                checkpoint,
+                            },
+                        )
+                    });
+                if let Err(why) = result {
+                    out.refuse(id, why).await;
+                }
+            }
             Some("session.save.cancel") => {
                 let _ = route(
                     &sessions,
@@ -283,7 +312,7 @@ pub(crate) async fn serve(
                     },
                 );
             }
-            Some("session.save") => {
+            Some("session.save" | "session.sleep") => {
                 let deadline = request
                     .get("deadline")
                     .and_then(Value::as_f64)
@@ -303,17 +332,16 @@ pub(crate) async fn serve(
                         if !prepare {
                             options.preparation = None;
                         }
-                        route(
-                            &sessions,
-                            &request,
-                            Command::Save {
-                                reply: id.clone(),
-                                options,
-                            },
-                        )
+                        let command = if request.get("t").and_then(Value::as_str)
+                            == Some("session.sleep") {
+                            Command::Sleep { reply: id.clone(), options }
+                        } else {
+                            Command::Save { reply: id.clone(), options }
+                        };
+                        route(&sessions, &request, command)
                     }
                     _ => Err(
-                        "save needs a deadline in 0..60 and boolean prepare and allow_degraded"
+                        "save or sleep needs a deadline in 0..60 and boolean prepare and allow_degraded"
                             .into(),
                     ),
                 };

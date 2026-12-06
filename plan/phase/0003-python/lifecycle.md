@@ -178,6 +178,18 @@ the session.
 - *Package staged.* Kept: closing discards no package already handed to storage. Staging alone
   does not establish publication or durable acknowledgement.
 
+**Checkpoint publication and sleep** (`0003-63`)
+
+- *A save publishes when admission closes.* The immutable staged package survives; publication
+  is awaited only until the drain deadline. Without an answer by then the publication is
+  `uncertain`, not `committed`; `session.report.publications` carries its identity, and a
+  proven stop has verdict `stopped_with_unknown`. The owner can query the adapter by identity.
+- *A sleep waits for acknowledgement when the owner forces a stop.* The close is terminal,
+  not a successful sleep. The staged package survives, and the shutdown report's
+  `continuation` names the last acknowledged save and what a resume from it would not know.
+- *A sleep's publication fails or is uncertain.* The session remains paused with writer holds;
+  its owner explicitly continues for another save or stops, without calling this a rollback.
+
 **Executions** (`0003-19`)
 
 - *Running.* Outcome: continues until the drain ends, then its kernel is interrupted, and the

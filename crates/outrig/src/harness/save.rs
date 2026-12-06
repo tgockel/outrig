@@ -2,6 +2,233 @@
 
 use super::*;
 
+fn cut_failure(status: crate::harness::CutStatus, reason: &str) -> crate::harness::SaveOutcome {
+    crate::harness::SaveOutcome {
+        status,
+        identity: None,
+        checkpoint: None,
+        publication: None,
+        staged: false,
+        blockers: vec![reason.into()],
+        preparation: None,
+        effects: None,
+    }
+}
+
+fn mark_committed(
+    last_save: &std::sync::Mutex<Option<serde_json::Value>>,
+    committed: &std::sync::Mutex<Option<super::CommittedState>>,
+    checkpoint: &crate::harness::Checkpoint,
+    package: &crate::harness::Package,
+) {
+    let mut last = last_save.lock().unwrap_or_else(|e| e.into_inner());
+    if last
+        .as_ref()
+        .and_then(|value| value["checkpoint"]["sequence"].as_u64())
+        .is_none_or(|sequence| sequence <= checkpoint.sequence)
+    {
+        *last = Some(serde_json::json!({
+            "identity": format!("{}-{}", checkpoint.session, checkpoint.sequence),
+            "checkpoint": checkpoint,
+        }));
+        *committed.lock().unwrap_or_else(|e| e.into_inner()) = Some(super::CommittedState {
+            checkpoint: checkpoint.clone(),
+            turns: package
+                .histories()
+                .iter()
+                .map(|(id, history)| (id.clone(), history.turns.len()))
+                .collect(),
+            files: package.manifest().files.clone(),
+            designation: package.manifest().designation.clone(),
+        });
+    }
+}
+
+async fn publish_staged(
+    storage: Option<Arc<dyn crate::harness::Storage>>,
+    events: crate::events::Events,
+    last_save: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+    committed: Arc<std::sync::Mutex<Option<super::CommittedState>>>,
+    checkpoint: crate::harness::Checkpoint,
+    deadline: Duration,
+) -> crate::harness::PublicationOutcome {
+    use crate::harness::PublicationOutcome as P;
+    let identity = format!("{}-{}", checkpoint.session, checkpoint.sequence);
+    if last_save
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|value| value["checkpoint"]["sequence"].as_u64())
+        .is_some_and(|latest| latest > checkpoint.sequence)
+    {
+        return P::Failed {
+            checkpoint,
+            cause: "a newer checkpoint is already committed".into(),
+        };
+    }
+    let Some(storage) = storage else {
+        return P::Failed {
+            checkpoint,
+            cause: "no storage adapter was supplied".into(),
+        };
+    };
+    let end = tokio::time::Instant::now() + deadline;
+    let package = match tokio::time::timeout_at(end, storage.read(&identity)).await {
+        Ok(result) => result,
+        Err(_) => {
+            return P::Failed {
+                checkpoint,
+                cause: "storage read deadline passed".into(),
+            };
+        }
+    };
+    let package = match package {
+        Ok(Some(package)) => package,
+        Ok(None) => {
+            return P::Failed {
+                checkpoint,
+                cause: "staged package is missing".into(),
+            };
+        }
+        Err(cause) => return P::Failed { checkpoint, cause },
+    };
+    if crate::harness::Checkpoint::for_package(
+        checkpoint.session.clone(),
+        checkpoint.sequence,
+        checkpoint.resumed_from.clone(),
+        &package,
+    ) != checkpoint
+    {
+        return P::Failed {
+            checkpoint,
+            cause: "staged package does not match checkpoint".into(),
+        };
+    }
+    let retained = package.clone();
+    let answer = tokio::time::timeout_at(end, storage.publish(&checkpoint, package)).await;
+    let outcome = match answer {
+        Ok(Ok(crate::harness::PublishAnswer::Acknowledged)) => P::Committed { checkpoint },
+        Ok(Ok(crate::harness::PublishAnswer::Refused)) => P::Failed {
+            checkpoint,
+            cause: "storage refused publication".into(),
+        },
+        Ok(Ok(crate::harness::PublishAnswer::Failed { cause })) => P::Failed { checkpoint, cause },
+        Ok(Err(cause)) => P::Uncertain { checkpoint, cause },
+        Err(_) => P::Uncertain {
+            checkpoint,
+            cause: "publication deadline passed".into(),
+        },
+    };
+    if let P::Committed { checkpoint } = &outcome {
+        mark_committed(&last_save, &committed, checkpoint, &retained);
+    }
+    events.emit(Payload::ContinuationPublished {
+        checkpoint: match &outcome {
+            P::Committed { checkpoint }
+            | P::Failed { checkpoint, .. }
+            | P::Uncertain { checkpoint, .. } => checkpoint.clone(),
+        },
+        acknowledged: matches!(outcome, P::Committed { .. }),
+    });
+    events.emit(Payload::ContinuationStorage {
+        identity,
+        method: "publish".into(),
+        outcome: format!("{outcome:?}"),
+    });
+    outcome
+}
+
+/// The borrowable part of sleep, for owners who shut down the session themselves.
+/// A committed result has closed admission; the owner must call `shutdown` for stop proof.
+#[non_exhaustive]
+pub enum SleepPreparation {
+    /// No package was staged; the session reopened, without undoing preparation.
+    NotStaged {
+        /// Refusal or cancellation, including preparation effects.
+        cut: crate::harness::SaveOutcome,
+    },
+    /// A package was staged, but the session stays paused until the owner continues or stops.
+    Paused {
+        /// The staged cut and its preparation effects.
+        cut: crate::harness::SaveOutcome,
+        /// The adapter's failure, refusal, or unknown answer.
+        publication: crate::harness::PublicationOutcome,
+    },
+    /// The adapter acknowledged the package; admission has closed, but stopping is not proven.
+    Committed {
+        /// The package acknowledged by storage.
+        checkpoint: crate::harness::Checkpoint,
+        /// Adapter acknowledgement, not a shutdown report.
+        publication: crate::harness::PublicationOutcome,
+    },
+}
+
+/// A sleep's durability and resource-stop result, or ownership of a session that did not stop.
+#[non_exhaustive]
+pub enum SleepOutcome {
+    /// The cut did not stage; completed preparation effects remain in `cut`.
+    NotStaged {
+        /// Session, still open for a later attempt.
+        session: Box<Session>,
+        /// Refusal or cancellation and its effects.
+        cut: Box<crate::harness::SaveOutcome>,
+    },
+    /// The package is staged, but publication did not acknowledge; admission remains paused.
+    Paused {
+        /// Owner's paused session and all cut holds.
+        session: Box<PausedSession>,
+        /// The adapter's definite failure, refusal, or uncertain answer.
+        publication: crate::harness::PublicationOutcome,
+    },
+    /// The adapter acknowledged and shutdown produced a separate stop report.
+    Stopped {
+        /// The acknowledged checkpoint.
+        checkpoint: crate::harness::Checkpoint,
+        /// Adapter publication outcome, separate from stop proof.
+        publication: crate::harness::PublicationOutcome,
+        /// Whether resource cleanup and stopping were proven.
+        report: Box<crate::harness::ShutdownReport>,
+    },
+}
+
+/// A failed sleep retains a quiescent session until its owner explicitly continues or stops it.
+pub struct PausedSession {
+    session: Option<Session>,
+    cut: crate::harness::SaveOutcome,
+    holds: Option<SaveHolds>,
+}
+
+impl PausedSession {
+    /// Why capture/staging did or did not succeed, including preparation effects.
+    pub fn cut(&self) -> &crate::harness::SaveOutcome {
+        &self.cut
+    }
+    /// The still-paused session (reads and owner decisions are allowed).
+    pub fn session(&self) -> &Session {
+        self.session.as_ref().unwrap()
+    }
+    /// Resume admission after releasing the writer holds; effects are not rolled back.
+    pub async fn continue_session(mut self) -> (Session, Vec<String>) {
+        let failures = self.holds.as_mut().unwrap().release().await;
+        self.holds.take();
+        let session = self.session.take().unwrap();
+        if failures.is_empty() {
+            session
+                .sleep_unresolved
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        (session, failures)
+    }
+    /// Force a stop even though publication did not acknowledge it.
+    pub async fn stop(mut self, deadline: Duration) -> crate::harness::ShutdownReport {
+        let session = self.session.take().unwrap();
+        session.close_admission();
+        let _ = self.holds.as_mut().unwrap().release().await;
+        self.holds.take();
+        session.shutdown(deadline).await
+    }
+}
+
 impl Session {
     /// Read an immutable staged package by identity, bounded by the close and sixty seconds.
     pub async fn read_package(
@@ -31,16 +258,401 @@ impl Session {
         result
     }
 
+    /// Publish a previously staged checkpoint. A lost answer is *not* a refusal:
+    /// the owner can resolve it using [`Session::acknowledged_checkpoint`].
+    pub async fn publish_checkpoint(
+        &self,
+        checkpoint: crate::harness::Checkpoint,
+        deadline: Duration,
+    ) -> crate::harness::PublicationOutcome {
+        let _permit = self
+            .publish_slots
+            .acquire()
+            .await
+            .expect("session owns publication slot");
+        publish_staged(
+            self.storage.clone(),
+            self.lifecycle.events().clone(),
+            Arc::clone(&self.last_save),
+            Arc::clone(&self.committed),
+            checkpoint,
+            deadline,
+        )
+        .await
+    }
+
+    /// Await the result of a staged save's publication by checkpoint identity.
+    pub async fn publication(
+        &self,
+        checkpoint: &crate::harness::Checkpoint,
+    ) -> Result<crate::harness::PublicationOutcome, String> {
+        let mut handle = self
+            .publication_receivers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(checkpoint)
+            .cloned()
+            .ok_or("unknown checkpoint")?;
+        let closing = self.lifecycle.closing();
+        tokio::select! {
+            biased;
+            outcome = handle.outcome() => Ok(outcome),
+            _ = closing.cancelled() => Ok(crate::harness::PublicationOutcome::Uncertain {
+                checkpoint: checkpoint.clone(),
+                cause: "session closed while publication was in flight".into(),
+            }),
+        }
+    }
+
+    /// Resolve an uncertain publication by stable identity, never by an event.
+    pub async fn acknowledged_checkpoint(
+        &self,
+        checkpoint: &crate::harness::Checkpoint,
+    ) -> Result<bool, String> {
+        let acknowledged = self
+            .storage
+            .as_ref()
+            .ok_or("no storage adapter was supplied")?
+            .acknowledged(checkpoint)
+            .await?;
+        if acknowledged {
+            let identity = format!("{}-{}", checkpoint.session, checkpoint.sequence);
+            if let Some(package) = self.storage.as_ref().unwrap().read(&identity).await? {
+                mark_committed(&self.last_save, &self.committed, checkpoint, &package);
+            }
+        }
+        Ok(acknowledged)
+    }
+
+    /// Preserve a cut durably while keeping all writers held, then close and report stopping.
+    /// On a missing acknowledgement the owner receives the still-paused session, with explicit
+    /// choices to continue (and retry), or force a stop relying on an older save.
+    pub async fn sleep(self, options: crate::harness::SaveOptions) -> SleepOutcome {
+        match self.prepare_sleep(options).await {
+            SleepPreparation::NotStaged { cut } => SleepOutcome::NotStaged {
+                session: Box::new(self),
+                cut: Box::new(cut),
+            },
+            SleepPreparation::Paused { cut, publication } => {
+                let holds = self
+                    .sleep_guard
+                    .lock()
+                    .await
+                    .take()
+                    .expect("failed sleep retained its holds");
+                SleepOutcome::Paused {
+                    session: Box::new(PausedSession {
+                        session: Some(self),
+                        cut,
+                        holds: Some(holds),
+                    }),
+                    publication,
+                }
+            }
+            SleepPreparation::Committed {
+                checkpoint,
+                publication,
+            } => {
+                let report = self.shutdown(crate::harness::DEFAULT_DRAIN).await;
+                SleepOutcome::Stopped {
+                    checkpoint,
+                    publication,
+                    report: Box::new(report),
+                }
+            }
+        }
+    }
+
+    /// Hold the pause through publication. Unlike `sleep`, this borrowed form leaves
+    /// final shutdown to the session owner; a committed result has already closed admission.
+    pub async fn prepare_sleep(&self, options: crate::harness::SaveOptions) -> SleepPreparation {
+        let end = tokio::time::Instant::now() + options.deadline.min(Duration::from_secs(60));
+        let cancellation = options.cancellation.clone();
+        let closing = self.lifecycle.closing();
+        let permit = tokio::select! {
+            biased;
+            _ = closing.cancelled() => Err(cut_failure(crate::harness::CutStatus::Failed,
+                "the session closed before sleep could stage")),
+            _ = cancellation.cancelled() => Err(self.cancelled_before_cut(
+                "the owner cancelled sleep before staging")),
+            _ = tokio::time::sleep_until(end) => Err(cut_failure(crate::harness::CutStatus::Refused,
+                "the sleep deadline passed waiting for staging capacity")),
+            permit = Arc::clone(&self.staged_slots).acquire_owned() =>
+                Ok(permit.expect("session owns the staged slot")),
+        };
+        let permit = match permit {
+            Ok(permit) => permit,
+            Err(cut) => {
+                self.lifecycle
+                    .events()
+                    .emit(Payload::ContinuationCutRefused {
+                        blockers: cut.blockers.clone(),
+                    });
+                return SleepPreparation::NotStaged { cut };
+            }
+        };
+        let (cut, holds) = self.stage_cut(options, permit, true, end).await;
+        let Some(mut holds) = holds else {
+            return SleepPreparation::NotStaged { cut };
+        };
+        let checkpoint = cut
+            .checkpoint
+            .clone()
+            .expect("a held sleep has a staged checkpoint");
+        let (send, receiver) = tokio::sync::watch::channel(None);
+        self.register_publication(
+            checkpoint.clone(),
+            crate::harness::PublicationHandle {
+                receiver,
+                checkpoint: checkpoint.clone(),
+            },
+        );
+        let publication = tokio::select! {
+            biased;
+            _ = closing.cancelled() => {
+                self.lifecycle.events().emit(Payload::ContinuationPublished {
+                    checkpoint: checkpoint.clone(), acknowledged: false,
+                });
+                crate::harness::PublicationOutcome::Uncertain {
+                    checkpoint: checkpoint.clone(), cause: "owner closed during sleep publication".into(),
+                }
+            }
+            _ = cancellation.cancelled() => {
+                self.lifecycle.events().emit(Payload::ContinuationPublished {
+                    checkpoint: checkpoint.clone(), acknowledged: false,
+                });
+                crate::harness::PublicationOutcome::Uncertain {
+                    checkpoint: checkpoint.clone(),
+                    cause: "owner cancelled sleep after staging; publication may still stand".into(),
+                }
+            }
+            _ = tokio::time::sleep_until(end) => {
+                self.lifecycle.events().emit(Payload::ContinuationPublished {
+                    checkpoint: checkpoint.clone(), acknowledged: false,
+                });
+                crate::harness::PublicationOutcome::Uncertain {
+                    checkpoint: checkpoint.clone(), cause: "sleep publication deadline passed".into(),
+                }
+            }
+            answer = async {
+                let _permit = self.publish_slots.acquire().await
+                    .expect("session owns publication slot");
+                publish_staged(
+                    self.storage.clone(), self.lifecycle.events().clone(),
+                    Arc::clone(&self.last_save), Arc::clone(&self.committed),
+                    checkpoint.clone(), end.saturating_duration_since(tokio::time::Instant::now()),
+                ).await
+            } => answer,
+        };
+        let _ = send.send(Some(publication.clone()));
+        if matches!(
+            publication,
+            crate::harness::PublicationOutcome::Committed { .. }
+        ) {
+            self.close_admission();
+            let _ = holds.release().await;
+            SleepPreparation::Committed {
+                checkpoint,
+                publication,
+            }
+        } else {
+            self.sleep_unresolved
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            *self.sleep_guard.lock().await = Some(holds);
+            SleepPreparation::Paused { cut, publication }
+        }
+    }
+
+    /// Continue a paused session after publication did not acknowledge. Completed
+    /// preparation and file effects remain; a release failure keeps admission paused.
+    pub async fn continue_sleep(&self) -> Vec<String> {
+        let Some(mut holds) = self.sleep_guard.lock().await.take() else {
+            return Vec::new();
+        };
+        let failures = holds.release().await;
+        if failures.is_empty() {
+            self.sleep_unresolved
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        failures
+    }
+
+    fn cancelled_before_cut(&self, reason: &str) -> crate::harness::SaveOutcome {
+        let mut outcome = cut_failure(crate::harness::CutStatus::Cancelled, reason);
+        let agents: Vec<_> = self
+            .children
+            .effect_histories()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        outcome.effects = Some(crate::harness::PreparationEffects {
+            turns: agents.iter().map(|id| (id.clone(), Vec::new())).collect(),
+            turns_omitted: agents.into_iter().map(|id| (id, Some(0))).collect(),
+            designation: self.selections.snapshot(),
+            write_attempts: Vec::new(),
+            omitted: 0,
+            incomplete: true,
+        });
+        outcome
+    }
+
+    /// Stage an immutable cut, then return immediately while publication continues.
+    /// Concurrent callers during staging share its outcome and checkpoint; a new save
+    /// requested during publication takes its own later cut.
+    pub async fn save(&self, options: crate::harness::SaveOptions) -> crate::harness::SaveOutcome {
+        let end = tokio::time::Instant::now() + options.deadline.min(Duration::from_secs(60));
+        let cancellation = options.cancellation.clone();
+        let close = self.lifecycle.closing();
+        let (receiver, sender) = {
+            let mut slot = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(receiver) = slot.as_ref() {
+                (receiver.clone(), None)
+            } else {
+                let (send, receiver) = tokio::sync::watch::channel(None);
+                *slot = Some(receiver.clone());
+                (receiver, Some(send))
+            }
+        };
+        if let Some(sender) = sender {
+            // Clearing on drop also covers a cancelled staging owner; waiters must never
+            // mistake that interruption for a staged or committed package.
+            struct Owner {
+                slot: Arc<
+                    std::sync::Mutex<
+                        Option<tokio::sync::watch::Receiver<Option<crate::harness::SaveOutcome>>>,
+                    >,
+                >,
+                sender: tokio::sync::watch::Sender<Option<crate::harness::SaveOutcome>>,
+            }
+            impl Drop for Owner {
+                fn drop(&mut self) {
+                    self.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                }
+            }
+            let owner = Owner {
+                slot: Arc::clone(&self.staging),
+                sender,
+            };
+            // A failed sleep's holds are released before a new cut, within this save's
+            // deadline and signals. Interrupted, they go back: the session stays paused as
+            // the sleep left it, and a thaw under way finishes on its own task for whoever
+            // releases them next.
+            let mut retained = self.sleep_guard.lock().await.take();
+            if let Some(held) = retained.as_mut() {
+                let (failures, interrupted) = tokio::select! {
+                    biased;
+                    _ = close.cancelled() => (Vec::new(), Some(cut_failure(
+                        crate::harness::CutStatus::Failed,
+                        "the session closed before the failed sleep's holds were released"))),
+                    _ = cancellation.cancelled() => (Vec::new(), Some(self.cancelled_before_cut(
+                        "the owner cancelled the save before the failed sleep's holds were released"))),
+                    _ = tokio::time::sleep_until(end) => (Vec::new(), Some(cut_failure(
+                        crate::harness::CutStatus::Refused,
+                        "the save deadline passed releasing the failed sleep's holds"))),
+                    failures = held.release() => (failures, None),
+                };
+                if let Some(result) = interrupted {
+                    *self.sleep_guard.lock().await = retained;
+                    let _ = owner.sender.send(Some(result.clone()));
+                    drop(owner);
+                    return result;
+                }
+                if failures.is_empty() {
+                    self.sleep_unresolved
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                if !failures.is_empty() {
+                    let result = crate::harness::SaveOutcome {
+                        status: crate::harness::CutStatus::Failed,
+                        identity: None,
+                        checkpoint: None,
+                        publication: None,
+                        staged: false,
+                        blockers: failures,
+                        preparation: None,
+                        effects: None,
+                    };
+                    let _ = owner.sender.send(Some(result.clone()));
+                    drop(owner);
+                    return result;
+                }
+            }
+            let permit = tokio::select! {
+                biased;
+                _ = close.cancelled() => Err(cut_failure(crate::harness::CutStatus::Failed,
+                    "the session closed before staging capacity was available")),
+                _ = cancellation.cancelled() => Err(self.cancelled_before_cut(
+                    "the owner cancelled the save before staging")),
+                _ = tokio::time::sleep_until(end) => Err(cut_failure(crate::harness::CutStatus::Refused,
+                    "the save deadline passed waiting for staging capacity")),
+                permit = Arc::clone(&self.staged_slots).acquire_owned() =>
+                    Ok(permit.expect("session owns the staged slot")),
+            };
+            let result = match permit {
+                Ok(permit) => self.stage_cut(options, permit, false, end).await.0,
+                Err(result) => {
+                    self.lifecycle
+                        .events()
+                        .emit(Payload::ContinuationCutRefused {
+                            blockers: result.blockers.clone(),
+                        });
+                    result
+                }
+            };
+            let _ = owner.sender.send(Some(result.clone()));
+            drop(owner);
+            result
+        } else {
+            let mut receiver = receiver;
+            loop {
+                if tokio::time::Instant::now() >= end {
+                    return cut_failure(
+                        crate::harness::CutStatus::Refused,
+                        "the save deadline passed waiting for shared staging",
+                    );
+                }
+                if let Some(result) = receiver.borrow_and_update().clone() {
+                    return result;
+                }
+                let changed = tokio::select! {
+                    biased;
+                    _ = close.cancelled() => return cut_failure(crate::harness::CutStatus::Failed,
+                        "the session closed while staging was shared"),
+                    _ = cancellation.cancelled() => return self.cancelled_before_cut(
+                        "the owner cancelled a shared staging wait"),
+                    _ = tokio::time::sleep_until(end) => return cut_failure(crate::harness::CutStatus::Refused,
+                        "the save deadline passed waiting for shared staging"),
+                    changed = receiver.changed() => changed,
+                };
+                if changed.is_err() {
+                    return cut_failure(
+                        crate::harness::CutStatus::Cancelled,
+                        "the shared staging operation was abandoned",
+                    );
+                }
+            }
+        }
+    }
+
     /// Establish a reversible cut, capture only explicitly selected state, and stage it.
     /// This is not publication. One deadline bounds preparation, drain, barrier and storage.
     /// Dropping the future releases its holds; cancellation never rolls back completed work.
-    pub async fn save(&self, options: crate::harness::SaveOptions) -> crate::harness::SaveOutcome {
+    async fn stage_cut(
+        &self,
+        options: crate::harness::SaveOptions,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        sleep: bool,
+        end: tokio::time::Instant,
+    ) -> (crate::harness::SaveOutcome, Option<SaveHolds>) {
         use crate::harness::cut::{CutStatus, SaveOutcome};
-        let end = tokio::time::Instant::now() + options.deadline.min(Duration::from_secs(60));
         let close = self.lifecycle.closing();
+        let mut stage_permit = Some(permit);
+        let mut sleep_holds = None;
         let mut outcome = SaveOutcome {
             status: CutStatus::Refused,
             identity: None,
+            checkpoint: None,
+            publication: None,
             staged: false,
             blockers: Vec::new(),
             preparation: None,
@@ -60,7 +672,11 @@ impl Session {
                 return Err(vec!["no storage adapter was supplied".into()]);
             }
             if let Some(mut preparation) = options.preparation {
-                preparation.kind = crate::harness::PreparationKind::Save;
+                preparation.kind = if sleep {
+                    crate::harness::PreparationKind::Sleep
+                } else {
+                    crate::harness::PreparationKind::Save
+                };
                 preparation.deadline = end.saturating_duration_since(tokio::time::Instant::now());
                 match self.prepare(preparation).await {
                     Fact::Present(prepared) => {
@@ -419,6 +1035,12 @@ impl Session {
                 uncertainty: Vec::new(),
             };
             let package = crate::harness::Package::new(manifest, histories, captured.files);
+            outcome.checkpoint = Some(crate::harness::Checkpoint::for_package(
+                self.id.clone(),
+                number,
+                None,
+                &package,
+            ));
             outcome.identity = Some(identity.clone());
             // The allocation has no mutable accessor, shared file or writable staging path.
             let stored = self
@@ -438,9 +1060,6 @@ impl Session {
             });
             stored.map_err(|why| vec![format!("storage stage failed: {why}")])?;
             outcome.staged = true;
-            *self.last_save.lock().unwrap_or_else(|e| e.into_inner()) = Some(serde_json::json!({
-                "identity": identity, "sequence": sequence, "degraded": !uncontrolled.is_empty()
-            }));
             self.lifecycle
                 .events()
                 .emit(Payload::ContinuationCutStaged {
@@ -464,9 +1083,13 @@ impl Session {
                         writers: uncontrolled.clone(),
                     });
             }
-            let release_failures = holds.release().await;
-            if !release_failures.is_empty() {
-                return Err(release_failures);
+            if sleep {
+                sleep_holds = Some(holds);
+            } else {
+                let release_failures = holds.release().await;
+                if !release_failures.is_empty() {
+                    return Err(release_failures);
+                }
             }
             Ok(uncontrolled)
         };
@@ -529,7 +1152,74 @@ impl Session {
                 incomplete: true,
             });
         }
-        outcome
+        if options.cadence {
+            *self.cadence_last.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(serde_json::json!({
+                    "checkpoint": outcome.checkpoint,
+                    "status": outcome.status,
+                    "blockers": outcome.blockers,
+                    "delayed": false,
+                }));
+        }
+        if !sleep
+            && matches!(outcome.status, CutStatus::Staged | CutStatus::Degraded)
+            && let Some(checkpoint) = outcome.checkpoint.clone()
+        {
+            let (send, receiver) = tokio::sync::watch::channel(None);
+            outcome.publication = Some(crate::harness::PublicationHandle {
+                receiver,
+                checkpoint: checkpoint.clone(),
+            });
+            self.register_publication(
+                checkpoint.clone(),
+                outcome.publication.as_ref().unwrap().clone(),
+            );
+            let storage = self.storage.clone();
+            let events = self.lifecycle.events().clone();
+            let last_save = Arc::clone(&self.last_save);
+            let committed = Arc::clone(&self.committed);
+            let cadence = options.cadence.then(|| Arc::clone(&self.cadence_last));
+            let slots = Arc::clone(&self.publish_slots);
+            let held = stage_permit.take().expect("staged package owns its slot");
+            let task = tokio::spawn(async move {
+                let _held = held;
+                let result = match tokio::time::timeout_at(end, slots.acquire_owned()).await {
+                    Ok(Ok(permit)) => {
+                        let remaining = end.saturating_duration_since(tokio::time::Instant::now());
+                        let answer = publish_staged(
+                            storage, events, last_save, committed, checkpoint, remaining,
+                        )
+                        .await;
+                        drop(permit);
+                        answer
+                    }
+                    _ => crate::harness::PublicationOutcome::Failed {
+                        checkpoint,
+                        cause: "publication capacity deadline passed".into(),
+                    },
+                };
+                if let Some(last) = cadence {
+                    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(last) = last.as_mut() {
+                        let identity = match &result {
+                            crate::harness::PublicationOutcome::Committed { checkpoint }
+                            | crate::harness::PublicationOutcome::Failed { checkpoint, .. }
+                            | crate::harness::PublicationOutcome::Uncertain {
+                                checkpoint, ..
+                            } => checkpoint,
+                        };
+                        if last["checkpoint"]["digest"] == identity.digest {
+                            last["publication"] = serde_json::json!(&result);
+                        }
+                    }
+                }
+                let _ = send.send(Some(result));
+            });
+            let mut pending = self.publications.lock().unwrap_or_else(|e| e.into_inner());
+            pending.retain(|task| !task.is_finished());
+            pending.push(task);
+        }
+        (outcome, sleep_holds)
     }
 
     async fn capture_selected(
@@ -615,7 +1305,7 @@ impl Session {
         writers
     }
 
-    fn open_cut_work(&self) -> Vec<String> {
+    pub(crate) fn open_cut_work(&self) -> Vec<String> {
         let _admission = self.lifecycle.cut_admission();
         self.open_cut_work_guarded()
     }
@@ -649,7 +1339,7 @@ impl Session {
         blockers
     }
 
-    fn cut_deadline_blockers(&self) -> Vec<String> {
+    pub(super) fn cut_deadline_blockers(&self) -> Vec<String> {
         let mut blockers = vec!["the save deadline passed".into()];
         blockers.extend(
             self.lifecycle
@@ -685,7 +1375,7 @@ impl Session {
 
 /// Holds release on all exits, including a dropped future. MCP resumes may need I/O, which is
 /// owned by a cleanup task; abandoning a cut releases rounds without cancelling external control.
-struct SaveHolds {
+pub(super) struct SaveHolds {
     relays: Vec<(Relay, u64)>,
     cuts: Vec<crate::harness::mcp::CutLease>,
     loops: Vec<crate::python::host::TaskHold>,
@@ -706,7 +1396,7 @@ impl SaveHolds {
         })
     }
 
-    async fn release(&mut self) -> Vec<String> {
+    pub(super) async fn release(&mut self) -> Vec<String> {
         let mut failures = Vec::new();
         // Leave the name registered until its resume finishes. Dropping this future while a
         // control step runs must not lose the remaining services or their cleanup obligation.
@@ -863,6 +1553,1122 @@ fn changed_entries(
             .map(|path| format!("uncontrolled writer removed {}", path.display())),
     );
     changed
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use crate::harness::{CutStatus, DEFAULT_DRAIN, PublicationOutcome, SaveOptions, Storage};
+    use crate::python::testing::within;
+
+    #[derive(Default)]
+    struct RefusingStorage(crate::harness::cut::MemoryStorage);
+    impl Storage for RefusingStorage {
+        fn stage<'a>(
+            &'a self,
+            id: &'a str,
+            package: crate::harness::Package,
+        ) -> crate::harness::StorageFuture<'a, ()> {
+            self.0.stage(id, package)
+        }
+        fn read<'a>(
+            &'a self,
+            id: &'a str,
+        ) -> crate::harness::StorageFuture<'a, Option<crate::harness::Package>> {
+            self.0.read(id)
+        }
+        fn publish<'a>(
+            &'a self,
+            _checkpoint: &'a crate::harness::Checkpoint,
+            _package: crate::harness::Package,
+        ) -> crate::harness::StorageFuture<'a, crate::harness::PublishAnswer> {
+            Box::pin(async { Ok(crate::harness::PublishAnswer::Refused) })
+        }
+    }
+
+    #[tokio::test]
+    async fn adapter_refusal_is_a_failed_save_with_the_staged_package_retained() {
+        let storage = Arc::new(RefusingStorage::default());
+        let session = within(
+            SessionBuilder::new(Config::default(), None, None)
+                .no_primary()
+                .storage(storage.clone())
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let cut = session
+            .save(SaveOptions {
+                preparation: None,
+                ..Default::default()
+            })
+            .await;
+        assert!(cut.staged);
+        let identity = cut.identity.unwrap();
+        let mut publication = cut.publication.unwrap();
+        assert!(matches!(publication.outcome().await,
+            PublicationOutcome::Failed { cause, .. } if cause.contains("storage refused")));
+        assert!(storage.read(&identity).await.unwrap().is_some());
+        assert!(session.last_save.lock().unwrap().is_none());
+        within(session.shutdown(DEFAULT_DRAIN)).await;
+    }
+
+    struct FaultStorage {
+        inner: crate::harness::cut::MemoryStorage,
+        lose_ack: bool,
+        fixed: std::sync::atomic::AtomicBool,
+    }
+    impl crate::harness::Storage for FaultStorage {
+        fn stage<'a>(
+            &'a self,
+            id: &'a str,
+            package: crate::harness::Package,
+        ) -> crate::harness::StorageFuture<'a, ()> {
+            self.inner.stage(id, package)
+        }
+        fn read<'a>(
+            &'a self,
+            id: &'a str,
+        ) -> crate::harness::StorageFuture<'a, Option<crate::harness::Package>> {
+            self.inner.read(id)
+        }
+        fn publish<'a>(
+            &'a self,
+            checkpoint: &'a crate::harness::Checkpoint,
+            package: crate::harness::Package,
+        ) -> crate::harness::StorageFuture<'a, crate::harness::PublishAnswer> {
+            Box::pin(async move {
+                if self.fixed.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.inner.publish(checkpoint, package).await
+                } else if self.lose_ack {
+                    self.inner.publish(checkpoint, package).await?;
+                    Err("the acknowledgement was lost".into())
+                } else {
+                    Ok(crate::harness::PublishAnswer::Failed {
+                        cause: "adapter refused the write".into(),
+                    })
+                }
+            })
+        }
+        fn acknowledged<'a>(
+            &'a self,
+            checkpoint: &'a crate::harness::Checkpoint,
+        ) -> crate::harness::StorageFuture<'a, bool> {
+            self.inner.acknowledged(checkpoint)
+        }
+    }
+
+    struct WaitingStorage {
+        inner: crate::harness::cut::MemoryStorage,
+        started: tokio::sync::Semaphore,
+        release: tokio::sync::Semaphore,
+    }
+    impl Storage for WaitingStorage {
+        fn stage<'a>(
+            &'a self,
+            id: &'a str,
+            package: crate::harness::Package,
+        ) -> crate::harness::StorageFuture<'a, ()> {
+            self.inner.stage(id, package)
+        }
+        fn read<'a>(
+            &'a self,
+            id: &'a str,
+        ) -> crate::harness::StorageFuture<'a, Option<crate::harness::Package>> {
+            self.inner.read(id)
+        }
+        fn publish<'a>(
+            &'a self,
+            checkpoint: &'a crate::harness::Checkpoint,
+            package: crate::harness::Package,
+        ) -> crate::harness::StorageFuture<'a, crate::harness::PublishAnswer> {
+            Box::pin(async move {
+                self.started.add_permits(1);
+                self.release
+                    .acquire()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .forget();
+                self.inner.publish(checkpoint, package).await
+            })
+        }
+        fn acknowledged<'a>(
+            &'a self,
+            checkpoint: &'a crate::harness::Checkpoint,
+        ) -> crate::harness::StorageFuture<'a, bool> {
+            self.inner.acknowledged(checkpoint)
+        }
+    }
+    impl WaitingStorage {
+        fn new() -> Self {
+            Self {
+                inner: Default::default(),
+                started: tokio::sync::Semaphore::new(0),
+                release: tokio::sync::Semaphore::new(0),
+            }
+        }
+        async fn wait_started(&self) {
+            self.started.acquire().await.unwrap().forget();
+        }
+    }
+
+    struct LostAnswerStorage {
+        inner: Arc<crate::harness::cut::MemoryStorage>,
+        started: Arc<tokio::sync::Semaphore>,
+        release: Arc<tokio::sync::Semaphore>,
+    }
+    impl Storage for LostAnswerStorage {
+        fn stage<'a>(
+            &'a self,
+            id: &'a str,
+            package: crate::harness::Package,
+        ) -> crate::harness::StorageFuture<'a, ()> {
+            self.inner.stage(id, package)
+        }
+        fn read<'a>(
+            &'a self,
+            id: &'a str,
+        ) -> crate::harness::StorageFuture<'a, Option<crate::harness::Package>> {
+            self.inner.read(id)
+        }
+        fn publish<'a>(
+            &'a self,
+            checkpoint: &'a crate::harness::Checkpoint,
+            package: crate::harness::Package,
+        ) -> crate::harness::StorageFuture<'a, crate::harness::PublishAnswer> {
+            let inner = Arc::clone(&self.inner);
+            let release = Arc::clone(&self.release);
+            let started = Arc::clone(&self.started);
+            let checkpoint = checkpoint.clone();
+            Box::pin(async move {
+                tokio::spawn(async move {
+                    started.add_permits(1);
+                    release.acquire().await.unwrap().forget();
+                    let _ = inner.publish(&checkpoint, package).await;
+                });
+                std::future::pending().await
+            })
+        }
+        fn acknowledged<'a>(
+            &'a self,
+            checkpoint: &'a crate::harness::Checkpoint,
+        ) -> crate::harness::StorageFuture<'a, bool> {
+            self.inner.acknowledged(checkpoint)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_publication_is_uncertain_until_the_backend_acknowledges_by_identity() {
+        let storage = Arc::new(LostAnswerStorage {
+            inner: Arc::new(Default::default()),
+            started: Arc::new(tokio::sync::Semaphore::new(0)),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+        });
+        let session = within(
+            SessionBuilder::new(Config::default(), None, None)
+                .no_primary()
+                .storage(storage.clone())
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let options = SaveOptions {
+            preparation: None,
+            deadline: Duration::from_secs(1),
+            barrier: Duration::from_millis(10),
+            ..SaveOptions::default()
+        };
+        let saved = session.save(options).await;
+        let checkpoint = saved.checkpoint.unwrap();
+        let mut publication = saved.publication.unwrap();
+        within(storage.started.acquire()).await.unwrap().forget();
+        assert!(matches!(
+            within(publication.outcome()).await,
+            PublicationOutcome::Uncertain { .. }
+        ));
+        assert!(!session.acknowledged_checkpoint(&checkpoint).await.unwrap());
+        storage.release.add_permits(1);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if session.acknowledged_checkpoint(&checkpoint).await.unwrap() {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            session.last_save.lock().unwrap().as_ref().unwrap()["checkpoint"]["digest"],
+            checkpoint.digest
+        );
+        within(session.shutdown(DEFAULT_DRAIN)).await;
+    }
+
+    #[tokio::test]
+    async fn a_publication_that_times_out_after_close_remains_in_the_report() {
+        let storage = Arc::new(LostAnswerStorage {
+            inner: Arc::new(Default::default()),
+            started: Arc::new(tokio::sync::Semaphore::new(0)),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+        });
+        let session = within(
+            SessionBuilder::new(Config::default(), None, None)
+                .no_primary()
+                .storage(storage.clone())
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let saved = session
+            .save(SaveOptions {
+                preparation: None,
+                deadline: Duration::from_secs(1),
+                barrier: Duration::from_millis(10),
+                ..Default::default()
+            })
+            .await;
+        let checkpoint = saved.checkpoint.unwrap();
+        let mut publication = saved.publication.unwrap();
+        within(storage.started.acquire()).await.unwrap().forget();
+        session.close_admission();
+        assert!(matches!(
+            publication.outcome().await,
+            PublicationOutcome::Uncertain { .. }
+        ));
+        let report = within(session.shutdown(DEFAULT_DRAIN)).await;
+        assert!(matches!(report.publications.as_slice(),
+            [PublicationOutcome::Uncertain { checkpoint: id, .. }] if id == &checkpoint));
+        assert_eq!(
+            report.verdict(),
+            crate::harness::Verdict::StoppedWithUnknown
+        );
+        assert!(
+            storage
+                .read(&format!("{}-{}", checkpoint.session, checkpoint.sequence))
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn close_reports_a_pending_publication_uncertain_and_keeps_the_package() {
+        let storage = Arc::new(LostAnswerStorage {
+            inner: Arc::new(Default::default()),
+            started: Arc::new(tokio::sync::Semaphore::new(0)),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+        });
+        let mut builder = SessionBuilder::new(Config::default(), None, None)
+            .no_primary()
+            .storage(storage.clone());
+        let mut events = builder.subscribe();
+        let session = within(builder.start_on_host()).await.unwrap();
+        let saved = session
+            .save(SaveOptions {
+                preparation: None,
+                deadline: Duration::from_secs(30),
+                barrier: Duration::from_millis(10),
+                ..Default::default()
+            })
+            .await;
+        let checkpoint = saved.checkpoint.unwrap();
+        let mut publication = saved.publication.unwrap();
+        within(storage.started.acquire()).await.unwrap().forget();
+        let report = within(session.shutdown(Duration::from_millis(50))).await;
+        assert!(matches!(report.publications.as_slice(),
+            [PublicationOutcome::Uncertain { checkpoint: id, .. }] if id == &checkpoint));
+        assert!(matches!(publication.outcome().await,
+            PublicationOutcome::Uncertain { checkpoint: id, .. } if id == checkpoint));
+        assert!(
+            storage
+                .read(&format!("{}-{}", checkpoint.session, checkpoint.sequence))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(report.continuation.is_none());
+        assert_eq!(
+            report.verdict(),
+            crate::harness::Verdict::StoppedWithUnknown
+        );
+        let mut reported = None;
+        while let Ok(crate::harness::event::Received::Event(event)) = events.try_recv() {
+            if let Payload::SessionReport { publications, .. } = &event.payload {
+                reported = Some(serde_json::to_value(publications).unwrap());
+            }
+        }
+        assert_eq!(
+            reported.unwrap(),
+            serde_json::to_value(&report.publications).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn sleep_keeps_admission_paused_until_the_adapter_acknowledges() {
+        let storage = Arc::new(WaitingStorage::new());
+        let session = within(
+            SessionBuilder::new(Config::default(), None, None)
+                .no_primary()
+                .storage(storage.clone())
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let lifecycle = Arc::clone(&session.lifecycle);
+        let interpreter = session.interpreter.clone();
+        let sleeping = tokio::spawn(async move {
+            session
+                .sleep(SaveOptions {
+                    preparation: None,
+                    ..SaveOptions::default()
+                })
+                .await
+        });
+        within(storage.wait_started()).await;
+        assert!(lifecycle.paused());
+        assert!(lifecycle.closed().is_none());
+        assert!(matches!(
+            lifecycle.open_round("primary"),
+            Err(crate::agent::AgentError::Paused)
+        ));
+        let mut queued = interpreter
+            .submit("print('must not run while sleeping')")
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), queued.outcome())
+                .await
+                .is_err(),
+            "submission ran while sleep was paused"
+        );
+        storage.release.add_permits(1);
+        let result = within(sleeping).await.unwrap();
+        let super::SleepOutcome::Stopped { report, .. } = result else {
+            panic!("sleep did not stop after acknowledgement");
+        };
+        assert!(matches!(report.stopped, crate::harness::Stopped::Proven));
+    }
+
+    #[tokio::test]
+    async fn sleep_waits_for_a_publishing_save_and_takes_a_later_cut() {
+        let storage = Arc::new(WaitingStorage::new());
+        let session = within(
+            SessionBuilder::new(Config::default(), None, None)
+                .no_primary()
+                .storage(storage.clone())
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let options = SaveOptions {
+            preparation: None,
+            ..SaveOptions::default()
+        };
+        let first = session.save(options.clone()).await;
+        storage.wait_started().await;
+        let lifecycle = Arc::clone(&session.lifecycle);
+        let sleeping = tokio::spawn(async move { session.sleep(options).await });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !lifecycle.paused() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !sleeping.is_finished(),
+            "sleep stopped before the earlier save answered"
+        );
+        storage.release.add_permits(1);
+        let _ = first.publication.unwrap().outcome().await;
+        storage.wait_started().await;
+        storage.release.add_permits(1);
+        let result = within(sleeping).await.unwrap();
+        let super::SleepOutcome::Stopped {
+            checkpoint, report, ..
+        } = result
+        else {
+            panic!("later sleep was not committed");
+        };
+        assert_eq!(checkpoint.sequence, 2);
+        assert_eq!(report.continuation.as_ref().unwrap().checkpoint, checkpoint);
+    }
+
+    #[tokio::test]
+    async fn capacity_wait_obeys_the_third_saves_deadline_and_cancellation() {
+        let storage = Arc::new(WaitingStorage::new());
+        let session = Arc::new(
+            within(
+                SessionBuilder::new(Config::default(), None, None)
+                    .no_primary()
+                    .storage(storage.clone())
+                    .start_on_host(),
+            )
+            .await
+            .unwrap(),
+        );
+        let options = SaveOptions {
+            preparation: None,
+            ..Default::default()
+        };
+        let first = session.save(options.clone()).await;
+        storage.wait_started().await;
+        let second = session.save(options.clone()).await;
+        let timed = session.save(SaveOptions {
+            preparation: None,
+            deadline: Duration::from_millis(50),
+            ..Default::default()
+        });
+        let timed = within(timed).await;
+        assert_eq!(
+            timed.status,
+            crate::harness::CutStatus::Refused,
+            "{timed:?}"
+        );
+        assert!(
+            timed
+                .blockers
+                .iter()
+                .any(|why| why.contains("staging capacity"))
+        );
+        let sleep = session
+            .prepare_sleep(SaveOptions {
+                preparation: None,
+                deadline: Duration::from_millis(50),
+                ..Default::default()
+            })
+            .await;
+        let super::SleepPreparation::NotStaged { cut } = sleep else {
+            panic!("sleep must honor capacity deadline before staging");
+        };
+        assert_eq!(cut.status, crate::harness::CutStatus::Refused, "{cut:?}");
+        assert!(!session.lifecycle.paused());
+        let cancelled = SaveOptions {
+            preparation: None,
+            ..Default::default()
+        };
+        let token = cancelled.cancellation.clone();
+        let running = {
+            let session = Arc::clone(&session);
+            tokio::spawn(async move { session.save(cancelled).await })
+        };
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        token.cancel();
+        let cancelled = within(running).await.unwrap();
+        assert_eq!(cancelled.status, crate::harness::CutStatus::Cancelled);
+        assert_eq!(
+            session
+                .save_sequence
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        storage.release.add_permits(2);
+        let mut a = first.publication.unwrap();
+        let mut b = second.publication.unwrap();
+        let _ = within(a.outcome()).await;
+        let _ = within(b.outcome()).await;
+        let session = Arc::try_unwrap(session).ok().unwrap();
+        within(session.shutdown(DEFAULT_DRAIN)).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_sleep_after_staging_keeps_the_session_paused_and_the_package() {
+        let storage = Arc::new(WaitingStorage::new());
+        let session = within(
+            SessionBuilder::new(Config::default(), None, None)
+                .no_primary()
+                .storage(storage.clone())
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let options = SaveOptions {
+            preparation: None,
+            ..Default::default()
+        };
+        let token = options.cancellation.clone();
+        let sleeping = tokio::spawn(async move { session.sleep(options).await });
+        storage.wait_started().await;
+        token.cancel();
+        let result = within(sleeping).await.unwrap();
+        let super::SleepOutcome::Paused {
+            session,
+            publication,
+        } = result
+        else {
+            panic!("cancelling after staging must not close admission");
+        };
+        assert!(
+            matches!(publication, PublicationOutcome::Uncertain { cause, .. }
+            if cause.contains("cancelled"))
+        );
+        assert!(session.session().lifecycle.paused());
+        let checkpoint = session.cut().checkpoint.as_ref().unwrap();
+        assert!(
+            storage
+                .read(&format!("{}-{}", checkpoint.session, checkpoint.sequence))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        storage.release.add_permits(1);
+        let (session, failures) = (*session).continue_session().await;
+        assert!(failures.is_empty());
+        within(session.shutdown(DEFAULT_DRAIN)).await;
+    }
+
+    #[tokio::test]
+    async fn a_second_save_stages_during_publication_but_a_third_waits_for_capacity() {
+        let storage = Arc::new(WaitingStorage::new());
+        let session = Arc::new(
+            within(
+                SessionBuilder::new(Config::default(), None, None)
+                    .no_primary()
+                    .storage(storage.clone())
+                    .start_on_host(),
+            )
+            .await
+            .unwrap(),
+        );
+        let options = SaveOptions {
+            preparation: None,
+            ..SaveOptions::default()
+        };
+        let first = session.save(options.clone()).await;
+        storage.wait_started().await;
+        let (second, other) =
+            tokio::join!(session.save(options.clone()), session.save(options.clone()));
+        assert_eq!(second.checkpoint, other.checkpoint);
+        assert_ne!(first.checkpoint, second.checkpoint);
+        let more = Arc::clone(&session);
+        let third = tokio::spawn(async move { more.save(options).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            session
+                .save_sequence
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        storage.release.add_permits(1);
+        assert!(matches!(
+            first.publication.unwrap().outcome().await,
+            PublicationOutcome::Committed { .. }
+        ));
+        let third = within(third).await.unwrap();
+        assert_eq!(third.checkpoint.as_ref().unwrap().sequence, 3);
+        storage.release.add_permits(2);
+        let mut second_pub = second.publication.unwrap();
+        let mut third_pub = third.publication.unwrap();
+        let _ = within(second_pub.outcome()).await;
+        let _ = within(third_pub.outcome()).await;
+        let session = Arc::try_unwrap(session).ok().unwrap();
+        within(session.shutdown(DEFAULT_DRAIN)).await;
+    }
+
+    #[tokio::test]
+    async fn definite_failure_keeps_the_staged_package_and_lost_ack_is_resolvable() {
+        for lose_ack in [false, true] {
+            let storage = Arc::new(FaultStorage {
+                inner: crate::harness::cut::MemoryStorage::default(),
+                lose_ack,
+                fixed: std::sync::atomic::AtomicBool::new(false),
+            });
+            let session = within(
+                SessionBuilder::new(Config::default(), None, None)
+                    .no_primary()
+                    .storage(storage.clone())
+                    .start_on_host(),
+            )
+            .await
+            .unwrap();
+            let cut = within(session.save(SaveOptions {
+                preparation: None,
+                ..SaveOptions::default()
+            }))
+            .await;
+            let checkpoint = cut.checkpoint.unwrap();
+            let mut publication = cut.publication.unwrap();
+            if lose_ack {
+                assert!(matches!(
+                    publication.outcome().await,
+                    PublicationOutcome::Uncertain { .. }
+                ));
+                assert!(session.acknowledged_checkpoint(&checkpoint).await.unwrap());
+            } else {
+                assert!(matches!(publication.outcome().await,
+                    PublicationOutcome::Failed { cause, .. } if cause.contains("refused")));
+                assert!(!session.acknowledged_checkpoint(&checkpoint).await.unwrap());
+                assert!(session.last_save.lock().unwrap().is_none());
+            }
+            assert!(
+                storage
+                    .read(&format!("{}-{}", checkpoint.session, checkpoint.sequence))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            within(session.shutdown(DEFAULT_DRAIN)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_sleep_reopens_without_claiming_a_rollback() {
+        let storage = Arc::new(crate::harness::cut::MemoryStorage::default());
+        let session = within(
+            SessionBuilder::new(Config::default(), None, None)
+                .no_primary()
+                .storage(storage)
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let options = SaveOptions {
+            preparation: None,
+            ..SaveOptions::default()
+        };
+        options.cancellation.cancel();
+        let result = within(session.sleep(options)).await;
+        let super::SleepOutcome::NotStaged { session, cut } = result else {
+            panic!("cancelled sleep must return its session");
+        };
+        assert_eq!(cut.status, CutStatus::Cancelled, "{cut:?}");
+        assert!(
+            cut.effects.is_some(),
+            "cancellation must explain observed effects"
+        );
+        assert!(!session.lifecycle.paused());
+        within((*session).shutdown(DEFAULT_DRAIN)).await;
+    }
+
+    #[tokio::test]
+    async fn sleep_only_stops_after_acknowledged_publication() {
+        let storage = Arc::new(crate::harness::cut::MemoryStorage::default());
+        let session = within(
+            SessionBuilder::new(Config::default(), None, None)
+                .no_primary()
+                .storage(storage)
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let result = within(session.sleep(SaveOptions {
+            preparation: None,
+            ..SaveOptions::default()
+        }))
+        .await;
+        let super::SleepOutcome::Stopped {
+            checkpoint,
+            publication,
+            report,
+        } = result
+        else {
+            panic!("sleep did not stop after an acknowledged save");
+        };
+        assert!(matches!(publication, PublicationOutcome::Committed { .. }));
+        assert!(matches!(report.stopped, crate::harness::Stopped::Proven));
+        assert_eq!(report.continuation.unwrap().checkpoint, checkpoint);
+    }
+
+    #[tokio::test]
+    async fn forcing_a_stop_after_failed_sleep_names_the_older_save() {
+        let storage = Arc::new(FaultStorage {
+            inner: crate::harness::cut::MemoryStorage::default(),
+            lose_ack: false,
+            fixed: std::sync::atomic::AtomicBool::new(true),
+        });
+        let session = within(
+            SessionBuilder::new(Config::default(), None, None)
+                .no_primary()
+                .storage(storage.clone())
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let options = SaveOptions {
+            preparation: None,
+            ..SaveOptions::default()
+        };
+        let first = session.save(options.clone()).await;
+        let previous = first.checkpoint.unwrap();
+        let mut publication = first.publication.unwrap();
+        assert!(matches!(
+            publication.outcome().await,
+            PublicationOutcome::Committed { .. }
+        ));
+        storage
+            .fixed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let failed = within(session.sleep(options)).await;
+        let super::SleepOutcome::Paused {
+            session,
+            publication,
+        } = failed
+        else {
+            panic!("sleep must wait for publication before stopping");
+        };
+        assert!(matches!(publication, PublicationOutcome::Failed { .. }));
+        let report = within((*session).stop(DEFAULT_DRAIN)).await;
+        assert_eq!(report.continuation.as_ref().unwrap().checkpoint, previous);
+        assert!(
+            report
+                .continuation
+                .as_ref()
+                .unwrap()
+                .open_work
+                .iter()
+                .any(|work| work.contains("sleep publication unacknowledged"))
+        );
+        assert!(matches!(report.stopped, crate::harness::Stopped::Proven));
+    }
+
+    #[tokio::test]
+    async fn failed_sleep_keeps_the_pause_until_the_owner_continues() {
+        let storage = Arc::new(FaultStorage {
+            inner: crate::harness::cut::MemoryStorage::default(),
+            lose_ack: false,
+            fixed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let session = within(
+            SessionBuilder::new(Config::default(), None, None)
+                .no_primary()
+                .storage(storage.clone())
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let result = within(session.sleep(SaveOptions {
+            preparation: None,
+            ..SaveOptions::default()
+        }))
+        .await;
+        let super::SleepOutcome::Paused {
+            session,
+            publication,
+        } = result
+        else {
+            panic!("a failed publication must leave a paused session");
+        };
+        assert!(matches!(publication, PublicationOutcome::Failed { .. }));
+        assert!(session.session().lifecycle.paused());
+        storage
+            .fixed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (session, failures) = (*session).continue_session().await;
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(!session.lifecycle.paused());
+        let second = session
+            .save(SaveOptions {
+                preparation: None,
+                ..SaveOptions::default()
+            })
+            .await;
+        let mut publication = second.publication.unwrap();
+        assert!(matches!(
+            publication.outcome().await,
+            PublicationOutcome::Committed { .. }
+        ));
+        within(session.shutdown(DEFAULT_DRAIN)).await;
+    }
+
+    /// A save retried after a failed sleep releases the sleep's holds within its own
+    /// signals and deadline. Cancelled before the release began, or out of time while a thaw
+    /// runs, it answers at once and the session stays paused with the holds kept; a later
+    /// retry finishes the release and saves.
+    #[tokio::test]
+    async fn a_retry_after_a_failed_sleep_bounds_the_release_of_its_holds() {
+        use crate::harness::execution_hold::{Controlled, ExecutionHold};
+        let storage = Arc::new(FaultStorage {
+            inner: crate::harness::cut::MemoryStorage::default(),
+            lose_ack: false,
+            fixed: std::sync::atomic::AtomicBool::new(false),
+        });
+        let session = within(
+            SessionBuilder::new(Config::default(), None, None)
+                .no_primary()
+                .storage(storage.clone())
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let options = SaveOptions {
+            preparation: None,
+            ..SaveOptions::default()
+        };
+        let super::SleepPreparation::Paused { .. } =
+            within(session.prepare_sleep(options.clone())).await
+        else {
+            panic!("a failed publication must leave the sleep paused");
+        };
+        // The sleep's holds gain an execution hold whose thaw waits for the test.
+        let control = Arc::new(Controlled::default());
+        control.pause.notify_one();
+        {
+            let mut guard = session.sleep_guard.lock().await;
+            let holds = guard.as_mut().expect("the failed sleep kept its holds");
+            within(ExecutionHold::controlled(control.clone(), |hold| {
+                holds.execution = Some(hold)
+            }))
+            .await
+            .unwrap();
+        }
+        let cancelled = SaveOptions {
+            preparation: None,
+            ..SaveOptions::default()
+        };
+        cancelled.cancellation.cancel();
+        let outcome = within(session.save(cancelled)).await;
+        assert_eq!(outcome.status, CutStatus::Cancelled, "{outcome:?}");
+        assert!(session.lifecycle.paused(), "a cancelled retry reopened");
+        let outcome = within(session.save(SaveOptions {
+            preparation: None,
+            deadline: Duration::from_millis(50),
+            ..SaveOptions::default()
+        }))
+        .await;
+        assert_eq!(outcome.status, CutStatus::Refused, "{outcome:?}");
+        within(control.thawing.notified()).await;
+        assert!(session.lifecycle.paused(), "a timed-out retry reopened");
+        assert!(
+            session.sleep_guard.lock().await.is_some(),
+            "an interrupted retry dropped the sleep's holds"
+        );
+        control.thaw.notify_one();
+        storage
+            .fixed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let saved = within(session.save(options)).await;
+        assert!(saved.staged, "{saved:?}");
+        assert!(matches!(
+            within(saved.publication.unwrap().outcome()).await,
+            PublicationOutcome::Committed { .. }
+        ));
+        within(session.shutdown(DEFAULT_DRAIN)).await;
+    }
+
+    /// The close's closers run before its signal wakes anything, so a publication only the
+    /// close settles -- a sleep waiting for its answer -- is still unsettled when the session
+    /// records what was publishing at the close.
+    #[tokio::test]
+    async fn closers_record_the_close_before_its_signal_wakes_anything() {
+        let session = within(
+            SessionBuilder::new(Config::default(), None, None)
+                .no_primary()
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let signal = session.lifecycle.closing();
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let record = Arc::clone(&seen);
+        session.lifecycle.on_close(Arc::new(move |_| {
+            *record.lock().unwrap() = Some(signal.is_cancelled());
+        }));
+        session.close_admission();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some(false),
+            "the close signal fired before the closers ran"
+        );
+        assert!(session.lifecycle.closing().is_cancelled());
+        within(session.shutdown(DEFAULT_DRAIN)).await;
+    }
+
+    /// A save left publishing with no answer, staged and unanswered through the close.
+    async fn unanswered_publication() -> (Session, Arc<WaitingStorage>, crate::harness::Checkpoint)
+    {
+        let storage = Arc::new(WaitingStorage::new());
+        let session = within(
+            SessionBuilder::new(Config::default(), None, None)
+                .no_primary()
+                .storage(storage.clone())
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let saved = session
+            .save(SaveOptions {
+                preparation: None,
+                ..SaveOptions::default()
+            })
+            .await;
+        within(storage.wait_started()).await;
+        (session, storage, saved.checkpoint.unwrap())
+    }
+
+    /// A `Closer` on another thread wins the close and is still telling its closers -- the
+    /// one recording what was publishing is held up -- when shutdown reaches its own close.
+    /// Shutdown waits for that record: the unanswered publication is reported uncertain,
+    /// and the stop is not clean.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_waits_for_a_concurrent_close_to_record_what_was_publishing() {
+        let (session, _storage, checkpoint) = unanswered_publication().await;
+        let registry = Arc::clone(&session.publication_receivers);
+        let (locked, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _held = registry.lock().unwrap();
+            locked.send(()).unwrap();
+            let _ = released.recv();
+        });
+        held.recv().unwrap();
+        let closer = session.closer();
+        let closing = tokio::task::spawn_blocking(move || closer.close_admission());
+        within(async {
+            while session.lifecycle.closed().is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        let stopping = tokio::spawn(session.shutdown(Duration::from_millis(300)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        within(closing).await.unwrap();
+        let report = within(stopping).await.unwrap();
+        assert!(
+            matches!(&report.publications[..], [PublicationOutcome::Uncertain { checkpoint: c, .. }]
+                if *c == checkpoint),
+            "{:?}",
+            report.publications
+        );
+        assert_eq!(
+            report.verdict(),
+            crate::harness::Verdict::StoppedWithUnknown
+        );
+    }
+
+    /// A close whose closers are never all told within the drain's time does not hold up
+    /// shutdown, and what it reports errs toward uncertainty: every publication not known
+    /// committed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_reports_conservatively_when_a_concurrent_close_never_finishes() {
+        let (session, _storage, checkpoint) = unanswered_publication().await;
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        session.lifecycle.on_close(Arc::new(move |_| {
+            let _ = released.lock().unwrap().recv();
+        }));
+        let closer = session.closer();
+        let closing = tokio::task::spawn_blocking(move || closer.close_admission());
+        within(async {
+            while session.lifecycle.closed().is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        let report = within(session.shutdown(Duration::from_millis(300))).await;
+        release.send(()).unwrap();
+        within(closing).await.unwrap();
+        assert!(
+            matches!(&report.publications[..], [PublicationOutcome::Uncertain { checkpoint: c, .. }]
+                if *c == checkpoint),
+            "{:?}",
+            report.publications
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_saves_coalesce_the_staging_and_share_publication() {
+        let storage = Arc::new(crate::harness::cut::MemoryStorage::default());
+        let session = within(
+            SessionBuilder::new(Config::default(), None, None)
+                .no_primary()
+                .storage(storage)
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let options = SaveOptions {
+            preparation: None,
+            ..SaveOptions::default()
+        };
+        let (first, second, third) = tokio::join!(
+            session.save(options.clone()),
+            session.save(options.clone()),
+            session.save(options)
+        );
+        assert_eq!(first.status, CutStatus::Staged, "{first:?}");
+        assert_eq!(first.checkpoint, second.checkpoint);
+        assert_eq!(second.checkpoint, third.checkpoint);
+        let mut publication = third.publication.unwrap();
+        assert!(matches!(
+            publication.outcome().await,
+            PublicationOutcome::Committed { .. }
+        ));
+        within(session.shutdown(DEFAULT_DRAIN)).await;
+    }
+
+    #[tokio::test]
+    async fn the_shutdown_report_and_event_name_the_last_acknowledged_checkpoint() {
+        let storage = Arc::new(crate::harness::cut::MemoryStorage::default());
+        let mut builder = SessionBuilder::new(Config::default(), None, None)
+            .no_primary()
+            .storage(storage);
+        let mut events = builder.subscribe();
+        let session = within(builder.start_on_host()).await.unwrap();
+        let cut = within(session.save(SaveOptions {
+            preparation: None,
+            ..SaveOptions::default()
+        }))
+        .await;
+        let checkpoint = cut.checkpoint.unwrap();
+        let mut publication = cut.publication.unwrap();
+        assert!(matches!(
+            publication.outcome().await,
+            PublicationOutcome::Committed { .. }
+        ));
+        let report = within(session.shutdown(DEFAULT_DRAIN)).await;
+        let reliance = report.continuation.as_ref().unwrap();
+        assert_eq!(reliance.checkpoint, checkpoint);
+        assert_eq!(reliance.turns_since, 0);
+        assert!(reliance.changed_paths.is_empty());
+        let mut reported = None;
+        let mut acknowledged = false;
+        while let Ok(event) = events.try_recv() {
+            if let crate::harness::event::Received::Event(event) = event {
+                match &event.payload {
+                    Payload::SessionReport { continuation, .. } => reported = continuation.clone(),
+                    Payload::ContinuationPublished {
+                        checkpoint: identity,
+                        acknowledged: true,
+                    } if identity == &checkpoint => acknowledged = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            acknowledged,
+            "publication event must name the acknowledged checkpoint"
+        );
+        assert_eq!(reported.as_deref(), report.continuation.as_ref());
+    }
+
+    #[tokio::test]
+    async fn a_staged_cut_is_not_a_committed_save_until_the_adapter_acknowledges() {
+        let storage = Arc::new(crate::harness::cut::MemoryStorage::default());
+        let session = within(
+            SessionBuilder::new(Config::default(), None, None)
+                .no_primary()
+                .storage(storage)
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let cut = within(session.save(SaveOptions {
+            preparation: None,
+            ..SaveOptions::default()
+        }))
+        .await;
+        assert_eq!(cut.status, CutStatus::Staged, "{cut:?}");
+        let checkpoint = cut.checkpoint.unwrap();
+        let mut publication = cut.publication.expect("publication starts after staging");
+        assert!(matches!(
+            publication.outcome().await,
+            PublicationOutcome::Committed { .. }
+        ));
+        assert!(session.acknowledged_checkpoint(&checkpoint).await.unwrap());
+        assert_eq!(
+            session.last_save.lock().unwrap().as_ref().unwrap()["checkpoint"]["digest"],
+            checkpoint.digest
+        );
+        within(session.shutdown(DEFAULT_DRAIN)).await;
+    }
 }
 
 #[cfg(test)]

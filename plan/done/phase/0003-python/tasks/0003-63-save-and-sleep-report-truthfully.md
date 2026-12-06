@@ -170,3 +170,81 @@ Each is a mock-driven test unless it says otherwise.
 - `plan/phase/0003-python/embedding.md` -- "What stays the embedder's".
 - `crates/outrig/src/harness/report.rs`, `session.rs`; `crates/outrig-cli/src/cli/run_new.rs`,
   `crates/outrig-cli/src/session.rs`.
+
+## Decisions
+
+- A checkpoint's digest is BLAKE3 over the serialized immutable package, computed with a
+  streaming writer so designated files do not require a second large in-memory copy. Its
+  `session` and per-session `sequence` identify the staged package; `since` records the cut's
+  stream sequence. `resumed_from` carries the parent checkpoint, not an owner task ID.
+- `Storage::publish` returns `Acknowledged` only for durable publication, `Refused` for a
+  definite refusal, `Failed { cause }` for a definite failure, and an error for a missing or
+  ambiguous answer; `acknowledged` queries the exact checkpoint identity. Adapter refusal becomes
+  a public `Failed` outcome with its cause, not a sixth save outcome. A test backend tracks acknowledgements separately from its latest pointer:
+  a superseded checkpoint remains acknowledged, but a refused older checkpoint never becomes one.
+- Existing storage implementations retain the stage/read interface; without publication methods
+  their default implementation fails explicitly, rather than treating staging as an acknowledgement.
+- Saves share one staging operation while it is in progress. Two owned permits bound staged or
+  publishing packages; a separate permit serializes adapter publications while a newer cut can
+  stage. The result returned by `save` includes a future for the adapter's answer. A cancelled
+  staging owner drops the shared sender, which followers report as abandoned, not as staged.
+- The adapter has distinct definite `Failed` and unknown transport answers. The latter is
+  `Uncertain` and is resolved by `acknowledged(checkpoint)`, never by the event stream.
+- Rust `Session::sleep` consumes the session: a successful sleep returns a shutdown report;
+  publication failure returns a `PausedSession` owning the still-held pause, to be explicitly
+  continued (and retried) or force-stopped. This avoids reporting a stop while the ordinary
+  consuming `Session::shutdown` still owns resource cleanup.
+- A forced stop's `continuation` names only an adapter-acknowledged checkpoint. It counts
+  committed turns since capture, observes changed or unverifiable selected paths through pinned
+  mount descriptors, and names work open at admission close. It is a loss warning, not a claim
+  that an event or a staged package was durable.
+- The CLI's adapter writes `<session dir>/continuation/staging/<identity>/` and atomically
+  renames it to `<session dir>/continuation/<sequence>/`. An atomically replaced `latest.json`
+  is the monotonic pointer; exact-checkpoint files let a lost answer be queried after a later
+  save. The session directory's existing owner lock fences this local adapter.
+- CLI `/save` and `/sleep` reuse the standing selection (`preparation=None`) so a designated
+  file can be preserved without another model call. The Python owner instead offers the
+  optional preparation round, with `sleep` returning a shutdown report only after acknowledgement.
+- Automatic saves are off by default. The builder's `save_cadence(SaveCadence)` accepts positive
+  round and elapsed-time intervals; `[continuation]` supplies `rounds` and `minutes` to the CLI,
+  merged independently from global and repository config. The cadence reuses the standing
+  designation without another preparation round and records its last attempt and delay in the
+  assessment's `cadence` fact; `last_save` names only acknowledged publication. Time-based saves
+  are checked on completed rounds, not while a session with no rounds remains idle.
+- A CLI session directory overlapping an agent-mounted host path refuses staging: an agent able
+  to rewrite `continuation/` could otherwise erase the only acknowledged checkpoint. The
+  follow-up in `plan/next/` evaluates safe support for that layout without silent data loss.
+- `ShutdownReport.publications` and `session.report.publications` list the saves that were publishing
+  when admission closed. They wait through the drain deadline, then name an unanswered one
+  `Uncertain` with its checkpoint identity while leaving staged bytes recoverable. This is
+  separate from `continuation`, which names only the last acknowledged save. An uncertain
+  publication makes a proven stop's verdict `StoppedWithUnknown`.
+- Admission close snapshots the identities of publications still pending then, including a
+  sleep's. `shutdown` retains those identities even if an answer or timeout arrives before the
+  report is built; it keeps servicing owner storage replies through the drain.
+- The save and sleep deadline starts before staging capacity is acquired and bounds later cut
+  and publication work. Cancellation after sleep staging preserves the pause and reports an
+  uncertain publication rather than treating cancellation as a remote rollback.
+- CLI placement comparisons canonicalize both the created session directory and every mount;
+  resolution failures refuse startup rather than fall back to spellings that may alias.
+  Shutdown file verification runs off the executor within its deadline, stops on a size mismatch
+  and distinguishes changed bytes from paths that could not be verified.
+- Admission's closers run before the close signal fires. The close-time publication snapshot
+  therefore sees a sleep's publication unsettled even when the close is what settles it; no
+  closer waits on the signal.
+- A save retried after a failed sleep releases the sleep's holds within its own deadline,
+  cancellation and close. Interrupted, the holds return to the session and admission stays
+  paused. Cut and execution releases run on their own tasks and keep their result, so the next
+  release resumes them rather than repeating or abandoning them.
+- The owner's save answer carries `publishing`, whether a publication handle exists, and Python
+  subscribes only then. A cut that staged and then failed keeps `staged` and its checkpoint, with
+  no `.publication`.
+- `SaveCancellation::cancelled` is public, so an owner whose save waits on a lock of its own can
+  stop waiting. `run-new` races the session lock against it: Ctrl-C cancels a `/save` or `/sleep`
+  queued behind a round without interrupting the round.
+- Shutdown waits, within its drain deadline, for a close another thread won to finish telling
+  its closers before it reads what was publishing. Past that deadline it reports every
+  publication not known committed, erring toward an uncertain verdict.
+- The CLI's adapter syncs the session directory, which holds the checkpoint root's entry, before
+  every acknowledgement: a first publication's, a retry's, and a yes to `acknowledged`. A failed
+  sync is an error, so the answer is uncertain until queried again.

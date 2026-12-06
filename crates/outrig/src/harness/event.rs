@@ -294,6 +294,10 @@ pub enum Payload {
         /// Each call of an MCP service's tool that ended may have dispatched
         /// during the session, in the order they ended.
         mcp_uncertain: Vec<super::McpUncertainCall>,
+        /// Publications in flight at close and their adapter answers before the drain deadline.
+        publications: Vec<super::PublicationOutcome>,
+        /// Last committed checkpoint and the work a resume from it would miss.
+        continuation: Option<Box<super::ContinuationReliance>>,
         /// What the report adds up to.
         verdict: super::Verdict,
     },
@@ -973,6 +977,15 @@ pub enum Payload {
         method: String,
         /// `ok` or the reported failure.
         outcome: String,
+    },
+    /// The adapter's publication answer for a checkpoint. This diagnostic event is not itself
+    /// proof of persistence; the adapter's acknowledgement is authoritative.
+    #[non_exhaustive]
+    ContinuationPublished {
+        /// Content-addressed checkpoint the owner can reconcile by identity.
+        checkpoint: super::Checkpoint,
+        /// Whether the adapter positively acknowledged durable publication.
+        acknowledged: bool,
     },
     /// Preparation ended, or a save explicitly reused the standing selection. Not a capture.
     #[non_exhaustive]
@@ -2035,6 +2048,7 @@ impl Payload {
             Payload::ContinuationCutRefused { .. } => "continuation.cut.refused",
             Payload::ContinuationCutDegraded { .. } => "continuation.cut.degraded",
             Payload::ContinuationStorage { .. } => "continuation.storage",
+            Payload::ContinuationPublished { .. } => "continuation.published",
             Payload::ContinuationDesignated { .. } => "continuation.designated",
             Payload::HistoryImported { .. } => "history.imported",
             Payload::AgentCallStarted { .. } => "agent.call.started",

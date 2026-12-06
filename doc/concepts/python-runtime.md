@@ -1059,3 +1059,32 @@ Every accepted write publishes `plan.changed` with the entire bounded list, its 
 agent-wide counter. A refused write publishes nothing. A subscriber that missed events can
 rebuild its lists from `Session::plans()`. The shutdown report's `plans` has each agent's lists,
 last revisions, and item counts by declared status; lifecycle never rewrites those statuses.
+
+## Saving an owner-controlled session
+
+A host program that owns `outrig.Session(storage=adapter)` provides `stage(identity, package)`,
+`read(identity)`, `publish(checkpoint, package)`, and `acknowledged(checkpoint)`. `publish` returns
+`True` only for durable acknowledgement, `False` for refusal, or `{"status": "failed", "cause":
+"..."}` for definite failure; an exception or lost answer is uncertain until the owner queries
+by checkpoint identity. The adapter enforces monotonic publication along a session's checkpoint
+sequence and resumed lineage; the owner fences sibling sessions. A staged package remains
+recoverable after refusal, failure, or uncertainty.
+
+`await session.save(prepare=False)` stages the standing designation and returns a mapping with
+`status`, `checkpoint`, `staged` and `publishing`, plus a `.publication` future for the adapter's
+later answer when `publishing` is true. A cut that staged and then failed to release keeps
+`staged=True` and its checkpoint for recovery, but was never handed to the adapter: its
+`publishing` is false and `.publication` is `None`.
+The pause releases before publication, so the owner can continue driving rounds. Three saves
+asked for during one staging operation share its checkpoint; at most two packages may be staged
+or publishing at once. `prepare=True` asks the agent for a designation round first.
+
+`await session.sleep(...)` uses the same cut but holds its pause through publication. On durable
+acknowledgement it closes admission, stops resources and returns `checkpoint`, `publication`, and
+`report` separately. If publication fails or its answer is lost, it returns `state="paused"`;
+`continue_sleep()` releases the pause without rolling back preparation, `save()` releases and
+retries, and exiting the context forces a stop. The report's `continuation` names the last
+committed checkpoint, changed or unverified designated paths and work a resume would not know,
+or `None` without an acknowledged save. Its `publications` list names uploads pending at
+close and what was known by the drain deadline. The event stream is diagnostic, never a
+substitute for the adapter's acknowledgement.

@@ -307,9 +307,30 @@ the primary (or each root when none exists) for model advice, at the cost of a r
 async def save(self, *, deadline=30.0, prepare=True, allow_degraded=False): ...
 ```
 
-Capture a selected-state cut and stage it through this session's storage adapter.
-This is not publication. A refused/cancelled save rolls back nothing.
-The outcome keeps `staged=True` if confirmed staging preceded a release failure or close.
+Stage an immutable cut and continue while it is published. The returned
+SaveResult has a `.publication` future resolving to committed, refused, failed
+or uncertain when its `publishing` is true, and `None` when the cut was never
+handed to the adapter: one that staged and then failed keeps `staged` and its
+checkpoint for recovery. Staging and publication are not resource-stop proof.
+
+#### `outrig.Session.sleep`
+
+```python
+async def sleep(self, *, deadline=30.0, prepare=True, allow_degraded=False): ...
+```
+
+Keep a selected-state cut paused until the adapter acknowledges it, then
+stop and return its checkpoint, publication outcome, and shutdown report.
+Failure leaves the session paused for `continue_sleep()`, another `save()`,
+or a forced stop at context exit. Cancellation undoes no preparation effects.
+
+#### `outrig.Session.continue_sleep`
+
+```python
+async def continue_sleep(self): ...
+```
+
+Explicitly release a failed sleep's pause, without undoing its effects.
 
 #### `outrig.Session.read_package`
 
@@ -1161,6 +1182,8 @@ class ShutdownReport:
     events: EventDelivery
     mcp_services: tuple[McpServiceStop, ...] = ()
     mcp_uncertain: tuple[McpUncertainCall, ...] = ()
+    continuation: Mapping | None = None
+    publications: tuple[Mapping, ...] = ()
 ```
 
 What a session's shutdown found: `session.shutdown_report` after the exit.
@@ -1182,8 +1205,10 @@ service and how it was stopped; `mcp_uncertain`, each `McpUncertainCall`, every 
 may have reached its server unanswered during the session; `requests`, each
 `RequestOutcome`, a request made of a child agent that was open then; `bindings`, a
 `BindingStop`, how the process holding the bindings stopped, or `None` for a session with
-none; and `events`, an `EventDelivery`, how the session's events were delivered. It never
-depends on `Session.events()` having been read.
+none; `continuation`, the last acknowledged checkpoint and what a forced stop after it
+could lose, or `None` when no save committed; `publications`, the outcomes of uploads
+in flight at close; and `events`, an `EventDelivery`, how the
+session's events were delivered. It never depends on `Session.events()` having been read.
 
 ### `ClosedBy`
 

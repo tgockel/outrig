@@ -254,6 +254,7 @@ impl Lifecycle {
     }
 
     /// A reusable notification of admission closing, for reads that must stop at the close.
+    /// It fires once every closer has been told, whichever thread's close told them.
     pub(crate) fn closing(&self) -> CancellationToken {
         self.close_signal.clone()
     }
@@ -269,8 +270,11 @@ impl Lifecycle {
         }
     }
 
-    /// Tell each closer why admission closed, the first time it has. Outside
-    /// the state's lock: a closer takes locks of its own.
+    /// Tell each closer why admission closed, the first time it has, and only
+    /// then wake what waits on the close: a closer records the session as
+    /// admission closed, before anything the close wakes -- a sleep's
+    /// publication, which the close settles -- has changed it. Outside the
+    /// state's lock: a closer takes locks of its own.
     fn tell_closers(&self) {
         let Some(by) = self.closed() else {
             return;
@@ -278,12 +282,12 @@ impl Lifecycle {
         if self.told.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.close_signal.cancel();
-        self.changed.notify_waiters();
         let closers = lock(&self.closers).clone();
         for closer in closers {
             closer(&by);
         }
+        self.close_signal.cancel();
+        self.changed.notify_waiters();
     }
 }
 

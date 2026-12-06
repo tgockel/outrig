@@ -1,6 +1,6 @@
 //! Owner protocol requests for an application's storage adapter.
 use super::connection::Out;
-use crate::harness::{Package, Storage, StorageFuture};
+use crate::harness::{Checkpoint, Package, PublishAnswer, Storage, StorageFuture};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,6 +42,7 @@ impl Adapter {
         method: &str,
         identity: &str,
         package: Option<Package>,
+        checkpoint: Option<&Checkpoint>,
     ) -> Result<Value, String> {
         if let Some(package) = &package {
             // Leave ample room for both envelopes. Python additionally checks the exact
@@ -70,7 +71,8 @@ impl Adapter {
         // write on the shared owner stream.
         let out = self.out.clone();
         let frame = json!({"t": "storage.call", "session": self.handle, "call": call,
-            "method": method, "identity": identity, "package": package});
+            "method": method, "identity": identity, "package": package,
+            "checkpoint": checkpoint});
         let writer = tokio::spawn(async move { out.send(frame).await });
         if !matches!(writer.await, Ok(true)) {
             return Err("the owner connection ended during the storage call".into());
@@ -84,15 +86,43 @@ impl Adapter {
 impl Storage for Adapter {
     fn stage<'a>(&'a self, identity: &'a str, package: Package) -> StorageFuture<'a, ()> {
         Box::pin(async move {
-            self.call("stage", identity, Some(package))
+            self.call("stage", identity, Some(package), None)
                 .await
                 .map(|_| ())
         })
     }
     fn read<'a>(&'a self, identity: &'a str) -> StorageFuture<'a, Option<Package>> {
         Box::pin(async move {
-            let value = self.call("read", identity, None).await?;
+            let value = self.call("read", identity, None, None).await?;
             serde_json::from_value(value).map_err(|e| e.to_string())
+        })
+    }
+    fn publish<'a>(
+        &'a self,
+        checkpoint: &'a Checkpoint,
+        package: Package,
+    ) -> StorageFuture<'a, PublishAnswer> {
+        Box::pin(async move {
+            let identity = package.manifest().identity.clone();
+            let value = self
+                .call("publish", &identity, Some(package), Some(checkpoint))
+                .await?;
+            match value {
+                Value::Bool(true) => Ok(PublishAnswer::Acknowledged),
+                Value::Bool(false) => Ok(PublishAnswer::Refused),
+                other => serde_json::from_value(other).map_err(|e| e.to_string()),
+            }
+        })
+    }
+    fn acknowledged<'a>(&'a self, checkpoint: &'a Checkpoint) -> StorageFuture<'a, bool> {
+        Box::pin(async move {
+            let identity = format!("{}-{}", checkpoint.session, checkpoint.sequence);
+            let value = self
+                .call("acknowledged", &identity, None, Some(checkpoint))
+                .await?;
+            value
+                .as_bool()
+                .ok_or_else(|| "acknowledged must answer true or false".into())
         })
     }
 }

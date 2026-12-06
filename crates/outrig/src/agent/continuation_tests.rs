@@ -1271,6 +1271,64 @@ async fn cancelled_save_reports_observed_preparation_effects_without_rollback() 
 }
 
 #[tokio::test]
+async fn cancelled_sleep_reports_observed_preparation_effects_without_rollback() {
+    use crate::harness::{CutStatus, SaveOptions, SleepOutcome};
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("prepared");
+    let source = format!(
+        "from pathlib import Path\nPath({file:?}).write_text('keep this effect')\nruntime.continuation.designate(paths=[{file:?}], data={{'prepared': True}})"
+    );
+    let (session, _requests, mut events) = selected_session(
+        vec![
+            submit("prepare-write", &checked_py(&source)),
+            submit("still-preparing", &checked_py("await asyncio.sleep(0.2)")),
+            text_reply("prepared eventually"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+    let options = SaveOptions::default();
+    let cancel = options.cancellation.clone();
+    let sleeping = tokio::spawn(async move { session.sleep(options).await });
+    let mut completed = false;
+    loop {
+        if let Some(Received::Event(event)) = within(events.recv()).await {
+            if matches!(event.payload, Payload::ExecCompleted { .. }) {
+                completed = true;
+            }
+            if completed && matches!(event.payload, Payload::ExecSubmitted { .. }) {
+                break;
+            }
+        }
+    }
+    cancel.cancel();
+    let outcome = within(sleeping).await.unwrap();
+    let SleepOutcome::NotStaged { session, cut } = outcome else {
+        panic!("cancelled preparation must return its reopened session");
+    };
+    assert_eq!(cut.status, CutStatus::Cancelled, "{cut:?}");
+    let effects = cut.effects.unwrap();
+    assert!(effects.incomplete);
+    assert!(
+        effects
+            .write_attempts
+            .iter()
+            .any(|attempt| attempt.path == file.to_str().unwrap()),
+        "{effects:?}"
+    );
+    assert_eq!(effects.designation.paths[0].host_path, file);
+    assert!(
+        effects.turns["primary"]
+            .iter()
+            .any(|turn| serde_json::to_string(turn).unwrap().contains("write_text"))
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep this effect");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    within((*session).shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
 async fn save_barrier_names_a_path_changed_by_a_known_subprocess() {
     use crate::harness::{CutStatus, SaveOptions};
     let workspace = tempfile::tempdir().unwrap();
@@ -1309,6 +1367,55 @@ async fn save_barrier_names_a_path_changed_by_a_known_subprocess() {
         .unwrap();
     within(stop.outcome()).await;
     within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn sleep_refuses_a_running_writer_without_staging_a_package() {
+    use crate::harness::{CutStatus, SaveOptions, SleepOutcome};
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("selected");
+    let child = format!(
+        "import time\nf = open({file:?}, 'ab', buffering=0)\nwhile True:\n f.write(b'x')\n time.sleep(0.005)\n"
+    );
+    let source = format!(
+        "import sys, subprocess\nfrom pathlib import Path\nPath({file:?}).write_bytes(b'initial')\nruntime.continuation.designate(paths=[{file:?}])\nwriter_process = subprocess.Popen([sys.executable, '-c', {child:?}])\nawait asyncio.sleep(0.03)"
+    );
+    let (session, _requests, _) = uncontained_session(
+        vec![
+            submit("subprocess-writer", &checked_py(&source)),
+            text_reply("prepared"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let session = session.with_storage(Some(std::sync::Arc::new(MemoryStorage::default())));
+    let result = within(session.sleep(SaveOptions::default())).await;
+    let SleepOutcome::NotStaged {
+        session,
+        cut: result,
+    } = result
+    else {
+        panic!("a running writer cannot stage a sleep package");
+    };
+    assert_eq!(result.status, CutStatus::Refused, "{result:?}");
+    assert!(result.identity.is_none());
+    assert!(
+        result
+            .blockers
+            .iter()
+            .any(|why| why.contains("uncontrolled writer at") && why.contains("selected")),
+        "{result:?}"
+    );
+    assert!(
+        result.blockers.iter().any(|why| why.contains("subprocess")),
+        "{result:?}"
+    );
+    let mut stop = session
+        .interpreter()
+        .submit("writer_process.terminate()\nwriter_process.wait()")
+        .unwrap();
+    within(stop.outcome()).await;
+    within((*session).shutdown(DEFAULT_DRAIN)).await;
 }
 
 #[tokio::test]
@@ -2478,4 +2585,297 @@ runtime.continuation.designate(paths=[{file:?}])
         assert_eq!(clean.status, CutStatus::Staged, "{binding}: {clean:?}");
         within(session.shutdown(DEFAULT_DRAIN)).await;
     }
+}
+
+#[tokio::test]
+async fn session_cadence_saves_after_the_second_and_fourth_primary_rounds() {
+    use crate::harness::{Fact, SaveCadence};
+    let (addr, _requests) = mock_http::start(vec![
+        text_reply("one"),
+        text_reply("two"),
+        text_reply("three"),
+        text_reply("four"),
+    ])
+    .await;
+    let var = "OUTRIG_TEST_CONTINUATION_KEY";
+    let cfg = config(addr, var, MODEL, "max-tokens = 4096");
+    let (events, _subscription) = watched(None).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let cadence = SaveCadence {
+        rounds: std::num::NonZeroU64::new(2),
+        ..Default::default()
+    };
+    let storage = std::sync::Arc::new(crate::harness::cut::MemoryStorage::default());
+    let mut session = host_session(&cfg, Some("coding"), None, events)
+        .host_workspace(workspace.path())
+        .host_no_children()
+        .secrets(keyed(var))
+        .storage(storage)
+        .save_cadence(cadence)
+        .start_on_host()
+        .await
+        .unwrap();
+    for (round, expected) in [(1, 0), (2, 1), (3, 1), (4, 2)] {
+        session
+            .user_channel()
+            .unwrap()
+            .send(&format!("round {round}"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            session.round().await,
+            Ok(crate::harness::RoundOutcome::Ended(_))
+        ));
+        let assessment = session
+            .assess(crate::harness::AssessOptions::default())
+            .await;
+        if expected == 0 {
+            assert!(matches!(assessment.cadence, Fact::Unavailable { .. }));
+        } else {
+            let Fact::Present(value) = assessment.cadence else {
+                panic!("round {round} has no cadence attempt");
+            };
+            assert_eq!(value["checkpoint"]["sequence"], expected);
+        }
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if let Fact::Present(value) = session
+            .assess(crate::harness::AssessOptions::default())
+            .await
+            .last_save
+            && value["checkpoint"]["sequence"] == 2
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "second cadence publication did not commit"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    session.shutdown(crate::harness::DEFAULT_DRAIN).await;
+}
+
+#[tokio::test]
+async fn a_stop_reports_turns_and_changed_designated_bytes_since_the_last_commit() {
+    use crate::harness::{
+        Checkpoint, Package, PublicationOutcome, PublishAnswer, SaveOptions, SleepOutcome, Storage,
+        StorageFuture,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[derive(Default)]
+    struct StorageAfterSave {
+        inner: crate::harness::cut::MemoryStorage,
+        fail: AtomicBool,
+    }
+    impl Storage for StorageAfterSave {
+        fn stage<'a>(&'a self, id: &'a str, package: Package) -> StorageFuture<'a, ()> {
+            self.inner.stage(id, package)
+        }
+        fn read<'a>(&'a self, id: &'a str) -> StorageFuture<'a, Option<Package>> {
+            self.inner.read(id)
+        }
+        fn publish<'a>(
+            &'a self,
+            checkpoint: &'a Checkpoint,
+            package: Package,
+        ) -> StorageFuture<'a, PublishAnswer> {
+            Box::pin(async move {
+                if self.fail.load(Ordering::SeqCst) {
+                    Ok(PublishAnswer::Failed {
+                        cause: "simulated publication failure".into(),
+                    })
+                } else {
+                    self.inner.publish(checkpoint, package).await
+                }
+            })
+        }
+        fn acknowledged<'a>(&'a self, checkpoint: &'a Checkpoint) -> StorageFuture<'a, bool> {
+            self.inner.acknowledged(checkpoint)
+        }
+    }
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("state");
+    let source = format!(
+        "from pathlib import Path\nPath({file:?}).write_text('saved')\n\
+         runtime.continuation.designate(paths=[{file:?}])",
+    );
+    let (addr, _requests) = mock_http::start(vec![
+        submit("make-state", &checked_py(&source)),
+        text_reply("saved"),
+        text_reply("a later turn"),
+    ])
+    .await;
+    let var = "OUTRIG_TEST_CONTINUATION_KEY";
+    let cfg = config(addr, var, MODEL, "max-tokens = 4096");
+    let (events, _subscription) = watched(None).await;
+    let storage = std::sync::Arc::new(StorageAfterSave::default());
+    let mut session = host_session(&cfg, Some("coding"), None, events)
+        .host_workspace(workspace.path())
+        .host_no_children()
+        .secrets(keyed(var))
+        .storage(storage.clone())
+        .start_on_host()
+        .await
+        .unwrap();
+    session
+        .user_channel()
+        .unwrap()
+        .send("make state")
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.round().await,
+        Ok(crate::harness::RoundOutcome::Ended(_))
+    ));
+    let first = session
+        .save(SaveOptions {
+            preparation: None,
+            ..Default::default()
+        })
+        .await;
+    let checkpoint = first.checkpoint.unwrap();
+    let mut publication = first.publication.unwrap();
+    assert!(matches!(
+        publication.outcome().await,
+        PublicationOutcome::Committed { .. }
+    ));
+    std::fs::write(&file, "changed").unwrap();
+    session
+        .user_channel()
+        .unwrap()
+        .send("another round")
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.round().await,
+        Ok(crate::harness::RoundOutcome::Ended(_))
+    ));
+    storage.fail.store(true, Ordering::SeqCst);
+    let paused = session
+        .sleep(SaveOptions {
+            preparation: None,
+            ..Default::default()
+        })
+        .await;
+    let SleepOutcome::Paused {
+        session,
+        publication,
+    } = paused
+    else {
+        panic!("failed sleep should leave the session paused");
+    };
+    assert!(matches!(publication, PublicationOutcome::Failed { .. }));
+    let report = (*session).stop(crate::harness::DEFAULT_DRAIN).await;
+    let reliance = report.continuation.unwrap();
+    assert!(
+        reliance
+            .open_work
+            .iter()
+            .any(|work| work.contains("sleep publication"))
+    );
+    assert_eq!(reliance.checkpoint, checkpoint);
+    assert!(reliance.turns_since >= 1, "{reliance:?}");
+    assert!(
+        reliance.changed_paths.contains(&file.display().to_string()),
+        "{reliance:?}"
+    );
+}
+
+#[tokio::test]
+async fn cadence_exposes_a_save_delayed_by_a_long_execution() {
+    use crate::harness::{Fact, SaveCadence};
+    let (addr, _requests) = mock_http::start(vec![text_reply("one"), text_reply("two")]).await;
+    let var = "OUTRIG_TEST_CONTINUATION_KEY";
+    let cfg = config(addr, var, MODEL, "max-tokens = 4096");
+    let (events, _subscription) = watched(None).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let cadence = SaveCadence {
+        rounds: std::num::NonZeroU64::new(2),
+        interval: Some(std::time::Duration::from_secs(5)),
+    };
+    let mut session = host_session(&cfg, Some("coding"), None, events)
+        .host_workspace(workspace.path())
+        .host_no_children()
+        .secrets(keyed(var))
+        .storage(std::sync::Arc::new(
+            crate::harness::cut::MemoryStorage::default(),
+        ))
+        .save_cadence(cadence)
+        .start_on_host()
+        .await
+        .unwrap();
+    session.user_channel().unwrap().send("first").await.unwrap();
+    assert!(matches!(
+        session.round().await,
+        Ok(crate::harness::RoundOutcome::Ended(_))
+    ));
+    let mut execution = session
+        .interpreter()
+        .submit("import asyncio\nawait asyncio.sleep(6)")
+        .unwrap();
+    session
+        .user_channel()
+        .unwrap()
+        .send("second")
+        .await
+        .unwrap();
+    assert!(matches!(
+        session.round().await,
+        Ok(crate::harness::RoundOutcome::Ended(_))
+    ));
+    let Fact::Present(cadence) = session
+        .assess(crate::harness::AssessOptions::default())
+        .await
+        .cadence
+    else {
+        panic!("no cadence attempt");
+    };
+    assert_eq!(cadence["delayed"], true, "{cadence}");
+    let _ = execution.outcome().await;
+    session.shutdown(crate::harness::DEFAULT_DRAIN).await;
+}
+
+#[tokio::test]
+async fn cadence_failure_remains_an_assessment_fact_without_claiming_a_last_save() {
+    use crate::harness::{Fact, SaveCadence};
+    let (addr, _requests) = mock_http::start(vec![text_reply("one"), text_reply("two")]).await;
+    let var = "OUTRIG_TEST_CONTINUATION_KEY";
+    let cfg = config(addr, var, MODEL, "max-tokens = 4096");
+    let (events, _subscription) = watched(None).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let cadence = SaveCadence {
+        rounds: std::num::NonZeroU64::new(2),
+        ..Default::default()
+    };
+    let mut session = host_session(&cfg, Some("coding"), None, events)
+        .host_workspace(workspace.path())
+        .host_no_children()
+        .secrets(keyed(var))
+        .save_cadence(cadence)
+        .start_on_host()
+        .await
+        .unwrap();
+    for line in ["one", "two"] {
+        session.user_channel().unwrap().send(line).await.unwrap();
+        assert!(matches!(
+            session.round().await,
+            Ok(crate::harness::RoundOutcome::Ended(_))
+        ));
+    }
+    let assessed = session
+        .assess(crate::harness::AssessOptions::default())
+        .await;
+    let Fact::Present(cadence) = assessed.cadence else {
+        panic!("missing cadence failure");
+    };
+    assert_eq!(cadence["status"], "refused");
+    assert!(
+        cadence["blockers"]
+            .to_string()
+            .contains("no storage adapter")
+    );
+    assert!(matches!(assessed.last_save, Fact::Unavailable { .. }));
+    session.shutdown(crate::harness::DEFAULT_DRAIN).await;
 }

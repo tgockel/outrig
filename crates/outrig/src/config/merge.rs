@@ -97,6 +97,10 @@ pub fn merge(global: Config, repo: Config) -> Config {
     warnings.extend(repo.warnings);
 
     Config {
+        continuation: super::ContinuationConfig {
+            rounds: repo.continuation.rounds.or(global.continuation.rounds),
+            minutes: repo.continuation.minutes.or(global.continuation.minutes),
+        },
         default_image: repo.default_image.or(global.default_image),
         default_agent: repo.default_agent.or(global.default_agent),
         default_model: repo.default_model.or(global.default_model),

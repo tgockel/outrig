@@ -713,8 +713,10 @@ class ShutdownReport:
     may have reached its server unanswered during the session; `requests`, each
     `RequestOutcome`, a request made of a child agent that was open then; `bindings`, a
     `BindingStop`, how the process holding the bindings stopped, or `None` for a session with
-    none; and `events`, an `EventDelivery`, how the session's events were delivered. It never
-    depends on `Session.events()` having been read.
+    none; `continuation`, the last acknowledged checkpoint and what a forced stop after it
+    could lose, or `None` when no save committed; `publications`, the outcomes of uploads
+    in flight at close; and `events`, an `EventDelivery`, how the
+    session's events were delivered. It never depends on `Session.events()` having been read.
     """
 
     verdict: str
@@ -728,6 +730,8 @@ class ShutdownReport:
     events: EventDelivery
     mcp_services: tuple[McpServiceStop, ...] = ()
     mcp_uncertain: tuple[McpUncertainCall, ...] = ()
+    continuation: Mapping | None = None
+    publications: tuple[Mapping, ...] = ()
 
 
 def _report(raw, lost):
@@ -751,6 +755,8 @@ def _report(raw, lost):
         mcp_services=tuple(McpServiceStop(**row) for row in raw.get("mcp_services", ())),
         mcp_uncertain=tuple(McpUncertainCall(**row) for row in raw.get("mcp_uncertain", ())),
         requests=tuple(RequestOutcome(**row) for row in raw["requests"]),
+        continuation=raw.get("continuation"),
+        publications=tuple(raw.get("publications", ())),
         bindings=bindings,
         events=EventDelivery(
             last_sequence=events["last_sequence"],
@@ -1106,6 +1112,13 @@ def _mcp_outcome(row):
     return McpOutcome(service=row["service"], outcome=outcome, cause=McpCause(**row))
 
 
+class SaveResult(dict):
+    """The staged cut, with a future for durable publication rather than cleanup."""
+    def __init__(self, values, publication):
+        super().__init__(values)
+        self.publication = publication
+
+
 class Session:
     """A session this program owns, with no primary agent: a container, the interpreter in it,
     and the configuration's bindings, which the engine that runs this program starts and stops.
@@ -1311,10 +1324,12 @@ class Session:
         # Left in another context than the one entered, the block leaves that context its own.
         with contextlib.suppress(ValueError):
             _current.reset(self._token)
-        stop = _connection.post("session.shutdown", session=self._handle, grace=self._grace)
+        cancelled = None
         try:
-            cancelled = await _settled(stop)
-            self.shutdown_report = _report(stop.result()["report"], self._events.lost)
+            if self.shutdown_report is None:
+                stop = _connection.post("session.shutdown", session=self._handle, grace=self._grace)
+                cancelled = await _settled(stop)
+                self.shutdown_report = _report(stop.result()["report"], self._events.lost)
         finally:
             # A live call still running finishes, and its reply goes nowhere.
             server = _servers.pop(self._handle, None)
@@ -1381,9 +1396,11 @@ class Session:
         return answer["assessment"]
 
     async def save(self, *, deadline=30.0, prepare=True, allow_degraded=False):
-        """Capture a selected-state cut and stage it through this session's storage adapter.
-        This is not publication. A refused/cancelled save rolls back nothing.
-        The outcome keeps `staged=True` if confirmed staging preceded a release failure or close.
+        """Stage an immutable cut and continue while it is published. The returned
+        SaveResult has a `.publication` future resolving to committed, refused, failed
+        or uncertain when its `publishing` is true, and `None` when the cut was never
+        handed to the adapter: one that staged and then failed keeps `staged` and its
+        checkpoint for recovery. Staging and publication are not resource-stop proof.
         """
         if type(prepare) is not bool or type(allow_degraded) is not bool:
             raise TypeError("prepare and allow_degraded must be booleans")
@@ -1400,6 +1417,58 @@ class Session:
             self.last_save_outcome = future.result().get("outcome") if future.exception() is None else None
             raise
         self.last_save_outcome = answer["outcome"]
+        # Post before the caller can close the context: the owner must see this
+        # subscription before a subsequent shutdown request on the same connection.
+        subscription = (_connection.post("session.publication", session=self._handle,
+                        checkpoint=answer["outcome"]["checkpoint"])
+                        if answer["outcome"]["publishing"] else None)
+        publication = (asyncio.create_task(self._publication(subscription))
+                       if subscription is not None else None)
+        return SaveResult(answer["outcome"], publication)
+
+    async def sleep(self, *, deadline=30.0, prepare=True, allow_degraded=False):
+        """Keep a selected-state cut paused until the adapter acknowledges it, then
+        stop and return its checkpoint, publication outcome, and shutdown report.
+        Failure leaves the session paused for `continue_sleep()`, another `save()`,
+        or a forced stop at context exit. Cancellation undoes no preparation effects.
+        """
+        if type(prepare) is not bool or type(allow_degraded) is not bool:
+            raise TypeError("prepare and allow_degraded must be booleans")
+        if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
+            raise TypeError("deadline must be seconds in 0..60")
+        future = _connection.post("session.sleep", session=self._handle,
+            deadline=deadline, prepare=prepare, allow_degraded=allow_degraded)
+        cancelled = None
+        try:
+            answer = await asyncio.shield(asyncio.wrap_future(future))
+        except asyncio.CancelledError as error:
+            cancelled = error
+            _connection.tell("session.save.cancel", session=self._handle, call=future._outrig_id)
+            await _settled(future)
+            if future.exception() is not None:
+                self.last_sleep_outcome = None
+                raise cancelled
+            answer = future.result()
+        outcome = answer["outcome"]
+        self.last_sleep_outcome = outcome
+        if outcome["state"] == "committed":
+            stop = _connection.post("session.shutdown", session=self._handle, grace=self._grace)
+            interrupted = await _settled(stop)
+            self.shutdown_report = _report(stop.result()["report"], self._events.lost)
+            outcome["report"] = self.shutdown_report
+            cancelled = cancelled or interrupted
+        if cancelled is not None:
+            raise cancelled
+        return outcome
+
+    async def continue_sleep(self):
+        """Explicitly release a failed sleep's pause, without undoing its effects."""
+        answer = await asyncio.wrap_future(_connection.post(
+            "session.sleep.continue", session=self._handle))
+        return answer["failures"]
+
+    async def _publication(self, subscription):
+        answer = await asyncio.wrap_future(subscription)
         return answer["outcome"]
 
     async def read_package(self, identity):
@@ -2248,10 +2317,12 @@ async def _storage_call(session, message):
             raise RuntimeError("no storage adapter was supplied")
         method = message["method"]
         identity = message["identity"]
-        if method == "stage":
+        if method in ("stage", "publish"):
             package = _Package(message["package"])
             _validate_storage_package(package)
-            args = (identity, package)
+            args = (identity, package) if method == "stage" else (message["checkpoint"], package)
+        elif method == "acknowledged":
+            args = (message["checkpoint"],)
         else:
             args = (identity,)
         # A synchronous owner adapter must not block the program's event loop or protocol reader.
@@ -2265,6 +2336,13 @@ async def _storage_call(session, message):
                 raise TypeError("read must return a staged package, its persisted mapping, or None")
             _validate_storage_package(value)
             value = value._wire()
+        elif method == "publish":
+            if type(value) is not bool and not (isinstance(value, Mapping)
+                    and value.get("status") == "failed" and type(value.get("cause")) is str):
+                raise TypeError("publish must return a bool or {'status': 'failed', 'cause': str}")
+        elif method == "acknowledged":
+            if type(value) is not bool:
+                raise TypeError("acknowledged must return a bool")
         else:
             value = None
         _connection.tell("storage.reply", session=session._handle, call=message["call"], value=value)
