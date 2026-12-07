@@ -1995,8 +1995,13 @@ async fn a_directive_runs_a_skill_whose_children_work_at_once() {
         &global,
         &wheels_only(wheels.path()),
     );
-    session.type_line("/help").await;
-    wait_for(&session.stderr, "/<skill> [text]", TEST_TIMEOUT).await;
+    session.type_line("//help").await;
+    wait_for(
+        &session.stderr,
+        "Shadowed by skills (use // to run built-ins): help",
+        TEST_TIMEOUT,
+    )
+    .await;
     // A directive's name follows the slash directly.
     session.type_line("/ review-diff a.py").await;
     wait_for(
@@ -2014,12 +2019,13 @@ async fn a_directive_runs_a_skill_whose_children_work_at_once() {
     let (status, _, stderr) = session.exit(false).await;
     assert_eq!(status.code(), Some(0), "{stderr}");
     assert!(
-        stderr.contains(
-            "[outrig] skill \"help\" is not run by /help, which is run-new's own command"
-        ),
+        stderr.contains("Shadowed by skills (use // to run built-ins): help"),
         "{stderr}"
     );
-    assert!(stderr.contains("/help"), "{stderr}");
+    assert!(
+        stderr.contains("//<name> -- always run a built-in"),
+        "{stderr}"
+    );
 
     let recorded = drain_recorded(&mut requests);
     let after = recorded

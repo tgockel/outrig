@@ -55,10 +55,13 @@ pub(super) struct Entry {
 }
 
 impl Entry {
-    /// An entry of `text`, less the newlines around it: the line mode frames
-    /// what it writes with them, and here each entry is its own rows.
+    /// An agent message keeps its exact source; other entries drop framing
+    /// newlines for display as separate rows.
     pub(super) fn new(kind: Kind, text: impl Into<String>) -> Self {
         let mut text = text.into();
+        if kind == Kind::Agent {
+            return Self { kind, title: None, text, question: None };
+        }
         text.truncate(text.trim_end_matches('\n').len());
         let start = text.len() - text.trim_start_matches('\n').len();
         text.drain(..start);
@@ -274,6 +277,10 @@ impl Transcript {
         }
     }
 
+    pub(super) fn copy_entries(&self) -> impl DoubleEndedIterator<Item = &Entry> {
+        self.entries.iter().filter(|entry| matches!(entry.kind, Kind::Agent | Kind::User))
+    }
+
     /// How many of the oldest entries were dropped.
     pub(super) fn dropped(&self) -> u64 {
         self.dropped
@@ -416,11 +423,11 @@ mod tests {
         assert!(!Entry::new(Kind::Trace, "x").inline(true));
     }
 
-    /// The newlines that frame a message are not rows of it.
+    /// Agent source is retained byte-for-byte; other entries omit framing newlines.
     #[test]
     fn an_entry_drops_the_newlines_around_it() {
-        assert_eq!(Entry::new(Kind::Agent, "\nmessage\n\n").text, "message");
-        assert_eq!(Entry::new(Kind::Agent, "one\n\ntwo\n").text, "one\n\ntwo");
+        assert_eq!(Entry::new(Kind::Agent, "\nmessage\n\n").text, "\nmessage\n\n");
+        assert_eq!(Entry::new(Kind::Agent, "one\n\ntwo\n").text, "one\n\ntwo\n");
         assert_eq!(Entry::new(Kind::Agent, "  spaced  ").text, "  spaced  ");
         assert_eq!(Entry::titled(Kind::Detail, "t", "\n").text, "");
     }

@@ -481,9 +481,10 @@ called in the agent's Python, with each binding the skill names. The REPL parses
 line: an agent that understood the text itself calls `outrig.skills.invoke(name, params=...)`
 instead, which makes no model call, and `skill.invocation.started` records which way the
 parameters came, `by` the `parser` or the `caller`. Nothing of the skill runs until the agent's
-code calls it. No line typed after a directive reaches the agent before it does. `/help` and
-`/quit` are `run-new`'s own whatever the skills are named, and a skill named for one of them is said
-as the session starts. See [Python Runtime -> Skills](../concepts/python-runtime.md#skills).
+code calls it. No line typed after a directive reaches the agent before it does. A skill
+shadows a terminal built-in of the same name; `//help`, `//quit`, and other `//name` spellings
+always run the built-in. `/help` identifies shadowed commands. See
+[Python Runtime -> Skills](../concepts/python-runtime.md#skills).
 
 **The model is sent part of the conversation; the agent's Python holds all of it.** A round is
 the agent's work on the messages waiting when it starts. Each model call is chosen the session's
@@ -717,7 +718,8 @@ starts the container and the interpreter, and prints the image, the model, and t
 version. The session is recorded like any other, so `outrig ls`, `discard`, and `clean` see it;
 its record is written once the interpreter is up, under the name of the container it runs in.
 
-Besides `/help`, `/quit`, and a directive naming one of the session's skills, a line beginning
+Besides terminal built-ins (`/help`, `/quit`, `/save`, `/sleep`, `/plans`, `/answer`, and
+screen-only `/copy`) and a directive naming one of the session's skills, a line beginning
 `/` is an unknown command, and a blank line is ignored. A failed round is reported and the
 session carries on; the messages it had not read are still waiting, so a line typed next is
 announced with them.
@@ -1281,6 +1283,25 @@ text. For a multi-select question, `/answer <id>` selects nothing. For a free-fo
 the entire answer is text. `--decline` permits an empty reason;
 `--not-relevant` is the preset reason "not relevant". A session skill named `answer` replaces
 `/answer`; `//answer` always invokes the built-in. A bare reply remains an ordinary message and
-never settles a question. Existing `/help`, `/quit`, and skill directives retain their meanings.
+never settles a question. Skills shadow built-ins of the same name; `//help` and `//quit`
+always invoke the built-ins.
 Invalid answers report an error and leave the question open. Questions have no answer timeout.
 `[outrig.question.closed] <id>` withdraws an outstanding question from display.
+
+#### Copying a screen message
+
+On the terminal screen, `/copy` copies the latest agent message. If it has exactly one fenced or
+indented code block, it copies that block's contents (without its fence or language hint); otherwise
+it copies the exact Markdown source, including its original line breaks. A note confirms what was
+copied. `/copy select` opens a list above the input with whole messages and individual code blocks
+from the 30 most recent retained agent and user messages. Up/Down moves, Enter copies, and Esc
+cancels without changing the draft. Thinking blocks are not offered. Before any agent message,
+`/copy` reports that there is nothing to copy. Messages beyond the renderer's Markdown safety
+limit are copied whole, without parsing or offering individual code blocks.
+
+Clipboard transfer uses OSC 52 (base64, not raw agent text). Some terminals or tmux setups disable
+OSC 52; set `OUTRIG_NO_OSC52=1` before starting OutRig to save copies to named files in the
+session directory instead. Payloads whose encoded form exceeds 64 KiB also go to files. The note
+prints the path; no copy is silently truncated. There is no local clipboard-command fallback.
+A skill named `copy` shadows `/copy`; `//copy` and `//copy select` always invoke the built-in.
+Line mode does not offer `/copy`, since its messages already reach stdout without screen wrapping.

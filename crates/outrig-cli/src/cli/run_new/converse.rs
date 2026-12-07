@@ -36,7 +36,8 @@
 //!
 //! A typed `/name` naming one of the session's skills is a directive: it goes
 //! onto the channel naming the skill, and asks the agent to run it. `/help` and
-//! `/quit`, `/save`, and `/sleep` stay this terminal's own whatever the skills are called. No other
+//! `/quit`, `/save`, and `/sleep` are terminal built-ins unless a skill shadows them; `//`
+//! always invokes the built-in. No other
 //! line is taken until the directive is on the channel, and a round starts
 //! once it is, so a line typed after it cannot reach the agent first.
 //!
@@ -369,7 +370,7 @@ async fn drive(
         &[DIRECTIVE_HELP]
     });
 
-    help.push_str("\n/plans -- show every agent's TODO lists and lifecycle\n");
+    help.push_str("\n/copy [select] -- copy the latest agent message or choose a source (screen only)\n//<name> -- always run a built-in; skills shadow /<name>\n/plans -- show every agent's TODO lists and lifecycle\n");
     help.push_str("/save -- stage and publish a checkpoint without ending the session\n");
     help.push_str("/sleep -- publish, then stop and report; failure leaves the session paused\n");
     help.push_str("\n/answer <id> <numbers and/or text | --decline [reason] | --not-relevant>\n//answer always invokes the built-in, even with an answer skill.\n");
@@ -677,6 +678,15 @@ async fn drive(
                     continue;
                 }
                 if let Some(raw) = line.strip_prefix('/') {
+                    let forced = raw.starts_with('/');
+                    let raw = raw.strip_prefix('/').unwrap_or(raw);
+                    let name = raw.split_whitespace().next().unwrap_or("");
+                    if !forced && skills.contains(name) && !raw.starts_with(char::is_whitespace) {
+                        let mid_round = round.is_some();
+                        directing = Some(user.send_directive(name, line)
+                            .map(move |queued| (queued, mid_round)).boxed());
+                        continue;
+                    }
                     match raw.split_whitespace().collect::<Vec<_>>()[..] {
                         ["quit"] => {
                             // Closed first, so a round dropped here publishes
@@ -686,7 +696,22 @@ async fn drive(
                             drop(round.take());
                             return Ok(None);
                         }
-                        ["help"] => term.note(&help),
+                        ["help"] => {
+                            let mut listing = help.clone();
+                            let shadowed: Vec<_> = ["help", "quit", "plans", "save", "sleep", "answer", "copy"]
+                                .into_iter().filter(|name| skills.contains(*name)).collect();
+                            if !shadowed.is_empty() {
+                                listing.push_str(&format!("\nShadowed by skills (use // to run built-ins): {}", shadowed.join(", ")));
+                            }
+                            term.note(&listing);
+                        }
+                        ["copy"] | ["copy", "select"] => {
+                            if let Frontend::Screen(screen) = view {
+                                screen.copy(raw.split_whitespace().nth(1) == Some("select"));
+                            } else {
+                                term.note("[outrig] /copy is available only on the terminal screen");
+                            }
+                        },
                         ["save"] => {
                             term.note("[outrig] staging a checkpoint");
                             let mut options = SaveOptions::default();
@@ -710,19 +735,6 @@ async fn drive(
                             continue;
                         }
                         ["plans"] => term.note(&super::plans::render(&term.records.plans(), &term.records.roster())),
-                        // The name follows the slash, and whitespace ends it: the
-                        // text the agent is told to take is what comes after.
-                        [name, ..] if !raw.starts_with(char::is_whitespace)
-                            && skills.contains(name) =>
-                        {
-                            let mid_round = round.is_some();
-                            directing = Some(
-                                user.send_directive(name, line)
-                                    .map(move |queued| (queued, mid_round))
-                                    .boxed(),
-                            );
-                            continue;
-                        }
                         // `raw`, as typed.
                         _ => term.note(&format!("[outrig] unknown command: /{raw}")),
                     }
@@ -745,7 +757,7 @@ async fn drive(
 
 /// The names of the skills a `/name` runs, from the `skill.discovered` event
 /// the session queued in `shown` as it started, showing each event taken as
-/// the loop would. A skill named for a built-in command is said, and left out.
+/// the loop would. Built-in names are kept so skills can shadow them.
 fn read_catalog(shown: &mut Subscription, term: &Terminal<'_>) -> HashSet<String> {
     let mut skills = HashSet::new();
     while let Ok(received) = shown.try_recv() {
@@ -755,14 +767,6 @@ fn read_catalog(shown: &mut Subscription, term: &Terminal<'_>) -> HashSet<String
             skills.extend(found.iter().map(|skill| skill.name.clone()));
         }
         term.event(received);
-    }
-    for name in ["help", "quit", "plans", "save", "sleep"] {
-        if skills.remove(name) {
-            term.note(&format!(
-                "[outrig] skill {name:?} is not run by /{name}, which is run-new's own command; \
-                 the agent can still use it through outrig.skills"
-            ));
-        }
     }
     skills
 }

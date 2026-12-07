@@ -9,6 +9,7 @@
 //! entry never takes more rows than were made for it.
 
 mod markdown;
+pub(in crate::cli::run_new::screen) use markdown::code_blocks;
 
 use std::collections::VecDeque;
 

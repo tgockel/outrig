@@ -365,7 +365,7 @@ pub async fn execute(
         &out,
         &mut failures,
         &mut signals,
-        verbose > 0,
+        ScreenOptions { verbose: verbose > 0, session_dir: &reserved.dir },
     )
     .await;
     // A hangup that surfaced as a failed read or write, or as input ending,
@@ -463,6 +463,11 @@ fn hangup_behind(signal: Option<EndSignal>, started: Terminals) -> Option<EndSig
 /// plain lines on `out` otherwise. The screen gives the terminal back before
 /// this returns, so what the session says as it closes is written below the
 /// conversation, through `out`, as in the line mode.
+struct ScreenOptions<'a> {
+    verbose: bool,
+    session_dir: &'a std::path::Path,
+}
+
 async fn conversation(
     questions: &mut tokio::sync::mpsc::UnboundedReceiver<outrig::harness::QuestionNotice>,
     running: &mut harness::Session,
@@ -470,7 +475,7 @@ async fn conversation(
     out: &Output,
     failures: &mut Failures,
     signals: &mut Signals,
-    verbose: bool,
+    options: ScreenOptions<'_>,
 ) -> Conversed {
     // Before the screen takes the terminal, which turns Ctrl-C into a key.
     let mut interrupts = match Interrupts::new() {
@@ -493,7 +498,7 @@ async fn conversation(
     let started = if handed {
         // Raced: the screen's first write can wait on a terminal that has
         // stopped reading, and a signal must still reach the stop.
-        let start = Screen::start(verbose);
+        let start = Screen::start(options.verbose, options.session_dir.to_path_buf());
         tokio::pin!(start);
         let start = tokio::select! {
             start = &mut start => start,

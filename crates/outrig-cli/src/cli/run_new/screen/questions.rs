@@ -440,6 +440,19 @@ pub(super) struct View {
     list: List,
 }
 impl View {
+    pub(super) fn copy(theme: Theme, rows: Vec<Line<'static>>, focus: usize) -> Self {
+        Self {
+            theme,
+            title: "Copy source".into(),
+            footer: vec!["Enter copy · Esc cancel · ↑↓ choose".into()],
+            scrolling_footer: vec!["Enter copy · Esc cancel · ↑↓ scroll".into()],
+            list: List {
+                rows,
+                focus,
+                cursor: None,
+            },
+        }
+    }
     pub fn height(&self, terminal_height: u16) -> u16 {
         // Half the terminal, with a nine-row floor independent of the input box.
         // Keep three conversation rows where possible; on tiny terminals prefer

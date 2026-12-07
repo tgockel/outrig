@@ -437,6 +437,67 @@ fn append(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
     }
 }
 
+/// Code block contents from the same CommonMark parser used by the renderer.
+/// Unlike the displayed rows, these have not been wrapped or given gutters.
+pub(in crate::cli::run_new::screen) fn code_blocks(source: &str) -> Vec<String> {
+    // As with rendering, never enter pulldown-cmark's potentially quadratic
+    // eager block pass when the source fails the byte/depth preflight.
+    if !within_markdown_budget(source) {
+        return Vec::new();
+    }
+    let mut blocks = Vec::new();
+    // The opening fence's line ending is syntax, not content. Track where the
+    // body begins so an omitted CR before the first Text event is restored
+    // only when it belongs to the code (not to the opening fence).
+    let mut current: Option<(String, Option<usize>, usize)> = None;
+    for (event, range) in Parser::new(source).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(kind)) => {
+                let body_start = match kind {
+                    CodeBlockKind::Indented => range.start,
+                    CodeBlockKind::Fenced(_) => {
+                        let opening = &source[range.clone()];
+                        match opening.find(['\r', '\n']) {
+                            Some(at) => {
+                                let at = range.start + at;
+                                at + if source.as_bytes()[at] == b'\r'
+                                    && source.as_bytes().get(at + 1) == Some(&b'\n')
+                                { 2 } else { 1 }
+                            }
+                            None => range.end,
+                        }
+                    }
+                };
+                current = Some((String::new(), None, body_start));
+            }
+            Event::Text(text) if current.is_some() => {
+                let (body, previous_end, body_start) = current.as_mut().expect("inside code block");
+                // The parser can omit a CR before a Text event, whether it
+                // ended a CRLF line or was a bare CR at EOF. Keep it if it
+                // falls within the code body and was not in the prior slice.
+                if range.start.checked_sub(1).is_some_and(|at| {
+                    at >= *body_start && source.as_bytes()[at] == b'\r'
+                }) && *previous_end != Some(range.start) {
+                    body.push('\r');
+                }
+                // Partially consumed tabs have no source range: pulldown
+                // synthesizes the unconsumed spaces as Text at an empty offset.
+                if range.is_empty() {
+                    body.push_str(&text);
+                } else {
+                    body.push_str(&source[range.clone()]);
+                    *previous_end = Some(range.end);
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                blocks.push(current.take().expect("code block has start").0);
+            }
+            _ => {}
+        }
+    }
+    blocks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

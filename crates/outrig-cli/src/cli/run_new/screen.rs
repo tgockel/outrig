@@ -30,6 +30,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 mod chooser;
+mod copy;
 mod editor;
 mod facts;
 mod order;
@@ -47,6 +48,7 @@ use std::fs::File;
 use std::future::Future;
 use std::io::{self, BufWriter, IsTerminal};
 use std::panic::{self, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -172,6 +174,7 @@ enum ToScreen {
     },
     /// The channel took a typed line, with this many waiting.
     Queued(usize),
+    Copy(bool),
     /// Dropped once everything before it is drawn.
     Written(oneshot::Sender<()>),
     /// Show what is left, put the terminal back, and answer.
@@ -248,7 +251,7 @@ impl Screen {
     /// Take the terminal. With `verbose`, the detail is printed in the
     /// conversation too. Fails, leaving the terminal as it was, when the
     /// terminal cannot be put in raw mode.
-    pub(super) async fn start(verbose: bool) -> io::Result<Started> {
+    pub(super) async fn start(verbose: bool, session_dir: PathBuf) -> io::Result<Started> {
         let tty = File::options().read(true).write(true).open("/dev/tty")?;
         let (queue, inbox) = mpsc::unbounded_channel();
         let (typed_to, typed) = mpsc::unbounded_channel();
@@ -263,7 +266,7 @@ impl Screen {
         };
         std::thread::Builder::new()
             .name("screen".to_string())
-            .spawn(move || serve(tty, links, typed_to, verbose, ready))?;
+            .spawn(move || serve(tty, links, typed_to, verbose, session_dir, ready))?;
         opened
             .await
             .unwrap_or_else(|_| Err(io::Error::other("the screen's thread ended as it started")))?;
@@ -301,6 +304,10 @@ impl Screen {
         self.say(ToScreen::Entry(Entry::new(kind, text), None));
     }
 
+    pub(super) fn copy(&self, select: bool) {
+        self.say(ToScreen::Copy(select));
+    }
+
     /// A line in the conversation from the session itself.
     pub(super) fn note(&self, text: &str) {
         self.entry(Kind::Note, text);
@@ -325,7 +332,10 @@ impl Screen {
         plans.restore(
             &snapshots,
             executions.through,
-            executions.running.into_iter().map(|(agent, exec)| (agent, exec.get())),
+            executions
+                .running
+                .into_iter()
+                .map(|(agent, exec)| (agent, exec.get())),
         );
         self.say(ToScreen::Fact(Fact::PlanItem(plans.current())));
     }
@@ -508,9 +518,10 @@ fn serve(
     links: Links,
     typed: mpsc::UnboundedSender<io::Result<InputEvent>>,
     verbose: bool,
+    session_dir: PathBuf,
     ready: oneshot::Sender<io::Result<()>>,
 ) {
-    let mut terminal = match Terminal::open(tty, links, typed, verbose) {
+    let mut terminal = match Terminal::open(tty, links, typed, verbose, session_dir) {
         Ok(terminal) => terminal,
         Err(e) => {
             // A start given up on may have written after what put the
@@ -578,6 +589,7 @@ enum Pending {
 struct Input {
     editor: Editor,
     questions: questions::Dialogs,
+    copy: Option<copy::Selection>,
     typed: mpsc::UnboundedSender<io::Result<InputEvent>>,
 }
 
@@ -596,6 +608,7 @@ enum Ui {
     Suspend,
     Redraw,
     Resized,
+    CopyPicked(copy::Candidate),
 }
 
 /// A move through the detail view.
@@ -635,7 +648,9 @@ impl Keyboard {
                 Event::Paste(pasted) => {
                     let edit = match lock(&self.input).as_mut() {
                         Some(input) if !self.detail => {
-                            if input.questions.visible() {
+                            if input.copy.is_some() {
+                                Edit::None
+                            } else if input.questions.visible() {
                                 input.questions.paste(&pasted);
                                 Edit::Changed
                             } else {
@@ -665,6 +680,17 @@ impl Keyboard {
         }
         let edit = match lock(&self.input).as_mut() {
             Some(input) => {
+                if input.copy.is_some() && ended_key(key) == Edit::None {
+                    let selection = input.copy.as_mut().expect("copy selection");
+                    if let Some(picked) = selection.key(key) {
+                        input.copy = None;
+                        if let Some(picked) = picked {
+                            self.tell(Ui::CopyPicked(picked));
+                        }
+                    }
+                    self.tell(Ui::Changed);
+                    return;
+                }
                 // Control keys retain their meaning even in a text-answer field.
                 let global = ended_key(key);
                 if input.questions.visible() && global == Edit::None {
@@ -682,7 +708,7 @@ impl Keyboard {
                     self.tell(Ui::Changed);
                     return;
                 }
-                let edit = if input.questions.visible() {
+                let edit = if input.copy.is_some() || input.questions.visible() {
                     global
                 } else {
                     input.editor.key(key)
@@ -835,6 +861,7 @@ struct Terminal {
     spun: Instant,
     frame: usize,
     finish: Option<oneshot::Sender<()>>,
+    session_dir: PathBuf,
 }
 
 impl Terminal {
@@ -843,6 +870,7 @@ impl Terminal {
         links: Links,
         typed: mpsc::UnboundedSender<io::Result<InputEvent>>,
         verbose: bool,
+        session_dir: PathBuf,
     ) -> io::Result<Self> {
         let mut out = CrosstermBackend::new(BufWriter::new(Held::new(tty)));
         let raw = Raw::enter(&mut out)?;
@@ -852,6 +880,7 @@ impl Terminal {
         let input = Arc::new(Mutex::new(Some(Input {
             editor,
             questions: questions::Dialogs::default(),
+            copy: None,
             typed,
         })));
         let keys = Keys::start(
@@ -878,6 +907,7 @@ impl Terminal {
             spun: Instant::now(),
             frame: 0,
             finish: None,
+            session_dir,
         })
     }
 
@@ -933,6 +963,7 @@ impl Terminal {
                 self.dirty = true;
             }
             Ui::Resized => self.resized = true,
+            Ui::CopyPicked(candidate) => self.copy(candidate)?,
         }
         Ok(())
     }
@@ -1012,6 +1043,9 @@ impl Terminal {
                     }
                     self.dirty = true;
                 }
+                ToScreen::Copy(select) => {
+                    self.copy_command(select);
+                }
                 ToScreen::Queued(waiting) => {
                     self.status.queued(waiting);
                     self.dirty = true;
@@ -1023,6 +1057,41 @@ impl Terminal {
                 }
             }
         }
+    }
+
+    fn copy_command(&mut self, select: bool) {
+        if select {
+            let items = copy::candidates(&self.transcript);
+            if items.is_empty() {
+                self.record(Entry::new(Kind::Note, "[outrig] no messages to copy"), None);
+            } else if let Some(input) = lock(&self.input).as_mut() {
+                input.copy = Some(copy::Selection::new(items));
+                self.dirty = true;
+            }
+        } else if let Some(candidate) = copy::smart(&self.transcript) {
+            if let Err(error) = self.copy(candidate) {
+                self.record(
+                    Entry::new(Kind::Error, format!("[outrig] copy failed: {error}")),
+                    None,
+                );
+            }
+        } else {
+            self.record(
+                Entry::new(Kind::Note, "[outrig] no agent message to copy"),
+                None,
+            );
+        }
+    }
+
+    fn copy(&mut self, candidate: copy::Candidate) -> io::Result<()> {
+        let disabled = std::env::var_os("OUTRIG_NO_OSC52").is_some();
+        let result = copy::write(&candidate.text, &mut self.out, &self.session_dir, disabled);
+        let note = match result {
+            Ok(note) => note.replacen("copied,", &format!("copied the {},", candidate.what), 1),
+            Err(error) => format!("[outrig] copy failed: {error}"),
+        };
+        self.record(Entry::new(Kind::Note, note), None);
+        Ok(())
     }
 
     /// Keep `entry`, and queue it to be drawn in the conversation if it shows
@@ -1078,7 +1147,11 @@ impl Terminal {
             match held.as_mut() {
                 Some(input) => (
                     Some(render::layout(&input.editor, width)),
-                    input.questions.view_themed(width, self.theme),
+                    input
+                        .copy
+                        .as_ref()
+                        .map(|copy| copy.view(self.theme))
+                        .or_else(|| input.questions.view_themed(width, self.theme)),
                     input.questions.hint(),
                 ),
                 None => (None, None, None),
@@ -1124,10 +1197,20 @@ impl Terminal {
         let height = {
             let mut held = lock(&self.input);
             match held.as_mut() {
-                Some(input) => input.questions.view_themed(size.width, self.theme).map_or_else(
-                    || render::viewport_height(Some(&render::layout(&input.editor, size.width))),
-                    |dialog| dialog.height(size.height),
-                ),
+                Some(input) => input
+                    .copy
+                    .as_ref()
+                    .map(|copy| copy.view(self.theme))
+                    .or_else(|| input.questions.view_themed(size.width, self.theme))
+                    .map_or_else(
+                        || {
+                            render::viewport_height(Some(&render::layout(
+                                &input.editor,
+                                size.width,
+                            )))
+                        },
+                        |dialog| dialog.height(size.height),
+                    ),
                 None => render::viewport_height(None),
             }
         };
@@ -1365,6 +1448,7 @@ mod tests {
             input: Arc::new(Mutex::new(Some(Input {
                 editor: Editor::default(),
                 questions: questions::Dialogs::default(),
+                copy: None,
                 typed: typed_to,
             }))),
             echo: echo.downgrade(),
@@ -1389,6 +1473,30 @@ mod tests {
             keyboard.key(press(KeyCode::Char(c)));
         }
         keyboard.key(press(KeyCode::Enter));
+    }
+
+    #[test]
+    fn copy_chooser_keeps_a_typed_ahead_draft_on_interrupt_and_cancel() {
+        let (queue, _inbox) = mpsc::unbounded_channel();
+        let (mut keyboard, mut typed, mut pressed, _heard) = keyboard(&queue);
+        {
+            let mut held = lock(&keyboard.input);
+            let input = held.as_mut().unwrap();
+            input.editor.paste("next draft");
+            input.copy = Some(copy::Selection::new(vec![copy::Candidate {
+                label: "Agent message".into(),
+                text: "content".into(),
+                what: "message",
+            }]));
+        }
+        keyboard.key(ctrl('c'));
+        assert!(pressed.try_recv().is_ok(), "Ctrl-C interrupts during copy selection");
+        assert!(typed.try_recv().is_err(), "draft was not submitted");
+        keyboard.key(press(KeyCode::Esc));
+        let held = lock(&keyboard.input);
+        let input = held.as_ref().unwrap();
+        assert!(input.copy.is_none());
+        assert_eq!(input.editor.text(), "next draft");
     }
 
     /// The keyboard's thread sends what is typed and each Ctrl-C itself, and
