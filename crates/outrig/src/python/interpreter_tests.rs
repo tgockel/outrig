@@ -491,6 +491,139 @@ fn a_lone_surrogate_still_reaches_the_host() {
 }
 
 #[test]
+fn external_channels_refuse_unrepresentable_keys_without_stranding_calls() {
+    let mut k = Interpreter::start();
+    // Install JSON endpoints on the primary kernel, as a declared channel would be attached.
+    k.output(
+        1,
+        &py(r#"
+        import __main__
+        from outrig import schema
+        kernel = __main__._kernels['primary']
+        from dataclasses import dataclass
+        @dataclass
+        class Payload:
+            contents: dict[str, int]
+        for name, kind, contract in [('data', __main__._External, schema._JSON),
+                                     ('ask', __main__._Outbound, schema._JSON),
+                                     ('typed', __main__._External, Payload)]:
+            endpoint = kind(name, contract, contract, 3, 'wake', '')
+            endpoint._kernel = kernel
+            endpoint._claimant = 'primary'
+            kernel.channels[name] = endpoint
+        "#),
+    );
+    for (id, source) in [
+        (2, "await runtime.channels['data'].send({chr(0xd800): 1})"),
+        (
+            3,
+            "await runtime.channels['data'].send({'outer': [{chr(0xdc00): 1}]})",
+        ),
+        (
+            4,
+            "runtime.channels['ask'].request({'outer': {chr(0xd800): 1}})",
+        ),
+        (
+            9,
+            "await runtime.channels['typed'].send(Payload({chr(0xd800): 1}))",
+        ),
+    ] {
+        let result = k.exec(id, source);
+        assert_eq!(result["status"], "error", "{result}");
+        assert!(
+            text(&result["error"]).contains("unrepresentable Unicode in channel key"),
+            "{result}"
+        );
+    }
+    assert_eq!(
+        k.pending_in(PRIMARY, 5)["data"],
+        json!({"pending": 0, "delivered": 0})
+    );
+    assert_eq!(k.output(6, "runtime.channels['ask'].pending()"), "0\n");
+    k.send(json!({"t": "exec", "agent": PRIMARY, "id": 7,
+                  "src": "print(await runtime.channels['data'].send({'ok': 1}))"}));
+    let sent = k.recv();
+    assert_eq!(sent["t"], "channel.send", "{sent}");
+    assert_eq!(sent["body"], json!({"ok": 1}));
+    k.send(
+        json!({"t": "channel.sent", "agent": PRIMARY, "id": sent["id"],
+                  "outcome": "accepted", "item": 42}),
+    );
+    assert_eq!(k.recv()["output"], "42\n");
+    // A valid request still creates a live waiter and receives its reply.
+    k.send(json!({"t": "exec", "agent": PRIMARY, "id": 8,
+                  "src": "h = runtime.channels['ask'].request({'ok': 1}); print(h.status.state)"}));
+    let request = k.recv();
+    assert_eq!(request["t"], "channel.request", "{request}");
+    assert_eq!(request["body"], json!({"ok": 1}));
+    assert_eq!(k.recv()["output"], "sending\n");
+    k.send(
+        json!({"t": "channel.requested", "agent": PRIMARY, "id": request["id"],
+                  "state": "waiting"}),
+    );
+    k.send(
+        json!({"t": "channel.settle", "agent": PRIMARY, "id": request["id"],
+                  "outcome": "replied", "value": {"answer": 2}}),
+    );
+    assert_eq!(k.recv()["t"], "channel.ended");
+    assert_eq!(k.output(10, "(await h)['answer']"), "2\n");
+}
+
+#[test]
+fn external_request_reply_refuses_unrepresentable_keys_and_can_retry() {
+    let mut k = Interpreter::start();
+    k.output(
+        1,
+        &py(r#"
+        import __main__
+        from outrig import schema
+        kernel = __main__._kernels['primary']
+        endpoint = __main__._Inbound('answer', schema._JSON, schema._JSON, 3, 'wake', '')
+        endpoint._kernel = kernel
+        endpoint._claimant = 'primary'
+        kernel.channels['answer'] = endpoint
+        endpoint._attach()
+        "#),
+    );
+    // Queue an inbound request as the host would; no reply has yet left the interpreter.
+    k.send(json!({"t": "exec", "agent": PRIMARY, "id": 2,
+                  "src": "pending, request = endpoint._ask({'question': 1}, 'owner', 'item', 'ref', None); print(pending)"}));
+    assert_eq!(k.recv()["t"], "agent.request");
+    assert_eq!(k.recv()["output"], "1\n");
+    k.send(json!({"t": "exec", "agent": PRIMARY, "id": 3, "src": py(r#"
+        delivery = await runtime.channels['answer'].receive()
+        try:
+            await delivery.reply({'nested': [{chr(0xd800): 1}]})
+        except ValueError as e:
+            print(str(e))
+        "#)}));
+    assert_eq!(k.recv()["t"], "agent.received");
+    let refused = k.recv();
+    let refused = text(&refused["output"]);
+    assert!(
+        refused.contains("unrepresentable Unicode in channel key"),
+        "{refused}"
+    );
+    // The refused reply did not settle the request or consume an attempt.
+    assert_eq!(k.output(4, "print(delivery._work.attempts)"), "0\n");
+    k.send(json!({"t": "exec", "agent": PRIMARY, "id": 5,
+                  "src": "await delivery.reply({'ok': 1})"}));
+    // The request can still be answered; the host receives the valid JSON reply.
+    let mut ended = false;
+    for _ in 0..4 {
+        let line = k.recv();
+        if line["t"] == "agent.ended" {
+            assert_eq!(line["json"], "{\"ok\": 1}");
+            ended = true;
+        }
+        if line["t"] == "result" {
+            break;
+        }
+    }
+    assert!(ended);
+}
+
+#[test]
 fn output_is_bounded_and_counts_what_it_dropped() {
     let mut k = Interpreter::start();
     let result = k.exec(1, "print('a' * 500000)");

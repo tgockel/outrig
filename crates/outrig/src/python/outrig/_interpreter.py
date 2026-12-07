@@ -174,6 +174,24 @@ def _clean(value):
     return value
 
 
+def _check_json_keys(value, path="$"):
+    """Refuse JSON keys the host cannot parse, without silently changing the user's data.
+
+    Values are handled by the protocol encoder; only object keys need this check. Call on the
+    channel's JSON form so dataclass fields and nested mappings are covered alike.
+    """
+    if isinstance(value, dict):
+        for key, item in value.items():
+            try:
+                key.encode("utf-8")
+            except UnicodeEncodeError as e:
+                raise ValueError(f"unrepresentable Unicode in channel key {key!r} at {path}") from e
+            _check_json_keys(item, f"{path}[{key!r}]")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _check_json_keys(item, f"{path}[{index}]")
+
+
 _send_lock = threading.Lock()
 
 
@@ -4284,6 +4302,7 @@ class Endpoint:
             )
         # Encoded here rather than on the reserve: running out of memory while building the
         # agent's own message is the agent's to see.
+        _check_json_keys(body)
         encoded = encode({**line, "body": body})
         if len(encoded) > MESSAGE_MAX:
             raise ValueError(
@@ -6401,8 +6420,9 @@ class _Work:
         # whatever it is, counts no attempt and ends nothing.
         told = {}
         if self._tells_json and not judged:
-            told = {"json": json.dumps(_json_form(value) if problems
-                                       else self.declared.encode(accepted))}
+            reply_form = _json_form(value) if problems else self.declared.encode(accepted)
+            _check_json_keys(reply_form)
+            told = {"json": json.dumps(reply_form)}
             _refuse_long({"t": "agent.ended", "agent": self.child.id, "request": self.id,
                           "outcome": "accepted", "ask": self.ask, "error": None, "reply": None,
                           **told}, "reply", "reply with less")

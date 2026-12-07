@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- External channels refuse JSON keys containing lone Unicode surrogates before sending, including
+  nested and dataclass keys; rejected replies can be retried without losing their request.
+
 - Global `[mcp.<name>]` servers now join configured `run-new` sessions, including those using
   repository images. Image servers shadow them; global URL entries require no approval.
 
