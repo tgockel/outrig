@@ -19,7 +19,14 @@ use serde_json::Value;
 pub type StorageFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 
 /// Stable position and content of one immutable staged package.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// JSON keeps the four scalar identity fields and encodes `resumed_from` as null
+/// or a nearest-parent-first array of those scalar fields (without further
+/// `resumed_from` members). Readers also accept the former nested-object shape.
+/// This bounds wire nesting and keeps size linear in the number of ancestors;
+/// the public, linked in-memory representation is unchanged. Older readers that
+/// only accept nested objects cannot read newly written nonempty ancestry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Checkpoint {
     /// Session which produced this package.
@@ -32,6 +39,99 @@ pub struct Checkpoint {
     pub digest: String,
     /// Checkpoint from which this session was resumed, if any.
     pub resumed_from: Option<Box<Checkpoint>>,
+}
+
+// A flat entry deliberately cannot contain ancestry of its own.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckpointEntry {
+    session: String,
+    sequence: u64,
+    since: u64,
+    digest: String,
+}
+
+impl Serialize for Checkpoint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeSeq, SerializeStruct};
+
+        struct Ancestry<'a>(&'a Checkpoint);
+        impl Serialize for Ancestry<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                #[derive(Serialize)]
+                struct Entry<'a> {
+                    session: &'a str,
+                    sequence: u64,
+                    since: u64,
+                    digest: &'a str,
+                }
+                let mut sequence = serializer.serialize_seq(None)?;
+                let mut ancestor = Some(self.0);
+                while let Some(checkpoint) = ancestor {
+                    sequence.serialize_element(&Entry {
+                        session: &checkpoint.session,
+                        sequence: checkpoint.sequence,
+                        since: checkpoint.since,
+                        digest: &checkpoint.digest,
+                    })?;
+                    ancestor = checkpoint.resumed_from.as_deref();
+                }
+                sequence.end()
+            }
+        }
+
+        let mut checkpoint = serializer.serialize_struct("Checkpoint", 5)?;
+        checkpoint.serialize_field("session", &self.session)?;
+        checkpoint.serialize_field("sequence", &self.sequence)?;
+        checkpoint.serialize_field("since", &self.since)?;
+        checkpoint.serialize_field("digest", &self.digest)?;
+        checkpoint.serialize_field("resumed_from", &self.resumed_from.as_deref().map(Ancestry))?;
+        checkpoint.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Checkpoint {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Ancestry {
+            Flat(Vec<CheckpointEntry>),
+            Legacy(Box<Checkpoint>),
+        }
+        #[derive(Deserialize)]
+        struct Wire {
+            session: String,
+            sequence: u64,
+            since: u64,
+            digest: String,
+            resumed_from: Option<Ancestry>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let resumed_from = match wire.resumed_from {
+            None => None,
+            Some(Ancestry::Legacy(parent)) => Some(parent),
+            Some(Ancestry::Flat(entries)) => {
+                let mut parent = None;
+                for entry in entries.into_iter().rev() {
+                    parent = Some(Box::new(Checkpoint {
+                        session: entry.session,
+                        sequence: entry.sequence,
+                        since: entry.since,
+                        digest: entry.digest,
+                        resumed_from: parent,
+                    }));
+                }
+                parent
+            }
+        };
+        Ok(Self {
+            session: wire.session,
+            sequence: wire.sequence,
+            since: wire.since,
+            digest: wire.digest,
+            resumed_from,
+        })
+    }
 }
 
 impl Checkpoint {
@@ -400,6 +500,12 @@ struct Contents {
 }
 
 impl Package {
+    /// Validate the package format, histories and designated file payloads before starting
+    /// resources. Owner-specific root selection and mount validation happen at resume.
+    pub fn validate_resume(&self) -> Result<(), String> {
+        super::resume::validate(self)
+    }
+
     /// The immutable manifest.
     pub fn manifest(&self) -> &Manifest {
         &self.0.manifest
@@ -412,6 +518,10 @@ impl Package {
     pub fn file(&self, path: &Path) -> Option<&[u8]> {
         self.0.files.get(path).map(Vec::as_slice)
     }
+    pub(crate) fn file_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.0.files.keys()
+    }
+
     pub(crate) fn new(
         manifest: Manifest,
         histories: BTreeMap<String, Conversation>,
@@ -823,6 +933,74 @@ mod publication_tests {
             "histories": {}, "files": {}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn checkpoint_wire_is_flat_linear_and_reads_legacy_ancestry() {
+        let root = Checkpoint::for_package("root".into(), 1, None, &package("root-1"));
+        let legacy = serde_json::json!({
+            "session": "child", "sequence": 1, "since": 42, "digest": "old-digest",
+            "resumed_from": {
+                "session": root.session, "sequence": root.sequence,
+                "since": root.since, "digest": root.digest, "resumed_from": null
+            }
+        });
+        let mut checkpoint: Checkpoint =
+            serde_json::from_slice(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(checkpoint.resumed_from.as_deref(), Some(&root));
+        let new_wire = serde_json::to_value(&checkpoint).unwrap();
+        assert!(new_wire["resumed_from"].is_array());
+        assert!(new_wire["resumed_from"][0].get("resumed_from").is_none());
+        for generation in 0..160 {
+            checkpoint = Checkpoint::for_package(
+                format!("generation-{generation}"),
+                1,
+                Some(Box::new(checkpoint)),
+                &package("saved-1"),
+            );
+            // An owner response adds its own nesting, as do directory package manifests.
+            let wire = serde_json::to_vec(&serde_json::json!({
+                "result": {"checkpoint": checkpoint}
+            }))
+            .unwrap();
+            assert!(wire.len() < 250 * (generation + 3));
+            let value: Value = serde_json::from_reader(wire.as_slice()).unwrap();
+            let restored: Checkpoint =
+                serde_json::from_value(value["result"]["checkpoint"].clone()).unwrap();
+            assert_eq!(restored, checkpoint);
+            assert!(restored.follows(&root));
+            checkpoint = restored;
+        }
+        let mut malformed = serde_json::to_value(&checkpoint).unwrap();
+        malformed["resumed_from"][0]["resumed_from"] = serde_json::json!(null);
+        assert!(serde_json::from_value::<Checkpoint>(malformed).is_err());
+    }
+
+    #[test]
+    fn legacy_package_digest_keeps_opaque_nested_lineage_bytes() {
+        let mut legacy = serde_json::to_value(package("legacy-1")).unwrap();
+        legacy["manifest"]["obligations"]["resumed_from"] = serde_json::json!({
+            "session": "old", "sequence": 1, "since": 42, "digest": "parent-digest",
+            "resumed_from": {
+                "session": "older", "sequence": 1, "since": 42,
+                "digest": "grandparent-digest", "resumed_from": null
+            }
+        });
+        let saved: Package = serde_json::from_value(legacy).unwrap();
+        let original_bytes = serde_json::to_vec(&saved).unwrap();
+        let legacy_digest = blake3::hash(&original_bytes).to_hex().to_string();
+        let restored: Package = serde_json::from_reader(original_bytes.as_slice()).unwrap();
+        assert_eq!(serde_json::to_vec(&restored).unwrap(), original_bytes);
+        assert_eq!(
+            Checkpoint::for_package("legacy".into(), 1, None, &restored).digest,
+            legacy_digest
+        );
+        let parent: Checkpoint =
+            serde_json::from_value(restored.manifest().obligations["resumed_from"].clone())
+                .unwrap();
+        // Parsing metadata into the new Rust representation must not mutate package JSON.
+        assert!(serde_json::to_value(parent).unwrap()["resumed_from"].is_array());
+        assert!(restored.manifest().obligations["resumed_from"]["resumed_from"].is_object());
     }
 
     #[tokio::test]
@@ -1393,3 +1571,7 @@ for line in sys.stdin:
     .unwrap();
     session.shutdown(DEFAULT_DRAIN).await;
 }
+
+#[cfg(test)]
+#[path = "lineage_tests.rs"]
+mod lineage_tests;

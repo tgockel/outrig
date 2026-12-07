@@ -43,17 +43,22 @@ pub struct ChannelSnapshot {
     /// Why the owner closed it, once it has.
     pub closed: Option<String>,
     /// Each item waiting unread in its window -- a message, or an inbound
-    /// request not yet received -- in the order it arrived.
+    /// request not yet received -- in stable delivery-ID order. Redelivery can
+    /// arrive out of this order; this list does not describe the local queue order.
     pub unread: Vec<InboundItem>,
+    /// Saved unread identities awaiting payload redelivery, not in the local window.
+    pub awaiting_redelivery: Vec<InboundItem>,
     /// Each message its holder's code received whose consumption the backend
-    /// has not yet acknowledged, in order: those past
-    /// [`ChannelSnapshot::acknowledged`], up to [`ChannelSnapshot::consumed`].
+    /// has not yet acknowledged, in stable delivery-ID order, including sparse
+    /// progress beyond the consumed prefix.
     pub unacknowledged: Vec<InboundItem>,
-    /// The consumed watermark: the last message its holder's code received.
-    /// Every message before it on the channel was received too.
+    /// Per-item acknowledgement receipts, including progress beyond prefix gaps.
+    pub acknowledged_items: Vec<InboundItem>,
+    /// The consumed prefix: every message through it in stable delivery-ID order
+    /// was received. Saved unread identities hold back this prefix.
     pub consumed: Option<InboundItem>,
-    /// The acknowledged watermark: the last message whose consumption the
-    /// backend acknowledged, every one before it acknowledged too.
+    /// The acknowledged prefix in stable delivery-ID order. Sparse receipts
+    /// beyond a gap are recorded separately in `acknowledged_items`.
     pub acknowledged: Option<InboundItem>,
     /// Each inbound request its holder's code received and has not answered.
     pub received: Vec<ReceivedRequest>,
@@ -164,14 +169,17 @@ pub struct SentInRound {
 pub struct Positions {
     /// The channel.
     pub channel: String,
-    /// The last message its holder's code received: every one before it was
-    /// received too.
+    /// The consumed prefix in stable delivery-ID order. Saved unread identities
+    /// hold it back; sparse consumed progress is listed in `unacknowledged`.
     pub consumed: Option<InboundItem>,
-    /// The last message whose consumption the backend acknowledged: every one
-    /// before it was acknowledged too. One past it and up to
-    /// [`Positions::consumed`] is to be delivered again after a resume.
+    /// The acknowledged prefix in stable delivery-ID order. Sparse acknowledgements
+    /// beyond a gap are listed in `acknowledged_items`, not inferred from this prefix.
     pub acknowledged: Option<InboundItem>,
     /// Each item waiting unread, in the order it arrived: each is to be
     /// delivered again after a resume.
     pub unread: Vec<InboundItem>,
+    /// Consumed identities still owed an acknowledgement, including sparse progress.
+    pub unacknowledged: Vec<InboundItem>,
+    /// Acknowledged identities, including sparse progress beyond prefix gaps.
+    pub acknowledged_items: Vec<InboundItem>,
 }

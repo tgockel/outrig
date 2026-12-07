@@ -115,6 +115,23 @@ else:
     raise AssertionError("assess was accepted as a request channel")
 
 
+class RestoredReviewer(Reviewer):
+    """ROLE restored-reviewer. A fresh constructor reads restored JSON, not old objects."""
+
+    def __init__(self, task, entered=None, release=None):
+        super().__init__(task)
+        assert outrig.runtime.continuation.restored['ticket'] == {'upload': 'u-42'}
+        self.restored_ticket = outrig.runtime.continuation.restored['ticket']
+        if entered is not None:
+            from pathlib import Path
+            Path(entered).write_text('entered')
+            end = time.monotonic() + 10
+            while not Path(release).exists():
+                if time.monotonic() > end:
+                    raise TimeoutError('resumed constructor was not released')
+                time.sleep(0.005)
+
+
 class AssessmentSlow(Reviewer):
     """ROLE assessment slow. The optional hook does not answer at once."""
 
@@ -2710,4 +2727,414 @@ async fn constructor_plan_writes_are_published_before_the_first_model_call() {
     let first = requests[0].body.to_string();
     assert!(first.contains("planner/lists"), "{first}");
     assert!(first.contains("constructor intent") && first.contains("constructor item"));
+}
+
+#[tokio::test]
+async fn resumed_owner_root_reads_data_during_construction_and_opens_on_notice() {
+    let var = "OUTRIG_TEST_ROOT_RESUME_NOTICE_KEY";
+    let (tree, _app) = owned(var, "", vec![("ROLE reviewer", reviewing(REVIEWS))], |b| b).await;
+    let root = within(tree.session.construct(reviewer())).await.unwrap();
+    within(root.ready()).await.unwrap();
+    let conversation = exported(&tree.session, &root).await;
+    let previous_round = conversation.turns.last().unwrap().round;
+    let previous_turns = conversation.turns.len();
+    let previous_spent = conversation
+        .continuation
+        .model_requests
+        .as_ref()
+        .unwrap()
+        .spent;
+    tree.end().await;
+
+    let source = format!(
+        r#"
+assert self.restored_ticket == {{'upload': 'u-42'}}
+assert len(runtime.history.turns) == {previous_turns}
+assert runtime.continuation.manifest['fixture'] == 'full manifest'
+assert 'ticket' not in globals()
+print('restored root checked')
+"#
+    );
+    let storage = Arc::new(crate::harness::cut::MemoryStorage::default());
+    let (mut tree, _app) = owned(
+        var,
+        "",
+        vec![(
+            "ROLE restored-reviewer",
+            scripted(vec![
+                submit("check", &py(&source)),
+                text_reply("ready after resume"),
+            ]),
+        )],
+        |b| b.storage(storage.clone()),
+    )
+    .await;
+    let notice = "[outrig] RESUME FIXTURE: new interpreter; nothing ran again. Upload u-42 remains uncertain.";
+    let outcome = crate::harness::ResumeOutcome {
+        identity: "fixture".into(),
+        checkpoint: None,
+        restored: vec!["ticket".into()],
+        omitted: vec![],
+        kept: vec![],
+        lost: vec![],
+        changed: vec![],
+        alias_fallback: None,
+        notice: notice.into(),
+        notice_omitted: 0,
+    };
+    within(
+        tree.session.install_resume(
+            outcome,
+            json!({"ticket": {"upload": "u-42"}})
+                .as_object()
+                .unwrap()
+                .clone(),
+            json!({"fixture": "full manifest"}),
+            Some(conversation),
+        ),
+    )
+    .await
+    .unwrap();
+    let options = || crate::harness::SaveOptions {
+        preparation: None,
+        ..Default::default()
+    };
+    let saved = within(tree.session.save(options())).await;
+    assert_eq!(
+        saved.status,
+        crate::harness::CutStatus::Refused,
+        "{saved:?}"
+    );
+    assert!(
+        !saved.staged
+            && saved
+                .blockers
+                .iter()
+                .any(|b| b.contains("required resumed root"))
+    );
+    tree.session = match within(tree.session.sleep(options())).await {
+        crate::harness::SleepOutcome::NotStaged { session, cut } => {
+            assert_eq!(cut.status, crate::harness::CutStatus::Refused, "{cut:?}");
+            assert!(
+                cut.blockers
+                    .iter()
+                    .any(|b| b.contains("required resumed root"))
+            );
+            *session
+        }
+        _ => panic!("pending root sleep must refuse without staging"),
+    };
+    // Neither a resolution failure nor a constructor exception consumes the continuation.
+    for spec in [
+        ConstructSpec::new("review.agents:RestoredReviewer", "missing-model"),
+        ConstructSpec::new("review.agents:Raising", "fast"),
+    ] {
+        let rejected = within(tree.session.construct(spec)).await.unwrap();
+        assert!(rejected.id().is_none());
+        assert!(within(rejected.ready()).await.is_err());
+        let saved = within(tree.session.save(options())).await;
+        assert!(
+            !saved.staged
+                && saved
+                    .blockers
+                    .iter()
+                    .any(|b| b.contains("required resumed root")),
+            "{saved:?}"
+        );
+        tree.session = match within(tree.session.sleep(options())).await {
+            crate::harness::SleepOutcome::NotStaged { session, cut } => {
+                assert!(
+                    !cut.staged
+                        && cut
+                            .blockers
+                            .iter()
+                            .any(|b| b.contains("required resumed root"))
+                );
+                *session
+            }
+            _ => panic!("a rejected constructor must still block sleep"),
+        };
+    }
+    let flags = tempfile::tempdir().unwrap();
+    let entered = flags.path().join("entered");
+    let release = flags.path().join("release");
+    let constructing = tree.session.construct(
+        ConstructSpec::new("review.agents:RestoredReviewer", "fast")
+            .model_request_limit(std::num::NonZeroU32::new(50).unwrap())
+            .arg("task", Argument::data(json!({"title": "t", "priority": 1})))
+            .arg("entered", Argument::data(json!(entered)))
+            .arg("release", Argument::data(json!(release))),
+    );
+    let cutting = async {
+        while !entered.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let saved = within(tree.session.save(options())).await;
+        assert!(
+            !saved.staged
+                && saved
+                    .blockers
+                    .iter()
+                    .any(|b| b.contains("required resumed root")),
+            "{saved:?}"
+        );
+        std::fs::write(&release, "release").unwrap();
+    };
+    let (root, ()) = within(async { tokio::join!(constructing, cutting) }).await;
+    let root = root.unwrap();
+    within(root.ready()).await.unwrap();
+    assert!(
+        tree.session
+            .resumed()
+            .unwrap()
+            .notice
+            .contains(&format!("{previous_spent} spent of 50"))
+    );
+    let history = exported(&tree.session, &root).await;
+    assert_eq!(history.turns[previous_turns].round, previous_round + 1);
+    assert!(
+        serde_json::to_string(&history.turns[previous_turns])
+            .unwrap()
+            .contains("RESUME FIXTURE")
+    );
+    assert!(tree.session.pending_resume_cut_blocker().is_none());
+    let saved = within(tree.session.save(options())).await;
+    assert!(saved.staged, "{saved:?}");
+    let mut publication = saved.publication.unwrap();
+    within(publication.outcome()).await;
+    let package =
+        crate::harness::Storage::read(storage.as_ref(), saved.identity.as_deref().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(package.histories()[&agent_of(&root)].turns, history.turns);
+    assert!(matches!(
+        within(tree.session.prepare_sleep(options())).await,
+        crate::harness::SleepPreparation::Committed { .. }
+    ));
+    let subject = format!("agent/{}", agent_of(&root));
+    let (_, events, requests) = tree.end().await;
+    let calls = of_agent(&requests, "ROLE restored-reviewer");
+    assert!(opening(calls[0]).contains(notice), "{}", opening(calls[0]));
+    assert!(!opening(calls[0]).contains("you have just been launched"));
+    assert!(system_text(&calls[0].body).contains("first new round's opening"));
+    assert!(
+        exec_outputs(&events, &subject)
+            .iter()
+            .any(|text| text.contains("restored root checked"))
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_resumed_construction_closes_admission_instead_of_losing_the_notice() {
+    let (mut tree, _app) = owned(
+        "OUTRIG_TEST_CANCELLED_RESUME_CONSTRUCTION",
+        "",
+        vec![],
+        |b| b.storage(Arc::new(crate::harness::cut::MemoryStorage::default())),
+    )
+    .await;
+    let outcome = crate::harness::ResumeOutcome {
+        identity: "cancel-fixture".into(),
+        checkpoint: None,
+        restored: vec![],
+        omitted: vec![],
+        kept: vec![],
+        lost: vec![],
+        changed: vec![],
+        alias_fallback: None,
+        notice: "[outrig] new interpreter; resume fixture".into(),
+        notice_omitted: 0,
+    };
+    within(
+        tree.session
+            .install_resume(outcome, Default::default(), json!({}), None),
+    )
+    .await
+    .unwrap();
+    let flags = tempfile::tempdir().unwrap();
+    let entered = flags.path().join("entered");
+    let release = flags.path().join("release");
+    let spec = ConstructSpec::new("review.agents:PreparationFailure", "fast")
+        .arg("entered", Argument::data(json!(entered)))
+        .arg("release", Argument::data(json!(release)));
+    let mut constructing = Box::pin(tree.session.construct(spec));
+    within(async {
+        tokio::select! {
+            result = &mut constructing => panic!("construction unexpectedly ended: {}", result.is_ok()),
+            () = async {
+                while !entered.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+    }).await;
+    let cut = within(tree.session.save(crate::harness::SaveOptions {
+        preparation: None,
+        ..Default::default()
+    }))
+    .await;
+    assert!(
+        !cut.staged
+            && cut
+                .blockers
+                .iter()
+                .any(|b| b.contains("required resumed root")),
+        "{cut:?}"
+    );
+    drop(constructing);
+    std::fs::write(release, "release").unwrap();
+    let refused = within(tree.session.construct(reviewer())).await.unwrap();
+    assert!(refused.id().is_none());
+    assert!(within(refused.ready()).await.is_err());
+    let (_, _, calls) = tree.end().await;
+    assert!(
+        calls.is_empty(),
+        "no root opens an unresumed round after cancellation"
+    );
+}
+
+#[tokio::test]
+async fn resumed_late_root_refreshes_live_binding_names_before_its_notice() {
+    let var = "OUTRIG_TEST_LATE_ROOT_BINDING_REFRESH";
+    let (tree, _app) = owned(var, "", vec![("ROLE reviewer", reviewing(REVIEWS))], |b| b).await;
+    let root = within(tree.session.construct(reviewer())).await.unwrap();
+    within(root.ready()).await.unwrap();
+    let history = exported(&tree.session, &root).await;
+    let root_id = agent_of(&root);
+    tree.end().await;
+    let manifest = crate::harness::Manifest {
+        version: 1,
+        identity: "late-binding-fixture".into(),
+        sequence: 0,
+        designation: Default::default(),
+        files: vec![],
+        unsupported: vec![],
+        quiesced: vec![],
+        uncontrolled: vec![],
+        obligations: json!({"bindings": ["live-repo", "still-missing"]}),
+        dispositions: vec![],
+        uncertainty: vec![],
+    };
+    let package =
+        crate::harness::Package::new(manifest, [(root_id, history)].into(), Default::default());
+    let (tree, _app) = owned(
+        var,
+        "",
+        vec![("ROLE reviewer", scripted(vec![text_reply("continued")]))],
+        |b| b.resume(package, crate::harness::Reconciliation::default()),
+    )
+    .await;
+    assert!(
+        tree.session
+            .resumed()
+            .unwrap()
+            .lost
+            .iter()
+            .any(|name| name.contains("live-repo"))
+    );
+    // The same registry update Session::inject publishes after admitting a live binding.
+    tree.session
+        .children()
+        .inject(crate::harness::bindings::Brief {
+            name: "live-repo".into(),
+            description: "fresh owner object".into(),
+            type_name: "application.Repository".into(),
+            serialize: false,
+        });
+    let root = within(tree.session.construct(reviewer())).await.unwrap();
+    within(root.ready()).await.unwrap();
+    let resumed = tree.session.resumed().unwrap();
+    assert!(!resumed.lost.iter().any(|name| name.contains("live-repo")));
+    assert!(
+        resumed
+            .lost
+            .iter()
+            .any(|name| name.contains("still-missing"))
+    );
+    let (_, _, requests) = tree.end().await;
+    let calls = of_agent(&requests, "ROLE reviewer");
+    let opening = opening(calls[0]);
+    assert!(
+        !opening
+            .lines()
+            .any(|line| line.starts_with("Lost name:") && line.contains("live-repo")),
+        "{opening}"
+    );
+    assert!(opening.contains("still-missing"), "{opening}");
+}
+
+#[tokio::test]
+async fn resumed_late_root_announces_fresh_inbox_even_when_first_reply_is_only_text() {
+    use super::external_tests::{Backend, inbox};
+    use crate::harness::Inbound;
+    let backend = Arc::new(Backend::default());
+    let (mut tree, _app) = owned(
+        "OUTRIG_TEST_RESUME_ROOT_FRESH_INBOX",
+        "",
+        vec![(
+            "ROLE reviewer",
+            scripted(vec![text_reply("resumed"), text_reply("new message")]),
+        )],
+        |b| b.channel(inbox(), backend),
+    )
+    .await;
+    let outcome = crate::harness::ResumeOutcome {
+        identity: "fresh-inbox-fixture".into(),
+        checkpoint: None,
+        restored: vec![],
+        omitted: vec![],
+        kept: vec![],
+        lost: vec![],
+        changed: vec![],
+        alias_fallback: None,
+        notice: "[outrig] new interpreter; fresh-inbox reset".into(),
+        notice_omitted: 0,
+    };
+    within(
+        tree.session
+            .install_resume(outcome, Default::default(), json!({}), None),
+    )
+    .await
+    .unwrap();
+    let channel = tree.session.channel("inbox").unwrap();
+    within(channel.deliver(Inbound::message(
+        "fresh-1",
+        "owner",
+        json!("first fresh message"),
+    )))
+    .await
+    .unwrap();
+    let root = within(tree.session.construct(reviewer().arg(
+        "facilities",
+        Argument::Facilities([("inbox".into(), Facility::channel("inbox"))].into()),
+    )))
+    .await
+    .unwrap();
+    within(root.ready()).await.unwrap();
+    // A text-only first reply has not consumed the message. A new arrival opens another round.
+    within(channel.deliver(Inbound::message(
+        "fresh-2",
+        "owner",
+        json!("second fresh message"),
+    )))
+    .await
+    .unwrap();
+    tree.seen("model.round.completed", 2).await;
+    let (_, events, requests) = tree.end().await;
+    let calls = of_agent(&requests, "ROLE reviewer");
+    assert_eq!(calls.len(), 2);
+    assert!(opening(calls[0]).contains("fresh-inbox reset"));
+    assert!(
+        opening(calls[0]).contains("1 message is waiting on runtime.channels[\"inbox\"]"),
+        "{}",
+        opening(calls[0])
+    );
+    assert!(
+        opening(calls[1]).contains("2 messages are waiting on runtime.channels[\"inbox\"]"),
+        "{}",
+        opening(calls[1])
+    );
+    assert!(!opening(calls[1]).contains("fresh-inbox reset"));
+    assert!(kind(&events, "channel.consumed", None).is_empty());
 }

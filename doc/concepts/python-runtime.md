@@ -740,8 +740,9 @@ selection = runtime.continuation.designated()
 runtime.continuation.withdraw(data=["ticket"])
 ```
 
-This selects state; it does not save it. Actual capture, storage, sleep and resume are not yet
-implemented. The selection is shared by all agents in the session and lasts until withdrawn or the
+This selects state; it does not save it. Capture, storage, sleep and resume use the session
+operations described below. The selection is shared by all agents in the session and lasts until
+withdrawn or the
 session ends. Any agent can replace or withdraw an entry; each entry names its latest designator.
 Releasing a child does not remove what it selected.
 
@@ -853,10 +854,11 @@ uses the standing designation without a review; the default asks for preparation
 methods receive Python values, not live remote proxies, and may return awaitables. Synchronous
 methods run on worker threads, not on the protocol reader or the owner's event loop.
 
-A save is staging, not publication, durable acknowledgement, sleep, or resume. Its outcome is
-`staged`, `degraded`, `refused`, `failed`, or `cancelled`. No outcome claims rollback. The package
-identity resolves a staging attempt even if storage's answer is lost. `read_package` reads through
-the same adapter; it does not infer persistence from the event stream.
+A staged cut is not proof of publication or durable acknowledgement, and does not itself sleep or
+resume a session. Its cut outcome is `staged`, `degraded`, `refused`, `failed`, or `cancelled`;
+publication has its own outcome, described below. No outcome claims rollback. The package identity
+resolves a staging attempt even if storage's answer is lost. `read_package` reads through the same
+adapter; it does not infer persistence from the event stream.
 
 The reversible pause holds new rounds at their boundary. A running round finishes with its
 submissions admitted. Child runners re-read their work after release; an owner-driven `round()`
@@ -1087,4 +1089,97 @@ retries, and exiting the context forces a stop. The report's `continuation` name
 committed checkpoint, changed or unverified designated paths and work a resume would not know,
 or `None` without an acknowledged save. Its `publications` list names uploads pending at
 close and what was known by the drain deadline. The event stream is diagnostic, never a
-substitute for the adapter's acknowledgement.
+substitute for the adapter's acknowledgment.
+
+## Resuming a checkpoint
+
+`SessionBuilder::resume(source, reconciliation)` starts a new session from a package or a
+checkpoint identity. An identity is read through the owner's storage adapter and verified against
+its digest. This is not interpreter restart or source replay: old variables, tasks, clients,
+sockets and proxies do not survive. A prompt-only restart remains an ordinary new session, not a
+resume.
+
+The owner supplies application code, facilities, channels, services and workspace mounts again.
+OutRig provisions those resources afresh. Current application code is trusted even when its
+identity differs from the saved one; the notice reports both identities. A changed identity alone
+is not a compatibility error. Invalid package/history formats, missing required history or code,
+and actual provisioning or construction failures still fail the start.
+
+A service can declare its durable identity in `ServiceDescription.extras["identity"]`. Without
+one, the saved association fingerprints its described interface, not its process or credentials;
+identical interfaces do not prove identical remote implementations.
+
+Only explicitly designated files and directories are restored, through the current owner's
+mounts, before the interpreter starts. Saved host paths confer no authority. Existing identical
+files are left alone; differing files keep their current bytes and are named in the notice.
+`ResumeOptions::overwrite` explicitly permits replacing designated files. Neither choice rolls
+back undesignated files or external effects. Restoration errors name paths already written;
+completed writes are not undone.
+
+Copied data is available in the read-only `runtime.continuation.restored` mapping, by designated
+name, not as injected globals. Nested values are ordinary JSON data, not recreated application
+objects. `runtime.continuation.manifest` holds the saved manifest and the resume/reconciliation
+records, including entries omitted from the bounded notice. The saved root's history is imported;
+other agents' histories are records, not recreated live agents.
+
+The first round opens on a reset-and-reconciliation notice, which becomes part of its history.
+It names restored and omitted state, conflicts, lost bindings and changed services, outstanding
+obligations and uncertain effects. Every old variable and live handle is gone; undesignated state
+was never promised. The notice is bounded to 16 KiB and counts entries left out. A short preamble
+pointer directs later calls to that first opening rather than repeating it.
+
+`Reconciliation` carries the owner's authoritative newer facts, each naming its source:
+answered requests (including the answer when known), consumed messages, effects identified by
+saved tickets, and notes. Facts are information and registry reconciliation, never instructions to
+repost requests or replay actions. An uncertain upload remains uncertain until the owner's records
+settle it. External channel positions await backend redelivery under saved delivery IDs; only
+actual queued arrivals count toward `pending()`. A restored outstanding request can receive a
+settlement without sending the request again.
+
+The model-request spent count continues from the save, with the saved limit unless the owner
+supplies a new one. Sticky alias selection is restored by member name, not index; when the member
+is unavailable the head is selected and the fallback is reported. `Session::resumed()` exposes
+the restoration outcome to Rust owners. For a root constructed after session entry, its notice and
+outcome are finalized with the owner's model and facilities; the runtime manifest's initial resume
+record remains a snapshot of startup.
+
+A saved unread delivery is a gap in the channel's consumed and acknowledged prefixes, even when
+newer deliveries are received first. Sparse per-item receipts preserve that newer progress without
+claiming the gap was consumed. A later save/resume keeps both the gap and those receipts.
+Receipt history is retained for deduplication independently of the unread-window bound. Prefix
+bookkeeping uses ordered indexes; complete receipt vectors are built for snapshots and cuts, not
+for every consumption or acknowledgment.
+
+A restored outbound request cannot be settled until its fresh holder has installed the restored
+handles. Earlier attempts receive a retryable not-ready refusal; no reply is accepted and dropped.
+After settlement, save and sleep refuse a cut while the restored result is unobserved. Reading
+`runtime.continuation.restored[request_id]` observes it; designate the value if it must survive
+another
+save. This refusal does not reopen the already-settled request. Releasing its holder instead records
+an explicit `released_unobserved` disposition, preserving the known terminal outcome and backend
+reference, and removes the released kernel's observation obligation. Replacement roots receive no
+old handles or phantom unread results. Release does not prove that a remote effect was undone; query
+the backend reference rather than resending an operation. A no-primary resume likewise refuses
+save and sleep until the required saved root is successfully constructed, including after a rejected
+constructor. After releasing its last root, construct a replacement before saving or sleeping.
+It never stages an empty history in place of the required conversation.
+
+The reset notice accompanies the current round's duties: fresh message announcements, preparation,
+sleep and consultation instructions are not replaced by it. If required instructions cannot fit,
+the round fails explicitly rather than treating an uninstructed reply as completed preparation.
+
+Degraded checkpoints made by earlier code can record unfinished calls only in the `uncontrolled`
+list. A resume carries these into historical uncertainty for subsequent saves, with their original
+checkpoint and diagnostic. Other old writer observations are kept separately; they do not assert
+that those writers exist in the new interpreter. No ticket association is invented for a legacy
+record that did not name one.
+
+Checkpoint JSON writes `resumed_from` as `null` or a nearest-parent-first array of scalar checkpoint
+identities, rather than recursively nesting checkpoints. Package readers also accept the previous
+nested form and preserve embedded package representations for digest verification. Older readers
+that only accept nested
+ancestry cannot read newly written nonempty ancestry. The Rust linked representation is unchanged.
+
+The Python owner accepts `outrig.Session(resume=checkpoint_or_package, reconciliation=...)`.
+The CLI uses the same builder with `outrig run-new --resume <checkpoint-directory>` and empty
+reconciliation. An invalid checkpoint directory fails preflight before a container starts.

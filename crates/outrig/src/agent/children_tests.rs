@@ -942,8 +942,9 @@ async fn a_request_taken_and_never_answered_is_cancelled_after_three_rounds() {
             try:
                 await d.reply(Thing(n=1))
             except outrig.RequestCancelled as e:
-                with open({out}, 'w') as f:
+                with open({out} + '.tmp', 'w') as f:
                     f.write(f'{{type(e).__name__}}: {{e}}')
+                os.replace({out} + '.tmp', {out})
         left = asyncio.get_running_loop().create_task(late())
         "#,
         go = go.py(),

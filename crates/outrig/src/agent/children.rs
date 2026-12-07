@@ -444,6 +444,72 @@ impl Children {
         &self.0.settings.limits.model_requests
     }
 
+    /// Resolve the metadata for a resumed owner root before its constructor/runner starts.
+    pub(crate) fn resumed_root_metadata(
+        &self,
+        spec: &crate::harness::ConstructSpec,
+        constructed_in_kernel: bool,
+    ) -> Result<(String, Option<String>), AgentError> {
+        let resolved = resolve::resolve_agent(
+            &self.0.settings.config,
+            self.0
+                .settings
+                .agent
+                .as_deref()
+                .filter(|_| !constructed_in_kernel),
+            Some(spec.model.as_str()).filter(|model| !model.is_empty()),
+            &*self.0.settings.secrets,
+        )?;
+        let saved = spec.history.as_ref().map(|history| &history.continuation);
+        let mut count = saved
+            .and_then(|saved| saved.model_requests.clone())
+            .unwrap_or_else(|| RequestLimit::new(self.limit_config()).read());
+        if let Some(limit) = spec.model_request_limit {
+            count.limit = Some(limit.get());
+        }
+        if let Some(warnings) = &spec.model_request_warnings {
+            count.warnings = warnings.iter().map(|n| n.get()).collect();
+        }
+        let mut text = format!(
+            "At root construction: model requests {} spent of {}.",
+            count.spent,
+            count
+                .limit
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "unlimited".into())
+        );
+        let mut fallback = None;
+        if let Some(saved) = saved.and_then(|saved| saved.selection.as_ref()) {
+            let pin = Pin::new(&resolved, Some(saved), None);
+            let selected = pin.member().unwrap_or_else(|| resolved.model.clone());
+            if selected != saved.member {
+                fallback = Some(format!(
+                    "saved member {:?}; selected head {:?}",
+                    saved.member, selected
+                ));
+            }
+            let short = |name: &str| {
+                let prefix: String = name.chars().take(64).collect();
+                if prefix.len() < name.len() {
+                    format!("{prefix}...")
+                } else {
+                    prefix
+                }
+            };
+            text.push_str(&format!(
+                " Alias selection: saved {:?}; selected {:?}{}.",
+                short(&saved.member),
+                short(&selected),
+                if fallback.is_some() {
+                    " (fallback)"
+                } else {
+                    " (restored by name)"
+                }
+            ));
+        }
+        Ok((text, fallback))
+    }
+
     /// What the session has learned of its models' windows.
     pub(crate) fn windows(&self) -> &Windows {
         &self.0.settings.windows
@@ -659,6 +725,11 @@ impl Children {
     /// The program on the host injected the live object `brief` describes:
     /// a child made from now on is oriented with it, and each made before is
     /// told of it in its next result.
+    /// Live bindings supplied after session start, including those a late root will see.
+    pub(crate) fn injected_briefs(&self) -> Vec<Brief> {
+        self.0.injected.briefs()
+    }
+
     pub(crate) fn inject(&self, brief: Brief) {
         self.0.injected.push(brief);
     }
@@ -821,6 +892,20 @@ impl Children {
             let _ = task.await;
         }
         lock(&self.0.owner).take();
+    }
+
+    /// Launch an owner-protocol root through the session's resume boundary, forwarding the
+    /// ordinary answer to the already attached owner stream. Whether a child was launched.
+    pub(crate) async fn owner_spawn(&self, line: Value) -> bool {
+        Arc::clone(&self.0).spawn(OWNER.to_string(), line).await
+    }
+
+    /// Refuse a root before launch while keeping the owner's protocol request identity.
+    pub(crate) fn refuse_owner_spawn(&self, line: &Value, kind: &str, message: String) {
+        self.0.to_owner(json!({
+            "t": "spawned", "agent": OWNER, "id": line["id"],
+            "error": {"kind": kind, "message": message},
+        }));
     }
 
     /// A line from the program on the host that owns the session: what it asks
@@ -1266,7 +1351,9 @@ impl Inner {
                 let spawning = kind == "agent.spawn";
                 let task = tokio::spawn(async move {
                     match spawning {
-                        true => inner.spawn(parent, line).await,
+                        true => {
+                            inner.spawn(parent, line).await;
+                        }
                         false => inner.release(parent, line).await,
                     }
                 });
@@ -1362,7 +1449,7 @@ impl Inner {
     // -------------------------------------------------------------- launching
 
     /// Answer a spawn `parent`'s code asked for: a child launched, or why not.
-    async fn spawn(self: Arc<Self>, parent: String, line: Value) {
+    async fn spawn(self: Arc<Self>, parent: String, line: Value) -> bool {
         let ask = line["id"].clone();
         let answer = match self.launch(&parent, &line).await {
             // A root constructed in its kernel says its channels, which only the kernel knew.
@@ -1376,7 +1463,9 @@ impl Inner {
                           "failure": refused.failure},
             }),
         };
+        let launched = answer["child"].is_string();
         self.answer(&parent, answer);
+        launched
     }
 
     /// Launch the child `line` asks for under `parent`, and return its id, a
@@ -1421,10 +1510,23 @@ impl Inner {
                 };
                 let conversation = Conversation::from_json(history.clone()).map_err(attached)?;
                 let prepared = History::prepare(&conversation).map_err(attached)?;
-                if let (Value::Null, Some(saved)) =
-                    (&line["model_requests"], prepared.model_requests())
-                {
-                    model_requests.restore(saved);
+                if let Some(saved) = prepared.model_requests() {
+                    if line["model_requests"].is_null() {
+                        model_requests.restore(saved);
+                    } else if line["resume_notice"].is_string() {
+                        // A resume changes policy, not work already spent. Keep ordinary
+                        // ConstructSpec::history's explicit fresh-count behavior unchanged.
+                        let configured = model_requests.read();
+                        let mut restored = saved.clone();
+                        if !line["model_requests"]["limit"].is_null() {
+                            restored.limit = configured.limit;
+                        }
+                        if !line["model_requests"]["warnings"].is_null() {
+                            restored.warnings = configured.warnings;
+                        }
+                        restored.warned.clear();
+                        model_requests.restore(&restored);
+                    }
                 }
                 Some(prepared)
             }
@@ -1834,6 +1936,7 @@ impl Inner {
             announcer,
             quiet,
             Arc::clone(&self.lifecycle),
+            line["resume_notice"].as_str().map(str::to_string),
         ) {
             Ok(agent) => agent,
             Err(e) => {
@@ -2536,6 +2639,8 @@ impl Inner {
                                 pending: 0,
                                 delivered: *delivered,
                                 requests: true,
+                                restored: Vec::new(),
+                                restored_omitted: 0,
                             },
                         )
                     })
@@ -2555,6 +2660,8 @@ impl Inner {
                             pending: 0,
                             delivered: 0,
                             requests: true,
+                            restored: Vec::new(),
+                            restored_omitted: 0,
                         });
                         counts.delivered += 1;
                     }
@@ -2574,6 +2681,8 @@ impl Inner {
                     pending: 0,
                     delivered,
                     requests: true,
+                    restored: Vec::new(),
+                    restored_omitted: 0,
                 },
             );
         }
@@ -2605,6 +2714,8 @@ impl Inner {
                     pending: unread,
                     delivered: ended,
                     requests: false,
+                    restored: Vec::new(),
+                    restored_omitted: 0,
                 },
             );
         }

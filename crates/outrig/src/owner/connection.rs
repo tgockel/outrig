@@ -148,6 +148,7 @@ struct Start {
     mcp_identity: BTreeMap<String, String>,
     #[serde(default)]
     storage: bool,
+    resume: Option<super::session::ResumeRequest>,
 }
 
 /// Read the program's requests until it is gone, then wait for every session it asked for to
@@ -219,6 +220,7 @@ pub(crate) async fn serve(
                             mcp_policy: start.mcp_policy,
                             mcp_identity: start.mcp_identity,
                             storage: start.storage,
+                            resume: start.resume,
                         };
                         started.spawn(session::run(
                             request,

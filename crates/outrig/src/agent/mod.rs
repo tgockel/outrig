@@ -115,6 +115,8 @@ pub(crate) struct Agent {
     quiet: Option<Quiet>,
     /// Liveness of inbound requests on an owner-driven primary.
     requests: Option<primary::Requests>,
+    /// Host-written reset notice, accompanying the first new opening on resume.
+    resume_notice: Arc<std::sync::Mutex<Option<String>>>,
     /// Serialize model rounds that share this conversation, including advisory ones.
     round_gate: Arc<tokio::sync::Mutex<()>>,
 }
@@ -139,6 +141,7 @@ impl Agent {
             lifecycle: Arc::clone(&self.lifecycle),
             quiet: None,
             requests: None,
+            resume_notice: Arc::clone(&self.resume_notice),
             round_gate: Arc::clone(&self.round_gate),
         }
     }
@@ -278,15 +281,35 @@ impl Agent {
     ) -> Result<Finished, AgentError> {
         let limit = self.slot().limit();
         let notices = limit.for_opening();
-        let opening = self
-            .history
-            .open_round(&self.agent.model.start_budget(), |omitted| {
-                opening(omitted, &notices)
-            });
+        let resume_notice = self
+            .resume_notice
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if resume_notice.is_some() {
+            // As in History::open_round, cost the longest history-window diagnostic.
+            // Refuse explicitly rather than silently clipping an operation's duties.
+            for omitted in [0, self.history.len()] {
+                orientation::check_resume_duties(&opening(omitted, &notices))?;
+            }
+        }
+        let render = |omitted| {
+            let duties = opening(omitted, &notices);
+            match &resume_notice {
+                Some(notice) => orientation::resume_opening(notice, duties),
+                None => duties,
+            }
+        };
+        let budget = self.agent.model.start_budget();
+        let opening = if resume_notice.is_some() {
+            self.history.open_round_protected(&budget, render)
+        } else {
+            self.history.open_round(&budget, render)
+        };
         self.history.events().emit(Payload::RoundStarted {
             round: self.history.round(),
         });
-        let ended = round::round(
+        let (mut ended, opening_read) = round::round(
             &self.agent,
             opening,
             &self.history,
@@ -295,8 +318,26 @@ impl Agent {
             quiet,
         )
         .await;
+        if resume_notice.is_some()
+            && !opening_read
+            && let Ok(Finished {
+                stopped: Some(RoundStop::NoRoom { reason }),
+                ..
+            }) = &ended
+        {
+            // A deliberate stop normally counts as a finished round. No model turn accepted
+            // this opening, though: retain its reset and let caller announcement/review guards
+            // take their failure path instead of acknowledging unseen duties.
+            ended = Err(AgentError::PromptTerminal(format!(
+                "resume opening did not fit before an accepted model turn: {reason}"
+            )));
+        }
         if ended.as_ref().err().is_none_or(AgentError::ran_python) {
             limit.opening_read();
+            self.resume_notice
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
         }
         ended
     }
@@ -312,11 +353,19 @@ impl Agent {
     /// the limit is lifted.
     pub(crate) async fn round(&mut self) -> Result<Option<(Finished, Option<Tasks>)>, AgentError> {
         let _guard = self.round_gate.lock().await;
+        // The resume itself earns a first round, even when no message is waiting.
+        // Fresh requests/messages still belong in that opening; only acknowledge what
+        // was actually announced after the round succeeds.
+        let resuming = self
+            .resume_notice
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
         let (announcement, request_opening) = match &mut self.requests {
             Some(requests) => (None, requests.opening(&self.announcer).await?),
             None => (self.announcer.opening().await?, None),
         };
-        if announcement.is_none() && request_opening.is_none() {
+        if announcement.is_none() && request_opening.is_none() && !resuming {
             return Ok(None);
         }
         // Before the session moves to a round running, since none opens.
@@ -341,7 +390,12 @@ impl Agent {
                         orientation::child_opening(&opening.lead, &opening.detail, omitted, notices)
                     }
                     None => orientation::told(
-                        orientation::opening(announcement.as_deref().unwrap_or_default(), omitted),
+                        orientation::opening(
+                            announcement.as_deref().unwrap_or(
+                                "Continue from the restored history; do not replay earlier work",
+                            ),
+                            omitted,
+                        ),
                         notices,
                     ),
                 },
@@ -377,6 +431,7 @@ impl Agent {
     /// and moving `lifecycle` through each round. Its system prompt ends with the repository's
     /// instructions, read through `interpreter`, when `resolved` asks for them
     /// and `workspace` holds them.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn build(
         resolved: &ResolvedAgent,
         interpreter: Interpreter,
@@ -385,6 +440,7 @@ impl Agent {
         holdings: orientation::Holdings<'_>,
         slot: CallSlot,
         lifecycle: Arc<Lifecycle>,
+        resume_notice: Option<String>,
     ) -> Result<Self, AgentError> {
         let window = Window::DEFAULT;
         let instructions =
@@ -408,6 +464,7 @@ impl Agent {
             Some(user),
             None,
             lifecycle,
+            resume_notice,
         )
     }
 
@@ -426,6 +483,7 @@ impl Agent {
         announcer: Announcer,
         quiet: Quiet,
         lifecycle: Arc<Lifecycle>,
+        resume_notice: Option<String>,
     ) -> Result<Self, AgentError> {
         Self::assemble(
             resolved,
@@ -437,6 +495,7 @@ impl Agent {
             None,
             Some(quiet),
             lifecycle,
+            resume_notice,
         )
     }
 
@@ -466,7 +525,16 @@ impl Agent {
         user: Option<UserChannel>,
         quiet: Option<Quiet>,
         lifecycle: Arc<Lifecycle>,
+        resume_notice: Option<String>,
     ) -> Result<Self, AgentError> {
+        let mut preamble = preamble;
+        if resume_notice.is_some() {
+            preamble.push_str(
+                "\n\nThis session was resumed in a new interpreter; its first new round's \
+                opening holds the reset and reconciliation notice, also kept in runtime.history. \
+                runtime.continuation.manifest holds the full checkpoint manifest.",
+            );
+        }
         let history = History::new(interpreter.clone(), Window::DEFAULT);
         // A child's calls move nothing of the session's state, which is the
         // primary's: its own rounds say what it is doing.
@@ -523,6 +591,7 @@ impl Agent {
             lifecycle,
             quiet,
             requests: None,
+            resume_notice: Arc::new(std::sync::Mutex::new(resume_notice)),
             round_gate: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
@@ -713,3 +782,9 @@ mod selection_tests;
 
 #[cfg(test)]
 mod plans_tests;
+
+#[cfg(test)]
+mod resume_tests;
+
+#[cfg(test)]
+mod resume_acceptance_tests;

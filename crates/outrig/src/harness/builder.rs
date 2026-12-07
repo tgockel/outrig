@@ -87,6 +87,8 @@ pub enum Progress {
 /// # }
 /// ```
 pub struct SessionBuilder {
+    resume: Option<(super::ResumeSource, super::Reconciliation)>,
+    resume_options: super::ResumeOptions,
     storage: Option<Arc<dyn super::Storage>>,
     cadence: Option<super::SaveCadence>,
     config: Config,
@@ -182,6 +184,8 @@ impl SessionBuilder {
         Self {
             config,
             storage: None,
+            resume: None,
+            resume_options: super::ResumeOptions::default(),
             cadence: None,
             agent: agent.map(str::to_string),
             model: model.map(str::to_string),
@@ -230,6 +234,58 @@ impl SessionBuilder {
             program: false,
             workdir: None,
         }
+    }
+
+    /// Continue a checkpoint in a new interpreter, without executing any saved source again.
+    /// The owner supplies application code, facilities and workspace mounts afresh. Differing
+    /// workspace files are kept and reported unless [`Self::resume_options`] enables overwrite.
+    /// A checkpoint identity requires [`Self::storage`]; a package can be supplied directly.
+    pub fn resume(
+        mut self,
+        source: impl Into<super::ResumeSource>,
+        reconciliation: super::Reconciliation,
+    ) -> Self {
+        self.resume = Some((source.into(), reconciliation));
+        self
+    }
+
+    /// Explicit restoration options; application-code changes are permitted and reported.
+    pub fn resume_options(mut self, options: super::ResumeOptions) -> Self {
+        self.resume_options = options;
+        self
+    }
+
+    async fn prepare_resume(&mut self) -> Result<Option<super::resume::Prepared>, SessionError> {
+        let Some((source, reconciliation)) = self.resume.take() else {
+            return Ok(None);
+        };
+        if self.history.is_some() || self.construct.as_ref().is_some_and(|s| s.history.is_some()) {
+            return Err(start_error(OutrigError::Configuration(
+                "resume and explicit history cannot both be supplied".into(),
+            )));
+        }
+        let prepared = super::resume::load(
+            source,
+            self.storage.as_ref(),
+            reconciliation,
+            &self.resume_options,
+            self.primary,
+        )
+        .await
+        .map_err(|e| start_error(OutrigError::Configuration(e)))?;
+        if !prepared.package.manifest().obligations["application"].is_null()
+            && self.application.is_none()
+        {
+            return Err(start_error(OutrigError::Configuration(
+                "resume requires the owner to supply application code again".into(),
+            )));
+        }
+        if self.primary {
+            self.history = Some(prepared.history.clone());
+        } else if let Some(spec) = &mut self.construct {
+            spec.history = Some(prepared.history.clone());
+        }
+        Ok(Some(prepared))
     }
 
     /// Take ordinary saves on a session-owned round/time cadence. Off by default.
@@ -828,7 +884,18 @@ impl SessionBuilder {
     /// bindings, launch its container, start the interpreter in it, and build
     /// the agent -- or, for a session with no primary agent, everything but the
     /// model and the agent. On failure nothing it started is left running.
-    pub async fn start(mut self) -> Result<Session, SessionError> {
+    pub async fn start(self) -> Result<Session, SessionError> {
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        Box::pin(self.start_restoring(Arc::clone(&writes)))
+            .await
+            .map_err(|error| restore_start_error(error, &writes))
+    }
+
+    async fn start_restoring(
+        mut self,
+        writes: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> Result<Session, SessionError> {
+        let mut resume = self.prepare_resume().await?;
         let mut resolved = self.resolution()?;
         let declared = bindings::gather(&self.config, &self.bound).map_err(start_error)?;
         services::check_names(&declared, &self.served).map_err(start_error)?;
@@ -899,7 +966,7 @@ impl SessionBuilder {
             bindings.stop_after_failed_start().await;
             return Err(start_error(e));
         }
-        let selection_mounts = spec
+        let selection_mounts: Vec<_> = spec
             .workspace
             .iter()
             .map(|w| {
@@ -915,7 +982,30 @@ impl SessionBuilder {
                 )
             }))
             .collect();
+        if let Some(resume) = &mut resume {
+            if let Err(error) = check_restore_mounts(&resume.package, &spec) {
+                bindings.stop_after_failed_start().await;
+                return Err(start_error(OutrigError::Configuration(error)));
+            }
+            match super::restore_files::restore(
+                &resume.package,
+                &selection_mounts,
+                self.resume_options.overwrite,
+            ) {
+                Ok(files) => {
+                    *writes.lock().unwrap_or_else(|e| e.into_inner()) = files.written.clone();
+                    resume.files = files;
+                }
+                Err(error) => {
+                    bindings.stop_after_failed_start().await;
+                    return Err(start_error(OutrigError::Configuration(error)));
+                }
+            }
+        }
         let selections = super::continuation::Selections::new(selection_mounts);
+        if let Some(resume) = &resume {
+            selections.restore_designation(&resume.package.manifest().designation);
+        }
         spec.packages = package_mounts(&bindings, application.as_ref());
 
         self.report(Progress::Started(Step::Container));
@@ -1037,6 +1127,7 @@ impl SessionBuilder {
             wait,
             resolved.as_mut(),
             attached,
+            resume,
             self.construct.take(),
             workspace.as_deref(),
             &catalog,
@@ -1242,7 +1333,19 @@ impl SessionBuilder {
     /// imports their packages from where they are on the host. The session's
     /// id is `test`.
     #[cfg(test)]
-    pub(crate) async fn start_on_host(mut self) -> Result<Session, SessionError> {
+    pub(crate) async fn start_on_host(self) -> Result<Session, SessionError> {
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        Box::pin(self.start_on_host_restoring(Arc::clone(&writes)))
+            .await
+            .map_err(|error| restore_start_error(error, &writes))
+    }
+
+    #[cfg(test)]
+    async fn start_on_host_restoring(
+        mut self,
+        writes: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> Result<Session, SessionError> {
+        let mut resume = self.prepare_resume().await?;
         skills::check_sources(&self.skill_sources)
             .map_err(|e| start_error(OutrigError::Configuration(e)))?;
         let mut resolved = self.resolution()?;
@@ -1285,9 +1388,20 @@ impl SessionBuilder {
             .map(std::fs::canonicalize)
             .transpose()
             .map_err(|error| start_error(error.into()))?;
-        let selections = super::continuation::Selections::new(
-            workspace.iter().map(|p| (p.clone(), p.clone())).collect(),
-        );
+        let mounts: Vec<_> = workspace.iter().map(|p| (p.clone(), p.clone())).collect();
+        if let Some(resume) = &mut resume {
+            resume.files = super::restore_files::restore(
+                &resume.package,
+                &mounts,
+                self.resume_options.overwrite,
+            )
+            .map_err(|e| start_error(OutrigError::Configuration(e)))?;
+            *writes.lock().unwrap_or_else(|e| e.into_inner()) = resume.files.written.clone();
+        }
+        let selections = super::continuation::Selections::new(mounts);
+        if let Some(resume) = &resume {
+            selections.restore_designation(&resume.package.manifest().designation);
+        }
         let application = self.prepare_application().await.map_err(start_error)?;
         let mut bindings = self
             .start_bindings(declared, &repo_root, &cwd, &events)
@@ -1353,6 +1467,7 @@ impl SessionBuilder {
             wait,
             resolved.as_mut(),
             attached,
+            resume,
             self.construct.take(),
             workspace.as_deref(),
             &catalog,
@@ -1493,6 +1608,7 @@ async fn assemble(
     wait: std::time::Duration,
     resolved: Option<&mut ResolvedAgent>,
     attached: Option<agent::Prepared>,
+    resume: Option<super::resume::Prepared>,
     construct: Option<ConstructSpec>,
     workspace: Option<&Path>,
     catalog: &Arc<Catalog>,
@@ -1502,6 +1618,23 @@ async fn assemble(
     {
         session.abandon().await;
         return Err(SessionError::Start(Failure(e.into())));
+    }
+    if let Some(resume) = resume {
+        let outcome = resume.outcome(&session.resume_obligations(), resolved.as_deref());
+        let manifest = resume.runtime_manifest(&outcome);
+        if let Err(e) = session.restore_channels(&resume.positions) {
+            session.abandon().await;
+            return Err(start_error(OutrigError::Configuration(e)));
+        }
+        let pending_history = resolved.is_none().then(|| resume.history.clone());
+        if let Err(e) = session
+            .install_resume(outcome, resume.data(), manifest, pending_history)
+            .await
+        {
+            session.abandon().await;
+            return Err(e);
+        }
+        session.resume_context(resume);
     }
     // Declared once the application code is there, which a typed contract names, and before
     // any agent is built, so each window holds its initial items when its holder first looks.
@@ -1877,5 +2010,95 @@ mod tests {
             key(same_paths(&Config::default(), &mut spec(&around))),
             mount
         );
+    }
+}
+
+/// Preserve read-only nested mounts as deny boundaries, not a writable ancestor fallback.
+fn check_restore_mounts(package: &super::Package, spec: &LaunchSpec) -> Result<(), String> {
+    for entry in &package.manifest().files {
+        let chosen = spec
+            .workspace
+            .iter()
+            .map(|w| (&w.container, true))
+            .chain(spec.mounts.iter().map(|m| {
+                (
+                    &m.container,
+                    m.access == crate::config::MountAccess::ReadWrite,
+                )
+            }))
+            .filter(|(path, _)| entry.path.starts_with(path))
+            .max_by_key(|(path, _)| path.components().count());
+        if let Some((mount, false)) = chosen {
+            return Err(format!(
+                "cannot restore {} through read-only mount {}",
+                entry.path.display(),
+                mount.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn restore_start_error(
+    error: SessionError,
+    writes: &std::sync::Mutex<Vec<String>>,
+) -> SessionError {
+    let writes = writes.lock().unwrap_or_else(|e| e.into_inner());
+    if writes.is_empty() {
+        return error;
+    }
+    start_error(OutrigError::Configuration(format!(
+        "{error}; resume paths already written (no rollback): {}",
+        writes.join(", ")
+    )))
+}
+
+#[cfg(test)]
+mod resume_mount_tests {
+    use super::*;
+    #[test]
+    fn startup_wrappers_do_not_embed_large_inner_start_futures() {
+        // Reporting post-restore writes must not double the start future on a caller's stack.
+        let builder = || SessionBuilder::new(Config::default(), None, None);
+        assert!(std::mem::size_of_val(&builder().start()) < 64 * 1024);
+        assert!(std::mem::size_of_val(&builder().start_on_host()) < 64 * 1024);
+    }
+
+    #[test]
+    fn a_read_only_nested_mount_never_falls_back_to_its_writable_ancestor() {
+        let manifest = super::super::Manifest {
+            version: 1,
+            identity: "test-1".into(),
+            sequence: 0,
+            designation: Default::default(),
+            files: vec![super::super::CapturedFile {
+                path: "/workspace/readonly/file".into(),
+                host_path: "/old".into(),
+                digest: String::new(),
+                size: 0,
+                directory: false,
+            }],
+            unsupported: vec![],
+            quiesced: vec![],
+            uncontrolled: vec![],
+            obligations: serde_json::json!({}),
+            dispositions: vec![],
+            uncertainty: vec![],
+        };
+        let package = super::super::Package::new(manifest, Default::default(), Default::default());
+        let mut spec = LaunchSpec::from_image("unused", Default::default(), PathBuf::new());
+        spec.workspace = Some(crate::WorkspaceSpec::new("/host", "/workspace"));
+        spec.mounts.push(crate::MountSpec::new(
+            "/private",
+            "/workspace/readonly",
+            crate::config::MountAccess::ReadOnly,
+        ));
+        let error = check_restore_mounts(&package, &spec).unwrap_err();
+        assert!(
+            error.contains("read-only mount /workspace/readonly"),
+            "{error}"
+        );
+        spec.mounts[0].access = crate::config::MountAccess::ReadWrite;
+        assert!(check_restore_mounts(&package, &spec).is_ok());
     }
 }

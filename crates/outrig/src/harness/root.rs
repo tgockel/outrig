@@ -442,7 +442,11 @@ impl Owner {
     }
 
     /// Construct the root `spec` describes: the registry's answer, once its kernel has answered.
-    pub(crate) async fn construct(self: &Arc<Self>, spec: &ConstructSpec) -> RootHandle {
+    pub(crate) async fn construct(
+        self: &Arc<Self>,
+        spec: &ConstructSpec,
+        resume_notice: Option<&str>,
+    ) -> RootHandle {
         let number = self.next();
         let ready = Ready::new(None);
         lock(&self.state).ready.insert(number, ready.clone());
@@ -461,6 +465,7 @@ impl Owner {
                 spec.model_request_limit,
                 spec.model_request_warnings.as_deref(),
             ),
+            "resume_notice": resume_notice,
             "history": spec.history.as_ref().map(|history| {
                 serde_json::to_value(history).expect("a conversation encodes as JSON")
             }),

@@ -681,6 +681,7 @@ impl History {
         // that opening yet, so bounding it here changes no earlier prefix.
         if !store.accepted.is_empty()
             && let Some(opening) = &mut store.opening
+            && !opening.protected
             && opening.tokens > super::retained::OPENING_TOKENS
             && let Message::User { content } = &mut opening.message
             && let Some(UserContent::Text(text)) = content.first_mut()
@@ -737,6 +738,16 @@ impl History {
     /// counting every turn -- both here and when its first call is assembled.
     pub(crate) fn open_round(&self, budget: &Budget, line: impl Fn(usize) -> String) -> Message {
         self.store().open_round(budget, line)
+    }
+
+    /// A reset plus required round duties must remain whole. If it and retained state exceed
+    /// the model's budget, assembly returns TooLarge rather than silently dropping duties.
+    pub(crate) fn open_round_protected(
+        &self,
+        budget: &Budget,
+        line: impl Fn(usize) -> String,
+    ) -> Message {
+        self.store().open_round_with(budget, line, true)
     }
 
     /// The number of the round in progress, or of the last one if none is. A
@@ -1147,7 +1158,6 @@ impl History {
         (copied, Some(omitted))
     }
 
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.store().turns.len()
     }
@@ -1326,6 +1336,7 @@ impl Turn {
 struct Opening {
     message: Message,
     tokens: u64,
+    protected: bool,
 }
 
 /// A call's prompt, which it answers: on a round's first call the opening,
@@ -1386,8 +1397,17 @@ impl Store {
 
     /// See [`History::open_round`].
     fn open_round(&mut self, budget: &Budget, line: impl Fn(usize) -> String) -> Message {
+        self.open_round_with(budget, line, false)
+    }
+
+    fn open_round_with(
+        &mut self,
+        budget: &Budget,
+        line: impl Fn(usize) -> String,
+        protected: bool,
+    ) -> Message {
         self.retire_opening_instances();
-        let retained = !self.retained.snapshot().is_empty();
+        let retained = !protected && !self.retained.snapshot().is_empty();
         let longest = budget::tokens([&Message::user(line(self.turns.len()))]);
         let allowance = if retained {
             longest.min(super::retained::OPENING_TOKENS)
@@ -1407,6 +1427,10 @@ impl Store {
         let omitted = self.omitted(&budget, allowance);
         let opening = Message::user(line(omitted));
         self.begin(opening.clone(), allowance);
+        self.opening
+            .as_mut()
+            .expect("begin installed opening")
+            .protected = protected;
         opening
     }
 
@@ -1434,6 +1458,7 @@ impl Store {
         self.opening = Some(Opening {
             message: opening,
             tokens,
+            protected: false,
         });
     }
 

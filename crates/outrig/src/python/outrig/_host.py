@@ -1119,6 +1119,32 @@ class SaveResult(dict):
         self.publication = publication
 
 
+def _resume_request(resume, reconciliation, storage):
+    """Copy a source and newer records to JSON values; never retain a live proxy."""
+    if resume is None:
+        if reconciliation is not None:
+            raise ValueError("reconciliation requires resume")
+        return None
+    if isinstance(resume, _Package):
+        source = {"package": resume._wire()}
+    elif isinstance(resume, Mapping):
+        if "manifest" in resume:
+            source = {"package": _Package(resume)._wire()}
+        else:
+            if storage is None:
+                raise ValueError("resuming a checkpoint requires storage")
+            source = {"checkpoint": dict(resume)}
+    else:
+        raise TypeError("resume takes a checkpoint mapping or a saved package")
+    if reconciliation is None:
+        reconciliation = {"facts": []}
+    if not isinstance(reconciliation, Mapping):
+        raise TypeError("reconciliation takes a mapping with sourced facts")
+    # JSON is the authority boundary. Reject NaN and non-values now, before entry starts.
+    return json.loads(json.dumps({"source": source, "reconciliation": dict(reconciliation)},
+                                ensure_ascii=False, allow_nan=False))
+
+
 class Session:
     """A session this program owns, with no primary agent: a container, the interpreter in it,
     and the configuration's bindings, which the engine that runs this program starts and stops.
@@ -1153,6 +1179,16 @@ class Session:
       mapping of header names to values carried unread on every request to a URL server this
       program declares. Each starts with the session, beside its interpreter, and one that does
       not start does not fail entry: `session.mcp` says how each start ended.
+
+    - `resume`: a saved package (or its persisted mapping), or a checkpoint mapping with
+      `storage` supplied to read it. Starts a fresh interpreter, restores designated state and
+      history, and opens on a reset notice. Nothing is re-executed; old variables and authority
+      are gone. Differing workspace files are kept and reported, as are application code changes.
+    - `reconciliation`: a JSON mapping `{"facts": [...]}` of authoritative newer owner records.
+      Each fact carries `source` and `kind`: `request_answered` (`channel`, `request_id`,
+      `answer`), `message_consumed` (`channel`, `item_id`), `effect` (`ticket`, `outcome`,
+      optional `detail`), or `note` (`text`). Requires `resume`. `session.resumed` holds the
+      engine's resume outcome after entry, or `None` for an ordinary start.
 
     Relative paths are made absolute against the working directory now. A mount that does not
     exist, is not a directory, or is `/`, a `cwd` that is not a directory, and an application
@@ -1198,6 +1234,8 @@ class Session:
         mcp_policy=None,
         mcp_identity=None,
         storage=None,
+        resume=None,
+        reconciliation=None,
     ):
         if grace is not None:
             if isinstance(grace, bool) or not isinstance(grace, (int, float)):
@@ -1218,6 +1256,7 @@ class Session:
         if storage is not None and not all(callable(getattr(storage, method, None)) for method in ("stage", "read")):
             raise TypeError("storage must provide stage(identity, package) and read(identity)")
         self._storage = storage
+        self._resume = _resume_request(resume, reconciliation, storage)
         if application is not None and not isinstance(application, Application):
             raise TypeError(f"application takes an outrig.Application or None, not {application!r}")
         self._application = None if application is None else dataclasses.asdict(application)
@@ -1259,6 +1298,7 @@ class Session:
         self._requests_max = float("inf")
         self.id = None
         self.shutdown_report = None
+        self.resumed = None
 
     async def __aenter__(self):
         with self._lock:
@@ -1288,6 +1328,7 @@ class Session:
                 mcp_policy=self._mcp_policy,
                 mcp_identity=self._mcp_identity,
                 storage=self._storage is not None,
+                resume=self._resume,
             )
         except BaseException:
             # Nothing was sent, so nothing but this ends the session's events.
@@ -1316,6 +1357,7 @@ class Session:
                 for name, (obj, serialize) in self._live.items():
                     self._server.hosted[name] = _serve.Hosted(obj, serialize)
             self.id = answer["session"]["id"]
+            self.resumed = answer["session"].get("resumed")
             self.mcp = types.MappingProxyType({row["service"]: _mcp_outcome(row) for row in mcp})
         self._token = _current.set(self)
         return self

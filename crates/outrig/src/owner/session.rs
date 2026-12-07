@@ -91,6 +91,16 @@ pub(crate) struct Request {
     /// The program's identity headers, for the URL services it declares.
     pub(crate) mcp_identity: BTreeMap<String, String>,
     pub(crate) storage: bool,
+    pub(crate) resume: Option<ResumeRequest>,
+}
+
+/// A fresh session's source and the owner's authoritative newer records.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResumeRequest {
+    pub(crate) source: crate::harness::ResumeSource,
+    #[serde(default)]
+    pub(crate) reconciliation: crate::harness::Reconciliation,
 }
 
 /// An MCP server a program declares: its bound name, where it runs, and what it is given. Each
@@ -489,6 +499,7 @@ pub(crate) async fn run(
         mcp_policy,
         mcp_identity,
         storage: has_storage,
+        resume,
     } = request;
     let prepared = prepare(
         &context,
@@ -547,6 +558,9 @@ pub(crate) async fn run(
     if has_storage {
         builder = builder.storage(storage.clone());
     }
+    if let Some(resume) = resume {
+        builder = builder.resume(resume.source, resume.reconciliation);
+    }
     let events = builder.subscribe();
     #[cfg(test)]
     let builder = context.testing.adjust(builder, handle, &id, &logs);
@@ -566,6 +580,9 @@ pub(crate) async fn run(
         tokio::select! {
             started = &mut start => break started.map_err(|why| (why, None)),
             command = commands.recv() => match command {
+                // A checkpoint source is read through the owner's freshly supplied adapter
+                // while start is still pending. Its reply must reach that waiting read.
+                Some(Command::Storage(line)) => storage.answer(line),
                 Some(Command::Close { reply }) => closes.push(reply),
                 Some(Command::Shutdown { reply, .. }) => {
                     break Err((INTERRUPTED.to_string(), Some(reply)));
@@ -596,6 +613,7 @@ pub(crate) async fn run(
                 tokio::select! {
                     stopped = &mut settling => break stopped,
                     Some(command) = commands.recv() => match command {
+                        Command::Storage(line) => storage.answer(line),
                         Command::Close { reply } => closes.push(reply),
                         Command::Shutdown { reply, .. } => {
                             held.get_or_insert_with(|| Asked::new(&context.shutdowns));
@@ -663,6 +681,7 @@ pub(crate) async fn run(
         .collect();
     let session_line = json!({
         "id": id, "requests_max": requests_max, "bindings": configured, "rpyc": rpyc, "mcp": mcp,
+        "resumed": session.resumed(),
     });
     out.send(json!({"t": "session.start", "id": reply, "session": session_line}))
         .await;
@@ -700,6 +719,12 @@ pub(crate) async fn run(
                     let channel = question_channel.clone();
                     let out = out.clone();
                     tokio::spawn(async move { answer_question(&channel, line, &out).await; });
+                }
+                Some(Command::Agent(line)) if line["t"] == "agent.spawn" && session.resumed().is_some() => {
+                    // Resume may need to attach saved history and resolve the root's model.
+                    // Keep serving storage, questions, and the owner's other commands meanwhile.
+                    let session = Arc::clone(&session);
+                    assessments.spawn(async move { session.owner_agent_line(line).await; });
                 }
                 Some(Command::Agent(line)) => children.owner_line(line),
                 Some(Command::Inject { reply, live }) => {

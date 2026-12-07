@@ -781,6 +781,32 @@ impl Services {
             .collect()
     }
 
+    /// Owner-declared identity, or a fingerprint of the described interface when none is given.
+    /// This never contains a client, credential or live service object.
+    pub(crate) fn identities(&self) -> serde_json::Map<String, Value> {
+        self.0
+            .state
+            .borrow()
+            .served
+            .iter()
+            .map(|served| {
+                let description = &served.current.description;
+                let identity = description.extras.get("identity").cloned().unwrap_or_else(|| {
+                let methods: Vec<_> = description.methods.iter().map(|method| {
+                    serde_json::json!({"name": method.name, "description": method.description,
+                        "params": method.params, "result": method.result, "extras": method.extras})
+                }).collect();
+                let bytes = serde_json::to_vec(&serde_json::json!({
+                    "description": description.description, "methods": methods,
+                    "kind": format!("{:?}",description.kind), "extras": description.extras,
+                })).expect("service description is JSON");
+                serde_json::json!({"interface_digest": blake3::hash(&bytes).to_hex().to_string()})
+            });
+                (served.name.clone(), identity)
+            })
+            .collect()
+    }
+
     /// How long a call told to stop has before it is aborted.
     pub(crate) fn grace(&self) -> Duration {
         self.0.policy.cancel_grace

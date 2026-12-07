@@ -9684,3 +9684,693 @@ fn plans_help_preflight_and_refused_host_writes() {
         "0 ()\n"
     );
 }
+
+/// The restore is a protocol operation, not source execution, and precedes kernel creation.
+#[test]
+fn continuation_restored_data_is_read_only_and_available_to_new_kernels() {
+    let mut interpreter = Interpreter::start_without_kernel();
+    interpreter.send(json!({
+        "t": "continuation.restore", "agent": PRIMARY, "id": 1,
+        "data": {"ticket": {"upload": "u-42"}, "answer": 42},
+        "manifest": {"format": "fixture", "uncertainty": ["u-42"]},
+    }));
+    assert_eq!(
+        interpreter.recv(),
+        json!({"t": "restored", "agent": PRIMARY, "id": 1})
+    );
+    interpreter.open_on_main(PRIMARY);
+    interpreter.output(
+        2,
+        &py(r#"
+assert runtime.continuation.restored['ticket'] == {'upload': 'u-42'}
+assert runtime.continuation.manifest['uncertainty'] == ['u-42']
+assert 'ticket' not in globals()
+assert 'answer' not in globals()
+try:
+    runtime.continuation.restored['answer'] = 0
+except TypeError:
+    pass
+else:
+    raise AssertionError('mapping was writable')
+try:
+    runtime.continuation.restored = {}
+except AttributeError:
+    pass
+else:
+    raise AssertionError('property was writable')
+view = runtime.continuation.restored
+runtime.continuation._settled('request-42', {'answer': 'yes'})
+assert view['request-42'] == {'answer': 'yes'}
+runtime.continuation.restored['ticket']['upload'] = 'local only'
+"#),
+    );
+    interpreter.open("later");
+    interpreter.output_in(
+        "later",
+        3,
+        &py(r#"
+assert runtime.continuation.restored['ticket']['upload'] == 'u-42'
+assert runtime.continuation.manifest['format'] == 'fixture'
+"#),
+    );
+}
+
+#[test]
+fn continuation_restored_data_is_empty_without_a_resume() {
+    let mut interpreter = Interpreter::start();
+    interpreter.output(
+        1,
+        &py(r#"
+assert dict(runtime.continuation.restored) == {}
+assert runtime.continuation.manifest is None
+"#),
+    );
+}
+
+/// A close before the late holder attaches has the same result as an ordinary close.
+/// The constructor and registration hooks force both sides of the installation boundary;
+/// no timing assumption is needed to let the reader thread win.
+#[test]
+fn restored_outbound_close_is_atomic_with_attachment() {
+    let mut k = Interpreter::start();
+    let (said, notices) = k.noted(
+        PRIMARY,
+        1,
+        r#"
+import __main__ as engine, threading, outrig
+from outrig import schema
+kernel = engine._kernels['primary']
+next_id = 90000
+for state in ('waiting', 'uncertain', 'uncertain_withdrawal'):
+    for boundary in ('before', 'constructed', 'installed'):
+        next_id += 1
+        endpoint = engine._Outbound('saved', schema._JSON, schema._JSON, 3, 'wake', '')
+        endpoint._kernel, endpoint._claimant = kernel, kernel.agent
+        kernel.externals['saved'] = endpoint
+        endpoint._restored_descriptor = {'outstanding': [
+            {'request': next_id, 'state': state}]}
+        def close():
+            endpoint._close('original close')
+        def close_on_reader():
+            reader = threading.Thread(target=close)
+            reader.start()
+            reader.join(5)
+            assert not reader.is_alive(), 'close deadlocked with attachment'
+        original_init = engine._Sent.__init__
+        if boundary == 'before':
+            close_on_reader()
+        elif boundary == 'constructed':
+            def construct(work, *args, **kwargs):
+                original_init(work, *args, **kwargs)
+                close_on_reader()
+            engine._Sent.__init__ = construct
+        else:
+            class CloseAfterInstallation:
+                def __init__(self):
+                    self.lock = threading.Lock()
+                    self.once = True
+                def __enter__(self):
+                    self.lock.acquire()
+                def __exit__(self, *exc):
+                    once, self.once = self.once, False
+                    self.lock.release()
+                    if once:
+                        close_on_reader()
+            endpoint._lock = CloseAfterInstallation()
+        try:
+            endpoint._attach()
+        finally:
+            engine._Sent.__init__ = original_init
+        handle = endpoint._restored_handles[str(next_id)]
+        assert handle.status.reason == 'cancelled', (state, boundary, handle.status)
+        assert not endpoint._open and next_id not in engine._works, (state, boundary)
+        assert endpoint._counts()['restored'] == [next_id]
+        result = runtime.continuation.restored[str(next_id)]
+        assert result['outcome'] == 'cancelled' and 'original close' in result['error']
+        try:
+            await handle
+        except outrig.RequestCancelled as error:
+            assert 'original close' in str(error)
+        else:
+            assert False, 'closed restored handle returned a reply'
+        # Reattachment and another close do not replay or settle anything twice.
+        endpoint._close('later reason')
+        endpoint._attach()
+        assert endpoint._restored_handles[str(next_id)] is handle
+        print(state, boundary, handle.status.reason)
+"#,
+    );
+    assert_eq!(said.lines().count(), 9, "{said}");
+    let ends: Vec<_> = notices
+        .iter()
+        .filter(|n| n["t"] == "channel.ended")
+        .collect();
+    assert_eq!(ends.len(), 9, "{notices:?}");
+    for ended in ends {
+        assert_eq!(ended["outcome"], "cancelled");
+        assert_eq!(ended["by"], "peer");
+        assert_eq!(ended["received"], true);
+        assert_eq!(
+            ended["message"],
+            "the channel's far end closed it: original close"
+        );
+    }
+    assert!(
+        notices.iter().all(|n| n["t"] != "channel.request"
+            && n["t"] != "channel.withdraw"
+            && n["t"] != "channel.resolve"),
+        "{notices:?}"
+    );
+}
+
+/// Local result/readiness must precede the host's terminal notice. An observation in that
+/// gap may overtake the terminal, but consumes readiness exactly once and retains the result.
+#[test]
+fn restored_outbound_result_publication_precedes_terminal() {
+    let mut k = Interpreter::start();
+    let (said, notices) = k.noted(
+        PRIMARY,
+        1,
+        r#"
+import __main__ as engine, outrig
+from outrig import schema
+kernel = engine._kernels['primary']
+endpoint = engine._Outbound('saved', schema._JSON, schema._JSON, 3, 'wake', '')
+endpoint._kernel, endpoint._claimant = kernel, kernel.agent
+kernel.externals['saved'] = endpoint
+endpoint._restored_descriptor = {'outstanding': [
+    {'request': 91000 + i, 'state': 'waiting'} for i in range(3)]}
+endpoint._attach()
+original_notify = engine._notify
+original_publish = engine._Continuation._settled
+terminals = set()
+def notify(message):
+    if message['t'] == 'channel.ended':
+        request = message['request']
+        assert str(request) in runtime.continuation.restored
+        assert request in endpoint._question_unread
+        assert not endpoint._restored_handles[str(request)]._work.future.done()
+        # Force the observer to win exactly before the terminal is sent, without a sleep.
+        result = runtime.continuation.restored[str(request)]
+        assert request not in endpoint._question_unread
+        assert runtime.continuation.restored[str(request)] == result
+        sent = original_notify(message)
+        assert sent
+        terminals.add(request)
+        return sent
+    return original_notify(message)
+def publish(continuation, key, value):
+    assert int(key) not in terminals, 'terminal exposed before local result'
+    assert int(key) in endpoint._question_unread, 'result exposed before observation enabled'
+    return original_publish(continuation, key, value)
+engine._notify = notify
+engine._Continuation._settled = publish
+try:
+    endpoint._restored_handles['91000']._work.end(None, value={'reply': 'accepted'})
+    endpoint._restored_handles['91001']._work.end('failed', error=outrig.AgentRequestFailed('no'))
+    endpoint._close('closed')
+finally:
+    engine._notify = original_notify
+    engine._Continuation._settled = original_publish
+assert not endpoint._open
+for request in range(91000, 91003):
+    result = runtime.continuation.restored[str(request)]
+    assert request not in endpoint._question_unread
+    # Repeated reads retain the data without a second observation.
+    assert runtime.continuation.restored[str(request)] == result
+assert not endpoint._question_unread
+print('readiness, result, observation, terminal')
+"#,
+    );
+    assert_eq!(said, "readiness, result, observation, terminal\n");
+    let lifecycle: Vec<_> = notices
+        .iter()
+        .filter(|n| n["t"] == "channel.ended" || n["t"] == "channel.observed")
+        .map(|n| (n["t"].as_str().unwrap(), n["request"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        lifecycle,
+        vec![
+            ("channel.observed", 91000),
+            ("channel.ended", 91000),
+            ("channel.observed", 91001),
+            ("channel.ended", 91001),
+            ("channel.observed", 91002),
+            ("channel.ended", 91002),
+        ]
+    );
+}
+
+#[test]
+fn restored_outbound_closed_before_any_kernel_opens() {
+    let mut k = Interpreter::start_without_kernel();
+    k.send(
+        json!({"t": "channels", "agent": PRIMARY, "id": 1, "channels": [{
+            "name": "saved", "kind": "request", "direction": "outbound",
+            "receives": "json", "sends": "json", "bound": 3, "wake": "wake",
+            "restored": {"outstanding": [{"request": 92000, "state": "waiting"}]}
+        }]}),
+    );
+    let declared = k.recv();
+    assert_eq!(declared["t"], "declared", "{declared}");
+    assert!(declared["error"].is_null(), "{declared}");
+    // Reader-thread order guarantees close is recorded before it starts opening the holder.
+    k.send(json!({"t": "channel.close", "channel": "saved", "reason": "before holder"}));
+    k.send(json!({"t": "open", "agent": PRIMARY, "main": true}));
+    assert_eq!(k.recv()["t"], "channel.attached");
+    let ended = k.recv();
+    assert_eq!(ended["t"], "channel.ended", "{ended}");
+    assert_eq!(ended["request"], 92000);
+    assert_eq!(ended["outcome"], "cancelled");
+    assert_eq!(ended["by"], "peer");
+    assert_eq!(
+        ended["message"],
+        "the channel's far end closed it: before holder"
+    );
+    assert_eq!(k.recv()["t"], "channel.ready");
+    assert_eq!(k.recv()["t"], "ready");
+    let (said, notices) = k.noted(
+        PRIMARY,
+        2,
+        r#"
+import __main__ as engine, outrig
+endpoint = runtime.channels['saved']
+handle = endpoint._restored_handles['92000']
+assert not endpoint._open and 92000 not in engine._works
+try:
+    await handle
+except outrig.RequestCancelled:
+    print(runtime.continuation.restored['92000']['outcome'])
+else:
+    assert False, 'late attachment reopened a closed request'
+assert not endpoint._question_unread
+"#,
+    );
+    assert_eq!(said, "cancelled\n");
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|n| n["t"] == "channel.observed")
+            .count(),
+        1
+    );
+    assert!(notices.iter().all(|n| n["t"] != "channel.request"));
+}
+
+/// A restored result is disposed with its holder, not transferred to a successor. The
+/// publication hook also covers a settlement racing release after it marked ended.
+#[test]
+fn restored_outbound_release_does_not_reopen_or_transfer_results() {
+    let mut k = Interpreter::start();
+    k.open("successor");
+    let (said, notices) = k.noted(
+        PRIMARY,
+        1,
+        r#"
+import __main__ as engine, outrig
+from outrig import schema
+kernel = engine._kernels['primary']
+successor = engine._kernels['successor']
+for request, scenario in enumerate(('accepted_unread', 'waiting', 'publishing'), 93000):
+    endpoint = engine._Outbound('saved', schema._JSON, schema._JSON, 3, 'wake', '')
+    endpoint._kernel, endpoint._claimant = kernel, kernel.agent
+    kernel.externals['saved'] = endpoint
+    endpoint._restored_descriptor = {'outstanding': [{'request': request, 'state': 'waiting'}]}
+    endpoint._attach()
+    handle = endpoint._restored_handles[str(request)]
+    work = handle._work
+    if scenario == 'accepted_unread':
+        work.end(None, value={'answer': scenario})
+        assert request in endpoint._question_unread
+    elif scenario == 'publishing':
+        original_settled = engine._RequestChannel.settled
+        def release_before_publication(channel, ending):
+            original_settled(channel, ending)
+            assert channel is endpoint and ending is work
+            endpoint._drop('holder released while publishing')
+        engine._RequestChannel.settled = release_before_publication
+        try:
+            work.end(None, value={'answer': scenario})
+        finally:
+            engine._RequestChannel.settled = original_settled
+    endpoint._drop('holder released')
+    assert not endpoint._open and request not in engine._works
+    assert not endpoint._question_unread and not endpoint._restored_handles
+    assert not endpoint._restored_descriptor['outstanding']
+    assert endpoint.pending() == 0 and endpoint._counts()['pending'] == 0
+    assert 'restored' not in endpoint._counts()
+    if scenario == 'waiting':
+        try:
+            await handle
+        except outrig.AgentReleased:
+            assert handle.status.reason == 'released'
+        else:
+            assert False, 'release did not end the old handle'
+    else:
+        assert (await handle)['answer'] == scenario
+    endpoint._released()
+    endpoint._kernel, endpoint._claimant = successor, successor.agent
+    successor.externals['saved'] = endpoint
+    endpoint._attach()
+    endpoint._attach()
+    assert not endpoint._open and not endpoint._restored_handles
+    assert not endpoint._question_unread and endpoint._counts()['pending'] == 0
+    assert str(request) not in successor.runtime.continuation.restored
+    print(scenario, 'disposed')
+# Non-restored question endpoints keep their ordinary release semantics.
+questions = engine._Outbound('__questions', schema._JSON, schema._JSON, 3, 'wake', '')
+questions._kernel, questions._claimant = kernel, kernel.agent
+ordinary = engine._Sent(questions, kernel)
+questions._open[ordinary.id] = ordinary
+engine._works[ordinary.id] = ordinary
+questions._drop('ordinary holder released')
+assert ordinary.reason == 'released'
+assert questions._question_unread == {ordinary.id}
+assert questions._counts()['delivered'] == 1
+print('ordinary question unchanged')
+"#,
+    );
+    assert_eq!(
+        said,
+        "accepted_unread disposed\nwaiting disposed\npublishing disposed\nordinary question unchanged\n"
+    );
+    let ends: Vec<_> = notices
+        .iter()
+        .filter(|n| n["t"] == "channel.ended")
+        .collect();
+    assert_eq!(ends.len(), 4, "{notices:?}");
+    assert_eq!(ends[0]["outcome"], "accepted");
+    assert_eq!(ends[1]["outcome"], "released");
+    assert_eq!(ends[2]["outcome"], "accepted");
+    assert_eq!(ends[3]["outcome"], "released");
+    assert!(
+        notices.iter().all(|n| n["t"] != "channel.request"
+            && n["t"] != "channel.withdraw"
+            && n["t"] != "channel.resolve"),
+        "{notices:?}"
+    );
+}
+
+#[test]
+fn restored_outbound_released_result_ids_are_not_reused() {
+    // Either namespace may hold the largest disposed ID.
+    for (request, item) in [(1_000_020, 1_000_010), (1_000_010, 1_000_020)] {
+        let mut k = Interpreter::start_without_kernel();
+        k.send(
+            json!({"t": "channels", "agent": PRIMARY, "id": 1, "channels": [{
+                "name": "saved", "kind": "request", "direction": "outbound",
+                "receives": "json", "sends": "json", "bound": 3, "wake": "wake",
+                "restored": {"released_results": [{
+                    "request": request, "item": item, "agent": "old-holder",
+                    "outcome": "accepted", "reference": null, "disposition": "released_unobserved"
+                }]}
+            }]}),
+        );
+        let declared = k.recv();
+        assert_eq!(declared["t"], "declared", "{declared}");
+        assert!(declared["error"].is_null(), "{declared}");
+        k.send(json!({"t": "open", "agent": PRIMARY, "main": true}));
+        assert_eq!(k.recv()["t"], "channel.attached");
+        assert_eq!(k.recv()["t"], "ready");
+        assert_eq!(
+            k.output(
+                2,
+                r#"
+import __main__ as engine
+endpoint = runtime.channels['saved']
+assert not endpoint._restored_handles and not endpoint._open
+assert not endpoint._question_unread and endpoint._counts()['pending'] == 0
+print(next(engine._ids) > 1000020)
+"#
+            ),
+            "True\n"
+        );
+    }
+}
+
+/// Release must flush the actual accepted terminal even after end() has left _open. Gate
+/// the publisher at both sides of value publication while another thread ends its holder.
+#[test]
+fn restored_outbound_release_flushes_actual_terminal_before_detach() {
+    let mut k = Interpreter::start();
+    k.open("holder_entry");
+    k.open("holder_before");
+    k.open("holder_after");
+    k.open("holder_retry");
+    k.open("holder_uncertain");
+    k.open("successor");
+    let (said, notices) = k.noted(
+        PRIMARY,
+        1,
+        r#"
+import __main__ as engine, threading
+from outrig import schema
+successor = engine._kernels['successor']
+for request, boundary in enumerate(('entry', 'before', 'after', 'retry', 'uncertain'), 94000):
+    holder = engine._kernels['holder_' + boundary]
+    endpoint = engine._Outbound('saved', schema._JSON, schema._JSON, 3, 'wake', '')
+    endpoint._kernel, endpoint._claimant = holder, holder.agent
+    holder.externals['saved'] = endpoint
+    endpoint._restored_descriptor = {'outstanding': [{'request': request, 'state': 'waiting'}]}
+    endpoint._attach()
+    work = endpoint._restored_handles[str(request)]._work
+    reached, resume = threading.Event(), threading.Event()
+    failures, lifecycle, failed_notices = [], [], []
+    original_outbound_settled = engine._Outbound.settled
+    original_settled = engine._RequestChannel.settled
+    original_tell = engine._Sent.tell
+    original_unclaim, original_notify = engine._unclaim, engine._notify
+    def gate():
+        reached.set()
+        assert resume.wait(5), 'publisher never resumed'
+    def outbound_settled(channel, ending):
+        if ending is work and boundary == 'entry':
+            gate()
+        return original_outbound_settled(channel, ending)
+    def settled(channel, ending):
+        original_settled(channel, ending)
+        if ending is work and boundary == 'before':
+            gate()
+    def tell(ending):
+        if ending is work and boundary == 'after':
+            gate()
+        result = original_tell(ending)
+        if ending is work and boundary in ('retry', 'uncertain'):
+            assert not work._terminal_done and engine._works.get(request) is work
+            gate()
+        return result
+    def notify(message):
+        if (message['t'] == 'channel.ended' and message['request'] == request
+                and boundary in ('retry', 'uncertain') and not failed_notices):
+            failed_notices.append(message.copy())
+            return False if boundary == 'retry' else None
+        sent = original_notify(message)
+        if message['t'] in ('channel.ended', 'channel.detached', 'channel.attached'):
+            assert sent
+            lifecycle.append(message.copy())
+        return sent
+    def unclaim(endpoints):
+        # Kernel.end must have flushed Accepted before relinquishing ownership, not only
+        # before the later detached notice happens to be written.
+        assert len(lifecycle) == 1, lifecycle
+        assert lifecycle[0]['t'] == 'channel.ended'
+        assert lifecycle[0]['outcome'] == 'accepted'
+        assert lifecycle[0]['request'] == request
+        assert endpoint._claimant == holder.agent
+        assert not endpoint._open and not endpoint._restored_handles
+        assert not endpoint._question_unread
+        original_unclaim(endpoints)
+    def publish():
+        try:
+            assert work.end(None, value={'answer': boundary})
+        except BaseException as error:
+            failures.append(error)
+    engine._Outbound.settled = outbound_settled
+    engine._RequestChannel.settled, engine._Sent.tell = settled, tell
+    engine._unclaim, engine._notify = unclaim, notify
+    publisher = threading.Thread(target=publish)
+    publisher.start()
+    try:
+        assert reached.wait(5), 'publisher never reached boundary'
+        assert work.state == 'accepted'
+        assert (request in endpoint._open) == (boundary == 'entry')
+        assert (str(request) in holder.runtime.continuation.restored) == (
+            boundary not in ('entry', 'before'))
+        holder.end()
+        holder.thread.join(5)
+        assert not holder.thread.is_alive()
+        assert endpoint._kernel is None and endpoint._claimant is None
+        assert not endpoint._restored_handles and not endpoint._question_unread
+        assert not endpoint._restored_descriptor['outstanding']
+        assert [(m['t'], m.get('outcome')) for m in lifecycle] == [
+            ('channel.ended', 'accepted'), ('channel.detached', None)]
+        # Attach the successor while the original publisher is still paused.
+        endpoint._kernel, endpoint._claimant = successor, successor.agent
+        successor.externals['saved'] = endpoint
+        engine._notify(endpoint._said())
+        endpoint._attach()
+        assert not endpoint._open and not endpoint._restored_handles
+        assert not endpoint._question_unread
+        resume.set()
+        publisher.join(5)
+        assert not publisher.is_alive() and not failures, failures
+        assert work.state == 'accepted' and work.value == {'answer': boundary}
+        assert not endpoint._open and request not in engine._works
+        assert not endpoint._restored_handles and not endpoint._question_unread
+        assert endpoint._counts()['pending'] == 0
+        assert str(request) not in successor.runtime.continuation.restored
+        assert [m['t'] for m in lifecycle] == [
+            'channel.ended', 'channel.detached', 'channel.attached'], lifecycle
+        assert len(failed_notices) == (boundary in ('retry', 'uncertain'))
+        print(boundary, 'accepted before unclaim and detach')
+    finally:
+        resume.set()
+        publisher.join(5)
+        engine._Outbound.settled = original_outbound_settled
+        engine._RequestChannel.settled, engine._Sent.tell = original_settled, original_tell
+        engine._unclaim, engine._notify = original_unclaim, original_notify
+"#,
+    );
+    assert_eq!(
+        said,
+        "entry accepted before unclaim and detach\nbefore accepted before unclaim and detach\nafter accepted before unclaim and detach\nretry accepted before unclaim and detach\nuncertain accepted before unclaim and detach\n"
+    );
+    let lifecycle: Vec<_> = notices
+        .iter()
+        .filter(|n| {
+            matches!(
+                n["t"].as_str(),
+                Some("channel.ended" | "channel.detached" | "channel.attached")
+            )
+        })
+        .map(|n| {
+            (
+                n["t"].as_str().unwrap(),
+                n["agent"].as_str().unwrap(),
+                n["outcome"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lifecycle,
+        vec![
+            ("channel.ended", "holder_entry", Some("accepted")),
+            ("channel.detached", "holder_entry", None),
+            ("channel.attached", "successor", None),
+            ("channel.ended", "holder_before", Some("accepted")),
+            ("channel.detached", "holder_before", None),
+            ("channel.attached", "successor", None),
+            ("channel.ended", "holder_after", Some("accepted")),
+            ("channel.detached", "holder_after", None),
+            ("channel.attached", "successor", None),
+            ("channel.ended", "holder_retry", Some("accepted")),
+            ("channel.detached", "holder_retry", None),
+            ("channel.attached", "successor", None),
+            ("channel.ended", "holder_uncertain", Some("accepted")),
+            ("channel.detached", "holder_uncertain", None),
+            ("channel.attached", "successor", None),
+        ]
+    );
+    assert!(
+        notices.iter().all(|n| n["t"] != "channel.request"
+            && n["t"] != "channel.withdraw"
+            && n["t"] != "channel.resolve"),
+        "{notices:?}"
+    );
+}
+
+/// Restored received reservations never reopen after a recorded close, including when
+/// the reader closes exactly at installation. The unheld backend still hears the saved IDs.
+#[test]
+fn restored_inbound_received_close_is_atomic_with_attachment() {
+    let mut k = Interpreter::start();
+    let (said, notices) = k.noted(
+        PRIMARY,
+        1,
+        r#"
+import __main__ as engine, threading, outrig
+from outrig import schema
+for request, boundary in enumerate(('before', 'constructed', 'installed'), 95000):
+    endpoint = engine._Inbound('saved', schema._JSON, schema._JSON, 3, 'wake', '')
+    endpoint._restored_descriptor = {'received': [{
+        'request': request, 'item': request + 100, 'reference': 'backend-' + boundary}]}
+    def close_on_reader():
+        reader = threading.Thread(target=lambda: endpoint._close('first close'))
+        reader.start()
+        reader.join(5)
+        assert not reader.is_alive(), 'close deadlocked with received restoration'
+    original_init = engine._Asked.__init__
+    if boundary == 'before':
+        close_on_reader()
+        endpoint._close('later close')
+    elif boundary == 'constructed':
+        def construct(work, *args, **kwargs):
+            original_init(work, *args, **kwargs)
+            close_on_reader()
+        engine._Asked.__init__ = construct
+    else:
+        class CloseAfterInstallation:
+            def __init__(self):
+                self.lock = threading.Lock()
+                self.once = True
+            def __enter__(self):
+                self.lock.acquire()
+            def __exit__(self, *exc):
+                once, self.once = self.once, False
+                self.lock.release()
+                if once:
+                    close_on_reader()
+        endpoint._lock = CloseAfterInstallation()
+    try:
+        endpoint._attach()
+    finally:
+        engine._Asked.__init__ = original_init
+    delivery = endpoint._restored_handles[str(request)]
+    work = delivery._work
+    assert work.id == request and work.item == request + 100
+    assert work.reference == 'backend-' + boundary
+    assert work.state == 'failed' and work.reason == 'cancelled'
+    assert isinstance(work.error, outrig.RequestCancelled) and 'first close' in str(work.error)
+    assert not work.recorded, 'closed reservation became an agent obligation'
+    assert not endpoint._open and request not in engine._works
+    assert not endpoint._queue and endpoint.pending() == 0
+    assert endpoint._claimant is None and endpoint._kernel is None
+    endpoint._close('another close')
+    endpoint._restore_received()
+    endpoint._attach()
+    assert endpoint._restored_handles[str(request)] is delivery
+    assert not endpoint._open and request not in engine._works
+    print(boundary, 'cancelled without holder or redelivery')
+"#,
+    );
+    assert_eq!(
+        said,
+        "before cancelled without holder or redelivery\nconstructed cancelled without holder or redelivery\ninstalled cancelled without holder or redelivery\n"
+    );
+    let ends: Vec<_> = notices.iter().filter(|n| n["t"] == "agent.ended").collect();
+    assert_eq!(ends.len(), 3, "{notices:?}");
+    for (i, boundary) in ["before", "constructed", "installed"].iter().enumerate() {
+        let ended = ends[i];
+        assert_eq!(ended["agent"], "");
+        assert_eq!(ended["request"], 95000 + i);
+        assert_eq!(ended["outcome"], "cancelled");
+        assert_eq!(ended["by"], "peer");
+        assert_eq!(ended["received"], true);
+        assert_eq!(
+            ended["message"],
+            "the channel's far end closed it: first close"
+        );
+        assert_eq!(
+            ended["external"],
+            json!({
+                "channel": "saved", "item": 95100 + i, "reference": format!("backend-{boundary}")
+            })
+        );
+    }
+    assert!(
+        notices.iter().all(|n| n["t"] != "agent.request"
+            && n["t"] != "agent.received"
+            && n["t"] != "channel.request"),
+        "{notices:?}"
+    );
+}

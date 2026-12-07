@@ -1145,9 +1145,55 @@ pub(crate) fn told(mut opening: String, notices: &[String]) -> String {
     opening
 }
 
-/// The line that opens a round: what waits, told by `announcement`, and how
-/// many earlier turns its model calls are not sent, which the orientation
-/// promises to say.
+/// Reserve separate bounded space for the reset and for the caller's duties. The
+/// latter must never be silently abbreviated (notably preparation and fresh inbox work).
+const RESUME_PART_BYTES: usize = 16 * 1024;
+
+pub(crate) fn check_resume_duties(duties: &str) -> Result<(), super::AgentError> {
+    if duties.len() > RESUME_PART_BYTES {
+        return Err(crate::error::OutrigError::Configuration(
+            "resume opening duties exceed 16384 bytes; refusing rather than omitting required instructions".into(),
+        ).into());
+    }
+    Ok(())
+}
+
+/// Keep the caller's operation and announcements alongside the reset, with history-window
+/// and request-limit diagnostics supplied by that caller exactly once. Only the stock
+/// launch introduction is replaced: this is recovery, not a request to replay the old task.
+/// Reset entries are whole lines and explicitly counted if the combined bound needs them
+/// omitted; their full records remain in the continuation manifest.
+pub(crate) fn resume_opening(notice: &str, duties: String) -> String {
+    let duties = if let Some(rest) = duties.strip_prefix(&format!("[outrig] {ORIENTING}")) {
+        let rest = rest
+            .strip_prefix(&format!(". {ORIENTING_TASK}"))
+            .unwrap_or(rest);
+        format!("[outrig] Continue from the restored history; do not replay earlier work{rest}")
+    } else {
+        duties
+    };
+    let mut text = String::new();
+    let mut omitted = 0;
+    for line in notice.lines() {
+        if text.len() + line.len() < RESUME_PART_BYTES - 256 {
+            text.push_str(line);
+            text.push('\n');
+        } else {
+            omitted += 1;
+        }
+    }
+    if omitted > 0 {
+        let _ = writeln!(
+            text,
+            "{omitted} reset notice entries omitted; runtime.continuation.manifest holds the full records."
+        );
+    }
+    text.push('\n');
+    text.push_str(&duties);
+    text
+}
+
+/// The line that opens a round: what waits and how many earlier turns are not shown.
 pub(crate) fn opening(announcement: &str, omitted: usize) -> String {
     match omitted {
         0 => format!("[outrig] {announcement}."),
@@ -1163,6 +1209,43 @@ pub(crate) fn opening(announcement: &str, omitted: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resumed_root_replaces_only_the_stock_launch_intro() {
+        let waiting = "2 messages are waiting on runtime.channels[\"inbox\"]";
+        let duties = child_opening(&orienting(true, waiting), "", 3, &["limit changed".into()]);
+        let combined = resume_opening("[outrig] reset", duties);
+        assert!(!combined.contains(ORIENTING));
+        assert!(!combined.contains(ORIENTING_TASK));
+        assert!(combined.contains("do not replay earlier work"));
+        assert!(combined.contains(waiting));
+        assert_eq!(combined.matches("3 earlier turns").count(), 1);
+        assert_eq!(combined.matches("limit changed").count(), 1);
+    }
+
+    #[test]
+    fn resumed_opening_bounds_reset_but_preserves_all_operation_duties() {
+        let notice = format!("[outrig] new interpreter\n{}", "é".repeat(20_000));
+        let duties = child_opening(
+            "save now",
+            &"x".repeat(15_000),
+            4,
+            &["limit changed".into()],
+        );
+        check_resume_duties(&duties).unwrap();
+        let combined = resume_opening(&notice, duties.clone());
+        assert!(combined.len() <= 32 * 1024);
+        assert!(combined.ends_with(&duties));
+        assert!(combined.contains("1 reset notice entries omitted"));
+        assert!(combined.contains("runtime.continuation.manifest"));
+        assert_eq!(combined.matches("limit changed").count(), 1);
+        assert!(
+            check_resume_duties(&"x".repeat(16 * 1024 + 1))
+                .unwrap_err()
+                .to_string()
+                .contains("refusing rather than omitting")
+        );
+    }
 
     fn preamble(brief: &ChildBrief<'_>, inputs: &[InputBrief]) -> String {
         child_preamble(

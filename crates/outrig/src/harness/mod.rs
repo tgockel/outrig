@@ -65,6 +65,12 @@ mod application;
 mod approval;
 pub(crate) mod bindings;
 mod builder;
+mod restore_files;
+mod resume;
+pub use resume::{
+    EffectOutcome, ReconciledFact, Reconciliation, ReconciliationFact, ResumeOptions,
+    ResumeOutcome, ResumeSource,
+};
 pub(crate) mod channels;
 pub(crate) mod continuation;
 pub(crate) mod cut;

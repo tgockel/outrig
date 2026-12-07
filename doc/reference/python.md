@@ -183,7 +183,8 @@ programs](../usage/host-programs.md#sessions).
 ```python
 class Session:
     def __init__(self, *, mounts=(), cwd=None, grace=None, application=None, mcp=(),
-                 mcp_policy=None, mcp_identity=None, storage=None): ...
+                 mcp_policy=None, mcp_identity=None, storage=None, resume=None,
+                 reconciliation=None): ...
 ```
 
 A session this program owns, with no primary agent: a container, the interpreter in it,
@@ -219,6 +220,16 @@ closes the iterator. This endpoint is independent of the lossy events subscripti
   mapping of header names to values carried unread on every request to a URL server this
   program declares. Each starts with the session, beside its interpreter, and one that does
   not start does not fail entry: `session.mcp` says how each start ended.
+
+- `resume`: a saved package (or its persisted mapping), or a checkpoint mapping with
+  `storage` supplied to read it. Starts a fresh interpreter, restores designated state and
+  history, and opens on a reset notice. Nothing is re-executed; old variables and authority
+  are gone. Differing workspace files are kept and reported, as are application code changes.
+- `reconciliation`: a JSON mapping `{"facts": [...]}` of authoritative newer owner records.
+  Each fact carries `source` and `kind`: `request_answered` (`channel`, `request_id`,
+  `answer`), `message_consumed` (`channel`, `item_id`), `effect` (`ticket`, `outcome`,
+  optional `detail`), or `note` (`text`). Requires `resume`. `session.resumed` holds the
+  engine's resume outcome after entry, or `None` for an ordinary start.
 
 Relative paths are made absolute against the working directory now. A mount that does not
 exist, is not a directory, or is `/`, a `cwd` that is not a directory, and an application

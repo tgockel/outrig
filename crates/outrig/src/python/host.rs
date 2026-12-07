@@ -289,7 +289,7 @@ pub(crate) struct Inventory {
 }
 
 /// One of the agent's channels, as the interpreter counts it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct Counts {
     /// Messages waiting unread.
     pub(crate) pending: usize,
@@ -300,6 +300,11 @@ pub(crate) struct Counts {
     /// of the session's owner, which the interpreter says.
     #[serde(default)]
     pub(crate) requests: bool,
+    /// Bounded IDs of restored outbound results, which have no old live handle to await.
+    #[serde(default)]
+    pub(crate) restored: Vec<u64>,
+    #[serde(default)]
+    pub(crate) restored_omitted: usize,
 }
 
 /// Each of the agent's channels, by name.
@@ -611,6 +616,8 @@ enum Query {
     File(oneshot::Sender<Result<Option<FileText>, String>>),
     /// Bindings declared: every kernel has a stub of each.
     Bound(oneshot::Sender<()>),
+    /// Restored data installed before any construction or round.
+    Restored(oneshot::Sender<()>),
     /// The application declared: the answer for each module imported at start, as it comes.
     Imported(mpsc::UnboundedSender<Imported>),
     /// A root constructed in its kernel: what its child is made of, or why it was not.
@@ -665,6 +672,9 @@ struct Greeting {
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 enum Reply {
+    Restored {
+        id: ExecId,
+    },
     /// The interpreter's greeting, which names no agent, or an opened kernel's
     /// answer: built, or the error that kept it from being built.
     Ready {
@@ -1306,6 +1316,12 @@ impl Interpreter {
         declared.map_err(|failure| failure.into_import("the session's channels".to_string()))
     }
 
+    /// Keep fresh host identities above saved delivery identities; never reuses an old request slot.
+    pub(crate) fn reserve_ids_through(&self, id: u64) {
+        let mut table = lock(&self.table);
+        table.last_id = table.last_id.max(id);
+    }
+
     /// Queue `line`, an item pushed on one of the session's channels, under an id of its own,
     /// which `before` is given under the lock the line is sent under, before it is sent: the
     /// item's delivery id, recorded before the holder's taking it can be heard. The future says
@@ -1327,6 +1343,25 @@ impl Interpreter {
     /// [`Interpreter::declare_bindings`] tells it the bindings.
     pub(crate) fn declare_skills(&self, message: &Value) {
         self.lines.send(format!("{message}\n"));
+    }
+
+    /// Install decoded JSON recovery data and its full manifest before any kernel runs.
+    pub(crate) async fn restore_continuation(
+        &self,
+        data: serde_json::Map<String, Value>,
+        manifest: Value,
+    ) -> Result<(), InterpreterError> {
+        let receiver = self.request(
+            json!({"t": "continuation.restore", "data": data, "manifest": manifest}),
+            Query::Restored,
+            |_, _| {},
+        )?;
+        tokio::time::timeout(Duration::from_secs(30), answer(&self.table, receiver))
+            .await
+            .map_err(|_| InterpreterError::Import {
+                module: "restored continuation data".into(),
+                reason: "was not installed within 30 seconds".into(),
+            })?
     }
 
     /// Queue `line` for the kernel it names, as it is: one the session sends
@@ -2998,6 +3033,12 @@ fn dispatch(table: &Mutex<Table>, lines: &Lines, line: &[u8]) {
                 let _ = waiter.send(answer);
             }
             _ => tracing::warn!("ignored construction {id}, which nothing asked for"),
+        },
+        Reply::Restored { id } => match lock(table).queries.remove(&id) {
+            Some(Query::Restored(waiter)) => {
+                let _ = waiter.send(());
+            }
+            _ => tracing::warn!("ignored restored data under {id}, which nothing asked for"),
         },
         Reply::Declared { id, schemas, error } => match lock(table).queries.remove(&id) {
             Some(Query::Declared(waiter)) => {

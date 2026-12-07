@@ -228,7 +228,7 @@ pub(super) fn unusable() -> CannedResponse {
 }
 
 /// One text block, round over.
-pub(super) fn text_reply(text: &str) -> CannedResponse {
+pub(crate) fn text_reply(text: &str) -> CannedResponse {
     message(json!([{ "type": "text", "text": text }]), "end_turn")
 }
 
