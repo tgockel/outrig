@@ -1078,7 +1078,7 @@ impl Terminal {
             match held.as_mut() {
                 Some(input) => (
                     Some(render::layout(&input.editor, width)),
-                    input.questions.view(width),
+                    input.questions.view_themed(width, self.theme),
                     input.questions.hint(),
                 ),
                 None => (None, None, None),
@@ -1124,7 +1124,7 @@ impl Terminal {
         let height = {
             let mut held = lock(&self.input);
             match held.as_mut() {
-                Some(input) => input.questions.view(size.width).map_or_else(
+                Some(input) => input.questions.view_themed(size.width, self.theme).map_or_else(
                     || render::viewport_height(Some(&render::layout(&input.editor, size.width))),
                     |dialog| dialog.height(size.height),
                 ),
@@ -1184,7 +1184,7 @@ impl Terminal {
         let dropped = self.transcript.dropped();
         let lines = self.transcript.lines(width, self.theme);
         panel.draw(&mut self.out, |buf| {
-            *scroll = render::draw_detail(buf, lines, *scroll, dropped);
+            *scroll = render::draw_detail(buf, lines, *scroll, dropped, self.theme);
             None
         })?;
         self.out.flush()

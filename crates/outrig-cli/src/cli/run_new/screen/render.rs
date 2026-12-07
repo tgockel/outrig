@@ -31,43 +31,100 @@ const INDENT: &str = "  ";
 /// The cells [`PROMPT`] and [`INDENT`] take.
 const MARGIN: usize = 2;
 
-/// How the screen is styled: in color, or with `NO_COLOR` set, with
-/// emphasis alone.
+/// Terminal color depth. ANSI palette entries use the terminal's own theme;
+/// fixed RGB defaults are chosen for contrast on both light and dark backgrounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Depth { Plain, Ansi, Indexed, Truecolor }
+
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Theme {
-    color: bool,
+pub(super) struct Theme { depth: Depth }
+
+#[derive(Debug, Clone, Copy)]
+enum Role {
+    Accent, Error, Secondary, User, Agent, Thinking, Note, Hint,
+    InlineCode, CodeBlock, CodeGutter, Heading, Link, LinkDestination,
+    Quote, DetailTitle, Status, InputPrompt,
 }
 
 impl Theme {
     pub(super) fn from_env() -> Self {
-        Self {
-            color: std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
-        }
+        Self::detect(
+            std::env::var_os("NO_COLOR").as_deref(),
+            std::env::var("COLORTERM").ok().as_deref(),
+            std::env::var("TERM").ok().as_deref(),
+        )
     }
 
-    #[cfg(test)]
-    pub(super) fn plain() -> Self {
-        Self { color: false }
-    }
-
-    fn accent(self) -> Style {
-        if self.color {
-            Style::new().fg(Color::Cyan)
+    fn detect(no_color: Option<&std::ffi::OsStr>, color_term: Option<&str>, term: Option<&str>) -> Self {
+        let depth = if no_color.is_some_and(|value| !value.is_empty()) {
+            Depth::Plain
+        } else if color_term.is_some_and(|value| value.eq_ignore_ascii_case("truecolor") || value.eq_ignore_ascii_case("24bit")) {
+            Depth::Truecolor
+        } else if term.is_some_and(|value| value.contains("256color")) {
+            Depth::Indexed
         } else {
-            Style::new().add_modifier(Modifier::BOLD)
-        }
+            Depth::Ansi
+        };
+        Self { depth }
     }
 
-    fn error(self) -> Style {
-        if self.color {
-            Style::new().fg(Color::Red)
+    pub(super) fn plain() -> Self { Self { depth: Depth::Plain } }
+
+    pub(super) fn focus(self) -> Style {
+        if self.depth == Depth::Plain {
+            Style::new().add_modifier(Modifier::REVERSED)
         } else {
-            Style::new().add_modifier(Modifier::BOLD)
+            self.style(Role::Accent).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
         }
     }
 
-    fn dim(self) -> Style {
-        Style::new().add_modifier(Modifier::DIM)
+    pub(super) fn secondary(self) -> Style { self.style(Role::Secondary) }
+
+    fn style(self, role: Role) -> Style {
+        use Role::*;
+        let plain = self.depth == Depth::Plain;
+        let color = |ansi: Color, indexed: u8, rgb: (u8, u8, u8)| match self.depth {
+            Depth::Plain => None,
+            Depth::Ansi => Some(ansi),
+            Depth::Indexed => Some(Color::Indexed(indexed)),
+            Depth::Truecolor => Some(Color::Rgb(rgb.0, rgb.1, rgb.2)),
+        };
+        let mut style = Style::new();
+        let fg = match role {
+            Accent | InputPrompt | Heading | Link => color(Color::Magenta, 97, (155, 95, 165)),
+            Error => color(Color::Red, 131, (180, 90, 100)),
+            Secondary | Thinking | Note | Hint | CodeGutter | LinkDestination | Quote =>
+                color(Color::DarkGray, 243, (118, 118, 118)),
+            InlineCode => color(Color::Magenta, 96, (160, 96, 151)),
+            _ => None,
+        };
+        if let Some(fg) = fg { style = style.fg(fg); }
+        match role {
+            User | Heading => style = style.add_modifier(Modifier::BOLD),
+            Hint | Quote => style = style.add_modifier(Modifier::ITALIC),
+            Link => style = style.add_modifier(Modifier::UNDERLINED),
+            _ => {}
+        }
+        if plain {
+            style = match role {
+                Accent | InputPrompt | Error => style.add_modifier(Modifier::BOLD),
+                Secondary | Thinking | Note | Hint | CodeGutter | LinkDestination | Quote =>
+                    style.add_modifier(Modifier::DIM),
+                InlineCode | DetailTitle => style.add_modifier(Modifier::REVERSED),
+                _ => style,
+            };
+            // The old quote had no modifier, only its prefix.
+            if matches!(role, Quote | Link | LinkDestination) { style = Style::new(); }
+        } else if matches!(role, DetailTitle) {
+            // A single title row, not a background tint across the conversation.
+            style = style.bg(match self.depth {
+                Depth::Ansi => Color::Gray,
+                Depth::Indexed => Color::Indexed(243),
+                Depth::Truecolor => Color::Rgb(118, 118, 118),
+                Depth::Plain => unreachable!(),
+            }).fg(Color::Black).add_modifier(Modifier::BOLD);
+        }
+        style
     }
 }
 
@@ -180,13 +237,13 @@ pub(super) fn entry_lines(
         Kind::User => {
             // A blank line sets each of the user's messages apart.
             lines.push(Line::default());
-            let style = Style::new().add_modifier(Modifier::BOLD);
+            let style = theme.style(Role::User);
             for (i, row) in wrap(&entry.text, width.saturating_sub(MARGIN))
                 .into_iter()
                 .enumerate()
             {
                 let prefix = if i == 0 {
-                    Span::styled(PROMPT, theme.accent())
+                    Span::styled(PROMPT, theme.style(Role::InputPrompt))
                 } else {
                     Span::raw(INDENT)
                 };
@@ -194,18 +251,19 @@ pub(super) fn entry_lines(
             }
             return lines;
         }
-        Kind::Agent | Kind::Question => Style::new(),
-        Kind::Thinking | Kind::Note | Kind::Trace => theme.dim(),
-        Kind::Error => theme.error(),
-        Kind::Hint => theme.dim().add_modifier(Modifier::ITALIC),
+        Kind::Agent | Kind::Question => theme.style(Role::Agent),
+        Kind::Thinking => theme.style(Role::Thinking),
+        Kind::Note | Kind::Trace => theme.style(Role::Note),
+        Kind::Error => theme.style(Role::Error),
+        Kind::Hint => theme.style(Role::Hint),
         Kind::Detail => Style::new(),
     };
-    let body = if dim { body.patch(theme.dim()) } else { body };
+    let body = if dim { body.patch(theme.style(Role::Secondary)) } else { body };
     let indent = if let Some(title) = &entry.title {
         let style = if dim || entry.kind == Kind::Thinking {
-            theme.dim()
+            theme.style(Role::Secondary)
         } else {
-            theme.accent().add_modifier(Modifier::BOLD)
+            theme.style(Role::Accent).add_modifier(Modifier::BOLD)
         };
         for row in wrap(title, width) {
             lines.push(Line::styled(row, style));
@@ -218,9 +276,9 @@ pub(super) fn entry_lines(
         ""
     };
     if let Some(question) = &entry.question {
-        for mut line in question_rows(question, width.saturating_sub(indent.len()), None, &[]).0 {
+        for mut line in themed_question_rows(question, width.saturating_sub(indent.len()), None, &[], theme).0 {
             if dim {
-                line.style = line.style.patch(theme.dim());
+                line.style = line.style.patch(theme.style(Role::Secondary));
             }
             if !indent.is_empty() {
                 line.spans.insert(0, Span::raw(indent));
@@ -233,7 +291,7 @@ pub(super) fn entry_lines(
         return lines;
     }
     if matches!(entry.kind, Kind::Agent | Kind::Thinking) {
-        for mut line in markdown::lines(&entry.text, width.saturating_sub(indent.len())) {
+        for mut line in markdown::themed_lines(&entry.text, width.saturating_sub(indent.len()), theme) {
             line.style = body;
             if !indent.is_empty() {
                 line.spans.insert(0, Span::raw(indent));
@@ -278,14 +336,25 @@ pub(super) fn question_row(
 
 /// The same plain-text hierarchy in the modal chooser and the transcript.
 /// Only the modal has focus and selection markers; none of the styles needs color.
+#[cfg(test)]
 pub(super) fn question_rows(
     q: &outrig::harness::Question,
     width: usize,
     focus: Option<usize>,
     selected: &[bool],
 ) -> (Vec<Line<'static>>, usize) {
+    themed_question_rows(q, width, focus, selected, Theme::plain())
+}
+
+pub(super) fn themed_question_rows(
+    q: &outrig::harness::Question,
+    width: usize,
+    focus: Option<usize>,
+    selected: &[bool],
+    theme: Theme,
+) -> (Vec<Line<'static>>, usize) {
     let normal = Style::new();
-    let dim = normal.add_modifier(Modifier::DIM);
+    let dim = theme.style(Role::Secondary);
     let mut rows = question_row(&q.text, width, 0, normal.add_modifier(Modifier::BOLD));
     if let Some(context) = &q.context {
         if !context.description.is_empty() {
@@ -322,7 +391,7 @@ pub(super) fn question_rows(
             String::new()
         };
         let style = if focused {
-            normal.add_modifier(Modifier::REVERSED)
+            theme.focus()
         } else {
             normal
         };
@@ -443,7 +512,7 @@ pub(super) fn draw_viewport(
             box_area.y,
             &Line::styled(
                 "input has ended",
-                theme.dim().add_modifier(Modifier::ITALIC),
+                theme.style(Role::Secondary).add_modifier(Modifier::ITALIC),
             ),
             box_area.width,
         );
@@ -456,7 +525,7 @@ pub(super) fn draw_viewport(
         .min(rows.len().saturating_sub(shown));
     for (i, text) in rows.iter().skip(first).take(shown).enumerate() {
         let prefix = if first + i == 0 {
-            Span::styled(PROMPT, theme.accent())
+            Span::styled(PROMPT, theme.style(Role::Accent))
         } else {
             Span::raw(INDENT)
         };
@@ -481,10 +550,10 @@ pub(super) fn draw_status(
     }
     let mut left = vec![];
     if status.busy {
-        left.push(Span::styled(SPINNER[frame % SPINNER.len()], theme.accent()));
+        left.push(Span::styled(SPINNER[frame % SPINNER.len()], theme.style(Role::Accent)));
         left.push(Span::raw(" "));
     }
-    left.push(Span::raw(status.text.as_str()));
+    left.push(Span::styled(status.text.as_str(), theme.style(Role::Status)));
     let left = Line::from(left);
     let hint_width = cells(hint);
     let fits = left.width() + 2 + hint_width <= usize::from(area.width);
@@ -494,7 +563,7 @@ pub(super) fn draw_status(
         buf.set_line(
             x,
             area.y,
-            &Line::styled(hint, theme.dim()),
+            &Line::styled(hint, theme.style(Role::Secondary)),
             hint_width as u16,
         );
     }
@@ -508,12 +577,13 @@ pub(super) fn draw_detail(
     lines: &VecDeque<Line<'static>>,
     scroll: usize,
     dropped: u64,
+    theme: Theme,
 ) -> usize {
     let area = buf.area;
     if area.height == 0 {
         return 0;
     }
-    let bar = Style::new().add_modifier(Modifier::REVERSED);
+    let bar = theme.style(Role::DetailTitle);
     buf.set_style(Rect { height: 1, ..area }, bar);
     let mut title = String::from(" detail");
     if dropped > 0 {
@@ -536,6 +606,166 @@ pub(super) fn draw_detail(
 mod tests {
     use super::*;
     use crate::cli::run_new::screen::rows_of;
+
+    #[test]
+    fn color_depth_detection_and_no_color_override() {
+        use std::ffi::OsStr;
+        for (no, ct, term, expected) in [
+            (None, Some("truecolor"), Some("xterm-256color"), Depth::Truecolor),
+            (None, Some("24bit"), Some("screen"), Depth::Truecolor),
+            (None, Some("yes"), Some("screen-256color"), Depth::Indexed),
+            (None, None, Some("xterm"), Depth::Ansi),
+            (Some(OsStr::new("")), Some("24bit"), None, Depth::Truecolor),
+            (Some(OsStr::new("1")), Some("24bit"), Some("xterm-256color"), Depth::Plain),
+        ] {
+            assert_eq!(Theme::detect(no, ct, term).depth, expected);
+        }
+    }
+
+    #[test]
+    fn role_styles_are_pinned_at_every_depth() {
+        use Role::*;
+        let roles = [Accent, Error, Secondary, User, Agent, Thinking, Note, Hint,
+            InlineCode, CodeBlock, CodeGutter, Heading, Link, LinkDestination,
+            Quote, DetailTitle, Status, InputPrompt];
+        // Each cell is (foreground, background, modifier). A missing color is
+        // the terminal default, not an assumed light or dark background.
+        let base = [
+            (None, None, Modifier::BOLD), // Accent
+            (None, None, Modifier::BOLD), // Error
+            (None, None, Modifier::DIM), // Secondary
+            (None, None, Modifier::BOLD), // User
+            (None, None, Modifier::empty()), // Agent
+            (None, None, Modifier::DIM), // Thinking
+            (None, None, Modifier::DIM), // Note
+            (None, None, Modifier::DIM | Modifier::ITALIC), // Hint
+            (None, None, Modifier::REVERSED), // InlineCode
+            (None, None, Modifier::empty()), // CodeBlock
+            (None, None, Modifier::DIM), // CodeGutter
+            (None, None, Modifier::BOLD), // Heading
+            (None, None, Modifier::empty()), // Link
+            (None, None, Modifier::empty()), // LinkDestination
+            (None, None, Modifier::empty()), // Quote
+            (None, None, Modifier::REVERSED), // DetailTitle
+            (None, None, Modifier::empty()), // Status
+            (None, None, Modifier::BOLD), // InputPrompt
+        ];
+        for (role, (fg, bg, modifiers)) in roles.into_iter().zip(base) {
+            let style = Theme::plain().style(role);
+            assert_eq!((style.fg, style.bg, style.add_modifier), (fg, bg, modifiers), "plain {role:?}");
+        }
+        for (depth, accent, error, muted, code, title_bg) in [
+            (Depth::Ansi, Color::Magenta, Color::Red, Color::DarkGray, Color::Magenta, Color::Gray),
+            (Depth::Indexed, Color::Indexed(97), Color::Indexed(131), Color::Indexed(243), Color::Indexed(96), Color::Indexed(243)),
+            (Depth::Truecolor, Color::Rgb(155, 95, 165), Color::Rgb(180, 90, 100), Color::Rgb(118, 118, 118), Color::Rgb(160, 96, 151), Color::Rgb(118, 118, 118)),
+        ] {
+            let expected = [
+                (Some(accent), None, Modifier::empty()),
+                (Some(error), None, Modifier::empty()),
+                (Some(muted), None, Modifier::empty()),
+                (None, None, Modifier::BOLD),
+                (None, None, Modifier::empty()),
+                (Some(muted), None, Modifier::empty()),
+                (Some(muted), None, Modifier::empty()),
+                (Some(muted), None, Modifier::ITALIC),
+                (Some(code), None, Modifier::empty()),
+                (None, None, Modifier::empty()),
+                (Some(muted), None, Modifier::empty()),
+                (Some(accent), None, Modifier::BOLD),
+                (Some(accent), None, Modifier::UNDERLINED),
+                (Some(muted), None, Modifier::empty()),
+                (Some(muted), None, Modifier::ITALIC),
+                (Some(Color::Black), Some(title_bg), Modifier::BOLD),
+                (None, None, Modifier::empty()),
+                (Some(accent), None, Modifier::empty()),
+            ];
+            for (role, expected) in roles.into_iter().zip(expected) {
+                let style = Theme { depth }.style(role);
+                assert_eq!((style.fg, style.bg, style.add_modifier), expected, "{depth:?} {role:?}");
+                assert!(!style.add_modifier.contains(Modifier::REVERSED));
+            }
+        }
+    }
+
+    #[test]
+    fn question_focus_uses_color_instead_of_reverse_video() {
+        use outrig::harness::{Choice, Question};
+        let question = Question {
+            text: "Choose".into(),
+            choices: vec![Choice { label: "first".into(), description: "details".into() }],
+            multiple: false, other: false, name: None, context: None,
+        };
+        for depth in [Depth::Ansi, Depth::Indexed, Depth::Truecolor] {
+            let theme = Theme { depth };
+            let (rows, _) = themed_question_rows(&question, 80, Some(0), &[], theme);
+            assert_eq!(rows[1].style, theme.focus());
+            assert_eq!(rows[2].style, theme.secondary());
+            assert!(!rows[1].style.add_modifier.contains(Modifier::REVERSED));
+        }
+        let (rows, _) = question_rows(&question, 80, Some(0), &[]);
+        assert_eq!(rows[1].style.add_modifier, Modifier::REVERSED);
+    }
+
+    #[test]
+    fn colored_detail_and_viewport_do_not_color_neighbor_rows() {
+        let theme = Theme { depth: Depth::Truecolor };
+        let mut buf = Buffer::empty(Rect::new(0, 0, 36, 4));
+        let lines = VecDeque::from([Line::raw("uncolored detail")]);
+        draw_detail(&mut buf, &lines, 0, 0, theme);
+        assert_eq!(buf[(0, 0)].bg, Color::Rgb(118, 118, 118));
+        assert_eq!(buf[(0, 1)].bg, Color::Reset);
+        assert_eq!(buf[(0, 2)].bg, Color::Reset);
+        assert_eq!(buf[(0, 1)].fg, Color::Reset);
+        let status = Shown { text: "ready".into(), busy: false };
+        let mut viewport = Buffer::empty(Rect::new(0, 0, 36, 2));
+        let input = layout(&Editor::default(), 36);
+        draw_viewport(&mut viewport, &status, 0, "hint", Some(&input), theme);
+        assert_eq!(viewport[(0, 0)].fg, Color::Reset);
+        assert_eq!(viewport[(0, 1)].fg, Color::Rgb(155, 95, 165));
+        assert_eq!(viewport[(2, 1)].fg, Color::Reset);
+    }
+
+    /// Emit cells from the actual renderer for the visual captures in
+    /// doc/reference/images. Run only when the screenshot directory is set.
+    #[test]
+    fn export_visual_fixture() {
+        let Ok(dir) = std::env::var("OUTRIG_SCREENSHOT_DIR") else { return };
+        for (name, theme) in [
+            ("light-ansi", Theme { depth: Depth::Ansi }),
+            ("dark-truecolor", Theme { depth: Depth::Truecolor }),
+        ] {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 78, 23));
+            let entries = [
+                Entry::new(Kind::User, "How does the screen render `run-new` output?"),
+                Entry::titled(Kind::Thinking, "Thinking", "Checking the terminal layout and color depth."),
+                Entry::new(Kind::Agent, "# Rendering the conversation\n\nThe **user** has a prompt. Agent replies can link to [the CLI guide](doc/reference/cli.md), and inline `code` has its own color.\n\n> Quoted context stays distinct without a tinted row.\n\n```rust\nlet theme = Theme::from_env();\nprintln!(\"ready\");\n```\n\nNext, the status and input stay separate from the response."),
+                Entry::new(Kind::Note, "[tool] cargo test finished"),
+            ];
+            let mut y = 0;
+            for entry in &entries {
+                for line in entry_lines(entry, 78, theme, false) {
+                    if y >= 20 { break; }
+                    buf.set_line(0, y, &line, 78);
+                    y += 1;
+                }
+            }
+            let status = Shown { text: "Ready · 4 messages".into(), busy: false };
+            let input = layout(&Editor::default(), 78);
+            let mut viewport = Buffer::empty(Rect::new(0, 21, 78, 2));
+            draw_viewport(&mut viewport, &status, 0, "Ctrl-O detail", Some(&input), theme);
+            for row in 21..23 {
+                for col in 0..78 {
+                    buf[(col, row)] = viewport[(col, row)].clone();
+                }
+            }
+            let rows: Vec<Vec<_>> = (0..23).map(|row| (0..78).map(|col| {
+                let cell = &buf[(col, row)];
+                serde_json::json!([cell.symbol(), format!("{:?}", cell.fg),
+                    format!("{:?}", cell.bg), format!("{:?}", cell.modifier)])
+            }).collect()).collect();
+            std::fs::write(format!("{dir}/{name}.json"), serde_json::to_vec(&rows).unwrap()).unwrap();
+        }
+    }
 
     /// Each row as ratatui would draw it, whatever its styling.
     fn texts_of(lines: &[Line<'_>]) -> Vec<String> {
@@ -628,12 +858,17 @@ mod tests {
 
     #[test]
     fn thinking_is_labeled_indented_and_dim_even_without_color() {
-        for theme in [Theme::plain(), Theme { color: true }] {
+        for theme in [Theme::plain(), Theme { depth: Depth::Ansi }] {
             let entry = Entry::titled(Kind::Thinking, "Thinking", "**Reading** the code");
             let rows = entry_lines(&entry, 80, theme, false);
             assert_eq!(texts_of(&rows), ["Thinking", "  Reading the code"]);
-            assert!(rows[0].style.add_modifier.contains(Modifier::DIM));
-            assert!(rows[1].style.add_modifier.contains(Modifier::DIM));
+            if theme.depth == Depth::Plain {
+                assert!(rows[0].style.add_modifier.contains(Modifier::DIM));
+                assert!(rows[1].style.add_modifier.contains(Modifier::DIM));
+            } else {
+                assert_eq!(rows[0].style.fg, Some(Color::DarkGray));
+                assert_eq!(rows[1].style.fg, Some(Color::DarkGray));
+            }
             let explicit = entry_lines(
                 &Entry::new(Kind::Agent, "Reading the code"),
                 80,
@@ -745,7 +980,7 @@ mod tests {
                 }),
             },
         );
-        for theme in [Theme::plain(), Theme { color: true }] {
+        for theme in [Theme::plain(), Theme { depth: Depth::Ansi }] {
             let lines = entry_lines(&entry, 80, theme, false);
             let mut buf = Buffer::empty(Rect::new(0, 0, 80, lines.len() as u16));
             for (n, line) in lines.iter().enumerate() {
@@ -772,8 +1007,8 @@ mod tests {
                 (5, 2, Modifier::empty()),
                 (6, 6, Modifier::DIM),
             ] {
-                assert_eq!(buf[(x, y)].modifier, modifier);
-                if !theme.color {
+                assert_eq!(buf[(x, y)].modifier, if theme.depth != Depth::Plain && modifier == Modifier::DIM { Modifier::empty() } else { modifier });
+                if theme.depth == Depth::Plain {
                     assert_eq!(buf[(x, y)].fg, Color::Reset);
                 }
             }
@@ -903,17 +1138,17 @@ mod tests {
         let lines: VecDeque<Line<'static>> =
             (0..10).map(|i| Line::raw(format!("line {i}"))).collect();
         let mut buf = Buffer::empty(Rect::new(0, 0, 60, 4));
-        assert_eq!(draw_detail(&mut buf, &lines, 0, 0), 0);
+        assert_eq!(draw_detail(&mut buf, &lines, 0, 0, Theme::plain()), 0);
         assert_eq!(&rows_of(&buf)[1..], ["line 7", "line 8", "line 9"]);
 
         let mut buf = Buffer::empty(Rect::new(0, 0, 60, 4));
-        assert_eq!(draw_detail(&mut buf, &lines, 2, 3), 2);
+        assert_eq!(draw_detail(&mut buf, &lines, 2, 3, Theme::plain()), 2);
         assert_eq!(&rows_of(&buf)[1..], ["line 5", "line 6", "line 7"]);
         assert!(rows_of(&buf)[0].contains("3 earliest not kept"));
 
         // Past the top it stops at the first line.
         let mut buf = Buffer::empty(Rect::new(0, 0, 60, 4));
-        assert_eq!(draw_detail(&mut buf, &lines, 50, 0), 7);
+        assert_eq!(draw_detail(&mut buf, &lines, 50, 0, Theme::plain()), 7);
         assert_eq!(rows_of(&buf)[1], "line 0");
     }
 

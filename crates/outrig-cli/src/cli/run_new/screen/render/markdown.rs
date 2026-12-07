@@ -9,9 +9,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::grapheme_cells;
+use super::{grapheme_cells, Theme, Role};
 
-const CODE: Style = Style::new().add_modifier(Modifier::REVERSED);
+#[cfg(test)]
 const QUIET: Style = Style::new().add_modifier(Modifier::DIM);
 
 // This parser runs on the drawing thread, including on detail-view resizes.
@@ -45,15 +45,21 @@ fn within_markdown_budget(source: &str) -> bool {
 
 /// Styled logical lines first, terminal-cell wrapping second. Keeping those
 /// steps separate also keeps graphemes whole across parser event boundaries.
-pub(super) fn lines(source: &str, width: usize) -> Vec<Line<'static>> {
+#[cfg(test)]
+fn lines(source: &str, width: usize) -> Vec<Line<'static>> {
+    themed_lines(source, width, Theme::plain())
+}
+
+pub(super) fn themed_lines(source: &str, width: usize, theme: Theme) -> Vec<Line<'static>> {
     let mut rows = Vec::new();
-    for line in parse(source, width).lines {
-        wrap(line, width, &mut rows);
+    for line in parse(source, width, theme).lines {
+        wrap(line, width, theme, &mut rows);
     }
     rows
 }
 
-fn parse(source: &str, width: usize) -> Document {
+fn parse(source: &str, width: usize, theme: Theme) -> Document {
+    let quiet = theme.style(Role::CodeGutter);
     let mut document = Document {
         width,
         ..Document::default()
@@ -86,7 +92,7 @@ fn parse(source: &str, width: usize) -> Document {
                 if let Some((language, text)) = code.take() {
                     // The parser supplies a final line terminator, not an
                     // additional empty source line. Remove exactly that one.
-                    document.code(&language, text.strip_suffix('\n').unwrap_or(&text));
+                    document.code(&language, text.strip_suffix('\n').unwrap_or(&text), theme);
                 }
                 document.gap = true;
             }
@@ -98,7 +104,7 @@ fn parse(source: &str, width: usize) -> Document {
                     Event::Start(Tag::Emphasis) => Modifier::ITALIC,
                     _ => Modifier::BOLD,
                 };
-                styles.push(style.add_modifier(modifier));
+                styles.push(style.patch(if matches!(event, Event::Start(Tag::Heading { .. })) { theme.style(Role::Heading) } else { Style::new().add_modifier(modifier) }));
             }
             Event::End(TagEnd::Emphasis | TagEnd::Strong) => {
                 styles.pop();
@@ -110,19 +116,23 @@ fn parse(source: &str, width: usize) -> Document {
             }
             Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
                 links.push(dest_url.into_string());
+                styles.push(style.patch(theme.style(Role::Link)));
             }
             Event::End(TagEnd::Link | TagEnd::Image) => {
                 if let Some(destination) = links.pop() {
-                    document.text(&format!(" ({destination})"), style);
+                    styles.pop();
+                    document.text(&format!(" ({destination})"), styles.last().copied().unwrap_or_default().patch(theme.style(Role::LinkDestination)));
                 }
             }
             Event::Start(Tag::BlockQuote(_)) => {
                 document.flush();
                 document.prefix.push(Prefix::Quote);
+                styles.push(style.patch(theme.style(Role::Quote)));
             }
             Event::End(TagEnd::BlockQuote(_)) => {
                 document.flush();
                 document.prefix.pop();
+                styles.pop();
                 document.gap = true;
             }
             Event::Start(Tag::List(start)) => {
@@ -182,11 +192,11 @@ fn parse(source: &str, width: usize) -> Document {
                 document.gap = true;
             }
             Event::Text(text) | Event::InlineHtml(text) => document.text(&text, style),
-            Event::Code(text) => document.text(&text, style.patch(CODE)),
+            Event::Code(text) => document.text(&text, style.patch(theme.style(Role::InlineCode))),
             Event::SoftBreak => document.text(" ", style),
             Event::HardBreak => document.flush(),
             Event::Rule => {
-                document.text("---", QUIET);
+                document.text("---", quiet);
                 document.flush();
                 document.gap = true;
             }
@@ -306,9 +316,9 @@ impl Document {
         });
     }
 
-    fn code(&mut self, language: &str, text: &str) {
+    fn code(&mut self, language: &str, text: &str, theme: Theme) {
         if !language.is_empty() {
-            self.text(&format!("│ {language}"), QUIET);
+            self.text(&format!("│ {language}"), theme.style(Role::CodeGutter));
             self.flush();
         }
         for line in text.split('\n') {
@@ -319,7 +329,7 @@ impl Document {
             continuation.push_str("↪ ");
             self.emitted += 1;
             self.lines.push(Logical {
-                spans: vec![Span::raw(line.to_string())],
+                spans: vec![Span::styled(line.to_string(), theme.style(Role::CodeBlock))],
                 prefix,
                 continuation,
                 code: true,
@@ -330,7 +340,7 @@ impl Document {
 
 /// Wrap whole graphemes, retaining their styles. Code wraps at the cell edge;
 /// prose prefers a space. Spaces are never discarded, even at a wrap boundary.
-fn wrap(line: Logical, width: usize, rows: &mut Vec<Line<'static>>) {
+fn wrap(line: Logical, width: usize, theme: Theme, rows: &mut Vec<Line<'static>>) {
     if width == 0 {
         return;
     }
@@ -399,7 +409,7 @@ fn wrap(line: Logical, width: usize, rows: &mut Vec<Line<'static>>) {
         {
             end = at;
         }
-        let mut spans = vec![Span::styled(prefix, QUIET)];
+        let mut spans = vec![Span::styled(prefix, theme.style(Role::CodeGutter))];
         if end == start && start < glyphs.len() {
             // A two-cell grapheme cannot fit on a one-cell terminal. Keep its
             // place with a replacement glyph; the stored source is untouched.
@@ -446,6 +456,23 @@ mod tests {
     }
 
     #[test]
+    fn colored_markdown_styles_stop_at_their_spans() {
+        for depth in [super::super::Depth::Ansi, super::super::Depth::Indexed, super::super::Depth::Truecolor] {
+            let theme = Theme { depth };
+            let rows = themed_lines("# Heading\n\n> quote\n\n[link](url) next `code` after\n\n```rs\nbody\n```\n\nplain", 80, theme);
+            assert_eq!(style_of(&rows, "Heading"), theme.style(Role::Heading));
+            assert_eq!(style_of(&rows, "quote"), theme.style(Role::Quote));
+            assert_eq!(style_of(&rows, "link"), theme.style(Role::Link));
+            assert_eq!(style_of(&rows, " (url)"), theme.style(Role::LinkDestination));
+            assert_eq!(style_of(&rows, "code"), theme.style(Role::InlineCode));
+            assert_eq!(style_of(&rows, "│ rs"), theme.style(Role::CodeGutter));
+            assert_eq!(style_of(&rows, "body"), theme.style(Role::CodeBlock));
+            assert_eq!(style_of(&rows, "plain"), Style::new());
+            assert!(rows.iter().flat_map(|row| &row.spans).all(|span| !span.style.add_modifier.contains(Modifier::REVERSED)));
+        }
+    }
+
+    #[test]
     fn pathological_containers_and_oversized_messages_fall_back_before_parsing() {
         let depth = 64_000;
         let nested_list: String = (0..CONTAINER_PREFIX_CELLS)
@@ -469,7 +496,7 @@ mod tests {
             assert!(!within_markdown_budget(source));
             // The fallback keeps the entire source, with no parser-generated
             // markers or styles. This is deterministic, not a timing assertion.
-            let document = parse(source, 80);
+            let document = parse(source, 80, Theme::plain());
             let logical: Vec<String> = document
                 .lines
                 .iter()
@@ -522,7 +549,7 @@ mod tests {
             // The byte cap must not mask a missed container-depth check.
             assert!(source.len() < MARKDOWN_BYTES);
             assert!(!within_markdown_budget(&source));
-            let document = parse(&source, 80);
+            let document = parse(&source, 80, Theme::plain());
             let logical: Vec<String> = document
                 .lines
                 .iter()
@@ -583,7 +610,7 @@ mod tests {
                 assert!(line.prefix.len() <= width);
                 assert!(line.continuation.len() <= width);
                 retained += line.prefix.capacity() + line.continuation.capacity();
-                wrap(line, width, &mut rows);
+                wrap(line, width, Theme::plain(), &mut rows);
             }
             assert!(retained <= depth * 2 * width.max(8).next_power_of_two());
             assert_eq!(rows.len(), if width == 0 { 0 } else { depth });

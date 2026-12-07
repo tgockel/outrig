@@ -9,7 +9,7 @@ use ratatui::text::Line;
 
 use super::chooser::List;
 use super::editor::Editor;
-use super::render;
+use super::render::{self, Theme};
 use crate::cli::log_divert::strip_escapes;
 
 #[derive(Default)]
@@ -320,6 +320,10 @@ impl Dialogs {
         }
     }
     pub fn view(&mut self, width: u16) -> Option<View> {
+        self.view_themed(width, Theme::plain())
+    }
+
+    pub fn view_themed(&mut self, width: u16, theme: Theme) -> Option<View> {
         self.width = Some(width);
         let index = self.open.iter().position(|p| Some(p.id) == self.active)?;
         let outstanding = self.open.len();
@@ -328,7 +332,7 @@ impl Dialogs {
         let width = usize::from(width).max(1);
         let mut list = List::default();
         (list.rows, list.focus) =
-            render::question_rows(&p.question, width, Some(p.focus), &p.selected);
+            render::themed_question_rows(&p.question, width, Some(p.focus), &p.selected, theme);
         if p.question.other && !p.question.choices.is_empty() {
             if p.focus == p.selected.len() {
                 list.focus = list.rows.len();
@@ -346,7 +350,7 @@ impl Dialogs {
                 width,
                 0,
                 if p.focus == p.selected.len() {
-                    Style::new().add_modifier(Modifier::REVERSED)
+                    theme.focus()
                 } else {
                     Style::new()
                 },
@@ -408,6 +412,7 @@ impl Dialogs {
         }
         let hint = hints.join(" · ");
         Some(View {
+            theme,
             title: format!(
                 "{} · {} · {} of {}",
                 safe(&p.asker),
@@ -428,6 +433,7 @@ fn safe(text: &str) -> String {
         .collect()
 }
 pub(super) struct View {
+    theme: Theme,
     title: String,
     footer: Vec<String>,
     scrolling_footer: Vec<String>,
@@ -462,7 +468,7 @@ impl View {
         if area.height <= 1 || area.width == 0 {
             return None;
         }
-        let style = Style::new().add_modifier(Modifier::DIM);
+        let style = self.theme.secondary();
         buf.set_stringn(
             area.x,
             area.y + 1,

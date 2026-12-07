@@ -644,9 +644,26 @@ extensions, such as tables, remain readable source. Your input, Python submissio
 are not parsed as Markdown. Messages above 256 KiB, or with a potential container prefix wider than
 128 cells, render literally instead. The prefix check conservatively counts leading whitespace,
 quote and list punctuation, and digits, even in code. These limits bound the input and nesting
-passed to the screen's Markdown parser. `NO_COLOR` disables color, not emphasis; the `Thinking`
-label, code gutters, and inline reverse video remain readable without color, and emphasis remains
-understandable on terminals without italics.
+passed to the screen's Markdown parser. The screen uses truecolor when `COLORTERM` is
+`truecolor` or `24bit`, the 256-color palette when `TERM` contains `256color`, and otherwise the
+terminal's 16 ANSI colors. It does not query the background: RGB foregrounds are chosen for
+contrast on both light and dark backgrounds, and ANSI colors follow the terminal's palette.
+Headings are bold and accented, links colored and underlined with muted destinations, quotes
+italic with a muted gutter, and code has a muted gutter and colored inline identifiers. Secondary
+text uses a muted foreground instead of terminal dimming. The detail title has a colored
+background, confined to its own row. `NO_COLOR` (when nonempty) overrides color-depth detection
+and keeps the original emphasis: the `Thinking` label and code gutters are dim, inline code and
+the detail title use reverse video, and bold and italic remain. Labels, prefixes, and gutters
+keep their meaning without color.
+
+The following captures use the same representative conversation rendered into ratatui cells. The
+light capture maps the 16 ANSI colors to a light terminal palette; the dark capture uses truecolor.
+They can be regenerated with `python3 scripts/capture-run-new-screen.py`. Actual terminal palettes
+and fonts can differ.
+
+![Run-new conversation with a light 16-color palette](images/run-new-light-ansi.svg)
+
+![The same conversation in a dark truecolor palette](images/run-new-dark-truecolor.svg)
 
 Fenced and indented code keeps its indentation, blank lines, and trailing spaces; tabs expand to
 four-cell stops. Long code lines soft-wrap without dropping spaces: `│` marks a source line and
