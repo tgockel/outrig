@@ -1366,7 +1366,11 @@ impl SessionBuilder {
             skills::SOURCE_TIMEOUT,
         )
         .await;
-        let cwd = self.workdir.clone().unwrap_or_else(|| repo_root.clone());
+        let cwd = self
+            .workdir
+            .clone()
+            .or_else(|| self.host_workspace.clone())
+            .unwrap_or_else(|| repo_root.clone());
         let (mut configured, labels) = match self.mcp_configured.take() {
             Some((configured, labels)) => (Some(configured), labels),
             None => (None, ConfiguredLabels::default()),

@@ -1551,6 +1551,341 @@ async fn a_plugin_is_an_ordinary_approved_binding_with_a_complete_recipe() {
     stop(session).await;
 }
 
+#[tokio::test]
+async fn host_exec_plugin_runs_on_host_and_uses_ordinary_approval() {
+    let bed = Bed::new();
+    bed.write("", "[plugins.host-exec]\nallow = ['git']");
+    let cfg = bed.load();
+    let (approve, asked) = counting(Approval::Approve);
+    let mut builder = bed.builder(cfg);
+    let mut events = builder.subscribe();
+    let session = start(builder.approver(move |request: &ApprovalRequest| {
+        assert!(request.declaration.contains("[bindings.host_exec]"));
+        assert!(request.declaration.contains("git"));
+        approve(request)
+    }))
+    .await;
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let out = output(
+        &session,
+        r#"
+import os
+assert host_exec.run(["git", "--version"]).stdout.startswith("git version")
+assert host_exec.run(["git", "hash-object", "--stdin"], input="private-957").returncode == 0
+try:
+    host_exec.run(["ls"])
+except PermissionError as e:
+    assert "ls" in str(e) and "git" in str(e)
+else:
+    raise AssertionError("unlisted program ran")
+print(runtime.bindings["host_exec"].description)
+"#,
+    )
+    .await;
+    assert!(out.contains("Allowed programs: [\"git\"]"), "{out}");
+    let mut input_seen = false;
+    while let Ok(received) = events.try_recv() {
+        if let Received::Event(event) = received {
+            if matches!(
+                &event.payload,
+                Payload::HostedReceived { .. }
+                    | Payload::HostedDispatched { .. }
+                    | Payload::HostedEnded { .. }
+            ) {
+                let debug = format!("{:?}", event.payload);
+                assert!(
+                    !debug.contains("private-957"),
+                    "secret in hosted event: {debug}"
+                );
+            }
+            if let Payload::HostedReceived { keywords, .. } = &event.payload {
+                input_seen |= keywords
+                    .get("input")
+                    .is_some_and(|value| value == "[redacted]");
+            }
+        }
+    }
+    assert!(input_seen, "stdin call did not produce a redacted receipt");
+    stop(session).await;
+
+    // The approved recipe includes the allowlist, not just the plugin's name.
+    let (approve, asked_again) = counting(Approval::Approve);
+    let session = start(bed.builder(bed.load()).approver(approve)).await;
+    assert_eq!(asked_again.load(Ordering::SeqCst), 0);
+    stop(session).await;
+    bed.write("", "[plugins.host-exec]\nallow = ['git', 'cat']");
+    let (approve, asked_changed) = counting(Approval::Approve);
+    let session = start(bed.builder(bed.load()).approver(approve)).await;
+    assert_eq!(asked_changed.load(Ordering::SeqCst), 1);
+    stop(session).await;
+}
+
+#[tokio::test]
+async fn host_exec_defaults_to_selected_host_workspace_not_repository_root() {
+    let bed = Bed::new();
+    let workspace = bed.repo.join("selected");
+    std::fs::create_dir(&workspace).unwrap();
+    bed.write(
+        "[plugins.host-exec]\nallow = ['git']",
+        "[workspace]\nhost-path = 'selected'",
+    );
+    let session = start(bed.builder(bed.load()).host_workspace(&workspace)).await;
+    let out = output(
+        &session,
+        r#"
+assert host_exec.run(["git", "init", "-q"]).returncode == 0
+print(host_exec.run(["git", "rev-parse", "--show-toplevel"]).stdout.strip())
+"#,
+    )
+    .await;
+    assert_eq!(out.trim(), workspace.to_str().unwrap());
+    stop(session).await;
+}
+
+#[tokio::test]
+async fn host_exec_stops_isolated_command_groups_on_shutdown_and_parent_death_signal() {
+    for termination in [None, Some(Signal::SIGHUP), Some(Signal::SIGKILL)] {
+        let bed = Bed::new();
+        bed.write("[plugins.host-exec]\nallow = ['python3']", "");
+        let session = start(bed.builder(bed.load())).await;
+        let pidfile = bed.records.join("host-exec-child");
+        let _call = session
+            .interpreter()
+            .submit(&format!(
+                "host_exec.run(['python3', '-c', {:?}], timeout=120)",
+                format!(
+                    "import os, time; open({:?}, 'w').write(str(os.getpid())); time.sleep(60)",
+                    pidfile.to_str().unwrap()
+                )
+            ))
+            .unwrap();
+        let child = within(async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(&pidfile)
+                    && let Ok(pid) = pid.trim().parse()
+                {
+                    return Pid::from_raw(pid);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(kill(child, None).is_ok());
+        if let Some(signal) = termination {
+            // SIGHUP enters Python's cleanup path; SIGKILL cannot. The latter reaches
+            // the Rust stop's already-exited binding fast path instead.
+            kill(session.bindings().pid().unwrap(), Some(signal)).unwrap();
+            if signal == Signal::SIGHUP {
+                wait_group_gone(child, Duration::from_secs(10));
+            }
+        }
+        let _report = within(session.shutdown(Duration::from_millis(300))).await;
+        wait_group_gone(child, Duration::from_secs(10));
+    }
+}
+
+#[tokio::test]
+async fn dropping_a_session_kills_host_exec_command_and_its_descendants() {
+    for (leader_exits, cancel_shutdown) in [(false, false), (true, false), (false, true)] {
+        let bed = Bed::new();
+        bed.write("[plugins.host-exec]\nallow = ['python3']", "");
+        let session = start(bed.builder(bed.load())).await;
+        let pidfile = bed.records.join("host-exec-drop");
+        let script = format!(
+            "import os, subprocess, time; child = subprocess.Popen(['sleep', '60']); \
+             open({:?}, 'w').write(str(os.getpid()) + ' ' + str(child.pid)); {}",
+            pidfile.to_str().unwrap(),
+            if leader_exits {
+                "os._exit(0)"
+            } else {
+                "time.sleep(60)"
+            },
+        );
+        let _call = session
+            .interpreter()
+            .submit(&format!(
+                "host_exec.run(['python3', '-c', {script:?}], timeout=120)"
+            ))
+            .unwrap();
+        let (command, descendant) = within(async {
+            loop {
+                if let Ok(pids) = std::fs::read_to_string(&pidfile) {
+                    let parsed = pids
+                        .split_whitespace()
+                        .map(str::parse::<i32>)
+                        .collect::<Result<Vec<_>, _>>();
+                    if let Ok(pids) = parsed
+                        && let [command, descendant] = pids.as_slice()
+                    {
+                        return (Pid::from_raw(*command), Pid::from_raw(*descendant));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(kill(descendant, None).is_ok());
+        if cancel_shutdown {
+            let mut shutdown = Box::pin(session.shutdown(Duration::from_secs(5)));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(1), &mut shutdown)
+                    .await
+                    .is_err(),
+                "shutdown should still be in progress"
+            );
+            drop(shutdown);
+        } else {
+            // The Python signal hook cannot run: only Rust's hard-stop can find these groups.
+            kill(session.bindings().pid().unwrap(), Some(Signal::SIGSTOP)).unwrap();
+            drop(session);
+        }
+        wait_group_gone(command, Duration::from_secs(10));
+        assert_ne!(kill(descendant, None), Ok(()));
+    }
+}
+
+#[tokio::test]
+async fn host_exec_does_not_adopt_or_retain_descendant_zombies() {
+    let bed = Bed::new();
+    bed.write("[plugins.host-exec]\nallow = ['python3']", "");
+    let session = start(bed.builder(bed.load())).await;
+    let binding = session.bindings().pid().unwrap();
+    output(
+        &session,
+        r#"
+import subprocess
+for _ in range(25):
+    result = host_exec.run(["python3", "-c",
+        "import subprocess; subprocess.Popen(['sleep', '0.02'], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)"])
+    assert result.returncode == 0, result.stderr
+try:
+    host_exec.run(["python3", "-c",
+        "import subprocess, time; subprocess.Popen(['sleep', '60'], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(60)"], timeout=0.1)
+except TimeoutError:
+    pass
+else:
+    raise AssertionError("timeout did not fire")
+"#,
+    )
+    .await;
+    // A helper that changes process groups must not become a binding-owned zombie.
+    // The binding is not a subreaper; other libraries retain ownership of their own children.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    within(async {
+        loop {
+            let tasks = std::fs::read_dir(format!("/proc/{binding}/task")).unwrap();
+            let mut zombies = Vec::new();
+            for task in tasks.flatten() {
+                let children =
+                    std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
+                for pid in children.split_whitespace() {
+                    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                        && stat
+                            .rsplit_once(')')
+                            .is_some_and(|(_, rest)| rest.split_whitespace().next() == Some("Z"))
+                    {
+                        zombies.push(pid.to_owned());
+                    }
+                }
+            }
+            if zombies.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert_eq!(
+        output(
+            &session,
+            "print(host_exec.run(['python3', '-c', 'print(7)']).stdout)"
+        )
+        .await,
+        "7\n\n"
+    );
+    stop(session).await;
+}
+
+#[tokio::test]
+async fn host_exec_signed_commit_uses_a_key_only_in_the_host_environment() {
+    use std::process::{Command, Stdio};
+    if Command::new("gpg").arg("--version").output().is_err() {
+        return;
+    }
+    let bed = Bed::new();
+    let key_home = tempfile::tempdir().unwrap();
+    assert!(!key_home.path().starts_with(&bed.repo));
+    let generated = Command::new("gpg")
+        .env("GNUPGHOME", key_home.path())
+        .args([
+            "--batch",
+            "--pinentry-mode",
+            "loopback",
+            "--passphrase",
+            "",
+            "--quick-generate-key",
+            "Signer <signer@example.org>",
+            "default",
+            "default",
+            "0",
+        ])
+        .stdout(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    bed.write("[plugins.host-exec]\nallow = ['git']", "");
+    let env = std::env::vars_os()
+        .filter(|(name, _)| name != "GNUPGHOME")
+        .chain([(
+            "GNUPGHOME".into(),
+            key_home.path().as_os_str().to_os_string(),
+        )]);
+    let session = start(bed.builder(bed.load()).bindings_env(env)).await;
+    let out = output(
+        &session,
+        r#"
+assert host_exec.run(["git", "init", "-q"]).returncode == 0
+for name, value in (("user.name", "Signer"), ("user.email", "signer@example.org"),
+                    ("commit.gpgsign", "true")):
+    assert host_exec.run(["git", "config", name, value]).returncode == 0
+blob = host_exec.run(["git", "hash-object", "-w", "--stdin"], input="signed from agent code")
+assert blob.returncode == 0, blob.stderr
+assert host_exec.run(["git", "update-index", "--add", "--cacheinfo",
+                      "100644," + blob.stdout.strip() + ",signed-file"]).returncode == 0
+committed = host_exec.run(["git", "commit", "-m", "signed"])
+assert committed.returncode == 0, committed.stderr
+verified = host_exec.run(["git", "verify-commit", "HEAD"])
+assert verified.returncode == 0, verified.stderr
+assert len(host_exec.run(["git", "rev-parse", "HEAD"]).stdout.strip()) == 40
+print("verified")
+"#,
+    )
+    .await;
+    assert_eq!(out, "verified\n");
+    stop(session).await;
+}
+
+#[tokio::test]
+async fn host_exec_missing_allowed_program_fails_at_session_start() {
+    let bed = Bed::new();
+    bed.write(
+        "[plugins.host-exec]\nallow = ['not-a-real-host-exec-command-957']",
+        "",
+    );
+    let error = failed(within(bed.builder(bed.load()).start_on_host()).await);
+    assert!(error.contains("does not resolve"), "{error}");
+    assert!(
+        error.contains("not-a-real-host-exec-command-957"),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_global_unknown_plugin_is_not_silently_dropped() {
     let bed = Bed::new();

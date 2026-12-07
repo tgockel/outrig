@@ -817,6 +817,8 @@ pub enum ConfigValidationError {
 
     #[error("[plugins.{name}] and [bindings.{name}] declare the same binding name")]
     PluginBindingCollision { name: String },
+    #[error("{message}")]
+    InvalidPluginOptions { message: String },
 
     #[error(
         "binding {name:?}: a binding's name must be a Python identifier -- ASCII letters, digits \

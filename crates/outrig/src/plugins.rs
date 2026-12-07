@@ -9,6 +9,7 @@ pub fn names() -> &'static [&'static str] {
         #[cfg(test)]
         "fixture",
         "github",
+        "host-exec",
     ]
 }
 
@@ -49,6 +50,13 @@ pub fn binding(name: &str) -> Option<Binding> {
             ]
             .map(str::to_owned)
             .into();
+            Some(binding)
+        }
+        "host-exec" => {
+            let binding = Binding::new(
+                "outrig.plugins.host_exec:make",
+                "host_exec.run(argv, *, input=None, cwd=None, timeout=None) runs an allowed program                  on the host as the user. Unlisted programs are refused. Calls grant host authority.",
+            );
             Some(binding)
         }
         _ => None,

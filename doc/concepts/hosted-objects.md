@@ -32,7 +32,7 @@ see [Python Runtime -> Services](python-runtime.md#services).
 
 ## Plugins are bindings
 
-A plugin is a binding OutRig knows how to build, enabled by an empty
+A plugin is a binding OutRig knows how to build, enabled by a
 [`[plugins.<name>]`](../reference/config.md#pluginsname) table instead of a hand-written recipe.
 OutRig supplies the description, pinned packages and factory from its own registry, and then
 treats the result as an ordinary binding. This release ships the `github` plugin.
@@ -48,7 +48,34 @@ changes the recipe asks again. A global switch, or an embedder supplying the rec
 `SessionBuilder::bind`, needs no approval. Plugins share bindings' names, process, ordering and
 mount rules, and appear in `runtime.bindings` with their recipe's description.
 
-### GitHub
+### Host execution
+
+```toml
+[plugins.host-exec]
+allow = ["git"]
+```
+
+`host_exec.run(["git", "rev-parse", "HEAD"])` runs in the host bindings process as the host user,
+with its environment (including GPG and SSH agent sockets). It returns `argv`, `returncode`,
+`stdout`, `stderr`, `stdout_truncated`, and `stderr_truncated`. Output is UTF-8 with replacement;
+each stream retains at most 64 KiB. `input=` supplies text to stdin without appearing in hosted
+call argument previews. `cwd=` defaults to the host workspace and cannot resolve outside it.
+`timeout=` defaults to 30 seconds and cannot exceed 120; expiry kills the process group and
+raises `TimeoutError`. An unlisted program raises `PermissionError`. No shell, environment
+replacement, streaming, or interactive process interface is provided. Program names resolve on
+the host's `PATH` when the binding starts; a missing program prevents startup. Session shutdown
+also kills running command groups when a session is dropped before a clean stop. If the binding
+crashes, OutRig signals only groups whose original leader identity it can still verify; it warns
+rather than risk signaling an unrelated host group when that identity has disappeared.
+
+**Allowing a program grants whatever that program can be told to do.** `git` can run hooks,
+filters, `core.fsmonitor`, aliases, and `-c core.sshCommand=...` from a repository the agent
+controls. Allowing `git` is allowing the agent to run code on the host; this is not confinement.
+A repository's allowlist is part of the binding's approval recipe, and changing it asks again.
+Global plugin configuration needs no approval, as with other bindings. `outrig run` ignores
+bindings and this plugin.
+
+## GitHub
 
 ```toml
 [plugins.github]

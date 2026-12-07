@@ -10,8 +10,11 @@
 //!
 //! - **A process group of its own.** The process is started with `process_group(0)`, so it leads
 //!   a group whose id is its pid. Every signal sent here goes to the group, which is what reaches
-//!   the programs the libraries started and not only the process; a group of its own also keeps a
-//!   terminal's Ctrl-C, which goes to the foreground group, from reaching it.
+//!   the programs the libraries started and not only the process. The built-in host-exec plugin
+//!   tracks separate per-call groups for signal cleanup. On hard stop, the owner freezes the
+//!   binding group, discovers its descendant groups, and kills those before the binding. The
+//!   binding publishes active group IDs in a host-only journal, so the hard stop also reaches
+//!   commands whose leader has exited. Its own group keeps a terminal's Ctrl-C from reaching it.
 //! - **A parent-death signal.** `PR_SET_PDEATHSIG` delivers `SIGHUP` to the process when its
 //!   parent dies, and its handler stops its group. prctl(2) means the *thread* that created the
 //!   process, so every such process is forked from one process-global thread started on first
@@ -39,6 +42,10 @@
 //! [`spawn_supervised`] start it with the same group, signal and check, and its bootstrap plays
 //! `binding.py`'s part in unblocking the signal and acting on it.
 //!
+//! A dropped session or cancelled stop cannot wait for Python's signal handler: `Supervised`'s
+//! hard stop freezes a host-exec binding before scanning `/proc` for its descendant groups.
+//! The binding's atomically replaced group journal also reaches a command whose leader has exited.
+//!
 //! [`crate::process::Cmd::spawn_owned`] is not used: `Cmd` takes a `&'static str` program and
 //! has no pre-exec hook, and the child is signaled as a group, which `process.rs` deliberately
 //! never does for the children sharing the owner's group. This is the second exception to that
@@ -54,7 +61,7 @@
 //! not proven rather than guess. A descendant that called `setsid` left the group and is outside
 //! everything here.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::io;
@@ -234,6 +241,23 @@ pub(crate) async fn start(spec: Spec<'_>) -> Result<Process> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let host_exec = spec
+        .bindings
+        .iter()
+        .any(|binding| binding.factory == "outrig.plugins.host_exec:make");
+    let journal = if host_exec {
+        let dir = tempfile::tempdir().map_err(|e| {
+            OutrigError::Configuration(format!("cannot create host-exec group journal: {e}"))
+        })?;
+        let path = dir.path().join("groups");
+        std::fs::write(&path, b"").map_err(|e| {
+            OutrigError::Configuration(format!("cannot initialize host-exec group journal: {e}"))
+        })?;
+        cmd.env("OUTRIG_HOST_EXEC_GROUPS", path);
+        Some(dir)
+    } else {
+        None
+    };
     supervise(
         &mut cmd,
         Supervision {
@@ -259,6 +283,8 @@ pub(crate) async fn start(spec: Spec<'_>) -> Result<Process> {
             spec.python.display()
         ))
     })?;
+    // Before sending the factories: even a cancelled start must hard-stop host-exec groups.
+    child.host_exec_groups = journal;
     let stdin = child.stdio().stdin.take().expect("stdin is piped");
     let mut stdout = BufReader::new(child.stdio().stdout.take().expect("stdout is piped"));
     let stderr = child.stdio().stderr.take().expect("stderr is piped");
@@ -431,6 +457,114 @@ pub(crate) fn group_members(pgid: Pid) -> Vec<Member> {
     members
 }
 
+/// Process identity from procfs: state and start ticks, which change on PID reuse.
+fn process_identity(pid: Pid) -> Option<(char, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let start: u64 = fields.nth(18)?.parse().ok()?; // field 22, after state (field 3)
+    Some((state, start))
+}
+
+/// Only a live binding may trust its journal's numeric PGIDs directly: its direct leaders
+/// remain unreaped until removal is published. After binding death, refuse to signal a PGID
+/// without the original leader's start ticks -- that number may already name another group.
+fn journal_group_ids(path: &Path, binding: Pid, binding_running: bool) -> BTreeSet<Pid> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return BTreeSet::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let (number, start) = line.split_once(' ')?;
+            let pgid: i32 = number.parse().ok()?;
+            let start: u64 = start.parse().ok()?;
+            (pgid > 0 && pgid != binding.as_raw()).then_some((Pid::from_raw(pgid), start))
+        })
+        .filter_map(|(pgid, start)| {
+            if binding_running || process_identity(pgid).is_some_and(|(_, ticks)| ticks == start) {
+                Some(pgid)
+            } else if group_empty(group(pgid)) {
+                None
+            } else {
+                tracing::warn!(target: "outrig::harness", "host-exec group {pgid} has no provable original leader; refusing to signal a possibly reused PGID");
+                None
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod host_exec_journal_tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn dead_binding_does_not_signal_a_reused_group_number() {
+        let mut foreign = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = Pid::from_raw(foreign.id() as i32);
+        let (_, start) = process_identity(pgid).unwrap();
+        let journal = tempfile::tempdir().unwrap();
+        let path = journal.path().join("groups");
+        // A previous occupant of this numeric PGID has gone: the current leader has a
+        // different birth tick. The dead binding cannot prove ownership of this group.
+        std::fs::write(&path, format!("{pgid} {}\n", start - 1)).unwrap();
+        assert!(journal_group_ids(&path, Pid::from_raw(1), false).is_empty());
+        assert_eq!(
+            journal_group_ids(&path, Pid::from_raw(1), true),
+            BTreeSet::from([pgid])
+        );
+        assert!(foreign.try_wait().unwrap().is_none());
+        foreign.kill().unwrap();
+        foreign.wait().unwrap();
+    }
+}
+
+/// Process groups of descendants of a frozen binding, including a command's own children.
+/// Unlike the normal group inventory, this is only for the hard-stop fallback of host-exec.
+fn detached_child_groups(binding: Pid) -> BTreeSet<Pid> {
+    let entries: Vec<_> = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            let (_, rest) = stat.rsplit_once(')')?;
+            let mut fields = rest.split_whitespace();
+            let _state = fields.next()?;
+            let ppid: i32 = fields.next()?.parse().ok()?;
+            let pgrp: i32 = fields.next()?.parse().ok()?;
+            Some((pid, ppid, pgrp))
+        })
+        .collect();
+    let mut children = BTreeSet::from([binding.as_raw()]);
+    loop {
+        let before = children.len();
+        for (pid, ppid, _) in &entries {
+            if children.contains(ppid) {
+                children.insert(*pid);
+            }
+        }
+        if children.len() == before {
+            break;
+        }
+    }
+    entries
+        .into_iter()
+        .filter(|(pid, _, pgrp)| {
+            children.contains(pid)
+                && *pgrp != binding.as_raw()
+                && *pgrp != nix::unistd::getpgrp().as_raw()
+        })
+        .map(|(_, _, pgrp)| Pid::from_raw(pgrp))
+        .collect()
+}
+
 /// The id `kill` takes to signal `pid`'s whole group.
 fn group(pid: Pid) -> Pid {
     Pid::from_raw(-pid.as_raw())
@@ -516,6 +650,9 @@ pub(crate) struct Supervised {
     /// running by design. Not merely the leader reaped: a stop cancelled after its polling reaped
     /// the leader leaves the group's survivors, which still hold its id, to the drop.
     settled: bool,
+    /// Host-exec groups outside ours; the host-only journal is atomically replaced by the binding.
+    /// The directory also cleans up a temporary file left by a hard stop mid-write.
+    host_exec_groups: Option<tempfile::TempDir>,
 }
 
 impl Supervised {
@@ -525,6 +662,7 @@ impl Supervised {
             child,
             pid,
             settled: false,
+            host_exec_groups: None,
         }
     }
 
@@ -561,10 +699,44 @@ impl Supervised {
 
     /// `SIGKILL` to its group, and the child reaped if it can be within [`KILL_WAIT`].
     pub(crate) async fn kill(&mut self) {
-        let _ = kill(group(self.pid), Signal::SIGKILL);
+        self.hard_kill();
         self.settled = reap_by(&mut self.child, Instant::now() + KILL_WAIT)
             .await
             .is_some();
+    }
+
+    fn journal_groups(&self, binding_running: bool) -> BTreeSet<Pid> {
+        self.host_exec_groups
+            .as_ref()
+            .map_or_else(BTreeSet::new, |journal| {
+                journal_group_ids(&journal.path().join("groups"), self.pid, binding_running)
+            })
+    }
+
+    fn hard_kill(&self) {
+        if self.host_exec_groups.is_some() {
+            if !self.reaped() {
+                // Freeze the binding before reading its atomic group journal. The /proc scan
+                // also covers commands still parented here before their entry is published.
+                let _ = kill(group(self.pid), Signal::SIGSTOP);
+            }
+            let mut groups = detached_child_groups(self.pid);
+            let binding_running =
+                process_identity(self.pid).is_some_and(|(state, _)| state != 'Z' && state != 'X');
+            groups.extend(self.journal_groups(binding_running));
+            for pgid in groups {
+                let _ = kill(group(pgid), Signal::SIGKILL);
+            }
+        }
+        let _ = kill(group(self.pid), Signal::SIGKILL);
+    }
+
+    /// The binding can exit before its isolated calls. Stop those even when its own group has
+    /// already disappeared, without changing the binding group's orderly-stop outcome.
+    fn stop_host_exec_groups(&self) {
+        for pgid in self.journal_groups(false) {
+            let _ = kill(group(pgid), Signal::SIGKILL);
+        }
     }
 
     /// Stop it and everything it started: `SIGTERM` to its group, `grace` for the group to leave,
@@ -580,6 +752,7 @@ impl Supervised {
             }
             // Only once the process itself is reaped can the group be empty.
             if status.is_some() && group_empty(group) {
+                self.stop_host_exec_groups();
                 self.settled = true;
                 return Stopped {
                     status,
@@ -594,7 +767,7 @@ impl Supervised {
             tokio::time::sleep(GRACE_POLL).await;
         }
         // Before the reap: an unreaped process keeps the group's id from being reused.
-        let _ = kill(group, Signal::SIGKILL);
+        self.hard_kill();
         let deadline = Instant::now() + KILL_WAIT;
         if status.is_none() {
             // Bounded: a thread stuck in uninterruptible I/O -- a request to a hung FUSE
@@ -630,7 +803,7 @@ impl Drop for Supervised {
         // orphan queue; the group is what only this knows about, and it is cleanup owed to
         // whoever dropped this until `kill` proves it empty.
         if !self.settled {
-            let _ = kill(group(self.pid), Signal::SIGKILL);
+            self.hard_kill();
             let (pid, killed) = (self.pid, std::time::Instant::now());
             owe(move || {
                 if group_empty(group(pid)) {

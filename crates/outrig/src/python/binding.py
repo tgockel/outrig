@@ -29,8 +29,9 @@ The process is a supervised child of the owner, in a process group of its own, s
 parent-death signal (`SIGHUP`) the owner set before exec and left blocked until `main` has
 installed the handler for it. When that signal arrives, or stdin reaches its end -- the owner's
 death closes the pipe -- the binding ends everything it started: SIGTERM to its group, a short
-grace, SIGKILL to its group, itself included. SIGTERM keeps its default disposition, so while the
-owner lives its stop alone -- SIGTERM to the group, a grace, SIGKILL -- decides when the group ends.
+grace, SIGKILL to its group, itself included. SIGTERM normally keeps its default disposition;
+when host-exec is enabled it enters the same cleanup path so its isolated groups are killed
+before the binding group ends.
 """
 
 import contextlib
@@ -103,14 +104,20 @@ _dying = threading.Lock()  # taken by the one call to `_die` that runs
 
 
 def _die(reason):
-    """End this process and everything it started: SIGTERM to the process group, a grace, SIGKILL
-    to the group, itself included. Once: the owner's death arrives as the signal and as the end
+    """End isolated host-exec groups first, then this process and its group: SIGTERM to the
+    binding group, a grace, SIGKILL to the group, itself included. Once: the owner's death arrives as the signal and as the end
     of stdin together, and the signal can interrupt the sleep. Main thread only, where
     `signal.signal` is allowed; the signal handler and `_read` both run there. `killpg` cannot
     fail here: this process is a member of its own group, and may always signal itself."""
     if not _dying.acquire(blocking=False):
         return
     _diag(f"{reason}; stopping the process group")
+    # A bundled host-exec binding puts each call in a separate process group, for timeout
+    # cleanup. End those groups before the binding group's own termination, including on
+    # parent death and EOF. The import was already done by the factory if it was enabled.
+    plugin = sys.modules.get("outrig.plugins.host_exec")
+    if plugin is not None:
+        plugin._stop_all()
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     os.killpg(os.getpgrp(), signal.SIGTERM)
     time.sleep(DEATH_GRACE)
@@ -247,6 +254,10 @@ def main():
         types[name] = f"{type(root).__module__}.{type(root).__qualname__}"
         if detail := _description(root):
             descriptions[name] = detail
+    if "outrig.plugins.host_exec" in sys.modules:
+        # Other bindings retain the default SIGTERM disposition and stop within the grace.
+        # Host-exec's isolated groups need their shutdown hook before this group exits.
+        signal.signal(signal.SIGTERM, lambda *_: _die("the binding was stopped"))
     _send({"t": "ready", "types": types, "descriptions": descriptions})
     _read(lambda message: _serve.handle(server, message), stream)
     _die("the owner closed the protocol")

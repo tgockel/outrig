@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use super::{Binding, Config, ConfigSource, ConfigValidationError};
 
-/// One `[plugins.<name>]` table. It currently takes no options.
+/// One `[plugins.<name>]` table. `host-exec` requires a nonempty program allowlist.
 ///
 /// The name selects a recipe from [`crate::plugins`]. A repository's switch requires approval
 /// of that full recipe, not just of the name.
@@ -14,6 +14,9 @@ use super::{Binding, Config, ConfigSource, ConfigValidationError};
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Plugin {
+    /// Program names granted to `host-exec`; not accepted by other plugins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow: Option<Vec<String>>,
     #[serde(skip)]
     pub(super) source: Option<ConfigSource>,
 }
@@ -41,12 +44,38 @@ pub(super) fn deserialize<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<String, Plugin>, D::Error> {
     let plugins = BTreeMap::<String, Plugin>::deserialize(deserializer)?;
-    for name in plugins.keys() {
+    for (name, plugin) in &plugins {
         if crate::plugins::binding(name).is_none() {
             return Err(D::Error::custom(unknown(name)));
         }
+        check_options(name, plugin).map_err(D::Error::custom)?;
     }
     Ok(plugins)
+}
+
+fn check_options(name: &str, plugin: &Plugin) -> Result<(), String> {
+    if name != "host-exec" {
+        if plugin.allow.is_some() {
+            return Err(format!("[plugins.{name}] does not accept allow"));
+        }
+    } else if plugin.allow.as_ref().is_none_or(Vec::is_empty) {
+        return Err("[plugins.host-exec] requires a nonempty allow list".into());
+    } else {
+        for program in plugin.allow.as_ref().unwrap() {
+            if program.is_empty()
+                || program == "."
+                || program == ".."
+                || program.contains('/')
+                || program.contains('\\')
+                || program.contains('\0')
+            {
+                return Err(format!(
+                    "[plugins.host-exec] invalid program name {program:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Lower before any approval, retaining the enabling file, and never shadow a hand-written entry.
@@ -56,13 +85,41 @@ pub(crate) fn lower(config: &Config) -> Result<BTreeMap<String, Binding>, Config
         .iter()
         .map(|(name, plugin)| {
             let mut binding = crate::plugins::binding(name).ok_or_else(|| unknown(name))?;
-            if config.bindings.contains_key(name) {
-                return Err(ConfigValidationError::PluginBindingCollision { name: name.clone() });
+            check_options(name, plugin)
+                .map_err(|error| ConfigValidationError::InvalidPluginOptions { message: error })?;
+            if name == "host-exec" {
+                binding.kwargs.insert(
+                    "allow".into(),
+                    super::FactoryValue::Array(
+                        plugin
+                            .allow
+                            .as_ref()
+                            .unwrap()
+                            .iter()
+                            .cloned()
+                            .map(super::FactoryValue::String)
+                            .collect(),
+                    ),
+                );
+                binding.description.push_str(&format!(
+                    " Allowed programs: {:?}.",
+                    plugin.allow.as_ref().unwrap()
+                ));
+            }
+            let binding_name = if name == "host-exec" {
+                "host_exec"
+            } else {
+                name.as_str()
+            };
+            if config.bindings.contains_key(binding_name) {
+                return Err(ConfigValidationError::InvalidPluginOptions {
+                    message: format!("[plugins.{name}] and [bindings.{binding_name}] collide"),
+                });
             }
             if let Some(source) = &plugin.source {
                 binding.set_config_source(source.clone());
             }
-            Ok((name.clone(), binding))
+            Ok((binding_name.to_owned(), binding))
         })
         .collect()
 }
@@ -114,6 +171,53 @@ mod tests {
         );
         assert!(crate::plugins::names().contains(&"github"));
         assert!(Config::load_from_str("[plugins.github]\ntoken = 'not-an-option'").is_err());
+    }
+
+    #[test]
+    fn host_exec_requires_a_nonempty_allowlist_and_lowers_it_into_the_approved_recipe() {
+        for text in [
+            "[plugins.host-exec]",
+            "[plugins.host-exec]\nallow = []",
+            "[plugins.host-exec]\nallow = ['/bin/git']",
+        ] {
+            assert!(Config::load_from_str(text).is_err(), "{text}");
+        }
+        assert!(Config::load_from_str("[plugins.github]\nallow = ['git']").is_err());
+        let cfg = Config::load_from_str("[plugins.host-exec]\nallow = ['git']").unwrap();
+        let recipe = &lower(&cfg).unwrap()["host_exec"];
+        assert_eq!(recipe.factory, "outrig.plugins.host_exec:make");
+        assert!(recipe.description.contains("git"));
+        assert_eq!(
+            recipe
+                .arguments(std::path::Path::new("/host/workspace"))
+                .unwrap()
+                .0,
+            serde_json::json!([])
+        );
+        assert_eq!(
+            recipe
+                .arguments(std::path::Path::new("/host/workspace"))
+                .unwrap()
+                .1,
+            serde_json::json!({"allow": ["git"]})
+        );
+        let changed = Config::load_from_str("[plugins.host-exec]\nallow = ['git', 'ls']").unwrap();
+        assert_ne!(recipe, &lower(&changed).unwrap()["host_exec"]);
+        let collision = Config::load_from_str(
+            "[plugins.host-exec]\nallow = ['git']\n[bindings.host_exec]\nfactory = 'm:f'\ndescription = 'manual'",
+        ).unwrap();
+        assert!(
+            collision
+                .validate(None)
+                .unwrap_err()
+                .to_string()
+                .contains("collide")
+        );
+        let mut programmatic = Config::default();
+        programmatic
+            .plugins
+            .insert("host-exec".into(), Plugin::default());
+        assert!(lower(&programmatic).is_err());
     }
 
     #[test]

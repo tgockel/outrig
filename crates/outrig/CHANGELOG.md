@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reconciliation notice. Keep differing workspace files by default, use the owner's current trusted
   application code, and bind resources afresh rather than replaying saved executions.
 
+- The `host-exec` plugin exposes an allowlisted, bounded host subprocess interface as `host_exec`.
+  Repository allowlist changes require fresh binding approval; stdin is redacted from hosted call
+  previews. Granting a program grants its full host authority.
+
 - External channels refuse JSON keys containing lone Unicode surrogates before sending, including
   nested and dataclass keys; rejected replies can be retried without losing their request.
 

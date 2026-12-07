@@ -1087,6 +1087,21 @@ def connection_class(rpyc):
                             receipt["called_member"] = called.__name__[:PREVIEW_CHARS]
                         else:
                             receipt["called_member"] = "__call__"
+                # `input` is a secret-capable stdin payload, not an event argument. Identify
+                # only our own built-in object, not an agent-supplied method or a claimed name.
+                called = self._lookup(target, required=False) if target is not None else None
+                host_exec = (
+                    type(called).__module__ == "outrig.plugins.host_exec"
+                    and type(called).__name__ == "HostExec"
+                    and receipt["member"] == "run"
+                    if handler == consts.HANDLE_CALLATTR else
+                    type(called) is types.MethodType
+                    and type(called.__self__).__module__ == "outrig.plugins.host_exec"
+                    and type(called.__self__).__name__ == "HostExec"
+                    and called.__name__ == "run"
+                )
+                if host_exec and "input" in receipt["keywords"]:
+                    receipt["keywords"]["input"] = "[redacted]"
             return receipt
 
         def _send(self, msg, seq, args):

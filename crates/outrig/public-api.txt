@@ -147,6 +147,8 @@ pub outrig::config::ConfigValidationError::ImageSourceMissing::image: alloc::str
 pub outrig::config::ConfigValidationError::InvalidMcpServerName
 pub outrig::config::ConfigValidationError::InvalidMcpServerName::image: alloc::string::String
 pub outrig::config::ConfigValidationError::InvalidMcpServerName::server: alloc::string::String
+pub outrig::config::ConfigValidationError::InvalidPluginOptions
+pub outrig::config::ConfigValidationError::InvalidPluginOptions::message: alloc::string::String
 #[non_exhaustive] pub outrig::config::ConfigValidationError::LimitOutOfRange
 pub outrig::config::ConfigValidationError::LimitOutOfRange::max: core::option::Option<u64>
 pub outrig::config::ConfigValidationError::LimitOutOfRange::min: u64
@@ -872,6 +874,7 @@ pub fn outrig::config::NetworkPolicyBuilder::default_action(self, outrig::config
 pub fn outrig::config::NetworkPolicyBuilder::deny_host(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn outrig::config::NetworkPolicyBuilder::deny_host_port(self, impl core::convert::Into<alloc::string::String>, u16) -> Self
 #[non_exhaustive] pub struct outrig::config::Plugin
+pub outrig::config::Plugin::allow: core::option::Option<alloc::vec::Vec<alloc::string::String>>
 impl outrig::config::Plugin
 pub fn outrig::config::Plugin::config_source(&self) -> core::option::Option<&outrig::config::ConfigSource>
 #[non_exhaustive] pub struct outrig::config::RepoPolicy
