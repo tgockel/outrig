@@ -850,3 +850,45 @@ async fn python_flag_overrides_global_and_relative_paths_keep_the_selected_execu
     assert_eq!(Path::new(text(&overridden.stdout).trim()), flag_python);
     assert!(case.runtime_calls().is_empty());
 }
+
+/// A mistyped resume path is not a new session and never attempts a runtime command.
+#[tokio::test]
+async fn invalid_resume_directory_fails_before_any_runtime_starts() {
+    let case = Case::new();
+    for directory in ["missing-checkpoint", "."] {
+        let output = case.run(&["run-new", "--resume", directory]).await;
+        assert!(!output.status.success());
+        let error = text(&output.stderr);
+        assert!(error.contains(directory), "{error}");
+        assert!(error.contains("checkpoint"), "{error}");
+        assert!(case.runtime_calls().is_empty(), "{}", case.runtime_calls());
+    }
+}
+
+#[tokio::test]
+async fn resume_rejects_an_unsupported_checkpoint_version_before_image_work() {
+    let case = Case::new();
+    let package: outrig::harness::Package = serde_json::from_value(serde_json::json!({
+        "manifest": {"version": 999, "identity": "old-1", "sequence": 0,
+            "designation": outrig::harness::Designation::default(), "files": [],
+            "unsupported": [], "quiesced": [], "uncontrolled": [], "obligations": {},
+            "dispositions": [], "uncertainty": []},
+        "histories": {}, "files": {}
+    }))
+    .unwrap();
+    let checkpoint = outrig::harness::Checkpoint::for_package("old".into(), 1, None, &package);
+    case.write(
+        "old-checkpoint/package.json",
+        &serde_json::to_string(&package).unwrap(),
+    );
+    case.write(
+        "old-checkpoint/checkpoint.json",
+        &serde_json::to_string(&checkpoint).unwrap(),
+    );
+    let output = case.run(&["run-new", "--resume", "old-checkpoint"]).await;
+    let error = text(&output.stderr);
+    assert!(!output.status.success());
+    assert!(error.contains("999"), "{error}");
+    assert!(error.contains("old-checkpoint"), "{error}");
+    assert!(case.runtime_calls().is_empty(), "{}", case.runtime_calls());
+}

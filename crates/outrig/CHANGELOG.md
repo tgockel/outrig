@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Resume checkpoints in fresh sessions with imported history, selected files/data and an explicit
+  reconciliation notice. Keep differing workspace files by default, use the owner's current trusted
+  application code, and bind resources afresh rather than replaying saved executions.
+
 - External channels refuse JSON keys containing lone Unicode surrogates before sending, including
   nested and dataclass keys; rejected replies can be retried without losing their request.
 
@@ -25,6 +29,25 @@ without touching each other, from one ensured image. [The container facade besid
 `OutrigError::Process` are unchanged, and nothing re-exports the module.
 
 ### Fixed
+
+- Retain newly resolved backend recovery references through restored-request completion and holder
+  release, including resolutions that finish after local termination. Release checkpoints no longer
+  revert to the original save's obsolete or missing ticket.
+
+- Prevent restored-result release, close and notification races from stranding checkpoint
+  obligations. Preserve an already-accepted outcome when its holder is released, record explicit
+  local release dispositions, and keep closed restored work from reopening during attachment.
+- Maintain channel receipt prefixes incrementally and index restoration/reconciliation lookups,
+  avoiding quadratic work as acknowledged delivery history grows.
+
+- Preserve sparse external-channel progress across redelivery and repeated checkpoints. Refuse
+  cuts with unobserved restored results or pending required root history, and return a retryable
+  not-ready error for settlements before the fresh holder installs its handles.
+- Keep resumed round instructions and announcements alongside the reset, including retained-state
+  shaping, and carry historical unfinished-call warnings through later saves.
+- Write checkpoint ancestry as a flat JSON array so repeated continuations do not exceed JSON
+  nesting limits. Existing nested checkpoints remain readable; older readers cannot read newly
+  written nonempty ancestry. The linked Rust checkpoint fields are unchanged.
 
 - Keep archived plan endings available to correct older projections exposed by later history
   windows, without rewriting earlier request prefixes. Accept owning-kernel plan writes during

@@ -20,6 +20,7 @@ pub(super) struct DirectoryStorage {
     exposed_to_agent: bool,
     publishing: Arc<Mutex<()>>,
     sync_dir: Arc<SyncDir>,
+    resume: Option<(Checkpoint, Package)>,
 }
 
 impl DirectoryStorage {
@@ -29,7 +30,14 @@ impl DirectoryStorage {
             exposed_to_agent: false,
             publishing: Arc::new(Mutex::new(())),
             sync_dir: Arc::new(fsync_dir),
+            resume: None,
         }
+    }
+
+    /// The old checkpoint can be read, but new saves belong to this session's directory.
+    pub(super) fn with_resume(mut self, source: Option<(Checkpoint, Package)>) -> Self {
+        self.resume = source;
+        self
     }
 
     pub(super) fn exposed_to_agent(mut self, exposed: bool) -> Self {
@@ -43,6 +51,36 @@ impl DirectoryStorage {
         self.sync_dir = sync_dir;
         self
     }
+}
+
+/// Read one published checkpoint directory, never a staging package. Validate its identity
+/// and continuation before any session resources are started; the builder provisions it.
+pub(super) fn resume_package(directory: &Path) -> Result<(Checkpoint, Package), String> {
+    let read = || -> Result<(Checkpoint, Package), String> {
+        let checkpoint: Checkpoint = serde_json::from_reader(BufReader::new(
+            File::open(directory.join("checkpoint.json")).map_err(|e| e.to_string())?,
+        ))
+        .map_err(|e| e.to_string())?;
+        let package = read_at(&directory.join("package.json"))?.ok_or("missing package.json")?;
+        if package.manifest().identity != identity(&checkpoint)
+            || Checkpoint::for_package(
+                checkpoint.session.clone(),
+                checkpoint.sequence,
+                checkpoint.resumed_from.clone(),
+                &package,
+            ) != checkpoint
+        {
+            return Err("package does not match checkpoint identity or digest".into());
+        }
+        package.validate_resume()?;
+        Ok((checkpoint, package))
+    };
+    read().map_err(|why| {
+        format!(
+            "{} is not a readable checkpoint directory: {why}",
+            directory.display()
+        )
+    })
 }
 
 /// Make `root` reachable after a crash with what it holds: its own entries, and the session
@@ -200,6 +238,12 @@ impl Storage for DirectoryStorage {
         })
     }
     fn read<'a>(&'a self, id: &'a str) -> StorageFuture<'a, Option<Package>> {
+        if let Some((_, package)) = &self.resume
+            && package.manifest().identity == id
+        {
+            let package = package.clone();
+            return Box::pin(async move { Ok(Some(package)) });
+        }
         let root = self.root.clone();
         let id = id.to_string();
         Box::pin(async move {
@@ -346,4 +390,94 @@ mod tests {
         assert!(temp.path().join("continuation/1/package.json").exists());
         assert!(temp.path().join("continuation/2/package.json").exists());
     }
+    #[tokio::test]
+    async fn resume_reads_only_a_matching_published_checkpoint() {
+        let old = tempfile::tempdir().unwrap();
+        let store = DirectoryStorage::new(old.path());
+        let mut value = serde_json::to_value(package("session-1")).unwrap();
+        value["histories"] = serde_json::json!({"primary": {
+            "format": "outrig.conversation", "version": 1, "turns": []
+        }});
+        let saved: Package = serde_json::from_value(value).unwrap();
+        let checkpoint = Checkpoint::for_package("session".into(), 1, None, &saved);
+        store.stage("session-1", saved.clone()).await.unwrap();
+        store.publish(&checkpoint, saved.clone()).await.unwrap();
+        let directory = old.path().join("continuation/1");
+        let loaded = resume_package(&directory).unwrap();
+        assert_eq!(loaded.0, checkpoint);
+        assert_eq!(loaded.1.manifest().identity, "session-1");
+        let fresh = tempfile::tempdir().unwrap();
+        let resumed = DirectoryStorage::new(fresh.path()).with_resume(Some(loaded));
+        assert!(resumed.read("session-1").await.unwrap().is_some());
+        assert!(!fresh.path().join("continuation").exists());
+        fs::write(
+            directory.join("package.json"),
+            serde_json::to_vec(&package("other-1")).unwrap(),
+        )
+        .unwrap();
+        let error = resume_package(&directory).unwrap_err();
+        assert!(error.contains("does not match"), "{error}");
+        assert!(error.contains(&directory.display().to_string()), "{error}");
+        let error = resume_package(fresh.path()).unwrap_err();
+        assert!(error.contains("checkpoint"), "{error}");
+    }
+    #[tokio::test]
+    async fn directory_wire_survives_160_generations_and_legacy_package_digests() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut previous: Option<Checkpoint> = None;
+        for generation in 0..=160 {
+            let session = format!("generation-{generation}");
+            let id = format!("{session}-1");
+            let directory = temp.path().join(&session);
+            fs::create_dir(&directory).unwrap();
+            let store = DirectoryStorage::new(&directory);
+            let mut value = serde_json::to_value(package(&id)).unwrap();
+            value["histories"] = serde_json::json!({"primary": {
+                "format": "outrig.conversation", "version": 1, "turns": []
+            }});
+            value["manifest"]["obligations"]["resumed_from"] =
+                serde_json::to_value(&previous).unwrap();
+            // Seed a shallow pre-flat package. Its opaque obligations must retain the
+            // original nested shape, rather than silently changing its digest.
+            if generation == 2 {
+                let parent = value["manifest"]["obligations"]["resumed_from"]
+                    .as_object_mut().unwrap();
+                let mut ancestor = parent["resumed_from"][0].clone();
+                ancestor["resumed_from"] = serde_json::Value::Null;
+                parent.insert("resumed_from".into(), ancestor);
+            }
+            let saved: Package = serde_json::from_value(value).unwrap();
+            let checkpoint = Checkpoint::for_package(session, 1,
+                previous.clone().map(Box::new), &saved);
+            store.stage(&id, saved.clone()).await.unwrap();
+            assert_eq!(store.publish(&checkpoint, saved.clone()).await.unwrap(),
+                PublishAnswer::Acknowledged);
+            let published = directory.join("continuation/1");
+            if generation == 2 {
+                // Metadata from old adapters was nested too. Independently replace its
+                // parent array with the legacy object and exercise the real file reader.
+                let mut metadata = serde_json::to_value(&checkpoint).unwrap();
+                let entries = metadata["resumed_from"].as_array().unwrap();
+                let mut parent = serde_json::Value::Null;
+                for entry in entries.iter().rev() {
+                    let mut entry = entry.clone();
+                    entry["resumed_from"] = parent;
+                    parent = entry;
+                }
+                metadata["resumed_from"] = parent;
+                fs::write(published.join("checkpoint.json"),
+                    serde_json::to_vec(&metadata).unwrap()).unwrap();
+            }
+            let (restored, loaded) = resume_package(&published).unwrap();
+            assert_eq!(restored, checkpoint);
+            assert_eq!(serde_json::to_vec(&loaded).unwrap(), serde_json::to_vec(&saved).unwrap());
+            assert!(store.acknowledged(&checkpoint).await.unwrap());
+            assert_eq!(latest(&directory.join("continuation")).unwrap(), Some(checkpoint.clone()));
+            if let Some(previous) = previous.as_ref() {
+                assert!(restored.follows(previous));
+            }
+            previous = Some(restored);
+        }
+    }
+
 }

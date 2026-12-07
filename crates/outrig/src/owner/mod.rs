@@ -18,9 +18,11 @@
 //!   speaking another version is answered with an `error` and ended, and its start fails.
 //! - **Requests**, answered by `id` with a line of the same `t`, or an `error`: `config`;
 //!   `session.start` (`session`, `mounts`, `cwd`, `application` -- `path`, a directory or a
-//!   wheel, `requires`, `imports` -- and `live`, the objects injected before entry), answered
+//!   wheel, `requires`, `imports` -- and `live`, the objects injected before entry;
+//!   optional `resume`: `{source: {package: ...} | {checkpoint: ...}, reconciliation: {facts: [...]}}`,
+//!   where checkpoint lookup uses the freshly supplied storage adapter), answered
 //!   with the session's `id`, its `requests_max`, the `bindings` its configuration declares and
-//!   the `rpyc` the program serves live objects with, once it has started; `inject` (`session`,
+//!   the `rpyc` the program serves live objects with, and `resumed`, the resume outcome or null; `inject` (`session`,
 //!   `name`, `type`, `doc`, `serialize`), answered once every kernel has the binding;
 //!   `admission.close` (`session`), answered once the gate is closed; and `session.shutdown`
 //!   (`session`, `grace`), answered with the report once the session stopped.

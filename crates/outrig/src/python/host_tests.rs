@@ -596,6 +596,8 @@ async fn pending_counts_come_back_by_channel() {
             pending: 2,
             delivered: 5,
             requests: false,
+            restored: Vec::new(),
+            restored_omitted: 0,
         }
     );
 }

@@ -1074,6 +1074,30 @@ def every_event() -> list[tuple[str, dict, str | None]]:
             None,
         ),
         (
+            "continuation.resumed",
+            {
+                "outcome": {
+                    "identity": "s1-1",
+                    "checkpoint": {
+                        "session": "s1",
+                        "sequence": 1,
+                        "since": 5,
+                        "digest": "checkpoint-digest",
+                        "resumed_from": None,
+                    },
+                    "restored": [payload("RESUME_RESTORED")],
+                    "omitted": [payload("RESUME_OMITTED")],
+                    "kept": [payload("RESUME_KEPT")],
+                    "lost": [payload("RESUME_LOST")],
+                    "changed": [payload("RESUME_CHANGED")],
+                    "alias_fallback": payload("RESUME_ALIAS_FALLBACK"),
+                    "notice": payload("RESUME_NOTICE"),
+                    "notice_omitted": 2,
+                },
+            },
+            None,
+        ),
+        (
             "history.imported",
             {
                 "version": 1,
@@ -2056,6 +2080,15 @@ class RenderSession(unittest.TestCase):
         self.assertIn("checkpoint-digest-hostile-&lt;tag&gt;", page)
         self.assertIn("acknowledged", page)
         self.assertNotIn("checkpoint-digest-hostile-<tag>", page)
+
+    def test_resumed_event_shows_hostile_notice_and_outcome_lists_safely(self) -> None:
+        page = self.page(every_event())
+        self.assertIn("continuation.resumed", page)
+        for field in ("restored", "omitted", "kept", "lost", "changed", "alias_fallback", "notice"):
+            with self.subTest(field=field):
+                marker = f"RESUME_{field.upper()}"
+                self.assert_escaped(page, marker)
+                self.assertNotIn(payload(marker), page)
 
     def test_the_sweep_covers_every_event_there_is(self) -> None:
         swept = {kind for kind, _, _ in every_event()}

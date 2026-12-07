@@ -498,15 +498,15 @@ embedder calls.
 
 ## Resume (`0003-64`)
 
-A resume is a new session that takes a package on the builder -- `SessionBuilder::resume(package)`,
+A resume is a new session that takes a package on the builder -- `SessionBuilder::resume(package, reconciliation)`,
 the spelling the task's -- and starts as any session does (`crates/outrig/src/harness/builder.rs:
 377-457`, `start`), with four steps added in this order, each refusing or degrading as the
 manifest requires (OR-SUS6):
 
 1. **Application code by identity.** The package names the application code's identity;
    `application-code.md` provisions it again before any construction, and a mismatch is handled
-   as that page says and the task's fork chooses -- refuse, or proceed with the difference named in
-   the notice. No upgrade policy is prescribed (OR-SUS7).
+   by using the current code the trusted owner supplies and naming both identities in the notice.
+   Identity drift alone does not refuse resume; actual provisioning or construction errors do.
 2. **Facilities by name, with fresh authority.** The manifest names each facility, channel and
    MCP service the agent had; the owner supplies each again, as it did at the first start, and
    `facilities.md` binds them under the same names. No proxy, client, token or socket is revived

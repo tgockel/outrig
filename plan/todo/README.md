@@ -106,7 +106,6 @@ phase.
 
 | Task      | What it settles                                     |
 | --------- | ----------------------------------------------------|
-| `0003-64` | A session resumes and reconciles                    |
 | `0003-65` | Open work has a disposition at the cut              |
 
 **Diagnostics**

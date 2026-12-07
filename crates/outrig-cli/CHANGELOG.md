@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `run-new --resume <checkpoint-directory>` validates a published checkpoint before starting
+  resources, restores into a fresh interpreter, and opens on the reset/reconciliation notice.
+  New saves use the new session's directory; existing differing workspace files are kept.
+
 - `run-new` includes global `[mcp.<name>]` servers even with repository-defined images, and
   reports when an image server shadows one.
 

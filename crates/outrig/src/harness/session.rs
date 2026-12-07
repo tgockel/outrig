@@ -64,6 +64,12 @@ const EXIT_WAIT: Duration = Duration::from_secs(6);
 /// return `None`. It is idle from its start until it closes.
 pub struct Session {
     id: String,
+    resumed: std::sync::Mutex<Option<super::ResumeOutcome>>,
+    /// The resumed root's history and reset notice, retained until construction succeeds.
+    pending_resume: std::sync::Mutex<Option<(Option<Conversation>, String)>>,
+    /// Serialize attempts only while the resumed root has not been constructed.
+    resume_construct_gate: tokio::sync::Mutex<()>,
+    resume_context: Option<super::resume::Prepared>,
     storage: Option<Arc<dyn super::Storage>>,
     cadence: Option<super::SaveCadence>,
     cadence_rounds: u64,
@@ -112,6 +118,21 @@ pub struct Session {
     /// Why its shutdown is to say it is not proven stopped, for a test.
     #[cfg(test)]
     fail_stop: Option<String>,
+}
+
+/// Dropping a resumed construction before its answer cannot prove whether its first round
+/// ran. Close admission rather than let another root silently reuse that continuation.
+struct ResumeConstruction {
+    lifecycle: Arc<Lifecycle>,
+    answered: bool,
+}
+
+impl Drop for ResumeConstruction {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.lifecycle.close(ClosedBy::Owner);
+        }
+    }
 }
 
 /// The one publication acknowledged by storage that a forced stop may rely on.
@@ -366,6 +387,10 @@ impl Session {
         }));
         Self {
             id,
+            resumed: std::sync::Mutex::new(None),
+            pending_resume: std::sync::Mutex::new(None),
+            resume_construct_gate: tokio::sync::Mutex::new(()),
+            resume_context: None,
             storage: None,
             cadence: None,
             cadence_rounds: 0,
@@ -401,6 +426,63 @@ impl Session {
             #[cfg(test)]
             fail_stop: None,
         }
+    }
+
+    /// Install host-decoded recovery data before a primary opens or a root constructor runs.
+    pub(crate) async fn install_resume(
+        &mut self,
+        outcome: super::ResumeOutcome,
+        restored: serde_json::Map<String, serde_json::Value>,
+        manifest: serde_json::Value,
+        history: Option<Conversation>,
+    ) -> Result<(), SessionError> {
+        self.interpreter
+            .restore_continuation(restored, manifest)
+            .await
+            .map_err(|error| SessionError::Start(Failure(AgentError::from(error))))?;
+        *self
+            .pending_resume
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((history, outcome.notice.clone()));
+        self.lifecycle.events().emit(Payload::ContinuationResumed {
+            outcome: outcome.clone(),
+        });
+        *self.resumed.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+        Ok(())
+    }
+
+    /// Keep immutable checkpoint inputs for association refresh before a late root and for
+    /// continuation obligations carried into the next save.
+    pub(crate) fn resume_context(&mut self, prepared: super::resume::Prepared) {
+        self.resume_context = Some(prepared);
+    }
+
+    /// What this session resumed, including its first-round reset and reconciliation notice.
+    pub fn resumed(&self) -> Option<super::ResumeOutcome> {
+        self.resumed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Seed saved external-channel positions before any first round.
+    pub(crate) fn restore_channels(&self, descriptors: &[serde_json::Value]) -> Result<(), String> {
+        self.channels.restore(descriptors)
+    }
+
+    /// Current associations, never saved clients, tokens, proxies or sockets.
+    pub(crate) fn resume_obligations(&self) -> serde_json::Value {
+        serde_json::json!({
+            "application": self.application.as_ref().map(|app| serde_json::json!({
+                "digest": app.digest, "label": app.label, "requires": app.requires,
+            })),
+            "facilities": self.services.briefs().into_iter().map(|brief| brief.name).collect::<Vec<_>>(),
+            "service_identities": self.services.identities(),
+            "bindings": self.bindings.briefs().into_iter().chain(self.children.injected_briefs()).map(|brief| brief.name).collect::<Vec<_>>(),
+            "channels": self.channels.names(),
+            "positions": self.channels.restore_descriptors(),
+            "mcp": self.mcp.outcomes().into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        })
     }
 
     fn register_publication(
@@ -483,6 +565,7 @@ impl Session {
                 .limited(limit)
                 .pinned(pin),
             Arc::clone(&self.lifecycle),
+            self.resumed().map(|outcome| outcome.notice),
         )
         .await?;
         if let Some(attached) = attached {
@@ -496,6 +579,10 @@ impl Session {
             Some(agent.history.clone()),
         );
         agent.watch_requests(self.children.registry());
+        self.pending_resume
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         self.agent = Some(agent);
         Ok(())
     }
@@ -783,16 +870,218 @@ impl Session {
     /// constructed too: its work reaches it some other way, such as a
     /// facility it was given.
     ///
+    /// On resume, the first successfully constructed root receives the checkpoint history and
+    /// reset notice. A rejected model or constructor leaves those pending for another explicit
+    /// attempt. Dropping that construction before its answer closes session admission: its
+    /// first round may already have run, so a second root cannot safely claim the continuation.
+    /// Associations supplied after session start are refreshed before that root's notice.
+    /// Saving or sleeping refuses until this required root is constructed successfully;
+    /// its pending checkpoint history must not be replaced by an empty checkpoint.
+    ///
     /// [`SessionError::Primary`] for a session with a primary agent, whose
     /// owner is the user at its `user` channel.
-    pub async fn construct(&self, spec: ConstructSpec) -> Result<RootHandle, SessionError> {
+    pub async fn construct(&self, mut spec: ConstructSpec) -> Result<RootHandle, SessionError> {
         if self.agent.is_some() {
             return Err(SessionError::Primary);
         }
+        let _resume_gate = self.resume_root_gate().await;
+        let notice = self.prepare_resumed_root(&mut spec, true)?;
+        let mut construction = self.resuming_construction(notice.as_deref());
         let owner = self
             .owner
             .get_or_init(|| Owner::attach(self.children.clone()));
-        Ok(owner.construct(&spec).await)
+        let root = owner.construct(&spec, notice.as_deref()).await;
+        self.resumed_root_answered(&mut construction, root.id().is_some());
+        Ok(root)
+    }
+
+    /// Python-owner root spawns share the same resume boundary as Rust ConstructSpec roots.
+    /// The existing owner stream carries the spawn answer; never attach a competing reader.
+    pub(crate) async fn owner_agent_line(&self, mut line: serde_json::Value) {
+        if line["t"] != "agent.spawn" {
+            self.children.owner_line(line);
+            return;
+        }
+        let _resume_gate = self.resume_root_gate().await;
+        // Normal owner protocol traffic keeps its established spawn/task handling.
+        if self
+            .pending_resume
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
+            self.children.owner_line(line);
+            return;
+        }
+        let mut policy = ConstructSpec::new("", line["model"].as_str().unwrap_or_default());
+        if !line["history"].is_null() {
+            match Conversation::from_json(line["history"].clone()) {
+                Ok(history) => policy.history = Some(history),
+                Err(error) => {
+                    self.children
+                        .refuse_owner_spawn(&line, "other", error.to_string());
+                    return;
+                }
+            }
+        }
+        policy.model_request_limit =
+            crate::agent::request_limit::count_of(&line["model_requests"]["limit"]);
+        policy.model_request_warnings =
+            line["model_requests"]["warnings"]
+                .as_array()
+                .map(|warnings| {
+                    warnings
+                        .iter()
+                        .filter_map(crate::agent::request_limit::count_of)
+                        .collect()
+                });
+        let notice = match self.prepare_resumed_root(&mut policy, line["construct"].is_object()) {
+            Ok(notice) => notice,
+            Err(error) => {
+                self.children
+                    .refuse_owner_spawn(&line, "other", error.to_string());
+                return;
+            }
+        };
+        line["history"] =
+            serde_json::to_value(&policy.history).expect("conversation encodes as JSON");
+        line["resume_notice"] = serde_json::json!(notice);
+        let mut construction = self.resuming_construction(notice.as_deref());
+        let closing = self.lifecycle.closing();
+        let request = line.clone();
+        tokio::select! {
+            launched = self.children.owner_spawn(line) => {
+                self.resumed_root_answered(&mut construction, launched);
+            }
+            () = closing.cancelled() => {
+                // The owner actor drains these tasks before resource shutdown. A stalled
+                // constructor must not hold that drain, nor leave its protocol call unanswered.
+                self.children.refuse_owner_spawn(&request, "closed",
+                    "the session closed during resumed root construction".into());
+            }
+        }
+    }
+
+    /// A checkpoint must not omit required root history, whether it is still pending or
+    /// its last live owner root was released without a replacement. Check before preparation
+    /// and again with the final cut-admission fence. The pending latch clears only after
+    /// launch registered the root and its history; ordinary roster/history fencing then
+    /// protects that handoff. A replacement restores cut eligibility, not a lost old result.
+    pub(crate) fn pending_resume_cut_blocker(&self) -> Option<String> {
+        if self
+            .pending_resume
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            return Some("required resumed root is still pending; construct it successfully before saving or sleeping".into());
+        }
+        if self.resume_context.is_some()
+            && self.agent.is_none()
+            && !self
+                .roster()
+                .agents
+                .iter()
+                .any(|row| matches!(row.kind, super::roster::AgentKind::Root { .. }))
+        {
+            return Some("required resumed root was released; construct a replacement before saving or sleeping".into());
+        }
+        None
+    }
+
+    async fn resume_root_gate(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let pending = self
+            .pending_resume
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if pending {
+            Some(self.resume_construct_gate.lock().await)
+        } else {
+            None
+        }
+    }
+
+    fn prepare_resumed_root(
+        &self,
+        spec: &mut ConstructSpec,
+        constructed_in_kernel: bool,
+    ) -> Result<Option<String>, SessionError> {
+        let pending = {
+            let pending = self
+                .pending_resume
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let (Some((Some(saved), _)), Some(supplied)) =
+                (pending.as_ref(), spec.history.as_ref())
+                && saved != supplied
+            {
+                return Err(SessionError::Start(Failure(AgentError::from(
+                    crate::error::OutrigError::Configuration(
+                        "a resumed root cannot replace its checkpoint history with another conversation".into(),
+                    ),
+                ))));
+            }
+            pending.clone()
+        };
+        let notice = pending.map(|(history, mut notice)| {
+            if let Some(context) = &self.resume_context {
+                let refreshed = context.outcome(&self.resume_obligations(), None);
+                notice = refreshed.notice.clone();
+                *self.resumed.lock().unwrap_or_else(|e| e.into_inner()) = Some(refreshed);
+            }
+            // A builder may already have attached the same history through ConstructSpec.
+            if spec.history.is_none() {
+                spec.history = history;
+            }
+            if let Ok((metadata, fallback)) = self
+                .children
+                .resumed_root_metadata(spec, constructed_in_kernel)
+            {
+                // Replace provisional saved-policy lines with the actual late-root policy.
+                notice = notice
+                    .lines()
+                    .filter(|line| {
+                        !line.starts_with("Model requests:")
+                            && !line.starts_with("Saved alias member ")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                // The bounded package notice reserves room for metadata only knowable now.
+                notice.push('\n');
+                notice.push_str(&metadata);
+                let mut resumed = self.resumed.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(outcome) = resumed.as_mut() {
+                    outcome.notice = notice.clone();
+                    outcome.alias_fallback = fallback;
+                    self.lifecycle.events().emit(Payload::ContinuationResumed {
+                        outcome: outcome.clone(),
+                    });
+                }
+            }
+            notice
+        });
+        Ok(notice)
+    }
+
+    fn resuming_construction(&self, notice: Option<&str>) -> Option<ResumeConstruction> {
+        notice.map(|_| ResumeConstruction {
+            lifecycle: Arc::clone(&self.lifecycle),
+            answered: false,
+        })
+    }
+
+    fn resumed_root_answered(&self, construction: &mut Option<ResumeConstruction>, launched: bool) {
+        if let Some(construction) = construction {
+            construction.answered = true;
+            if launched {
+                self.pending_resume
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+            }
+            // A rejection leaves the checkpoint pending for the next explicit attempt.
+        }
     }
 
     /// The root this session's owner constructed whose instance is `id`, while
@@ -1575,6 +1864,10 @@ impl Session {
         }
         let Self {
             id: _,
+            resumed: _,
+            pending_resume: _,
+            resume_construct_gate: _,
+            resume_context: _,
             agent,
             interpreter,
             container,

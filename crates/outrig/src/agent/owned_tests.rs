@@ -2631,3 +2631,72 @@ asyncio.run(main())
         "a child model call preceded release"
     );
 }
+
+/// Python supplies copied state, not an old interpreter; each new owner root receives its
+/// saved conversation automatically, and newer owner facts reach its opening.
+#[tokio::test]
+async fn a_python_owner_resumes_packages_and_checkpoints_with_newer_facts() {
+    let script = format!(
+        r#"
+import asyncio, json, outrig
+{READER}
+class Storage:
+    def __init__(self): self.packages = {{}}
+    def stage(self, identity, package): self.packages[identity] = package
+    def read(self, identity): return self.packages.get(identity)
+async def main():
+    store = Storage()
+    async with outrig.Session(storage=store) as session:
+        async with ProjectReader():
+            outcome = await session.save(prepare=False)
+            assert outcome['status'] == 'staged', outcome
+            package = await session.read_package(outcome['identity'])
+    expected = [[t['id'], t['round'], t['incomplete']]
+                for t in next(iter(package.histories.values()))['turns']]
+    facts = {{'facts': [{{'source': 'owner database', 'kind': 'note',
+                         'text': 'authoritative newer owner record'}}]}}
+    for source in (package, package.to_dict(), outcome['checkpoint']):
+        adapter = store if source is outcome['checkpoint'] else None
+        async with outrig.Session(storage=adapter, resume=source, reconciliation=facts) as resumed:
+            assert resumed.resumed is not None
+            async with ProjectReader() as reader:
+                seen = json.loads(await reader.explain('inspect resumed history'))
+                assert seen[:len(expected)] == expected, (seen, expected)
+                assert len(seen) > len(expected)
+    print(json.dumps('resumed'), flush=True)
+asyncio.run(main())
+"#
+    );
+    let mut responses = vec![
+        submit(
+            "designate",
+            "runtime.continuation.designate(data={'ticket': 'owned'})",
+        ),
+        text_reply("ready"),
+    ];
+    for _ in 0..3 {
+        responses.extend([
+            text_reply("ready after reset"),
+            submit("inspect", "import json\nassert runtime.continuation.restored['ticket'] == 'owned'\nd = await runtime.channels['explain'].receive()\nawait d.reply(json.dumps([[t.id, t.round, t.incomplete] for t in runtime.history.turns]))"),
+            text_reply("inspected"),
+        ]);
+    }
+    let run = owned(
+        "OUTRIG_TEST_OWNED_RESUME",
+        "",
+        &script,
+        vec![("ROLE reader", scripted(responses))],
+    )
+    .await;
+    let (ran, records, requests) = run.finish().await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(ran.json(), [json!("resumed")]);
+    assert!(of_kind(&records, "continuation.resumed").len() >= 3);
+    assert_eq!(of_kind(&records, "history.imported").len(), 3);
+    let request_text =
+        serde_json::to_string(&requests.iter().map(|r| &r.body).collect::<Vec<_>>()).unwrap();
+    assert!(
+        request_text.contains("authoritative newer owner record"),
+        "{request_text}"
+    );
+}

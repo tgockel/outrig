@@ -2806,3 +2806,39 @@ async fn cancellation_diagnostics_copy_only_a_bounded_new_suffix_without_waiting
     assert!(busy.is_empty());
     assert_eq!(omitted, None);
 }
+
+#[tokio::test]
+async fn protected_resume_opening_keeps_duties_through_early_and_late_retained_shaping() {
+    for publish_before in [false, true] {
+        let (interpreter, _fake) = Fake::connected().await;
+        let history = History::new(interpreter, Window::DEFAULT);
+        let budget = Budget::with_room("m", ROOMY);
+        let opening = format!(
+            "[outrig] new interpreter\n{}\nREQUIRED: prepare the next save",
+            "reset record ".repeat(700)
+        );
+        if publish_before {
+            history
+                .publish_retained("planner/lists", "planner", "state")
+                .unwrap();
+        }
+        let shown = history.open_round_protected(&budget, |_| opening.clone());
+        assert_eq!(text(&shown), opening);
+        if !publish_before {
+            history
+                .publish_retained("planner/lists", "planner", "state")
+                .unwrap();
+        }
+        history.freeze_retained();
+        let (sent, manifest) = history.assemble(&budget, CallId::new(0)).unwrap();
+        assert!(text(&sent[0]).starts_with(&opening), "{}", text(&sent[0]));
+        assert!(!text(&sent[0]).contains("opening shortened"));
+        assert!(!manifest.retained.is_empty());
+        assert!(
+            history
+                .assemble(&Budget::with_room("m", budget::MIN_ROOM), CallId::new(1))
+                .is_err(),
+            "an oversized mandatory opening must fail, not be shortened"
+        );
+    }
+}

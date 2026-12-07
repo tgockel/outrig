@@ -667,6 +667,14 @@ impl Session {
             .map(|(id, history)| (id, history.try_len()))
             .collect();
         let operation = async {
+            // A constructor may still be waiting on application code. Do not wait for its
+            // rounds or run preparation before reporting that its required history is pending.
+            {
+                let _admission = self.lifecycle.cut_admission();
+                if let Some(reason) = self.pending_resume_cut_blocker() {
+                    return Err(vec![reason]);
+                }
+            }
             let serial = Arc::new(Arc::clone(&self.saves).lock_owned().await);
             if self.storage.is_none() {
                 return Err(vec!["no storage adapter was supplied".into()]);
@@ -1015,6 +1023,32 @@ impl Session {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                 + 1;
             let identity = format!("{}-{number}", self.id);
+            let resumed_from = self
+                .resumed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|outcome| outcome.checkpoint.clone());
+            let mut obligations = self.resume_obligations();
+            obligations["resumed_from"] = serde_json::json!(resumed_from);
+            obligations["saved_at"] = serde_json::json!(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|time| time.as_secs_f64())
+            );
+            let (dispositions, uncertainty) = if let Some(resume) = &self.resume_context {
+                obligations["reconciliation"] = serde_json::json!(resume.reconciliation);
+                obligations["historical_writer_observations"] =
+                    serde_json::json!(resume.historical_writer_observations());
+                let saved = resume.package.manifest();
+                (
+                    resume.unresolved(&saved.dispositions),
+                    resume.carried_uncertainty(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
             let manifest = crate::harness::Manifest {
                 version: 1,
                 identity: identity.clone(),
@@ -1024,21 +1058,15 @@ impl Session {
                 unsupported: Vec::new(),
                 quiesced,
                 uncontrolled: uncontrolled.clone(),
-                obligations: serde_json::json!({
-                    "application": self.application.as_ref().map(|app| serde_json::json!({"digest": app.digest, "label": app.label, "requires": app.requires})),
-                    "facilities": self.services.briefs().into_iter().map(|brief| brief.name).collect::<Vec<_>>(),
-                    "bindings": self.bindings.briefs().into_iter().map(|brief| brief.name).collect::<Vec<_>>(),
-                    "channels": self.channels.names(),
-                    "mcp": self.mcp.outcomes().into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
-                }),
-                dispositions: Vec::new(),
-                uncertainty: Vec::new(),
+                obligations,
+                dispositions,
+                uncertainty,
             };
             let package = crate::harness::Package::new(manifest, histories, captured.files);
             outcome.checkpoint = Some(crate::harness::Checkpoint::for_package(
                 self.id.clone(),
                 number,
-                None,
+                resumed_from.map(Box::new),
                 &package,
             ));
             outcome.identity = Some(identity.clone());
@@ -1311,6 +1339,11 @@ impl Session {
     }
 
     fn open_cut_work_guarded(&self) -> Vec<String> {
+        // Check before reading the live roster: successful construction registers its history
+        // before clearing this latch, so a concurrent handoff cannot make both stores absent.
+        if let Some(reason) = self.pending_resume_cut_blocker() {
+            return vec![reason];
+        }
         let mut blockers: Vec<_> = self
             .children
             .request_positions()

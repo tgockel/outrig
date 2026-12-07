@@ -63,6 +63,7 @@ import base64
 import builtins
 import codecs
 import collections
+import collections.abc
 import concurrent.futures.thread
 import contextlib
 import contextvars
@@ -4409,6 +4410,19 @@ class _External(Endpoint):
         # Why the far end closed it, once it has, and whether a wait has said so.
         self._closed = None
         self._reported = False
+        # Saved IDs await payload redelivery, not a place in this endpoint's window.
+        self._awaiting_redelivery = {}
+        self._restored_descriptor = {}
+        self._restored_handles = {}
+
+    @property
+    def awaiting_redelivery(self):
+        """Saved unread item IDs whose payloads have not yet been redelivered.
+
+        These are not in the local window and do not contribute to pending().
+        """
+        with self._lock:
+            return tuple(self._awaiting_redelivery)
 
     def _here(self):
         """The kernel holding this channel, whose loop the caller must be running on."""
@@ -4678,12 +4692,16 @@ class _RequestChannel(_External):
         super()._close(reason)
         with self._lock:
             held = list(self._open.values())
-        text = f"the channel's far end closed it: {reason}"
         for work in held:
-            # Out of the holder's reach first, as every cancel takes it.
-            received = not self.withdraw(work)
-            work.end("cancelled", error=_agents.RequestCancelled(f"{work} was cancelled: {text}"),
-                     message=text, received=received, by="peer")
+            self._close_work(work, self._closed)
+
+    def _close_work(self, work, reason):
+        """Apply a recorded close to one request, including one restored after the close."""
+        text = f"the channel's far end closed it: {reason}"
+        # Out of the holder's reach first, as every cancel takes it.
+        received = not self.withdraw(work)
+        work.end("cancelled", error=_agents.RequestCancelled(f"{work} was cancelled: {text}"),
+                 message=text, received=received, by="peer")
 
 
 class _Inbound(_RequestChannel):
@@ -4752,7 +4770,7 @@ class _Inbound(_RequestChannel):
     async def resolve(self, item, operation="send"):
         raise _answered_not_sent(self._name)
 
-    def _ask(self, body, sender, item, reference, correlation):
+    def _ask(self, body, sender, item, reference, correlation, *, work_id=None):
         """Queue a request of `body` from `sender`, the owner's `item` with the far end's
         `reference`, following `correlation` when given, and return how many requests then wait
         and its id. Reader thread only.
@@ -4761,7 +4779,7 @@ class _Inbound(_RequestChannel):
         `closed` -- having queued nothing. The host is told it is the holder's before it is
         queued, so its holder's taking it is never heard first."""
         self._admit(body)
-        work = _Asked(self, sender, body, item, reference, correlation)
+        work = _Asked(self, sender, body, item, reference, correlation, work_id=work_id)
         with self._lock:
             if len(self._open) >= self._bound:
                 raise _Refused(
@@ -4784,12 +4802,40 @@ class _Inbound(_RequestChannel):
         _wake_all(wake, self._name)
         return count, work.id
 
+    def _restore_received(self):
+        # Received requests owe an answer but must not re-enter the unread window.
+        for saved in self._restored_descriptor.get("received", []):
+            key = str(saved["request"])
+            if key in self._restored_handles:
+                continue
+            work = _Asked(self, "backend", None, saved["item"], saved.get("reference"), None,
+                          work_id=saved["request"])
+            work.state = "received"
+            delivery = RequestDelivery(
+                work.id, None, "backend", datetime.datetime.now(datetime.timezone.utc), work)
+            with self._lock:
+                # Reader-thread close must see the whole reservation, or restoration must
+                # apply its recorded close. Never register work after close already ended it.
+                reason = self._closed
+                self._restored_handles[key] = delivery
+                if reason is None:
+                    self._open[work.id] = work
+                    with _works_lock:
+                        _works[work.id] = work
+            if reason is not None:
+                # _Asked reports the saved backend identity even without an attached holder.
+                self._close_work(work, reason)
+
     def _attach(self):
+        self._restore_received()
         with self._lock:
             self._attached = True
             untold = [work for work in self._open.values() if not work.recorded]
         for work in untold:
             work._record()
+            if work.state == "received":
+                _notify({"t": "agent.received", "agent": self._claimant, "request": work.id,
+                         "ask": None, **work._external()})
 
     def _held(self):
         # Only what it was told it held: a kernel that ends before it said so -- its launch
@@ -4819,17 +4865,105 @@ class _Outbound(_RequestChannel):
         self._question_ends = 0
         self._question_unread = set()
 
+    def _attach(self):
+        # Recreate only local result holders. Never send a saved request again.
+        for saved in self._restored_descriptor.get("outstanding", []):
+            key = str(saved["request"])
+            if key in self._restored_handles:
+                continue
+            work = _Sent(self, self._kernel, work_id=saved["request"])
+            work.restored = True
+            work.recorded = True
+            work.state = "waiting" if saved["state"] == "waiting" else "uncertain"
+            work.withdrawing = saved["state"] == "uncertain_withdrawal"
+            handle = _agents.Handle(work)
+            with self._lock:
+                # Close runs on the reader thread. Publish all registrations together, after
+                # initializing the state, so close cannot end a half-installed request and
+                # then have attachment register it as open again.
+                reason = self._closed
+                self._restored_handles[key] = handle
+                if reason is None:
+                    self._open[work.id] = work
+                    with _works_lock:
+                        _works[work.id] = work
+            if reason is not None:
+                # A late holder still receives its saved handle, but never reopens the request
+                # or sends it again. Use exactly the ordinary close outcome and diagnostic.
+                self._close_work(work, reason)
+
+    def _held(self):
+        with self._lock:
+            held = dict(self._open)
+            # An end removes itself from _open before publishing its result and terminal notice.
+            # Release still owns that notice until it has been flushed: include ended restored
+            # handles so the normal end/forget path finishes it before unclaim or detach.
+            held.update((handle.id, handle._work) for handle in self._restored_handles.values()
+                        if handle._work.sender is self._kernel)
+            return list(held.values())
+
+    def _drop(self, why):
+        super()._drop(why)
+        with self._lock:
+            # Restored results belong to this holder, not the next one to claim the channel.
+            # End waiting work normally first, then discard its local recovery/readiness state.
+            released = {handle.id for handle in self._restored_handles.values()
+                        if handle._work.sender is self._kernel}
+            if not released:
+                return
+            self._question_unread.difference_update(released)
+            for request in released:
+                # end() may be paused before settled() removes this already-ended request.
+                # Release cannot leave its capacity occupied for the next holder.
+                self._open.pop(request, None)
+                self._restored_handles.pop(str(request), None)
+            self._restored_descriptor = {
+                **self._restored_descriptor,
+                "outstanding": [saved for saved in self._restored_descriptor.get("outstanding", [])
+                                if saved["request"] not in released],
+            }
+
     def _counts(self):
         with self._lock:
-            return {"pending": len(self._question_unread), "delivered": self._question_ends,
-                    "requests": False}
+            counts = {"pending": len(self._question_unread), "delivered": self._question_ends,
+                      "requests": False}
+            restored = sorted(i for i in self._question_unread if str(i) in self._restored_handles)
+            if restored:
+                counts.update(restored=restored[:8], restored_omitted=max(0, len(restored) - 8))
+            return counts
 
     def settled(self, work):
+        restored = getattr(work, "restored", False)
+        if restored:
+            result = work.value if work.reason is None else {
+                "outcome": work.reason, "error": str(work.error),
+            }
         super().settled(work)
-        if self._name == "__questions":
+        if self._name == "__questions" or restored:
             with self._lock:
+                if restored:
+                    handle = self._restored_handles.get(str(work.id))
+                    if handle is None or handle._work is not work:
+                        # Release may have disposed this holder's result after end() removed
+                        # its open request. Do not recreate its unread state afterward.
+                        return
                 self._question_ends += 1
                 self._question_unread.add(work.id)
+                if restored:
+                    # Publish before the terminal notice, so host settlement cannot outrun
+                    # local readiness. The host retains validated observations that arrive early.
+                    # A mapping read observes under this same lock: it cannot see the result
+                    # before there is an unread arrival for it to consume.
+                    work.sender.runtime.continuation._settled(str(work.id), result)
+                wake = iter(self._receivers.copy()) if restored else iter(())
+            _wake_all(wake, self._name)
+
+    def _watch(self, waiter):
+        with self._lock:
+            if self._wake == "wake" and any(str(i) in self._restored_handles
+                                            for i in self._question_unread):
+                return True
+        return super()._watch(waiter)
 
     @property
     def id(self):
@@ -4982,6 +5116,23 @@ def _declaring_channels(reply, entries):
                 entry.get("description") or "",
             )
             endpoint = made[name]
+            restored = entry.get("restored") or {}
+            endpoint._restored_descriptor = restored
+            if type(endpoint) is _Inbound:
+                endpoint._restore_received()
+            if restored.get("outstanding"):
+                endpoint._counted = True
+            endpoint._awaiting_redelivery = {item["item"]: item for item in restored.get("unread", [])}
+            # Declaration precedes kernel construction, so no request allocator is racing this.
+            saved_ids = [item["delivery"]["id"] for field in ("unread", "reconciled")
+                         for item in restored.get(field, [])]
+            saved_ids += [item["request"] for field in ("received", "outstanding", "settled")
+                          for item in restored.get(field, [])]
+            saved_ids += [item[field] for item in restored.get("released_results", [])
+                          for field in ("request", "item")]
+            if saved_ids:
+                global _ids
+                _ids = itertools.count(max(next(_ids), max(saved_ids) + 1))
             schemas[name] = {
                 direction: schema.text()
                 for direction, schema in (("receives", endpoint._receiving),
@@ -5080,13 +5231,16 @@ def _channel_msg(message):
             if skill is not None:
                 raise _Refused("a request names no skill", "contract")
             pending, request = endpoint._ask(
-                message.get("body"), sender, item, reference, correlation
+                message.get("body"), sender, item, reference, correlation,
+                work_id=message.get("delivery")
             )
             reply["request"] = request
         else:
             pending = endpoint._deliver(
-                message.get("body"), sender, message.get("id"), skill, correlation
+                message.get("body"), sender, message.get("delivery", message.get("id")), skill, correlation
             )
+        with endpoint._lock:
+            endpoint._awaiting_redelivery.pop(item, None)
     except _Refused as e:
         _send({**reply, "error": {"code": e.code, "message": str(e), "problems": e.problems}})
         return
@@ -5234,6 +5388,46 @@ def _continuation_value(value, depth=0):
             _continuation_value(item, depth + 1)
 
 
+# JSON payload only: no live state or authority crosses a resume. New kernels decode their
+# own values, so mutating a nested datum cannot change another agent's restored view.
+_RESTORED_CONTINUATION = "{}"
+_RESTORED_MANIFEST = "null"
+
+
+class _RestoredResults(collections.abc.Mapping):
+    """Read-only recovery data; fetching a restored request result observes its arrival.
+
+    Keys and membership tests inspect only names. Indexing, get(), and iteration of items()
+    or values() observe the results they fetch, without removing their values from the mapping.
+    """
+
+    __slots__ = ("_kernel", "_values")
+
+    def __init__(self, kernel, values):
+        self._kernel, self._values = kernel, values
+
+    def __getitem__(self, key):
+        value = self._values[key]
+        for endpoint in self._kernel.externals.values():
+            if type(endpoint) is _Outbound:
+                handle = endpoint._restored_handles.get(key)
+                if handle is not None:
+                    handle._work.observed()
+        return value
+
+    def __iter__(self):
+        return iter(self._values)
+
+    def __len__(self):
+        return len(self._values)
+
+    def __contains__(self, key):
+        return key in self._values
+
+    def __repr__(self):
+        return f"restored({dict(self.items())!r})"
+
+
 class _Continuation:
     """Select recovery state for saves and sleeps; this does not save anything.
 
@@ -5250,10 +5444,52 @@ class _Continuation:
     Refusals are recorded in bounded diagnostics with omitted counts for the preparation result. Files are read only by the later capture operation, not by these calls.
     """
 
-    __slots__ = ("_kernel",)
+    __slots__ = ("_kernel", "_restored", "_restored_values", "_manifest")
 
     def __init__(self, kernel):
         self._kernel = kernel
+        self._restore(initializing=True)
+
+    def _restore(self, *, initializing=False):
+        kernel = self._kernel
+        if not hasattr(kernel, "_continuation_values"):
+            kernel._continuation_values = {}
+            kernel._continuation_results = {}
+            initializing = False
+        if not initializing:
+            kernel._continuation_values.clear()
+            kernel._continuation_values.update(json.loads(_RESTORED_CONTINUATION))
+            kernel._continuation_values.update(kernel._continuation_results)
+        self._restored_values = kernel._continuation_values
+        self._restored = _RestoredResults(kernel, self._restored_values)
+        manifest = json.loads(_RESTORED_MANIFEST)
+        self._manifest = None if manifest is None else types.MappingProxyType(manifest)
+
+    def _settled(self, request_id, result):
+        # Shared by runtime wrappers, including the one constructed-root adoption replaces.
+        self._kernel._continuation_results[request_id] = result
+        self._restored_values[request_id] = result
+
+    @property
+    def restored(self):
+        """Read-only mapping of designated names to restored JSON data; empty on a new session.
+
+        Settled restored outbound requests also appear here by request id, as their reply
+        value or a failure record containing outcome and error. Fetching a result by indexing
+        or get(), or while iterating items()/values(), marks that arrival observed; the value
+        remains available. Inspecting keys or membership alone does not observe a result.
+        Names are not bound as globals. Nested JSON values are ordinary Python data local to
+        this kernel, not revived objects, proxies, tasks, tokens or facility authority.
+        """
+        return self._restored
+
+    @property
+    def manifest(self):
+        """The full checkpoint manifest on resume, including entries omitted from its notice.
+
+        A read-only mapping, or None when this session was not resumed.
+        """
+        return self._manifest
 
     def _ask(self, operation, **fields):
         kernel = self._kernel
@@ -6291,12 +6527,7 @@ class _Work:
         # the host's word got ahead of finds that and queues nothing.
         if unread:
             self.child.withdraw(self)
-        self.child.settled(self)
-        if notice is None:
-            with _works_lock:
-                _works.pop(self.id, None)
-        else:
-            self.tell()
+        self._publish_end()
         try:
             self.sender.loop.call_soon_threadsafe(self._settle)
         except RuntimeError:
@@ -6309,6 +6540,15 @@ class _Work:
         # instance.
         self.instance = None
         return True
+
+    def _publish_end(self):
+        """Publish bookkeeping and the terminal notice, before settling the sender's future."""
+        self.child.settled(self)
+        if self.notice is None:
+            with _works_lock:
+                _works.pop(self.id, None)
+        else:
+            self.tell()
 
     # Whether the host hears an answer's JSON form, and why the request ended, with its end: so
     # an owner on the host can give them on.
@@ -6523,9 +6763,9 @@ class _Asked(_Work):
     # The host gives the backend the reply's JSON form, and why it ended.
     _tells_json = True
 
-    def __init__(self, endpoint, sender, body, item, reference, correlation):
+    def __init__(self, endpoint, sender, body, item, reference, correlation, *, work_id=None):
         super().__init__(endpoint, types.SimpleNamespace(agent=sender, loop=_OWNER.loop),
-                         "request", endpoint._name, body, endpoint._sending, 3)
+                         "request", endpoint._name, body, endpoint._sending, 3, work_id=work_id)
         self.item, self.reference, self.correlation = item, reference, correlation
 
     def __str__(self):
@@ -6567,13 +6807,18 @@ class _Sent(_Work):
     `cancel()` and the far end's answer to it do. Its child is the channel's endpoint; its sender
     the holder's kernel, on whose loop its handle settles."""
 
-    def __init__(self, endpoint, kernel):
-        super().__init__(endpoint, kernel, "request", endpoint._name, None, endpoint._receiving, 1)
+    def __init__(self, endpoint, kernel, *, work_id=None):
+        super().__init__(endpoint, kernel, "request", endpoint._name, None, endpoint._receiving, 1,
+                         work_id=work_id)
         # Until the far end has taken it; then `waiting`, or `uncertain` when it is not known
         # whether it has.
         self.state = "sending"
         # Whether its holder asked the far end to withdraw it, and has not yet heard.
         self.withdrawing = False
+        # A restored result can be released while its original end is still publishing. Release
+        # must flush its actual notice before detach, and the late publisher must not resend it.
+        self._terminal_lock = threading.Lock()
+        self._terminal_done = False
 
     __str__ = _Asked.__str__
 
@@ -6596,6 +6841,26 @@ class _Sent(_Work):
             _notify({"t": "channel.withdraw", "agent": self.sender.agent, "channel": self.channel,
                      "request": self.id})
         return True
+
+    def tell(self):
+        if not getattr(self, "restored", False):
+            return super().tell()
+        with self._terminal_lock:
+            if self._terminal_done:
+                return
+            super().tell()
+            with _works_lock:
+                # tell() retains only notices eligible for retry after a failed write.
+                self._terminal_done = _works.get(self.id) is not self
+
+    def forget(self):
+        if not getattr(self, "restored", False):
+            return super().forget()
+        with self._terminal_lock:
+            if self._terminal_done:
+                return
+            super().forget()
+            self._terminal_done = True
 
     def observed(self):
         with self.child._lock:
@@ -7842,6 +8107,10 @@ class Kernel:
         for endpoint in self.externals.values():
             _notify(endpoint._said())
             endpoint._attach()
+            # Attachment identifies the holder; only this later acknowledgement
+            # promises that restored work handles exist in its kernel.
+            if endpoint._restored_descriptor.get("outstanding"):
+                _notify({"t": "channel.ready", "agent": self.agent, "channel": endpoint._name})
 
     def offer_session(self):
         """Give each of the session's bindings and services not yet offered here what this kernel
@@ -10092,6 +10361,14 @@ def _route(line):
         writers = _writer_inventory()
         _send({"t": "tasks", "agent": agent, "id": message["id"], "names": [], "more": 0,
                "writers": writers[:TASKS_MAX], "writers_more": max(len(writers) - TASKS_MAX, 0)})
+        return
+    if kind == "continuation.restore":
+        global _RESTORED_CONTINUATION, _RESTORED_MANIFEST
+        _RESTORED_CONTINUATION = json.dumps(message["data"], allow_nan=False)
+        _RESTORED_MANIFEST = json.dumps(message["manifest"], allow_nan=False)
+        for kernel in list(_kernels.values()):
+            kernel.runtime.continuation._restore()
+        _send({"t": "restored", "agent": agent, "id": message["id"]})
         return
     if kind == "continuation.observe":
         global _OBSERVE_WRITES

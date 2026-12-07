@@ -92,7 +92,7 @@ const REPORT_GRACE: Duration = Duration::from_secs(5);
 /// The ids of [`RunNewArgs`]' session flags, which a program, choosing its own session's inputs,
 /// refuses. Listed rather than named as a group, so that clap's refusal names the flag given
 /// rather than every flag in the group.
-const SESSION_FLAGS: [&str; 4] = ["agent", "model", "image", "session_dir"];
+const SESSION_FLAGS: [&str; 5] = ["agent", "model", "image", "session_dir", "resume"];
 
 #[derive(Debug, Parser)]
 pub struct RunNewArgs {
@@ -117,6 +117,11 @@ pub struct RunNewArgs {
     /// symlink at `<root>/<sid>` pointing at this path.
     #[arg(long = "session-dir", value_name = "PATH")]
     pub session_dir: Option<PathBuf>,
+
+    /// Resume a published checkpoint directory (continuation/<sequence>), in a new
+    /// interpreter. Keep differing workspace files; report them in the reset notice.
+    #[arg(long, value_name = "DIRECTORY")]
+    pub resume: Option<PathBuf>,
 
     /// With a script: the host Python name on PATH or path (for example python3 or .venv/bin/python).
     /// Overrides global `[host] python`; the static payload is the default.
@@ -156,6 +161,13 @@ pub async fn execute(
     args: &RunNewArgs,
     verbose: u8,
 ) -> Result<i32> {
+    // Read and authenticate the directory before config resolution or any image/container work.
+    let resume = args
+        .resume
+        .as_deref()
+        .map(storage::resume_package)
+        .transpose()
+        .map_err(OutrigError::Configuration)?;
     let repo_root = repo.root.clone();
     let span = ProgressSpan::start("loading config");
     let mut cfg = repo.load_for_run(global_cfg_path, args.agent.as_deref(), args.model.as_deref())?;
@@ -218,6 +230,9 @@ pub async fn execute(
         .repo_root(&repo_root)
         .approver(approve::TerminalApprover)
         .progress(progress_lines(say.clone()));
+    if let Some((checkpoint, _)) = &resume {
+        builder = builder.resume(checkpoint.clone(), harness::Reconciliation::default());
+    }
     if cfg.continuation.rounds.is_some() || cfg.continuation.minutes.is_some() {
         builder = builder.save_cadence(harness::SaveCadence::new(
             cfg.continuation.rounds,
@@ -267,7 +282,9 @@ pub async fn execute(
         &reserved.dir, &workspace, &cfg, &pinned_mounts, &repo_root,
     )?;
     builder = builder.storage(Arc::new(
-        storage::DirectoryStorage::new(&checkpoint_dir).exposed_to_agent(exposed)
+        storage::DirectoryStorage::new(&checkpoint_dir)
+            .exposed_to_agent(exposed)
+            .with_resume(resume)
     ));
     let log_dir = reserved.log_dir.clone();
 
@@ -357,6 +374,12 @@ pub async fn execute(
         container_name: running.container_name(),
         session_id: sid.as_str(),
     }));
+
+    if let Some(resumed) = running.resumed() {
+        // The same bounded host opening the model receives, shown before the first prompt.
+        // Saved names are data, never terminal controls.
+        say(&resume_notice(&resumed.notice));
+    }
 
     let conversed = conversation(
         &mut questions,
@@ -948,6 +971,13 @@ struct Banner<'a> {
     session_id: &'a str,
 }
 
+fn resume_notice(notice: &str) -> String {
+    notice
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .collect()
+}
+
 fn render_banner(banner: &Banner<'_>) -> String {
     format!(
         "{}\n\
@@ -1262,6 +1292,14 @@ fs    = { command = ["mcp-fs"], sidecar = "tools" }
         )
         .expect_err("the error is still returned");
         assert_eq!(stuck.exit_code(), 3);
+    }
+
+    #[test]
+    fn resume_notice_keeps_the_opening_but_not_terminal_controls() {
+        assert_eq!(
+            resume_notice("[outrig] new interpreter\nRestored: a\u{1b}[31m\r"),
+            "[outrig] new interpreter\nRestored: a[31m"
+        );
     }
 
     /// What a person needs before typing: the model, and that Python is ready

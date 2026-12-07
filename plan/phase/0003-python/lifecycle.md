@@ -853,3 +853,9 @@ external channel, reattached by its durable id through the channel's backend and
   finalizer path for a host program's instance `0003-35`'s, and an instance that is its child's
   `self` living until it is released `0003-45`'s. The host-program rows run in `0003-29`'s tests,
   in containers and on the host; the live-call rows are `0003-36`'s.
+
+### Resume restoration at an interrupted start
+
+- **Owner abandons a resume during restoration:** the start is abandoned and its resources are
+  cleaned up as for any interrupted start. Workspace writes already completed remain; restoration
+  errors name the paths written. No cleanup claims to roll back workspace or external effects.

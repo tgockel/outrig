@@ -2879,3 +2879,295 @@ async fn cadence_failure_remains_an_assessment_fact_without_claiming_a_last_save
     assert!(matches!(assessed.last_save, Fact::Unavailable { .. }));
     session.shutdown(crate::harness::DEFAULT_DRAIN).await;
 }
+
+#[tokio::test]
+async fn resume_primary_opens_once_on_notice_and_restores_data_without_namespace_bindings() {
+    use crate::harness::{Reconciliation, SaveOptions, Storage};
+    let workspace = tempfile::tempdir().unwrap();
+    let (session, _requests, _events) = selected_session(
+        vec![
+            submit(
+                "designate",
+                &checked_py("runtime.continuation.designate(data={'ticket': {'upload': 'u-42'}})"),
+            ),
+            text_reply("saved state"),
+        ],
+        workspace.path(),
+    )
+    .await;
+    let storage = std::sync::Arc::new(MemoryStorage::default());
+    let session = session.with_storage(Some(storage.clone()));
+    let saved = within(session.save(SaveOptions::default())).await;
+    assert!(saved.identity.is_some(), "{saved:?}");
+    let package = storage
+        .read(saved.identity.as_deref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let previous_turns = package.histories()["primary"].turns.len();
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+
+    let source = format!(
+        r#"
+assert len(runtime.history.turns) == {previous_turns}
+assert runtime.continuation.restored['ticket'] == {{'upload': 'u-42'}}
+assert 'ticket' not in globals()
+assert runtime.continuation.manifest['saved']['designation']['data'][0]['name'] == 'ticket'
+"#
+    );
+    let (addr, mut requests) = mock_http::start(vec![
+        submit("restored", &checked_py(&source)),
+        text_reply("resumed"),
+        text_reply("ordinary round"),
+    ])
+    .await;
+    let var = "OUTRIG_TEST_PRIMARY_RESUME_NOTICE_KEY";
+    let cfg = config(addr, var, MODEL, "max-tokens = 4096");
+    let (events, _subscription) = watched(None).await;
+    let mut session = host_session(&cfg, Some("coding"), None, events)
+        .host_workspace(workspace.path())
+        .host_no_children()
+        .secrets(keyed(var))
+        .resume(package, Reconciliation::default())
+        .start_on_host()
+        .await
+        .unwrap();
+    let notice = session.resumed().unwrap().notice;
+    // The reset itself opens a round: there is no fabricated user-channel message.
+    assert!(matches!(
+        within(session.round()).await,
+        Ok(crate::harness::RoundOutcome::Ended(_))
+    ));
+    let calls = mock_http::drain(&mut requests);
+    assert!(crate::agent::children_tests::opening(&calls[0]).starts_with(&notice));
+    assert!(mock_http::system_text(&calls[0].body).contains("first new round's opening"));
+    let history = session.export_history("primary").unwrap();
+    assert!(
+        serde_json::to_string(&history.turns[previous_turns])
+            .unwrap()
+            .contains("new interpreter")
+    );
+    scripts_succeeded(&session).unwrap();
+    session
+        .user_channel()
+        .unwrap()
+        .send("new work")
+        .await
+        .unwrap();
+    assert!(matches!(
+        within(session.round()).await,
+        Ok(crate::harness::RoundOutcome::Ended(_))
+    ));
+    let calls = mock_http::drain(&mut requests);
+    assert!(!crate::agent::children_tests::opening(&calls[0]).contains("new interpreter"));
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}
+
+/// A host operation can be the first resumed round; the reset must not replace its job.
+#[tokio::test]
+async fn resumed_primary_keeps_prepare_save_sleep_and_consult_opening_duties() {
+    use crate::harness::{AssessOptions, Reconciliation, SaveOptions, Storage};
+    let workspace = tempfile::tempdir().unwrap();
+    let (session, _source_requests, _source_events) =
+        selected_session(vec![text_reply("original preparation")], workspace.path()).await;
+    let storage = std::sync::Arc::new(MemoryStorage::default());
+    let session = session.with_storage(Some(storage.clone()));
+    let saved = within(session.save(SaveOptions::default())).await;
+    assert!(saved.staged, "{saved:?}");
+    let package = storage
+        .read(saved.identity.as_deref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+    let mut manifest = package.manifest().clone();
+    manifest
+        .unsupported
+        .push("legacy omitted state ".repeat(400));
+    let files = package
+        .file_paths()
+        .map(|path| (path.clone(), package.file(path).unwrap().to_vec()))
+        .collect();
+    let package = crate::harness::Package::new(manifest, package.histories().clone(), files);
+
+    for operation in ["prepare", "save", "sleep", "consult"] {
+        let (addr, mut requests) = mock_http::start(vec![
+            text_reply("operation reviewed"),
+            text_reply("ordinary round"),
+        ])
+        .await;
+        let var = "OUTRIG_TEST_RESUME_HOST_DUTIES_KEY";
+        let cfg = config(addr, var, MODEL, "max-tokens = 4096");
+        let (events, _subscription) = watched(None).await;
+        let mut session = host_session(&cfg, Some("coding"), None, events)
+            .host_id(format!("resumed-duties-{operation}"))
+            .host_workspace(workspace.path())
+            .host_no_children()
+            .secrets(keyed(var))
+            .storage(std::sync::Arc::new(MemoryStorage::default()))
+            .resume(package.clone(), Reconciliation::default())
+            .start_on_host()
+            .await
+            .unwrap();
+        let notice = session.resumed().unwrap().notice;
+        assert!(
+            notice.len() > 4096,
+            "reset must exceed the retained opening cap"
+        );
+        session
+            .primary()
+            .history
+            .publish_retained("planner/lists", "planner", "current plan")
+            .unwrap();
+        match operation {
+            "prepare" => {
+                present(within(session.prepare(PrepareOptions::default())).await);
+            }
+            "save" => {
+                let saved = within(session.save(SaveOptions::default())).await;
+                assert!(saved.staged, "{saved:?}");
+            }
+            "sleep" => {
+                assert!(matches!(
+                    within(session.prepare_sleep(SaveOptions::default())).await,
+                    crate::harness::SleepPreparation::Committed { .. }
+                ));
+            }
+            "consult" => {
+                let assessed = within(session.assess(AssessOptions {
+                    consult: true,
+                    ..Default::default()
+                }))
+                .await;
+                assert!(!assessed.advice.is_empty());
+            }
+            _ => unreachable!(),
+        }
+        let calls = mock_http::drain(&mut requests);
+        assert_eq!(calls.len(), 1, "{operation}: no old Python is replayed");
+        let first = crate::agent::children_tests::opening(&calls[0]);
+        assert!(first.starts_with(&notice), "{operation}: {first}");
+        let duties = if operation == "consult" {
+            crate::harness::assessment::CONSULT_OPENING.to_string()
+        } else {
+            crate::harness::continuation::opening(
+                if operation == "sleep" {
+                    PreparationKind::Sleep
+                } else {
+                    PreparationKind::Save
+                },
+                &session.designated(),
+            )
+        };
+        assert!(first.contains(&duties), "{operation}: {first}");
+        if operation != "sleep" {
+            session
+                .user_channel()
+                .unwrap()
+                .send("fresh work")
+                .await
+                .unwrap();
+            within(session.round()).await.unwrap();
+            let calls = mock_http::drain(&mut requests);
+            assert_eq!(calls.len(), 1);
+            assert!(!crate::agent::children_tests::opening(&calls[0]).contains("new interpreter"));
+        }
+        within(session.shutdown(DEFAULT_DRAIN)).await;
+    }
+}
+
+#[tokio::test]
+async fn resumed_opening_that_cannot_fit_keeps_reset_for_a_later_real_round() {
+    use crate::harness::{Reconciliation, SaveOptions, Storage};
+    let workspace = tempfile::tempdir().unwrap();
+    let (session, _source_requests, _source_events) =
+        selected_session(vec![text_reply("original")], workspace.path()).await;
+    let storage = std::sync::Arc::new(MemoryStorage::default());
+    let session = session.with_storage(Some(storage.clone()));
+    let saved = within(session.save(SaveOptions::default())).await;
+    let package = storage
+        .read(saved.identity.as_deref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+    for rejected_by_provider in [false, true] {
+        let mut manifest = package.manifest().clone();
+        manifest.unsupported.push(if rejected_by_provider {
+            "reset ".repeat(2200)
+        } else {
+            "historical reset ".repeat(450)
+        });
+        let package =
+            crate::harness::Package::new(manifest, package.histories().clone(), Default::default());
+        let (addr, mut requests) = if rejected_by_provider {
+            mock_http::start_limited(vec![text_reply("finally read")]).await
+        } else {
+            mock_http::start(vec![text_reply("finally read")]).await
+        };
+        let var = "OUTRIG_TEST_RESUME_REQUIRED_OPENING_FIT";
+        let mut cfg = config(addr, var, MODEL, "max-tokens = 1024");
+        cfg.models.get_mut("sonnet").unwrap().context_window =
+            Some(if rejected_by_provider { 200_000 } else { 9000 });
+        let (events, _subscription) = watched(None).await;
+        let mut session = host_session(&cfg, Some("coding"), None, events)
+            .secrets(keyed(var))
+            .resume(package, Reconciliation::default())
+            .start_on_host()
+            .await
+            .unwrap();
+        session
+            .primary()
+            .history
+            .publish_retained("planner/lists", "planner", "state")
+            .unwrap();
+        session
+            .user_channel()
+            .unwrap()
+            .send("fresh message still needs announcement")
+            .await
+            .unwrap();
+        let result = within(
+            session
+                .primary()
+                .host_round(true, &"required duty ".repeat(1100)),
+        )
+        .await;
+        let error = match result {
+            Err(error) => error,
+            Ok(finished) => panic!(
+                "mandatory opening unexpectedly finished: {:?}",
+                finished.stopped
+            ),
+        };
+        assert!(
+            matches!(&error,AgentError::PromptTerminal(message) if message.contains("did not fit")),
+            "{error}"
+        );
+        let rejected = mock_http::drain(&mut requests);
+        if rejected_by_provider {
+            assert!(!rejected.is_empty());
+            assert!(
+                rejected
+                    .iter()
+                    .all(|request| request.body["messages"].to_string().len()
+                        > mock_http::LIMIT_BYTES),
+                "no request may omit duties to get accepted"
+            );
+        } else {
+            assert!(
+                rejected.is_empty(),
+                "locally unfit opening is never dispatched"
+            );
+        }
+        within(session.round()).await.unwrap();
+        let requests = mock_http::drain(&mut requests);
+        assert_eq!(requests.len(), 1);
+        let opening = crate::agent::children_tests::opening(&requests[0]);
+        assert!(
+            opening.contains("new interpreter") && opening.contains("1 message"),
+            "{opening}"
+        );
+        within(session.shutdown(DEFAULT_DRAIN)).await;
+    }
+}

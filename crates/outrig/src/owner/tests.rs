@@ -4226,3 +4226,70 @@ async fn surrogate_and_unprintable_storage_errors_reply_without_waiting_for_dead
     assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
     assert_eq!(ran.json()[0], "replied promptly");
 }
+
+#[tokio::test]
+async fn python_resume_arguments_are_checked_before_entry() {
+    let bed = Bed::new();
+    bed.write(
+        "resume-inputs.py",
+        r#"
+        import json, outrig
+        for kwargs, expected in [
+            ({'resume': 'not-a-checkpoint'}, TypeError),
+            ({'resume': {'session': 'old', 'sequence': 1}}, ValueError),
+            ({'reconciliation': {'facts': []}}, ValueError),
+        ]:
+            try: outrig.Session(**kwargs)
+            except expected: pass
+            else: raise AssertionError(kwargs)
+        print(json.dumps('checked'))
+    "#,
+    );
+    let program = bed
+        .start(
+            "resume-inputs.py",
+            bed.config("", false),
+            bed.sessions(),
+            |p| p,
+        )
+        .await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(ran.json(), [serde_json::json!("checked")]);
+}
+
+#[tokio::test]
+async fn python_resume_refuses_unknown_versions_and_missing_history() {
+    let bed = Bed::new();
+    bed.write(
+        "resume-invalid.py",
+        r#"
+        import asyncio, json, outrig
+        async def main():
+            for version in (999, 1):
+                package = {'manifest': {'version': version, 'identity': 'old-1', 'sequence': 0,
+                    'designation': {'paths': [], 'data': [], 'at': None},
+                    'files': [], 'unsupported': [], 'quiesced': [], 'uncontrolled': [],
+                    'obligations': {}, 'dispositions': [], 'uncertainty': []},
+                    'histories': {}, 'files': {}}
+                try:
+                    async with outrig.Session(resume=package):
+                        raise AssertionError('invalid continuation entered')
+                except RuntimeError as error:
+                    assert ('999' if version == 999 else 'history') in str(error), str(error)
+            print(json.dumps('refused'))
+        asyncio.run(main())
+    "#,
+    );
+    let program = bed
+        .start(
+            "resume-invalid.py",
+            bed.config("", false),
+            bed.sessions(),
+            |p| p,
+        )
+        .await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(ran.json(), [serde_json::json!("refused")]);
+}

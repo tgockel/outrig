@@ -19,7 +19,7 @@
 //! The backend is reached only from here: it is no binding, no global, nothing in the
 //! interpreter, and no agent can name it.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -27,6 +27,7 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -126,12 +127,13 @@ pub trait ChannelBackend: Send + Sync + 'static {
     /// Asked only when the holder's code asks with `resolve`.
     fn resolve_withdrawal(&self, query: Query) -> BackendFuture<'_, io::Result<WithdrawAnswer>>;
 
-    /// The channel's positions, as `positions` gives them: the last item its
-    /// holder's code consumed, the last whose consumption the backend
-    /// acknowledged, and those waiting unread, in order. Handed over at a cut,
-    /// so the backend knows which items to deliver again, by item id, once the
-    /// session resumes -- those unread, and those consumed and never
-    /// acknowledged -- and which it may discard.
+    /// The channel's prefix positions and sparse per-item receipts, as `positions`
+    /// gives them. Stable saved delivery IDs can arrive after newer ones, so a
+    /// consumed or acknowledged item beyond an unread gap does not advance a prefix.
+    /// Handed over at a cut so the backend knows which identities to deliver again
+    /// after resume -- those unread, and those consumed and never acknowledged --
+    /// and which it may discard. Sparse acknowledgement receipts are authoritative
+    /// even when they are beyond the acknowledged prefix.
     fn positions(&self, positions: Positions) -> BackendFuture<'_, io::Result<()>>;
 }
 
@@ -732,17 +734,6 @@ pub struct Consumed {
     pub reference: Option<String>,
 }
 
-impl Consumed {
-    /// The item it is of, as the registry lists it.
-    fn inbound(&self) -> InboundItem {
-        InboundItem {
-            item: self.item.clone(),
-            delivery: DeliveryId::Message(self.delivery),
-            reference: self.reference.clone(),
-        }
-    }
-}
-
 /// The notice that a request on a channel ended, or that an answer to one
 /// that had ended was refused, as its backend is given it.
 #[derive(Debug, Clone, PartialEq)]
@@ -974,6 +965,10 @@ pub enum SettleError {
     /// outbound one for [`Channel::settle`].
     #[error("the channel has no request {0} open that this ends")]
     Unknown(AgentRequestId),
+    /// The resumed holder has not installed its request handles yet. Nothing changed; retry
+    /// after the new holder is constructed and attached.
+    #[error("the restored request holder is not ready; retry after it attaches")]
+    NotReady,
     /// It had already ended, as this says: nothing changed.
     #[error("the request had already ended ({0:?}), and nothing changed")]
     Ended(RequestEnd),
@@ -1092,7 +1087,8 @@ impl Channel {
     /// is told too: [`SettleError::Rejected`]. A request that has ended
     /// already -- answered, cancelled, withdrawn, its holder released -- is
     /// left as it ended: [`SettleError::Ended`], and `channel.request.refused`
-    /// is recorded.
+    /// is recorded. A restored request whose new holder has not installed its handles
+    /// returns [`SettleError::NotReady`] without changing it; retry after the holder is ready.
     ///
     /// Call it inside the session's tokio runtime; the future answers once the
     /// request has ended.
@@ -1125,6 +1121,17 @@ impl Channel {
         self.table
             .call(&calls, || calls.backend.positions(positions))
             .await
+    }
+
+    /// Saved unread items still waiting for their backend to redeliver their payloads.
+    /// These do not occupy the local window and are not counted by `pending()`.
+    pub fn awaiting_redelivery(&self) -> Vec<InboundItem> {
+        self.table.with(|state| {
+            state
+                .find(&self.name)
+                .map(|chan| chan.awaiting())
+                .unwrap_or_default()
+        })
     }
 
     /// The agent holding the channel, as the interpreter's protocol names it --
@@ -1244,6 +1251,393 @@ impl State {
     }
 }
 
+/// Portable identities only: no payload, endpoint, token or suspended Python object.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ChannelSeed {
+    name: String,
+    kind: String,
+    #[serde(default)]
+    direction: Option<String>,
+    #[serde(default)]
+    consumed: Option<SeedItem>,
+    #[serde(default)]
+    acknowledged: Option<SeedItem>,
+    #[serde(default)]
+    unread: Vec<SeedItem>,
+    #[serde(default)]
+    unacknowledged: Vec<SeedItem>,
+    #[serde(default)]
+    acknowledged_items: Vec<SeedItem>,
+    #[serde(default)]
+    received: Vec<SeedReceived>,
+    #[serde(default)]
+    outstanding: Vec<SeedOutstanding>,
+    #[serde(default)]
+    released_results: Vec<ReleasedResult>,
+    #[serde(default)]
+    settled: Vec<SeedReceived>,
+    /// Newer owner-known item IDs absent from the save. Delivery IDs are fresh local
+    /// suppression receipts, not claims that their payloads were delivered in this interpreter.
+    #[serde(default)]
+    reconciled: Vec<SeedItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SeedItem {
+    item: String,
+    delivery: SeedDelivery,
+    #[serde(default)]
+    reference: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SeedDelivery {
+    kind: String,
+    id: u64,
+}
+
+impl SeedItem {
+    fn inbound(&self) -> InboundItem {
+        InboundItem {
+            item: self.item.clone(),
+            delivery: if self.delivery.kind == "message" {
+                DeliveryId::Message(MessageId::new(self.delivery.id))
+            } else {
+                DeliveryId::Request(AgentRequestId::new(self.delivery.id))
+            },
+            reference: self.reference.clone(),
+        }
+    }
+    fn from_item(item: &InboundItem) -> Self {
+        let (kind, id) = match item.delivery {
+            DeliveryId::Message(id) => ("message", id.get()),
+            DeliveryId::Request(id) => ("request", id.get()),
+        };
+        Self {
+            item: item.item.clone(),
+            reference: item.reference.clone(),
+            delivery: SeedDelivery {
+                kind: kind.into(),
+                id,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SeedReceived {
+    request: u64,
+    item: String,
+    #[serde(default)]
+    reference: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SeedOutstanding {
+    request: u64,
+    item: u64,
+    agent: String,
+    state: String,
+    #[serde(default)]
+    reference: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ReleasedResult {
+    request: u64,
+    item: u64,
+    agent: String,
+    outcome: String,
+    #[serde(default)]
+    reference: Option<String>,
+    disposition: ReleaseDisposition,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReleaseDisposition {
+    ReleasedUnobserved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestoredObservation {
+    Awaiting,
+    ObservedEarly,
+    Unread,
+    Observed,
+    Released,
+}
+
+struct RestoredResult {
+    item: u64,
+    /// Latest backend reference learned in this session, retained after terminal removal.
+    reference: Option<String>,
+    holder: Option<String>,
+    observation: RestoredObservation,
+}
+
+impl ChannelSeed {
+    fn from_channel(chan: &Chan) -> Self {
+        let snapshot = chan.snapshot();
+        let reconciled_items: HashSet<_> = chan
+            .restored
+            .iter()
+            .flat_map(|seed| &seed.reconciled)
+            .map(|item| item.item.as_str())
+            .collect();
+        let acknowledged_items = snapshot
+            .acknowledged_items
+            .iter()
+            .map(SeedItem::from_item)
+            .collect();
+        Self {
+            released_results: chan.released_results.values().cloned().collect(),
+            reconciled: chan
+                .restored
+                .as_ref()
+                .map(|s| s.reconciled.clone())
+                .unwrap_or_default(),
+            name: snapshot.name,
+            kind: snapshot.kind.to_string(),
+            direction: snapshot.kind.direction().map(|d| d.to_string()),
+            consumed: snapshot.consumed.as_ref().map(SeedItem::from_item),
+            acknowledged: snapshot.acknowledged.as_ref().map(SeedItem::from_item),
+            unread: snapshot
+                .unread
+                .iter()
+                .chain(&snapshot.awaiting_redelivery)
+                .map(SeedItem::from_item)
+                .collect(),
+            unacknowledged: snapshot
+                .unacknowledged
+                .iter()
+                .map(SeedItem::from_item)
+                .collect(),
+            acknowledged_items,
+            received: snapshot
+                .received
+                .iter()
+                .map(|r| SeedReceived {
+                    request: r.request.get(),
+                    item: r.item.clone(),
+                    reference: r.reference.clone(),
+                })
+                .collect(),
+            settled: chan
+                .items
+                .iter()
+                .filter_map(|(item, taken)| match taken {
+                    Taken::Queued(
+                        DeliveryId::Request(id),
+                        Position::Settled | Position::Acknowledged,
+                    ) if !reconciled_items.contains(item.as_str()) => Some(SeedReceived {
+                        request: id.get(),
+                        item: item.clone(),
+                        reference: chan.asked.get(&id.get()).and_then(|r| r.reference.clone()),
+                    }),
+                    _ => None,
+                })
+                .collect(),
+            outstanding: snapshot
+                .outstanding
+                .iter()
+                .map(|r| SeedOutstanding {
+                    request: r.request.get(),
+                    item: r.item.get(),
+                    agent: r.agent.clone(),
+                    reference: r.reference.clone(),
+                    state: match r.state {
+                        OutboundState::Waiting => "waiting",
+                        OutboundState::Sending
+                        | OutboundState::Uncertain(ChannelOperation::Send) => "uncertain_send",
+                        OutboundState::Withdrawing
+                        | OutboundState::Uncertain(ChannelOperation::Withdrawal) => {
+                            "uncertain_withdrawal"
+                        }
+                        OutboundState::Ending => "ending",
+                    }
+                    .into(),
+                })
+                .collect(),
+        }
+    }
+
+    fn highest_id(&self) -> u64 {
+        self.unread
+            .iter()
+            .chain(&self.unacknowledged)
+            .chain(&self.acknowledged_items)
+            .chain(&self.reconciled)
+            .chain(self.consumed.iter())
+            .chain(self.acknowledged.iter())
+            .map(|i| i.delivery.id)
+            .chain(self.received.iter().chain(&self.settled).map(|r| r.request))
+            .chain(self.outstanding.iter().flat_map(|r| [r.request, r.item]))
+            .chain(
+                self.released_results
+                    .iter()
+                    .flat_map(|r| [r.request, r.item]),
+            )
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn validate(&self, chan: &Chan) -> Result<(), String> {
+        let bad = |why: &str| format!("channel {:?} restore: {why}", self.name);
+        if self.kind != chan.definition.kind.to_string()
+            || self.direction != chan.definition.kind.direction().map(|d| d.to_string())
+        {
+            return Err(bad(
+                "the supplied channel has a different kind or direction",
+            ));
+        }
+        if self.name == super::QUESTION_CHANNEL && !self.outstanding.is_empty() {
+            return Err(bad(
+                "unresolved built-in questions need their original question contracts; this continuation format cannot restore them",
+            ));
+        }
+        if chan.restored.is_some() || !chan.items.is_empty() || !chan.outgoing.is_empty() {
+            return Err(bad("the channel registry is not fresh"));
+        }
+        if chan.definition.kind == ChannelKind::Request(Direction::Outbound)
+            && !self.unread.is_empty()
+        {
+            return Err(bad("an outbound channel has no unread inbound items"));
+        }
+        let expected = if chan.definition.kind == ChannelKind::Plain {
+            "message"
+        } else {
+            "request"
+        };
+        let mut items = std::collections::BTreeSet::new();
+        let mut ids = std::collections::BTreeSet::new();
+        for item in self
+            .unread
+            .iter()
+            .chain(&self.unacknowledged)
+            .chain(&self.acknowledged_items)
+            .chain(&self.reconciled)
+        {
+            if item.delivery.kind != expected
+                || item.delivery.id == 0
+                || item.delivery.id > i64::MAX as u64
+                || !items.insert(&item.item)
+                || !ids.insert(item.delivery.id)
+            {
+                return Err(bad("invalid or duplicate inbound item identity"));
+            }
+        }
+        if expected != "message"
+            && (!self.unacknowledged.is_empty() || !self.acknowledged_items.is_empty())
+        {
+            return Err(bad("only messages have unacknowledged consumption"));
+        }
+        let mut by_item = HashMap::new();
+        let mut by_delivery = HashMap::new();
+        for item in self
+            .unread
+            .iter()
+            .chain(&self.unacknowledged)
+            .chain(&self.acknowledged_items)
+            .chain(&self.reconciled)
+            .chain(self.consumed.iter())
+            .chain(self.acknowledged.iter())
+        {
+            if by_item
+                .insert(&item.item, item.delivery.id)
+                .is_some_and(|id| id != item.delivery.id)
+                || by_delivery
+                    .insert(item.delivery.id, &item.item)
+                    .is_some_and(|id| id != &item.item)
+            {
+                return Err(bad("watermarks and item identities disagree"));
+            }
+        }
+        for watermark in self.consumed.iter().chain(&self.acknowledged) {
+            if expected != "message"
+                || watermark.delivery.kind != "message"
+                || watermark.delivery.id == 0
+                || watermark.delivery.id > i64::MAX as u64
+            {
+                return Err(bad("invalid message watermark"));
+            }
+            if self
+                .unread
+                .iter()
+                .any(|i| i.item == watermark.item || i.delivery.id <= watermark.delivery.id)
+            {
+                return Err(bad("an unread item is at or before a consumed watermark"));
+            }
+        }
+        if self.acknowledged.as_ref().map(|i| i.delivery.id)
+            > self.consumed.as_ref().map(|i| i.delivery.id)
+        {
+            return Err(bad("acknowledged watermark is past consumed"));
+        }
+        // Acknowledged sparse identities may be beyond either prefix, but cannot
+        // overlap unread/unacknowledged state (checked above). Never infer their
+        // state by comparing their stable delivery IDs to the prefix.
+        if let Some(ack) = &self.acknowledged
+            && self
+                .unacknowledged
+                .iter()
+                .any(|item| item.delivery.id <= ack.delivery.id)
+        {
+            return Err(bad("unacknowledged identity is within acknowledged prefix"));
+        }
+        for r in self.received.iter().chain(&self.settled) {
+            if chan.definition.kind != ChannelKind::Request(Direction::Inbound)
+                || r.request == 0
+                || r.request > i64::MAX as u64
+                || !items.insert(&r.item)
+                || !ids.insert(r.request)
+            {
+                return Err(bad("invalid or duplicate received request identity"));
+            }
+        }
+        for r in &self.outstanding {
+            if chan.definition.kind != ChannelKind::Request(Direction::Outbound)
+                || r.request == 0
+                || r.request > i64::MAX as u64
+                || r.item == 0
+                || r.item > i64::MAX as u64
+                || !ids.insert(r.request)
+                || !matches!(
+                    r.state.as_str(),
+                    "waiting" | "uncertain_send" | "uncertain_withdrawal" | "ending"
+                )
+            {
+                return Err(bad("invalid or duplicate outstanding request identity"));
+            }
+        }
+        for result in &self.released_results {
+            if chan.definition.kind != ChannelKind::Request(Direction::Outbound)
+                || result.request == 0
+                || result.request > i64::MAX as u64
+                || result.item == 0
+                || result.item > i64::MAX as u64
+                || result.agent.is_empty()
+                || !ids.insert(result.request)
+                || !matches!(
+                    result.outcome.as_str(),
+                    "accepted"
+                        | "rejected"
+                        | "failed"
+                        | "cancelled"
+                        | "released"
+                        | "budget"
+                        | "limit"
+                        | "closed"
+                        | "terminated"
+                )
+            {
+                return Err(bad("invalid or duplicate released restored result"));
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Chan {
     definition: ChannelDefinition,
     /// The JSON Schema text of each typed direction, receiving and sending, as
@@ -1264,6 +1658,16 @@ struct Chan {
     items: HashMap<String, Taken>,
     /// Live in-progress push reservations, independent of retained acknowledged IDs.
     pushing: usize,
+    /// Saved unread identities, not payloads in the local window.
+    awaiting_redelivery: BTreeMap<String, InboundItem>,
+    /// Validated recovery descriptor passed to the fresh interpreter.
+    restored: Option<ChannelSeed>,
+    /// The fresh interpreter confirmed its restored request handles are installed.
+    restored_ready: bool,
+    /// Live restored-result observation authority; never inferred from notification counts.
+    restored_results: HashMap<u64, RestoredResult>,
+    /// Payload-free, durable dispositions for results discarded by releasing their holder.
+    released_results: BTreeMap<u64, ReleasedResult>,
     /// Each inbound request the channel took, by the request's id, until its
     /// backend has acknowledged how it ended: where it is, `items` says.
     asked: BTreeMap<u64, Asked>,
@@ -1276,11 +1680,16 @@ struct Chan {
     requests_after_close: Vec<ChannelRequestAtClose>,
     /// How many withdrawals its backend has not answered.
     withdrawing: usize,
-    /// The owner's id of each item not yet acknowledged, and the backend's
-    /// reference for it, by the id it was delivered under, in that order.
+    /// The owner's id and backend reference of each message, retained alongside
+    /// its sparse per-item receipt, by its stable delivery ID.
     deliveries: BTreeMap<MessageId, (String, Option<String>)>,
-    /// The last message its holder's code received, and the last whose
-    /// consumption its backend acknowledged: its two watermarks.
+    /// Stable-ID receipt indexes. Unread includes pending saved payloads and posts;
+    /// consumed and acknowledged contain only messages with delivery metadata.
+    /// These describe receipt order, not the interpreter's FIFO delivery window.
+    unread_messages: BTreeSet<MessageId>,
+    consumed_messages: BTreeSet<MessageId>,
+    acknowledged_messages: BTreeSet<MessageId>,
+    /// Contiguous stable-ID prefixes, independent of sparse per-item receipt state.
     consumed: Option<InboundItem>,
     acknowledged: Option<InboundItem>,
     /// Every item ever queued, and those unread.
@@ -1308,6 +1717,83 @@ struct Chan {
 }
 
 impl Chan {
+    /// Keep authoritative backend metadata independently of the live outgoing table. A
+    /// resolution can finish after local termination/release; its recovery reference still
+    /// belongs in the next checkpoint, including an already-recorded release disposition.
+    fn retain_restored_reference(&mut self, id: u64, reference: &Option<String>) {
+        if let Some(result) = self.restored_results.get_mut(&id) {
+            result.reference.clone_from(reference);
+            if let Some(released) = self.released_results.get_mut(&id) {
+                released.reference.clone_from(reference);
+            }
+        }
+    }
+
+    fn observe_restored(&mut self, agent: &str, id: u64) {
+        let Some(result) = self.restored_results.get_mut(&id) else {
+            return;
+        };
+        if self.holder.as_deref() != Some(agent) || result.holder.as_deref() != Some(agent) {
+            return;
+        }
+        result.observation = match result.observation {
+            RestoredObservation::Awaiting
+                if self.outgoing.get(&id).is_some_and(|out| out.agent == agent) =>
+            {
+                RestoredObservation::ObservedEarly
+            }
+            RestoredObservation::Unread => RestoredObservation::Observed,
+            other => other,
+        };
+        if matches!(
+            result.observation,
+            RestoredObservation::ObservedEarly | RestoredObservation::Observed
+        ) && let Some((_, unread)) = self.question_changes.get_mut(agent)
+        {
+            unread.remove(&id);
+        }
+    }
+
+    /// Releasing a holder disposes of its unread/awaiting local result, not its backend effect.
+    /// Call under cut admission and the registry lock, before clearing an unread blocker.
+    fn release_restored(&mut self, agent: &str, id: u64) {
+        let Some(result) = self.restored_results.get_mut(&id) else {
+            return;
+        };
+        if result.holder.as_deref() != Some(agent)
+            || result.observation == RestoredObservation::Released
+        {
+            return;
+        }
+        if matches!(
+            result.observation,
+            RestoredObservation::Awaiting | RestoredObservation::Unread
+        ) {
+            let outcome = self
+                .finished
+                .get(&id)
+                .map_or(RequestEnd::Released, |finished| finished.end);
+            self.released_results
+                .entry(id)
+                .or_insert_with(|| ReleasedResult {
+                    request: id,
+                    item: result.item,
+                    agent: agent.into(),
+                    outcome: serde_json::to_value(outcome)
+                        .expect("request end is JSON")
+                        .as_str()
+                        .expect("request end is text")
+                        .into(),
+                    reference: result.reference.clone(),
+                    disposition: ReleaseDisposition::ReleasedUnobserved,
+                });
+        }
+        result.observation = RestoredObservation::Released;
+        if let Some((_, unread)) = self.question_changes.get_mut(agent) {
+            unread.remove(&id);
+        }
+    }
+
     fn record_item(&mut self, item: String, taken: Taken) -> Option<Taken> {
         let previous = self.items.insert(item, taken);
         if previous == Some(Taken::Pushing) {
@@ -1418,25 +1904,56 @@ impl Chan {
         }
     }
 
-    /// Each message not yet acknowledged that is at `position`, in order: one
-    /// being pushed counts as unread, in the window once the interpreter says
-    /// so, perhaps already.
+    /// Change a message's indexed receipt state in O(log N), without walking
+    /// lifetime receipts. Saved unread IDs are indexed before payload redelivery.
+    fn index_message(&mut self, delivery: MessageId, position: Position) {
+        self.unread_messages.remove(&delivery);
+        self.consumed_messages.remove(&delivery);
+        self.acknowledged_messages.remove(&delivery);
+        match position {
+            Position::Unread => &mut self.unread_messages,
+            Position::Consumed => &mut self.consumed_messages,
+            Position::Acknowledged => &mut self.acknowledged_messages,
+            Position::Settled => unreachable!("messages do not settle"),
+        }
+        .insert(delivery);
+    }
+
+    fn forget_message(&mut self, delivery: MessageId, awaiting: bool) {
+        self.deliveries.remove(&delivery);
+        self.consumed_messages.remove(&delivery);
+        self.acknowledged_messages.remove(&delivery);
+        if !awaiting {
+            self.unread_messages.remove(&delivery);
+        }
+    }
+
+    fn message(&self, delivery: MessageId) -> Option<InboundItem> {
+        let (item, reference) = self.deliveries.get(&delivery)?;
+        Some(InboundItem {
+            item: item.clone(),
+            delivery: DeliveryId::Message(delivery),
+            // A legacy prefix can carry the reference omitted by its sparse
+            // receipt. Preserve it when materializing that acknowledged item.
+            reference: reference.clone().or_else(|| {
+                self.acknowledged
+                    .as_ref()
+                    .filter(|item| item.delivery == DeliveryId::Message(delivery))
+                    .and_then(|item| item.reference.clone())
+            }),
+        })
+    }
+
+    /// Each locally delivered message at `position`, in stable ID order.
+    /// Full receipt vectors are built only by snapshots and cuts, not receipts.
     fn messages_at(&self, position: Position) -> impl Iterator<Item = InboundItem> + '_ {
-        self.deliveries
-            .iter()
-            .filter(move |(_, (item, _))| {
-                let at = match self.items.get(item) {
-                    Some(Taken::Queued(_, at)) => Some(*at),
-                    Some(Taken::Pushing) => Some(Position::Unread),
-                    None => None,
-                };
-                at == Some(position)
-            })
-            .map(|(delivery, (item, reference))| InboundItem {
-                item: item.clone(),
-                delivery: DeliveryId::Message(*delivery),
-                reference: reference.clone(),
-            })
+        let ids = match position {
+            Position::Unread => &self.unread_messages,
+            Position::Consumed => &self.consumed_messages,
+            Position::Acknowledged => &self.acknowledged_messages,
+            Position::Settled => unreachable!("messages do not settle"),
+        };
+        ids.iter().filter_map(|id| self.message(*id))
     }
 
     /// Each item waiting unread in its window, in order. A channel carries
@@ -1452,13 +1969,68 @@ impl Chan {
             .collect()
     }
 
+    fn awaiting(&self) -> Vec<InboundItem> {
+        let mut items: Vec<_> = self.awaiting_redelivery.values().cloned().collect();
+        items.sort_by_key(|i| match i.delivery {
+            DeliveryId::Message(id) => id.get(),
+            DeliveryId::Request(id) => id.get(),
+        });
+        items
+    }
+
+    /// Retained sparse receipts, independent of the acknowledged prefix.
+    fn acknowledged_items(&self) -> Vec<InboundItem> {
+        self.messages_at(Position::Acknowledged).collect()
+    }
+
+    /// Greatest receipt strictly before a gap, or the greatest with no gap.
+    fn before(ids: &BTreeSet<MessageId>, gap: Option<MessageId>) -> Option<MessageId> {
+        match gap {
+            Some(gap) => ids.range(..gap).next_back().copied(),
+            None => ids.last().copied(),
+        }
+    }
+
+    /// Prefix positions describe stable-ID order, not the most recent receipt.
+    /// Pending saved payloads are gaps even before they enter the local queue.
+    /// A fixed number of ordered-index queries replaces rescanning lifetime
+    /// receipts: O(log N) work and at most two cloned records per transition.
+    fn advance_prefixes(&mut self) {
+        let unread = self.unread_messages.first().copied();
+        let unacknowledged = unread
+            .into_iter()
+            .chain(self.consumed_messages.first().copied())
+            .min();
+        let consumed = Self::before(&self.consumed_messages, unread)
+            .into_iter()
+            .chain(Self::before(&self.acknowledged_messages, unread))
+            .max();
+        let acknowledged = Self::before(&self.acknowledged_messages, unacknowledged);
+        // Retain legacy prefix-only descriptors even when no sparse receipt
+        // supplies that prefix. A newly known earlier gap still bounds it.
+        self.consumed = consumed
+            .and_then(|id| self.message(id))
+            .into_iter()
+            .chain(self.consumed.take())
+            .filter(|i| unread.is_none_or(|gap| i.delivery.message().unwrap() < gap))
+            .max_by_key(|i| i.delivery.message().unwrap());
+        self.acknowledged = acknowledged
+            .and_then(|id| self.message(id))
+            .into_iter()
+            .chain(self.acknowledged.take())
+            .filter(|i| unacknowledged.is_none_or(|gap| i.delivery.message().unwrap() < gap))
+            .max_by_key(|i| i.delivery.message().unwrap());
+    }
+
     /// Its positions, as its backend is handed them at a cut.
     fn positions(&self) -> Positions {
         Positions {
             channel: self.definition.name.clone(),
             consumed: self.consumed.clone(),
             acknowledged: self.acknowledged.clone(),
-            unread: self.unread(),
+            unread: self.unread().into_iter().chain(self.awaiting()).collect(),
+            unacknowledged: self.messages_at(Position::Consumed).collect(),
+            acknowledged_items: self.acknowledged_items(),
         }
     }
 
@@ -1478,7 +2050,9 @@ impl Chan {
             reference: definition.reference.clone(),
             closed: self.closed.clone(),
             unread: self.unread(),
+            awaiting_redelivery: self.awaiting(),
             unacknowledged: self.messages_at(Position::Consumed).collect(),
+            acknowledged_items: self.acknowledged_items(),
             consumed: self.consumed.clone(),
             acknowledged: self.acknowledged.clone(),
             received: self
@@ -1619,11 +2193,19 @@ impl Chan {
             self.settle_doubt(query.item, resolution);
             return None;
         };
-        let outgoing = self.outgoing.get_mut(&request.get())?;
-        match (outgoing.state, resolution) {
-            (Out::Uncertain, Resolution::Accepted { reference }) => {
-                outgoing.state = Out::Waiting;
+        let id = request.get();
+        // An accepted send resolution can race withdrawal or a terminal result. Its backend
+        // reference remains authoritative even when that race forbids another state transition.
+        if let Resolution::Accepted { reference } = resolution {
+            if let Some(outgoing) = self.outgoing.get_mut(&id) {
                 outgoing.reference.clone_from(reference);
+            }
+            self.retain_restored_reference(id, reference);
+        }
+        let outgoing = self.outgoing.get_mut(&id)?;
+        match (outgoing.state, resolution) {
+            (Out::Uncertain, Resolution::Accepted { .. }) => {
+                outgoing.state = Out::Waiting;
                 Some(("channel.requested", json!({"state": "waiting"})))
             }
             (Out::Uncertain, Resolution::NotAccepted { reason }) => {
@@ -1752,6 +2334,9 @@ impl Chan {
         sent: (MessageId, Option<String>),
     ) -> (Sent, Option<Giving>) {
         let taken = matches!(wire, "accepted" | "uncertain");
+        if taken {
+            self.retain_restored_reference(id, &sent.1);
+        }
         if let Some(outgoing) = self.outgoing.get_mut(&id) {
             if !taken {
                 return (Sent::Told, None);
@@ -1979,6 +2564,571 @@ enum Push {
 }
 
 impl Channels {
+    /// Seed portable registry identities before declaration or any holder's first round.
+    /// Descriptors for names not supplied again are omitted; the resume notice lists those names.
+    pub(crate) fn restore(&self, descriptors: &[Value]) -> Result<(), String> {
+        let mut seeds: Vec<ChannelSeed> = descriptors
+            .iter()
+            .map(|value| {
+                serde_json::from_value(value.clone())
+                    .map_err(|e| format!("external channel descriptor: {e}"))
+            })
+            .collect::<Result<_, _>>()?;
+        let high = self.0.with(|state| {
+            for seed in &mut seeds {
+                if seed.kind == "reconciled" {
+                    if seed.consumed.is_some()
+                        || seed.acknowledged.is_some()
+                        || !seed.unread.is_empty()
+                        || !seed.unacknowledged.is_empty()
+                        || !seed.acknowledged_items.is_empty()
+                        || !seed.received.is_empty()
+                        || !seed.outstanding.is_empty()
+                        || !seed.released_results.is_empty()
+                        || !seed.settled.is_empty()
+                    {
+                        return Err(format!(
+                            "channel {:?}: reconciliation-only descriptor contains saved positions",
+                            seed.name
+                        ));
+                    }
+                    if let Some(chan) = state.find(&seed.name) {
+                        seed.kind = chan.definition.kind.to_string();
+                        seed.direction = chan.definition.kind.direction().map(|d| d.to_string());
+                    }
+                }
+            }
+            let mut names = std::collections::BTreeSet::new();
+            for seed in &seeds {
+                if !names.insert(&seed.name) {
+                    return Err(format!("duplicate channel descriptor {:?}", seed.name));
+                }
+                if let Some(chan) = state.find(&seed.name) {
+                    seed.validate(chan)?;
+                }
+            }
+            let mut request_ids = std::collections::BTreeSet::new();
+            for seed in &seeds {
+                for id in seed
+                    .unread
+                    .iter()
+                    .filter(|i| i.delivery.kind == "request")
+                    .map(|i| i.delivery.id)
+                    .chain(seed.received.iter().chain(&seed.settled).map(|r| r.request))
+                    .chain(seed.outstanding.iter().map(|r| r.request))
+                    .chain(seed.released_results.iter().map(|r| r.request))
+                    .chain(
+                        seed.reconciled
+                            .iter()
+                            .filter(|i| i.delivery.kind == "request")
+                            .map(|i| i.delivery.id),
+                    )
+                {
+                    if !request_ids.insert(id) {
+                        return Err(format!("duplicate restored request id {id}"));
+                    }
+                }
+            }
+            let mut high = 0;
+            for seed in seeds {
+                let Some(chan) = state.find_mut(&seed.name) else {
+                    continue;
+                };
+                // Explicit sparse acknowledgements override a consumed prefix
+                // entry for the same identity. Classify each record once.
+                let acknowledged: HashSet<_> = seed
+                    .acknowledged_items
+                    .iter()
+                    .map(|item| item.item.as_str())
+                    .collect();
+                for item in seed
+                    .consumed
+                    .iter()
+                    .chain(&seed.acknowledged)
+                    .chain(&seed.unacknowledged)
+                    .chain(&seed.acknowledged_items)
+                {
+                    let item = item.inbound();
+                    let position = if acknowledged.contains(item.item.as_str())
+                        || seed.acknowledged.as_ref().is_some_and(|a| {
+                            a.delivery.id >= item.delivery.message().unwrap().get()
+                        }) {
+                        Position::Acknowledged
+                    } else {
+                        Position::Consumed
+                    };
+                    high = high.max(item.delivery.message().unwrap().get());
+                    chan.record_item(item.item.clone(), Taken::Queued(item.delivery, position));
+                    chan.deliveries.insert(
+                        item.delivery.message().unwrap(),
+                        (item.item, item.reference),
+                    );
+                    chan.index_message(item.delivery.message().unwrap(), position);
+                }
+                chan.consumed = seed.consumed.as_ref().map(SeedItem::inbound);
+                chan.acknowledged = seed.acknowledged.as_ref().map(SeedItem::inbound);
+                for item in &seed.unread {
+                    high = high.max(item.delivery.id);
+                    if let Some(id) = item.inbound().delivery.message() {
+                        chan.index_message(id, Position::Unread);
+                    }
+                    chan.awaiting_redelivery
+                        .insert(item.item.clone(), item.inbound());
+                }
+                for request in &seed.received {
+                    high = high.max(request.request);
+                    chan.place(
+                        request.request,
+                        &request.item,
+                        request.reference.clone(),
+                        Position::Consumed,
+                    );
+                }
+                for request in &seed.settled {
+                    high = high.max(request.request);
+                    chan.record_item(
+                        request.item.clone(),
+                        Taken::Queued(
+                            DeliveryId::Request(AgentRequestId::new(request.request)),
+                            Position::Settled,
+                        ),
+                    );
+                    chan.finished.insert(
+                        request.request,
+                        Finished {
+                            end: RequestEnd::Accepted,
+                            agent: None,
+                            settle: None,
+                            problems: Vec::new(),
+                            owed: None,
+                        },
+                    );
+                }
+                for result in &seed.released_results {
+                    high = high.max(result.request).max(result.item);
+                    chan.finished.insert(
+                        result.request,
+                        Finished {
+                            end: RequestEnd::named(&result.outcome),
+                            agent: None,
+                            settle: None,
+                            problems: Vec::new(),
+                            owed: None,
+                        },
+                    );
+                    chan.released_results.insert(result.request, result.clone());
+                }
+                for request in &seed.outstanding {
+                    high = high.max(request.request).max(request.item);
+                    chan.restored_results.insert(
+                        request.request,
+                        RestoredResult {
+                            item: request.item,
+                            reference: request.reference.clone(),
+                            holder: None,
+                            observation: RestoredObservation::Awaiting,
+                        },
+                    );
+                    chan.outgoing.insert(
+                        request.request,
+                        Outgoing {
+                            question: None,
+                            agent: request.agent.clone(),
+                            item: MessageId::new(request.item),
+                            reference: request.reference.clone(),
+                            state: match request.state.as_str() {
+                                "waiting" => Out::Waiting,
+                                "uncertain_withdrawal" => Out::Doubtful,
+                                _ => Out::Uncertain,
+                            },
+                        },
+                    );
+                }
+                for item in &seed.reconciled {
+                    high = high.max(item.delivery.id);
+                    let position = if item.delivery.kind == "message" {
+                        Position::Consumed
+                    } else {
+                        Position::Settled
+                    };
+                    chan.record_item(
+                        item.item.clone(),
+                        Taken::Queued(item.inbound().delivery, position),
+                    );
+                    if position == Position::Settled {
+                        chan.finished.insert(
+                            item.delivery.id,
+                            Finished {
+                                end: RequestEnd::Accepted,
+                                agent: None,
+                                settle: None,
+                                problems: Vec::new(),
+                                owed: None,
+                            },
+                        );
+                    }
+                }
+                chan.restored = Some(seed);
+            }
+            Ok(high)
+        })?;
+        self.0.interpreter.reserve_ids_through(high);
+        Ok(())
+    }
+
+    /// Apply authoritative newer channel positions without posting messages or sending requests.
+    pub(crate) fn reconcile_positions(
+        descriptors: &mut Vec<Value>,
+        facts: &[super::ReconciliationFact],
+    ) -> Result<(), String> {
+        // Keep the original slots, including malformed duplicates, rather than
+        // collecting records into identity-keyed maps that would discard them.
+        // Each alias visits a slot at most once; removing a record never shifts
+        // the remaining records or changes their serialized order.
+        struct Slots<T> {
+            values: Vec<Option<T>>,
+            aliases: HashMap<String, VecDeque<usize>>,
+        }
+        impl<T> Slots<T> {
+            fn new(values: Vec<T>, keys: impl Fn(&T) -> Vec<String>) -> Self {
+                let mut aliases: HashMap<String, VecDeque<usize>> = HashMap::new();
+                for (index, value) in values.iter().enumerate() {
+                    for key in keys(value) {
+                        aliases.entry(key).or_default().push_back(index);
+                    }
+                }
+                Self {
+                    values: values.into_iter().map(Some).collect(),
+                    aliases,
+                }
+            }
+
+            fn first(&mut self, key: &str) -> Option<T> {
+                let indices = self.aliases.get_mut(key)?;
+                while let Some(index) = indices.pop_front() {
+                    if let Some(value) = self.values[index].take() {
+                        return Some(value);
+                    }
+                }
+                None
+            }
+
+            fn matching(&mut self, key: &str) -> impl Iterator<Item = T> + '_ {
+                self.aliases
+                    .remove(key)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(move |index| self.values[index].take())
+            }
+
+            fn finish(self) -> Vec<T> {
+                self.values.into_iter().flatten().collect()
+            }
+        }
+
+        fn request_keys(id: u64, item: &str) -> Vec<String> {
+            let mut keys = vec![id.to_string()];
+            if keys[0] != item {
+                keys.push(item.to_string());
+            }
+            keys
+        }
+
+        struct IndexedSeed {
+            seed: ChannelSeed,
+            unread: Slots<SeedItem>,
+            received: Slots<SeedReceived>,
+            outstanding: Slots<SeedOutstanding>,
+            unread_ids: BTreeMap<u64, usize>,
+            known_messages: HashSet<String>,
+            settled: HashSet<String>,
+            reconciled: HashSet<String>,
+            released: HashSet<String>,
+        }
+        impl IndexedSeed {
+            fn new(mut seed: ChannelSeed) -> Self {
+                let mut unread_ids = BTreeMap::new();
+                for item in &seed.unread {
+                    *unread_ids.entry(item.delivery.id).or_default() += 1;
+                }
+                let known_messages = seed
+                    .unacknowledged
+                    .iter()
+                    .chain(&seed.acknowledged_items)
+                    .chain(&seed.reconciled)
+                    .chain(seed.acknowledged.iter())
+                    .map(|item| item.item.clone())
+                    .collect();
+                let settled = seed
+                    .settled
+                    .iter()
+                    .flat_map(|r| request_keys(r.request, &r.item))
+                    .collect();
+                let reconciled = seed.reconciled.iter().map(|i| i.item.clone()).collect();
+                let released = seed
+                    .released_results
+                    .iter()
+                    .map(|r| r.request.to_string())
+                    .collect();
+                let unread = Slots::new(std::mem::take(&mut seed.unread), |item| {
+                    let mut keys = vec![format!("item:{}", item.item)];
+                    if item.delivery.kind == "request" {
+                        keys.extend(
+                            request_keys(item.delivery.id, &item.item)
+                                .into_iter()
+                                .map(|key| format!("request:{key}")),
+                        );
+                    }
+                    keys
+                });
+                let received = Slots::new(std::mem::take(&mut seed.received), |r| {
+                    request_keys(r.request, &r.item)
+                });
+                let outstanding = Slots::new(std::mem::take(&mut seed.outstanding), |r| {
+                    vec![r.request.to_string()]
+                });
+                Self {
+                    seed,
+                    unread,
+                    received,
+                    outstanding,
+                    unread_ids,
+                    known_messages,
+                    settled,
+                    reconciled,
+                    released,
+                }
+            }
+
+            fn finish(mut self) -> ChannelSeed {
+                self.seed.unread = self.unread.finish();
+                self.seed.received = self.received.finish();
+                self.seed.outstanding = self.outstanding.finish();
+                self.seed
+            }
+        }
+
+        fn remove_gap(ids: &mut BTreeMap<u64, usize>, id: u64) {
+            let count = ids
+                .get_mut(&id)
+                .expect("every unread slot has an indexed ID");
+            *count -= 1;
+            if *count == 0 {
+                ids.remove(&id);
+            }
+        }
+
+        let seeds: Vec<ChannelSeed> = descriptors
+            .iter()
+            .map(|value| {
+                serde_json::from_value(value.clone())
+                    .map_err(|e| format!("external channel descriptor: {e}"))
+            })
+            .collect::<Result<_, _>>()?;
+        // Facts may remove outstanding records entirely. Reject duplicate
+        // identities before that removal can hide malformed saved state from
+        // restore's validator. Prefix aliases are intentionally not primary
+        // records: consumed/acknowledged may repeat a sparse receipt.
+        let mut names = HashSet::new();
+        let mut requests = HashSet::new();
+        for seed in &seeds {
+            if !names.insert(&seed.name) {
+                return Err(format!("duplicate channel descriptor {:?}", seed.name));
+            }
+            let duplicate =
+                || format!("channel {:?}: duplicate reconciliation identity", seed.name);
+            let mut items = HashSet::new();
+            let mut ids = HashSet::new();
+            for item in seed
+                .unread
+                .iter()
+                .chain(&seed.unacknowledged)
+                .chain(&seed.acknowledged_items)
+                .chain(&seed.reconciled)
+            {
+                // Prefix slots may alias a sparse receipt, but may not rename or renumber
+                // it. Check these two anchors before facts can replace a prefix and hide a
+                // malformed identity. This adds constant work per receipt, not a history scan.
+                for prefix in seed.consumed.iter().chain(seed.acknowledged.iter()) {
+                    if (prefix.item == item.item || prefix.delivery.id == item.delivery.id)
+                        && (prefix.item != item.item
+                            || prefix.delivery.id != item.delivery.id
+                            || prefix.delivery.kind != item.delivery.kind)
+                    {
+                        return Err(format!(
+                            "channel {:?}: inconsistent prefix receipt identity",
+                            seed.name
+                        ));
+                    }
+                }
+                if !items.insert(item.item.as_str())
+                    || !ids.insert(item.delivery.id)
+                    || (item.delivery.kind == "request" && !requests.insert(item.delivery.id))
+                {
+                    return Err(duplicate());
+                }
+            }
+            for r in seed.received.iter().chain(&seed.settled) {
+                if !items.insert(r.item.as_str())
+                    || !ids.insert(r.request)
+                    || !requests.insert(r.request)
+                {
+                    return Err(duplicate());
+                }
+            }
+            for id in seed
+                .outstanding
+                .iter()
+                .map(|r| r.request)
+                .chain(seed.released_results.iter().map(|r| r.request))
+            {
+                if !ids.insert(id) || !requests.insert(id) {
+                    return Err(duplicate());
+                }
+            }
+        }
+        let mut high = seeds.iter().map(ChannelSeed::highest_id).max().unwrap_or(0);
+        for fact in facts {
+            if let super::ReconciledFact::RequestAnswered { request_id, .. } = &fact.fact
+                && let Ok(id) = request_id.parse::<u64>()
+                && id <= i64::MAX as u64
+            {
+                high = high.max(id);
+            }
+        }
+        // The checkpoint has no delivery identity for a newer item. Give its suppression
+        // receipt a fresh local identity, never a payload, queue entry, or saved watermark.
+        let mut tombstone = |item: &str, kind: &str| -> Result<SeedItem, String> {
+            high = high
+                .checked_add(1)
+                .filter(|id| *id <= i64::MAX as u64)
+                .ok_or("reconciled channel identities exceed the supported range")?;
+            Ok(SeedItem {
+                item: item.into(),
+                delivery: SeedDelivery {
+                    kind: kind.into(),
+                    id: high,
+                },
+                reference: None,
+            })
+        };
+        let mut channels = HashMap::new();
+        let mut seeds: Vec<_> = seeds
+            .into_iter()
+            .enumerate()
+            .map(|(index, seed)| {
+                channels.insert(seed.name.clone(), index);
+                IndexedSeed::new(seed)
+            })
+            .collect();
+        for fact in facts {
+            let channel = match &fact.fact {
+                super::ReconciledFact::MessageConsumed { channel, .. }
+                | super::ReconciledFact::RequestAnswered { channel, .. } => channel,
+                _ => continue,
+            };
+            let index = *channels.entry(channel.clone()).or_insert_with(|| {
+                seeds.push(IndexedSeed::new(
+                    serde_json::from_value(json!({"name":channel, "kind":"reconciled"}))
+                        .expect("empty reconciliation descriptor"),
+                ));
+                seeds.len() - 1
+            });
+            let indexed = &mut seeds[index];
+            match &fact.fact {
+                super::ReconciledFact::MessageConsumed { item_id, .. } => {
+                    if let Some(item) = indexed.unread.first(&format!("item:{item_id}")) {
+                        if item.delivery.kind != "message" {
+                            return Err(format!(
+                                "channel {channel:?}: a message-consumed fact names a request"
+                            ));
+                        }
+                        remove_gap(&mut indexed.unread_ids, item.delivery.id);
+                        // Advance only when this fact skips no remaining unread identity.
+                        let advances = indexed
+                            .unread_ids
+                            .first_key_value()
+                            .is_none_or(|(id, _)| *id > item.delivery.id)
+                            && indexed
+                                .seed
+                                .consumed
+                                .as_ref()
+                                .is_none_or(|i| i.delivery.id < item.delivery.id);
+                        let previous = if advances {
+                            indexed.seed.consumed.replace(item.clone())
+                        } else {
+                            None
+                        };
+                        if let Some(previous) = previous
+                            && !indexed.known_messages.contains(&previous.item)
+                        {
+                            // A legacy receipt may exist only in the prefix slot being replaced.
+                            indexed.known_messages.insert(previous.item.clone());
+                            indexed.seed.unacknowledged.push(previous);
+                        }
+                        indexed.known_messages.insert(item.item.clone());
+                        indexed.seed.unacknowledged.push(item);
+                    } else if !indexed.known_messages.contains(item_id)
+                        && indexed
+                            .seed
+                            .consumed
+                            .as_ref()
+                            .is_none_or(|i| i.item != *item_id)
+                    {
+                        indexed.seed.reconciled.push(tombstone(item_id, "message")?);
+                        indexed.reconciled.insert(item_id.clone());
+                        indexed.known_messages.insert(item_id.clone());
+                    }
+                }
+                super::ReconciledFact::RequestAnswered { request_id, .. } => {
+                    // Removing matching slots is linear only in records removed,
+                    // not in all historical receipts for every inherited fact.
+                    for _ in indexed.outstanding.matching(request_id) {}
+                    for r in indexed.received.matching(request_id) {
+                        indexed.settled.extend(request_keys(r.request, &r.item));
+                        indexed.seed.settled.push(r);
+                    }
+                    for item in indexed.unread.matching(&format!("request:{request_id}")) {
+                        remove_gap(&mut indexed.unread_ids, item.delivery.id);
+                        indexed
+                            .settled
+                            .extend(request_keys(item.delivery.id, &item.item));
+                        indexed.seed.settled.push(SeedReceived {
+                            request: item.delivery.id,
+                            item: item.item,
+                            reference: item.reference,
+                        });
+                    }
+                    if !indexed.settled.contains(request_id)
+                        && !indexed.reconciled.contains(request_id)
+                        && !indexed.released.contains(request_id)
+                    {
+                        indexed
+                            .seed
+                            .reconciled
+                            .push(tombstone(request_id, "request")?);
+                        indexed.reconciled.insert(request_id.clone());
+                        indexed.known_messages.insert(request_id.clone());
+                    }
+                }
+                _ => unreachable!("only channel facts reach this match"),
+            }
+        }
+        *descriptors = seeds.into_iter().map(|s| json!(s.finish())).collect();
+        Ok(())
+    }
+
+    /// Registry descriptors captured at a continuation cut, with no live authority or payloads.
+    pub(crate) fn restore_descriptors(&self) -> Vec<Value> {
+        self.0.with(|state| {
+            state
+                .channels
+                .iter()
+                .map(|chan| json!(ChannelSeed::from_channel(chan)))
+                .collect()
+        })
+    }
+
     pub(crate) fn question_id(&self, request: u64) -> String {
         self.0.question_ids.get(request)
     }
@@ -2010,12 +3160,20 @@ impl Channels {
                 closed: None,
                 items: HashMap::new(),
                 pushing: 0,
+                awaiting_redelivery: BTreeMap::new(),
+                restored: None,
+                restored_ready: false,
+                restored_results: HashMap::new(),
+                released_results: BTreeMap::new(),
                 asked: BTreeMap::new(),
                 outgoing: BTreeMap::new(),
                 finished: HashMap::new(),
                 requests_after_close: Vec::new(),
                 withdrawing: 0,
                 deliveries: BTreeMap::new(),
+                unread_messages: BTreeSet::new(),
+                consumed_messages: BTreeSet::new(),
+                acknowledged_messages: BTreeSet::new(),
                 consumed: None,
                 acknowledged: None,
                 delivered: 0,
@@ -2073,7 +3231,13 @@ impl Channels {
             let entries: Vec<Value> = state
                 .channels
                 .iter()
-                .map(|chan| chan.definition.entry())
+                .map(|chan| {
+                    let mut entry = chan.definition.entry();
+                    if let Some(seed) = &chan.restored {
+                        entry["restored"] = json!(seed);
+                    }
+                    entry
+                })
                 .collect();
             let initial: Vec<(String, Inbound)> = state
                 .channels
@@ -2184,25 +3348,36 @@ impl Channels {
                         pending: chan.unread,
                         delivered: chan.delivered,
                         requests: false,
+                        restored: Vec::new(),
+                        restored_omitted: 0,
                     },
                 )
             })
             .collect();
-        if let Some((delivered, unread)) = self
-            .0
-            .state
-            .borrow()
-            .find(super::QUESTION_CHANNEL)
-            .and_then(|c| c.question_changes.get(agent))
-        {
-            counts.insert(
-                super::QUESTION_CHANNEL.into(),
-                Counts {
-                    pending: unread.len(),
-                    delivered: *delivered,
-                    requests: false,
-                },
-            );
+        for chan in &self.0.state.borrow().channels {
+            if let Some((delivered, unread)) = chan.question_changes.get(agent) {
+                let restored: Vec<_> = unread
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        chan.restored
+                            .as_ref()
+                            .is_some_and(|seed| seed.outstanding.iter().any(|r| r.request == *id))
+                    })
+                    .collect();
+                let restored_omitted = restored.len().saturating_sub(8);
+                let restored = restored.into_iter().take(8).collect();
+                counts.insert(
+                    chan.definition.name.clone(),
+                    Counts {
+                        pending: unread.len(),
+                        delivered: *delivered,
+                        requests: false,
+                        restored,
+                        restored_omitted,
+                    },
+                );
+            }
         }
         counts
     }
@@ -2265,6 +3440,12 @@ impl Channels {
             .channels
             .iter()
             .filter_map(|channel| {
+                if let Some((&id, _)) = channel.restored_results.iter()
+                    .find(|(_, result)|result.observation == RestoredObservation::Unread) {
+                    return Some(format!(
+                        "external channel {} restored request {id} has an unobserved result; read runtime.continuation.restored[\"{id}\"] before saving",
+                        channel.definition.name));
+                }
                 let open = channel.withdrawing != 0
                     || channel.resolving != 0
                     || channel.pushing != 0
@@ -2450,6 +3631,16 @@ impl Table {
         let agent = line["agent"].as_str().unwrap_or_default().to_string();
         match kind.as_str() {
             "channel.attached" => self.attached(&agent, &channel),
+            "channel.ready" => {
+                let _admission = self.lifecycle.cut_admission();
+                self.with(|state| {
+                    if let Some(chan) = state.find_mut(&channel)
+                        && chan.holder.as_deref() == Some(&agent)
+                    {
+                        chan.restored_ready = true;
+                    }
+                });
+            }
             "channel.detached" => self.detached(&agent, &channel),
             "channel.consumed" => match line["delivery"].as_u64() {
                 Some(delivery) => self.consumed(&agent, &channel, MessageId::new(delivery)),
@@ -2479,13 +3670,18 @@ impl Table {
                 Some(id) => self.withdraw(&channel, id),
                 None => tracing::warn!("ignored a withdrawal naming no request: {line}"),
             },
-            "channel.observed" if channel == super::QUESTION_CHANNEL => {
+            "channel.observed" => {
+                let _admission = self.lifecycle.cut_admission();
                 self.with(|state| {
-                    if let Some((_, unread)) = state
-                        .find_mut(&channel)
-                        .and_then(|c| c.question_changes.get_mut(&agent))
-                        && let Some(id) = line["request"].as_u64()
-                    {
+                    let Some(chan) = state.find_mut(&channel) else {
+                        return;
+                    };
+                    let Some(id) = line["request"].as_u64() else {
+                        return;
+                    };
+                    if chan.restored_results.contains_key(&id) {
+                        chan.observe_restored(&agent, id);
+                    } else if let Some((_, unread)) = chan.question_changes.get_mut(&agent) {
                         unread.remove(&id);
                     }
                 });
@@ -2502,13 +3698,69 @@ impl Table {
         }
     }
 
-    fn attached(&self, agent: &str, channel: &str) {
+    fn attached(self: &Arc<Self>, agent: &str, channel: &str) {
+        let _admission = self.lifecycle.cut_admission();
+        // Unclaim and the next claim run on different kernel threads. If the new attachment
+        // reaches the host before the old detachment, retire the predecessor's restored
+        // observation authority here rather than transferring its abandoned work implicitly.
+        let superseded = self.with(|state| {
+            let Some(chan) = state.find_mut(channel) else {
+                return Vec::new();
+            };
+            if channel == super::QUESTION_CHANNEL {
+                return Vec::new();
+            }
+            let old: Vec<_> = chan
+                .restored_results
+                .iter()
+                .filter_map(|(&id, result)| {
+                    let holder = result.holder.as_ref()?;
+                    (holder != agent && result.observation != RestoredObservation::Released)
+                        .then(|| (id, holder.clone()))
+                })
+                .collect();
+            let waiting: Vec<_> = old
+                .iter()
+                .filter(|(id, _)| chan.outgoing.contains_key(id))
+                .cloned()
+                .collect();
+            for (id, holder) in old {
+                chan.release_restored(&holder, id);
+            }
+            waiting
+        });
+        for (id, holder) in superseded {
+            self.outbound_ended_guarded(
+                &holder,
+                channel,
+                id,
+                &json!({"outcome":"released",
+                "message":"the restored request's prior holder was replaced"}),
+            );
+        }
         let found = self.with(|state| {
             let chan = state.find_mut(channel)?;
+            if chan.restored_results.values().any(|result| {
+                result.holder.as_deref() == Some(agent)
+                    && result.observation == RestoredObservation::Released
+            }) {
+                return None; // a late attachment cannot revive a released holder
+            }
             if channel == super::QUESTION_CHANNEL {
                 chan.question_holders.insert(agent.to_string());
             } else {
                 chan.holder = Some(agent.to_string());
+                chan.restored_ready = false;
+                if let Some(seed) = &chan.restored {
+                    for request in &seed.outstanding {
+                        if let Some(out) = chan.outgoing.get_mut(&request.request) {
+                            out.agent = agent.to_string();
+                            if let Some(result) = chan.restored_results.get_mut(&request.request) {
+                                result.holder = Some(agent.to_string());
+                            }
+                        }
+                    }
+                }
             }
             let definition = &chan.definition;
             Some(Payload::ChannelAttached {
@@ -2530,21 +3782,48 @@ impl Table {
         }
     }
 
-    fn detached(&self, agent: &str, channel: &str) {
-        self.changing(|state| match state.find_mut(channel) {
+    fn detached(self: &Arc<Self>, agent: &str, channel: &str) {
+        let _admission = self.lifecycle.cut_admission();
+        let waiting = self.changing(|state| match state.find_mut(channel) {
             Some(chan)
                 if chan.holder.as_deref() == Some(agent)
                     || chan.question_holders.contains(agent) =>
             {
+                let owned: Vec<_> = chan
+                    .restored_results
+                    .iter()
+                    .filter(|(_, result)| result.holder.as_deref() == Some(agent))
+                    .map(|(&id, _)| id)
+                    .collect();
+                let waiting: Vec<_> = owned
+                    .iter()
+                    .copied()
+                    .filter(|id| chan.outgoing.contains_key(id))
+                    .collect();
+                for id in owned {
+                    chan.release_restored(agent, id);
+                }
                 chan.question_holders.remove(agent);
                 chan.holder = None;
+                chan.restored_ready = false;
                 for flight in chan.flights.values().filter(|flight| flight.agent == agent) {
                     flight.unsent.cancel();
                 }
-                ((), true)
+                (waiting, true)
             }
-            _ => ((), false),
+            _ => (Vec::new(), false),
         });
+        // A release normally tells its terminal ends first. If detachment wins the race,
+        // finalize locally now; a late end is idempotent and cannot resurrect unread state.
+        for id in waiting {
+            self.outbound_ended_guarded(
+                agent,
+                channel,
+                id,
+                &json!({"outcome":"released",
+                "message":"the restored request's holder was released"}),
+            );
+        }
     }
 
     /// Begin pushing `item` on `name`.
@@ -2639,6 +3918,12 @@ impl Table {
                 body.len()
             )]));
         }
+        let saved = self.with(|state| {
+            state
+                .find(name)
+                .and_then(|chan| chan.awaiting_redelivery.get(&item.item))
+                .cloned()
+        });
         let asking = item.kind == ItemKind::Request;
         let mut line = json!({
             "t": "channel.msg",
@@ -2648,7 +3933,16 @@ impl Table {
             "body": item.body,
             "sender": item.sender,
         });
-        if let Some(reference) = &item.reference {
+        if let Some(saved) = &saved {
+            line["delivery"] = json!(match saved.delivery {
+                DeliveryId::Message(id) => id.get(),
+                DeliveryId::Request(id) => id.get(),
+            });
+            line["reference"] = json!(saved.reference);
+        }
+        if saved.is_none()
+            && let Some(reference) = &item.reference
+        {
             line["reference"] = json!(reference);
         }
         if let Some(skill) = &item.skill {
@@ -2664,15 +3958,26 @@ impl Table {
         let answer = self
             .interpreter
             .post_item(line, &mut |id| {
-                let id = id.message();
+                let id = saved
+                    .as_ref()
+                    .and_then(|s| s.delivery.message())
+                    .unwrap_or_else(|| id.message());
                 delivery = Some(id);
                 if asking {
                     return;
                 }
                 let holder = self.with(|state| {
                     let chan = state.find_mut(name)?;
-                    chan.deliveries
-                        .insert(id, (item.item.clone(), item.reference.clone()));
+                    chan.deliveries.insert(
+                        id,
+                        (
+                            item.item.clone(),
+                            saved
+                                .as_ref()
+                                .map_or_else(|| item.reference.clone(), |s| s.reference.clone()),
+                        ),
+                    );
+                    chan.index_message(id, Position::Unread);
                     Some(chan.holder.clone())
                 });
                 let holder = holder.flatten();
@@ -2694,11 +3999,27 @@ impl Table {
                     });
                 }
             })
-            .map_err(|e| DeliverError::Closed(e.to_string()))?;
+            .map_err(|e| {
+                // Posting can fail after the before-send hook registered its ID.
+                if !asking && let Some(delivery) = delivery {
+                    self.with(|state| {
+                        if let Some(chan) = state.find_mut(name) {
+                            chan.forget_message(delivery, saved.is_some());
+                        }
+                    });
+                }
+                DeliverError::Closed(e.to_string())
+            })?;
         let delivery = delivery.expect("given as the line was sent");
         let (answered, waiting) = oneshot::channel();
         let table = Arc::clone(self);
-        let (name, id, reference) = (name.to_string(), item.item.clone(), item.reference.clone());
+        let (name, id, reference) = (
+            name.to_string(),
+            item.item.clone(),
+            saved
+                .as_ref()
+                .map_or_else(|| item.reference.clone(), |s| s.reference.clone()),
+        );
         tokio::spawn(async move {
             let posted = answer.await;
             let _ = answered.send(table.posted(&name, &id, reference, delivery, posted));
@@ -2728,8 +4049,10 @@ impl Table {
             };
             if refused.is_some() {
                 chan.forget_item(id);
-                chan.deliveries.remove(&delivery);
+                // A refused saved payload remains an unread gap for retry.
+                chan.forget_message(delivery, chan.awaiting_redelivery.contains_key(id));
             } else if let Some(request) = request {
+                chan.awaiting_redelivery.remove(id);
                 // Its holder may have taken it, or it may have ended, before this answer came.
                 if chan.items.get(id) == Some(&Taken::Pushing) {
                     chan.place(request, id, reference, Position::Unread);
@@ -2737,6 +4060,7 @@ impl Table {
                 // The children registry wakes its holder, as it records the request.
                 return (chan.holder.clone(), false);
             } else {
+                chan.awaiting_redelivery.remove(id);
                 chan.delivered += 1;
                 // The holder may have taken it before this answer came.
                 if let Some(taken @ Taken::Pushing) = chan.items.get_mut(id) {
@@ -2807,8 +4131,13 @@ impl Table {
                 }
                 Taken::Queued(..) => return None,
             }
-            // Received in order, so the last received is the watermark.
-            chan.consumed = Some(notice.inbound());
+            // Receipt proves the saved payload arrived even if the post acknowledgement
+            // has not reached the host yet. It is no longer an unread gap.
+            chan.awaiting_redelivery.remove(&notice.item);
+            chan.index_message(delivery, Position::Consumed);
+            // Stable restored IDs can arrive after newer IDs. Advance only a
+            // contiguous prefix; per-item state records progress beyond gaps.
+            chan.advance_prefixes();
             Some(chan.push_notice(Notice::Consumed(notice, agent.to_string())))
         });
         let Some(start) = start else {
@@ -2917,12 +4246,11 @@ impl Table {
             match &told {
                 Notice::Consumed(notice, _) => {
                     // Acknowledged: no notice, no report and no take reads it again.
-                    chan.deliveries.remove(&notice.delivery);
                     if let Some(Taken::Queued(_, position)) = chan.items.get_mut(&notice.item) {
                         *position = Position::Acknowledged;
+                        chan.index_message(notice.delivery, Position::Acknowledged);
                     }
-                    // Told in the order received, so the last acknowledged is the watermark.
-                    chan.acknowledged = Some(notice.inbound());
+                    chan.advance_prefixes();
                 }
                 Notice::Settled(notice, _) => {
                     let request = notice.request.get();
@@ -3245,6 +4573,7 @@ impl Table {
                 reason: error.to_string(),
             };
         }
+        let _admission = self.lifecycle.cut_admission();
         self.resolved(agent, query, operation, &resolution);
         let told = self.with(|state| {
             let chan = state.find_mut(&query.channel)?;
@@ -3505,6 +4834,10 @@ impl Table {
     /// when its holder was released or the session closed.
     fn outbound_ended(self: &Arc<Self>, agent: &str, channel: &str, id: u64, line: &Value) {
         let _admission = self.lifecycle.cut_admission();
+        self.outbound_ended_guarded(agent, channel, id, line);
+    }
+
+    fn outbound_ended_guarded(self: &Arc<Self>, agent: &str, channel: &str, id: u64, line: &Value) {
         let end = RequestEnd::named(line["outcome"].as_str().unwrap_or_default());
         let problems: Vec<String> = line["problems"]
             .as_array()
@@ -3531,9 +4864,19 @@ impl Table {
         // it ended and that not yet counted.
         let given = self.with(|state| {
             let chan = state.find_mut(channel)?;
+            if chan
+                .restored_results
+                .get(&id)
+                .is_some_and(|result| result.holder.as_deref() != Some(agent))
+            {
+                return None;
+            }
             // Owed nothing by a backend never handed it; by one whose send is unanswered, only
             // once it is answered, so the backend has the request before it hears its end.
             let state = chan.outgoing.get(&id).map(|out| out.state);
+            if let Some(reference) = chan.outgoing.get(&id).map(|out| out.reference.clone()) {
+                chan.retain_restored_reference(id, &reference);
+            }
             let (owed, acknowledged) = match (owed, state) {
                 (_, None) => (None, true),
                 // Asked to withdraw it already, by its holder's cancel: that withdrawal stands for
@@ -3566,6 +4909,30 @@ impl Table {
             if !chan.end_request(id, finished, at_close) {
                 return None;
             }
+            let restored = chan.restored_results.contains_key(&id);
+            if end == RequestEnd::Released && restored {
+                chan.release_restored(agent, id);
+            }
+            let make_unread = if let Some(result) = chan.restored_results.get_mut(&id) {
+                result.observation = match result.observation {
+                    RestoredObservation::Awaiting => RestoredObservation::Unread,
+                    RestoredObservation::ObservedEarly => RestoredObservation::Observed,
+                    other => other,
+                };
+                result.observation == RestoredObservation::Unread
+            } else {
+                channel == super::QUESTION_CHANNEL
+            };
+            if channel == super::QUESTION_CHANNEL || restored {
+                let (delivered, unread) =
+                    chan.question_changes.entry(agent.to_string()).or_default();
+                *delivered += 1;
+                if make_unread {
+                    unread.insert(id);
+                } else {
+                    unread.remove(&id);
+                }
+            }
             let outgoing = chan.outgoing.remove(&id);
             Some(
                 outgoing
@@ -3576,18 +4943,18 @@ impl Table {
         let Some(giving) = given else {
             return;
         };
+        let restored_unread = self.with(|state| {
+            state
+                .find(channel)
+                .and_then(|chan| chan.restored_results.get(&id))
+                .is_some_and(|result| result.observation == RestoredObservation::Unread)
+        });
+        if (channel == super::QUESTION_CHANNEL || restored_unread)
+            && let Some(rounds) = self.rounds.get()
+        {
+            (rounds.wake)(agent);
+        }
         if channel == super::QUESTION_CHANNEL {
-            self.with(|state| {
-                if let Some(chan) = state.find_mut(channel) {
-                    let (delivered, unread) =
-                        chan.question_changes.entry(agent.to_string()).or_default();
-                    *delivered += 1;
-                    unread.insert(id);
-                }
-            });
-            if let Some(rounds) = self.rounds.get() {
-                (rounds.wake)(agent);
-            }
             let payload = match end {
                 RequestEnd::Accepted => Payload::QuestionAnswered {
                     question: self.question_ids.get(id),
@@ -3884,6 +5251,7 @@ impl Table {
         id: AgentRequestId,
         mut settle: Settle,
     ) -> Result<u64, SettleError> {
+        let _admission = self.lifecycle.cut_admission();
         let number = self
             .settles
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -3895,11 +5263,14 @@ impl Table {
                 if let Some(finished) = chan.finished.get(&id.get()) {
                     return Some(Err((finished.end, finished.agent.clone())));
                 }
-                Some(Ok(chan.outgoing.get(&id.get())?.agent.clone()))
+                let out = chan.outgoing.get(&id.get())?;
+                let restored = chan.restored_results.contains_key(&id.get());
+                Some(Ok((out.agent.clone(), !restored || chan.restored_ready)))
             })
         };
         let agent = match found {
-            Some(Ok(agent)) => agent,
+            Some(Ok((agent, true))) => agent,
+            Some(Ok((_, false))) => return Err(SettleError::NotReady),
             Some(Err((end, agent))) => {
                 self.refused_settle(name, id, end, agent.as_deref());
                 return Err(SettleError::Ended(end));
@@ -4742,5 +6113,2719 @@ mod plain_completion_cut_tests {
         }
         assert!(published);
         within(session.shutdown(crate::harness::DEFAULT_DRAIN)).await;
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+    use crate::python::host::{Outcome, PRIMARY};
+    use crate::python::testing::{ok, start_on_host_rpyc, within};
+
+    struct Backend;
+    impl ChannelBackend for Backend {
+        fn send(&self, _: Outbound) -> BackendFuture<'_, SendAnswer> {
+            panic!("restore must never send")
+        }
+        fn consumed(&self, _: Consumed) -> BackendFuture<'_, io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn settled(&self, _: Settled) -> BackendFuture<'_, io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn withdrawn(&self, _: Withdrawal) -> BackendFuture<'_, io::Result<WithdrawAnswer>> {
+            Box::pin(async { Ok(WithdrawAnswer::Withdrawn) })
+        }
+        fn resolve_send(&self, _: Query) -> BackendFuture<'_, SendAnswer> {
+            panic!("restore must not resolve automatically")
+        }
+        fn resolve_withdrawal(&self, _: Query) -> BackendFuture<'_, io::Result<WithdrawAnswer>> {
+            panic!("restore must not resolve automatically")
+        }
+        fn positions(&self, _: Positions) -> BackendFuture<'_, io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn item(name: &str, id: u64) -> Value {
+        json!({"item":name, "delivery":{"kind":"message", "id":id}, "reference":format!("row-{name}")})
+    }
+    fn seeds() -> Vec<Value> {
+        vec![
+            json!({"name":"inbox", "kind":"plain", "unread":[item("a",102),item("b",103)],
+            "consumed":item("consumed",101), "acknowledged":item("acknowledged",100),
+            "unacknowledged":[item("consumed",101)], "acknowledged_items":[item("older",99)]}),
+            json!({"name":"requests", "kind":"request", "direction":"outbound", "outstanding":[
+                {"request":201,"item":104,"agent":"old-root","state":"waiting","reference":"ticket-201"},
+                {"request":202,"item":105,"agent":"old-root","state":"uncertain_send","reference":"ticket-202"}
+            ]}),
+        ]
+    }
+    async fn run(interpreter: &Interpreter, source: &str) -> Outcome {
+        within(interpreter.submit(source).unwrap().outcome()).await
+    }
+    async fn fixture() -> (Interpreter, Channels) {
+        let interpreter = start_on_host_rpyc(Events::off(), None).await;
+        let lifecycle = Lifecycle::starting(Events::off());
+        let channels = Channels::new(
+            vec![
+                (ChannelDefinition::new("inbox").bound(2), Arc::new(Backend)),
+                (
+                    ChannelDefinition::new("requests")
+                        .kind(ChannelKind::Request(Direction::Outbound)),
+                    Arc::new(Backend),
+                ),
+            ],
+            &interpreter,
+            &lifecycle,
+            None,
+        );
+        (interpreter, channels)
+    }
+
+    // Exercise the production receipt/ack handlers, including receipts which
+    // beat the post answer. Suppress the backend worker so acknowledgements are
+    // deterministic; no full snapshots are constructed inside this loop.
+    fn receive_indexed_message(table: &Arc<Table>, id: u64, final_prefix: u64) {
+        let delivery = MessageId::new(id);
+        let name = format!("receipt-{id}");
+        table.with(|state| {
+            let chan = state.find_mut("inbox").unwrap();
+            chan.notifying = true;
+            chan.record_item(name.clone(), Taken::Pushing);
+            chan.deliveries.insert(delivery, (name.clone(), None));
+            chan.index_message(delivery, Position::Unread);
+        });
+        if id.is_multiple_of(2) {
+            table.consumed(PRIMARY, "inbox", delivery);
+        }
+        assert_eq!(
+            table
+                .posted(
+                    "inbox",
+                    &name,
+                    None,
+                    delivery,
+                    Ok(Ok(Posted {
+                        pending: 1,
+                        request: None
+                    })),
+                )
+                .unwrap(),
+            Delivered::Queued {
+                delivery: DeliveryId::Message(delivery)
+            },
+        );
+        table.consumed(PRIMARY, "inbox", delivery);
+        table.with(|state| {
+            let chan = state.find_mut("inbox").unwrap();
+            assert_eq!(
+                chan.notices.len(),
+                1,
+                "duplicate receipt must not notify twice"
+            );
+            assert_eq!(
+                chan.consumed.as_ref().unwrap().delivery,
+                DeliveryId::Message(MessageId::new(final_prefix))
+            );
+            assert_eq!(chan.unread, 0);
+            assert_eq!(chan.pushing, 0);
+        });
+        table.acknowledged("inbox");
+        table.with(|state| {
+            let chan = state.find_mut("inbox").unwrap();
+            assert_eq!(
+                chan.acknowledged.as_ref().unwrap().delivery,
+                DeliveryId::Message(MessageId::new(final_prefix))
+            );
+            assert!(chan.notices.is_empty());
+        });
+        assert!(matches!(
+            table.push("inbox", &Inbound::message(&name, "backend", json!("duplicate"))),
+            Push::Answered(Ok(Delivered::Repeat {
+                delivery: DeliveryId::Message(repeated),
+                position: Position::Acknowledged,
+            })) if repeated == delivery
+        ));
+    }
+
+    #[tokio::test]
+    async fn hundred_thousand_normal_receipts_keep_incremental_prefixes() {
+        let (interpreter, channels) = fixture().await;
+        // Large enough to catch lifetime rescanning without timing assertions.
+        for id in 1..=100_000 {
+            receive_indexed_message(&channels.0, id, id);
+        }
+        let snapshot = channels.snapshot();
+        assert_eq!(snapshot[0].acknowledged_items.len(), 100_000);
+        assert!(snapshot[0].unread.is_empty());
+        assert!(snapshot[0].unacknowledged.is_empty());
+        drop(interpreter);
+    }
+
+    #[tokio::test]
+    async fn hundred_thousand_restored_receipts_keep_sparse_gaps_and_prefixes() {
+        const N: u64 = 100_000;
+        let (interpreter, channels) = fixture().await;
+        let receipt = |id| item(&format!("receipt-{id}"), id);
+        channels
+            .restore(&[json!({
+                "name": "inbox", "kind": "plain",
+                "unread": (1..=N).map(receipt).collect::<Vec<_>>(),
+                "acknowledged_items": (N + 1..=2 * N).map(receipt).collect::<Vec<_>>(),
+            })])
+            .unwrap();
+        channels.0.with(|state| {
+            let chan = state.find_mut("inbox").unwrap();
+            assert_eq!(chan.unread_messages.len(), N as usize);
+            assert_eq!(chan.acknowledged_messages.len(), N as usize);
+            chan.advance_prefixes();
+            assert!(chan.consumed.is_none());
+            assert!(chan.acknowledged.is_none());
+        });
+        for id in 1..=N {
+            // The last gap releases the entire sparse acknowledged suffix.
+            receive_indexed_message(&channels.0, id, if id == N { 2 * N } else { id });
+        }
+        let snapshot = channels.snapshot();
+        assert_eq!(snapshot[0].acknowledged_items.len(), (2 * N) as usize);
+        assert!(snapshot[0].awaiting_redelivery.is_empty());
+        assert!(snapshot[0].unacknowledged.is_empty());
+        drop(interpreter);
+    }
+
+    #[tokio::test]
+    async fn restored_explicit_acknowledgement_overrides_consumed_prefix_entry() {
+        let (_interpreter, channels) = fixture().await;
+        channels
+            .restore(&[json!({
+                "name": "inbox", "kind": "plain",
+                "acknowledged": item("receipt-1", 1),
+                "consumed": item("receipt-2", 2),
+                "acknowledged_items": [
+                {"item": "receipt-1", "delivery": {"kind": "message", "id": 1}},
+                item("receipt-2", 2), item("receipt-5", 5)
+            ],
+                "unread": [item("receipt-3", 3)],
+                "unacknowledged": [item("receipt-4", 4)],
+            })])
+            .unwrap();
+        channels.0.with(|state| {
+            let chan = state.find_mut("inbox").unwrap();
+            assert_eq!(
+                chan.items["receipt-2"],
+                Taken::Queued(
+                    DeliveryId::Message(MessageId::new(2)),
+                    Position::Acknowledged
+                )
+            );
+            assert_eq!(
+                chan.acknowledged_items()[0].reference.as_deref(),
+                Some("row-receipt-1")
+            );
+            chan.advance_prefixes();
+            assert_eq!(chan.acknowledged.as_ref().unwrap().item, "receipt-2");
+            assert_eq!(chan.consumed.as_ref().unwrap().item, "receipt-2");
+            chan.notifying = true;
+        });
+        // Acknowledge a consumed receipt beyond an unread gap: still sparse.
+        channels.0.with(|state| {
+            let chan = state.find_mut("inbox").unwrap();
+            chan.push_notice(Notice::Consumed(
+                Consumed {
+                    channel: "inbox".into(),
+                    item: "receipt-4".into(),
+                    delivery: MessageId::new(4),
+                    reference: None,
+                },
+                PRIMARY.into(),
+            ));
+        });
+        channels.0.acknowledged("inbox");
+        assert_eq!(
+            channels.snapshot()[0].acknowledged.as_ref().unwrap().item,
+            "receipt-2"
+        );
+        receive_indexed_message(&channels.0, 3, 5);
+    }
+
+    #[tokio::test]
+    async fn restored_positions_redeliver_once_and_settle_without_replaying() {
+        let (interpreter, channels) = fixture().await;
+        channels.restore(&seeds()).unwrap();
+        within(interpreter.restore_continuation(
+            serde_json::Map::from_iter([("ticket".into(), json!("u-42"))]),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+        let inbox = channels.handle("inbox").unwrap();
+        assert_eq!(inbox.awaiting_redelivery().len(), 2);
+        let snapshot = channels.snapshot();
+        assert!(snapshot[0].unread.is_empty());
+        assert_eq!(snapshot[0].unacknowledged[0].item, "consumed");
+        assert_eq!(snapshot[0].consumed.as_ref().unwrap().item, "consumed");
+        assert_eq!(
+            snapshot[0].acknowledged.as_ref().unwrap().item,
+            "acknowledged"
+        );
+        assert_eq!(
+            snapshot[1].outstanding[0].reference.as_deref(),
+            Some("ticket-201")
+        );
+        within(channels.declare(&interpreter, Duration::from_secs(10)))
+            .await
+            .unwrap();
+        within(interpreter.open(PRIMARY)).await.unwrap();
+        assert_eq!(
+            run(
+                &interpreter,
+                "ch = runtime.channels['inbox']; print(ch.pending(), ch.awaiting_redelivery)"
+            )
+            .await,
+            ok("0 ('a', 'b')\n")
+        );
+        // Invalid payloads do not lose the saved reservation.
+        assert!(matches!(
+            within(inbox.deliver(Inbound::message("a", "backend", json!(12)))).await,
+            Err(DeliverError::Contract(_))
+        ));
+        assert_eq!(inbox.awaiting_redelivery().len(), 2);
+        for (name, id) in [("a", 102), ("b", 103)] {
+            assert_eq!(
+                within(inbox.deliver(Inbound::message(name, "backend", json!(name))))
+                    .await
+                    .unwrap(),
+                Delivered::Queued {
+                    delivery: DeliveryId::Message(MessageId::new(id))
+                }
+            );
+            assert_eq!(
+                within(inbox.deliver(Inbound::message(name, "backend", json!(name))))
+                    .await
+                    .unwrap(),
+                Delivered::Repeat {
+                    delivery: DeliveryId::Message(MessageId::new(id)),
+                    position: Position::Unread
+                }
+            );
+        }
+        assert!(inbox.awaiting_redelivery().is_empty());
+        assert_eq!(
+            run(&interpreter, "print(ch.pending(), ch.awaiting_redelivery)").await,
+            ok("2 ()\n")
+        );
+        assert_eq!(
+            within(inbox.deliver(Inbound::message("consumed", "backend", json!("old"))))
+                .await
+                .unwrap(),
+            Delivered::Repeat {
+                delivery: DeliveryId::Message(MessageId::new(101)),
+                position: Position::Consumed
+            }
+        );
+        assert_eq!(
+            within(inbox.deliver(Inbound::message("acknowledged", "backend", json!("old"))))
+                .await
+                .unwrap(),
+            Delivered::Repeat {
+                delivery: DeliveryId::Message(MessageId::new(100)),
+                position: Position::Acknowledged
+            }
+        );
+        assert_eq!(
+            within(inbox.deliver(Inbound::message("older", "backend", json!("old"))))
+                .await
+                .unwrap(),
+            Delivered::Repeat {
+                delivery: DeliveryId::Message(MessageId::new(99)),
+                position: Position::Acknowledged
+            }
+        );
+        assert_eq!(
+            run(
+                &interpreter,
+                "print((await ch.receive()).id, (await ch.receive()).id)"
+            )
+            .await,
+            ok("102 103\n")
+        );
+        let delivered = within(inbox.deliver(Inbound::message("new", "backend", json!("new"))))
+            .await
+            .unwrap();
+        assert!(delivered.delivery().message().unwrap().get() > 202);
+        assert_eq!(
+            run(&interpreter, "print((await ch.receive()).body)").await,
+            ok("new\n")
+        );
+        let requests = channels.handle("requests").unwrap();
+        within(requests.settle(AgentRequestId::new(201), Settle::Reply(json!("yes"))))
+            .await
+            .unwrap();
+        assert_eq!(run(&interpreter, "print(runtime.continuation.restored['ticket'])\nassert '201' in runtime.continuation.restored\nassert '201' in list(runtime.continuation.restored)").await, ok("u-42\n"));
+        assert_eq!(channels.counts_of(PRIMARY)["requests"].pending, 1);
+        assert_eq!(channels.counts_of(PRIMARY)["requests"].restored, vec![201]);
+        let counted = within(interpreter.pending()).await.unwrap();
+        assert_eq!(counted["requests"].restored, vec![201]);
+        assert_eq!(run(&interpreter, "sleeping = asyncio.create_task(asyncio.sleep(60))\ntry:\n    await runtime.wait({sleeping})\nexcept runtime.MessageAvailable as e:\n    print('arrival')\nfinally:\n    sleeping.cancel()").await, ok("arrival\n"));
+        assert_eq!(
+            run(&interpreter, "print(runtime.continuation.restored['201'])").await,
+            ok("yes\n")
+        );
+        assert_eq!(channels.counts_of(PRIMARY)["requests"].pending, 0);
+        assert_eq!(run(&interpreter, "print(runtime.continuation.restored['201'])\nfinished = asyncio.create_task(asyncio.sleep(0))\nawait runtime.wait({finished})\nprint('no stale arrival')").await,
+            ok("yes\nno stale arrival\n"));
+        within(requests.settle(AgentRequestId::new(202), Settle::Fail("declined".into())))
+            .await
+            .unwrap();
+        assert_eq!(
+            run(
+                &interpreter,
+                "print(runtime.continuation.restored.get('202'))"
+            )
+            .await,
+            ok("{'outcome': 'failed', 'error': 'declined'}\n")
+        );
+        assert!(channels.snapshot()[1].outstanding.is_empty());
+        assert!(matches!(
+            within(requests.settle(AgentRequestId::new(201), Settle::Reply(json!("again")))).await,
+            Err(SettleError::Ended(_))
+        ));
+        interpreter.stop_live();
+    }
+
+    fn session_builder(
+        addr: std::net::SocketAddr,
+        id: &str,
+        workspace: &std::path::Path,
+        storage: Arc<dyn crate::harness::Storage>,
+    ) -> crate::harness::SessionBuilder {
+        session_builder_with_backend(addr, id, workspace, storage, Arc::new(Backend))
+    }
+
+    fn session_builder_with_backend(
+        addr: std::net::SocketAddr,
+        id: &str,
+        workspace: &std::path::Path,
+        storage: Arc<dyn crate::harness::Storage>,
+        requests: Arc<dyn ChannelBackend>,
+    ) -> crate::harness::SessionBuilder {
+        let config = crate::config::Config::load_from_str(&format!(
+            r#"
+default-model = "mock"
+[providers.mock]
+style = "messages"
+base-url = "http://{addr}"
+api-key = "${{OUTRIG_TEST_CHANNEL_RESUME_KEY}}"
+[models.mock]
+provider = "mock"
+identifier = "{}"
+"#,
+            crate::agent::mock_http::MODEL
+        ))
+        .unwrap();
+        crate::harness::SessionBuilder::new(config, None, None)
+            .secrets(|_: &str| Some("test".into()))
+            .host_id(id)
+            .host_workspace(workspace)
+            .host_no_children()
+            .storage(storage)
+            .channel(ChannelDefinition::new("inbox"), Arc::new(Backend))
+            .channel(
+                ChannelDefinition::new("requests").kind(ChannelKind::Request(Direction::Outbound)),
+                requests,
+            )
+    }
+
+    fn capture_options() -> crate::harness::SaveOptions {
+        crate::harness::SaveOptions {
+            preparation: None,
+            ..Default::default()
+        }
+    }
+
+    async fn saved_checkpoint(session: &crate::harness::Session) -> crate::harness::Checkpoint {
+        let mut saved = within(session.save(capture_options())).await;
+        assert!(saved.staged, "{saved:?}");
+        assert!(matches!(
+            within(saved.publication.as_mut().unwrap().outcome()).await,
+            crate::harness::PublicationOutcome::Committed { .. }
+        ));
+        saved.checkpoint.unwrap()
+    }
+
+    fn channel_snapshot(session: &crate::harness::Session, name: &str) -> ChannelSnapshot {
+        session
+            .channels()
+            .into_iter()
+            .find(|c| c.name == name)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn session_channel_saved_unread_gap_survives_two_real_checkpoints() {
+        use crate::agent::mock_http;
+        use crate::harness::{DEFAULT_DRAIN, Reconciliation, Storage};
+        use crate::python::testing::until;
+        let workspace = tempfile::tempdir().unwrap();
+        let (addr, mut model_requests) = mock_http::start(vec![]).await;
+        let storage: Arc<dyn Storage> = Arc::new(crate::harness::cut::MemoryStorage::default());
+        let a = within(
+            session_builder(addr, "channel-gap-a", workspace.path(), storage.clone())
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let old = within(a.channel("inbox").unwrap().deliver(Inbound::message(
+            "old",
+            "backend",
+            json!("old payload"),
+        )))
+        .await
+        .unwrap()
+        .delivery();
+        assert_eq!(channel_snapshot(&a, "inbox").unread[0].delivery, old);
+        let first = saved_checkpoint(&a).await;
+        within(a.shutdown(DEFAULT_DRAIN)).await;
+
+        let b = within(
+            session_builder(addr, "channel-gap-b", workspace.path(), storage.clone())
+                .resume(first.clone(), Reconciliation::default())
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(b.resumed().unwrap().checkpoint.as_ref(), Some(&first));
+        assert_eq!(
+            run(
+                b.interpreter(),
+                "ch = runtime.channels['inbox']; print(ch.pending(), ch.awaiting_redelivery)"
+            )
+            .await,
+            ok("0 ('old',)\n")
+        );
+        let fresh = within(b.channel("inbox").unwrap().deliver(Inbound::message(
+            "fresh",
+            "backend",
+            json!("fresh payload"),
+        )))
+        .await
+        .unwrap()
+        .delivery();
+        assert!(fresh.message().unwrap() > old.message().unwrap());
+        assert_eq!(
+            run(b.interpreter(), "print((await ch.receive()).body)").await,
+            ok("fresh payload\n")
+        );
+        until(
+            "fresh consumption acknowledged before the second save",
+            || {
+                channel_snapshot(&b, "inbox")
+                    .acknowledged_items
+                    .iter()
+                    .any(|i| i.delivery == fresh)
+            },
+        )
+        .await;
+        let snapshot = channel_snapshot(&b, "inbox");
+        assert!(snapshot.consumed.is_none());
+        assert!(snapshot.acknowledged.is_none());
+        assert_eq!(snapshot.awaiting_redelivery[0].delivery, old);
+        let second = saved_checkpoint(&b).await;
+        assert_eq!(second.resumed_from.as_deref(), Some(&first));
+        within(b.shutdown(DEFAULT_DRAIN)).await;
+
+        // Exercise storage lookup, package validation and SessionBuilder restore before
+        // the old payload has ever been supplied to either resumed interpreter.
+        let c = within(
+            session_builder(addr, "channel-gap-c", workspace.path(), storage.clone())
+                .resume(second.clone(), Reconciliation::default())
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.resumed().unwrap().checkpoint.as_ref(), Some(&second));
+        assert_eq!(
+            run(
+                c.interpreter(),
+                "ch = runtime.channels['inbox']; print(ch.pending(), ch.awaiting_redelivery)"
+            )
+            .await,
+            ok("0 ('old',)\n")
+        );
+        let inbox = c.channel("inbox").unwrap();
+        assert_eq!(
+            within(inbox.deliver(Inbound::message("fresh", "backend", json!("duplicate"))))
+                .await
+                .unwrap(),
+            Delivered::Repeat {
+                delivery: fresh,
+                position: Position::Acknowledged
+            }
+        );
+        assert_eq!(
+            within(inbox.deliver(Inbound::message("old", "backend", json!("old payload"))))
+                .await
+                .unwrap(),
+            Delivered::Queued { delivery: old }
+        );
+        assert_eq!(
+            run(
+                c.interpreter(),
+                "d = await ch.receive(); print(d.id, d.body)"
+            )
+            .await,
+            ok(&format!("{} old payload\n", old.message().unwrap().get()))
+        );
+        until("old receipt closes the prefix gap", || {
+            channel_snapshot(&c, "inbox")
+                .acknowledged
+                .as_ref()
+                .is_some_and(|i| i.delivery == fresh)
+        })
+        .await;
+        let snapshot = channel_snapshot(&c, "inbox");
+        assert_eq!(snapshot.consumed.as_ref().unwrap().delivery, fresh);
+        assert!(snapshot.awaiting_redelivery.is_empty());
+        assert!(snapshot.unread.is_empty());
+        assert!(
+            mock_http::drain(&mut model_requests).is_empty(),
+            "no model rounds or replay"
+        );
+        within(c.shutdown(DEFAULT_DRAIN)).await;
+    }
+
+    /// A real MemoryStorage with an independent count at the staging boundary: a
+    /// refused wrapper operation must not merely report failure after saving bytes.
+    #[derive(Default)]
+    struct CountedStorage {
+        memory: crate::harness::cut::MemoryStorage,
+        stages: std::sync::atomic::AtomicUsize,
+    }
+    impl crate::harness::Storage for CountedStorage {
+        fn stage<'a>(
+            &'a self,
+            identity: &'a str,
+            package: crate::harness::Package,
+        ) -> crate::harness::StorageFuture<'a, ()> {
+            self.stages
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.memory.stage(identity, package)
+        }
+        fn read<'a>(
+            &'a self,
+            identity: &'a str,
+        ) -> crate::harness::StorageFuture<'a, Option<crate::harness::Package>> {
+            self.memory.read(identity)
+        }
+        fn publish<'a>(
+            &'a self,
+            checkpoint: &'a crate::harness::Checkpoint,
+            package: crate::harness::Package,
+        ) -> crate::harness::StorageFuture<'a, crate::harness::PublishAnswer> {
+            self.memory.publish(checkpoint, package)
+        }
+        fn acknowledged<'a>(
+            &'a self,
+            checkpoint: &'a crate::harness::Checkpoint,
+        ) -> crate::harness::StorageFuture<'a, bool> {
+            self.memory.acknowledged(checkpoint)
+        }
+    }
+
+    #[tokio::test]
+    async fn session_channel_unobserved_reply_refuses_save_and_sleep_before_staging() {
+        use crate::agent::mock_http;
+        use crate::harness::{
+            CutStatus, DEFAULT_DRAIN, Designation, Manifest, Package, Reconciliation,
+            SleepPreparation, Storage,
+        };
+        use std::sync::atomic::Ordering;
+        let workspace = tempfile::tempdir().unwrap();
+        let (addr, mut model_requests) = mock_http::start(vec![]).await;
+        let storage = Arc::new(CountedStorage::default());
+        // Open outgoing work is not capturable by today's cut policy; synthesize
+        // only this first checkpoint, then use real SessionBuilder/cut/storage paths.
+        let package = Package::new(
+            Manifest {
+                version: 1,
+                identity: "outgoing-seed-1".into(),
+                sequence: 0,
+                designation: Designation::default(),
+                files: vec![],
+                unsupported: vec![],
+                quiesced: vec![],
+                uncontrolled: vec![],
+                dispositions: vec![],
+                uncertainty: vec![],
+                obligations: json!({"channels":["requests"], "positions":[{
+                    "name":"requests", "kind":"request", "direction":"outbound", "outstanding":[{
+                        "request":201, "item":104, "agent":"old-root", "state":"waiting", "reference":"ticket-201"
+                    }]
+                }]}),
+            },
+            [(
+                "primary".into(),
+                serde_json::from_value(
+                    json!({"format":"outrig.conversation", "version":1, "turns":[]}),
+                )
+                .unwrap(),
+            )]
+            .into(),
+            Default::default(),
+        );
+        let session = within(
+            session_builder(addr, "channel-result-a", workspace.path(), storage.clone())
+                .resume(package, Reconciliation::default())
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let requests = session.channel("requests").unwrap();
+        within(requests.settle(
+            AgentRequestId::new(201),
+            Settle::Reply(json!("accepted reply")),
+        ))
+        .await
+        .unwrap();
+        assert!(
+            channel_snapshot(&session, "requests")
+                .outstanding
+                .is_empty()
+        );
+        let refused = within(session.save(capture_options())).await;
+        assert_eq!(refused.status, CutStatus::Refused, "{refused:?}");
+        assert!(!refused.staged && refused.identity.is_none(), "{refused:?}");
+        assert!(
+            refused
+                .blockers
+                .iter()
+                .any(|b| b.contains("unobserved result")),
+            "{refused:?}"
+        );
+        assert_eq!(storage.stages.load(Ordering::SeqCst), 0);
+        let sleep = within(session.prepare_sleep(capture_options())).await;
+        let SleepPreparation::NotStaged { cut } = sleep else {
+            panic!("unobserved result must refuse sleep before staging")
+        };
+        assert_eq!(cut.status, CutStatus::Refused, "{cut:?}");
+        assert!(!cut.staged && cut.identity.is_none(), "{cut:?}");
+        assert!(
+            cut.blockers.iter().any(|b| b.contains("unobserved result")),
+            "{cut:?}"
+        );
+        assert_eq!(
+            storage.stages.load(Ordering::SeqCst),
+            0,
+            "neither refused cut may stage a package"
+        );
+        assert!(
+            channel_snapshot(&session, "requests")
+                .outstanding
+                .is_empty()
+        );
+        assert_eq!(
+            run(
+                session.interpreter(),
+                "print(runtime.continuation.restored['201'])"
+            )
+            .await,
+            ok("accepted reply\n")
+        );
+        let checkpoint = saved_checkpoint(&session).await;
+        assert_eq!(storage.stages.load(Ordering::SeqCst), 1);
+        let package = storage
+            .read(&format!("{}-{}", checkpoint.session, checkpoint.sequence))
+            .await
+            .unwrap()
+            .unwrap();
+        let outgoing = package.manifest().obligations["positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "requests")
+            .unwrap();
+        assert!(outgoing["outstanding"].as_array().unwrap().is_empty());
+        within(session.shutdown(DEFAULT_DRAIN)).await;
+        let resumed = within(
+            session_builder(addr, "channel-result-b", workspace.path(), storage.clone())
+                .resume(checkpoint, Reconciliation::default())
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            channel_snapshot(&resumed, "requests")
+                .outstanding
+                .is_empty()
+        );
+        assert_eq!(
+            within(
+                resumed
+                    .channel("requests")
+                    .unwrap()
+                    .settle(AgentRequestId::new(201), Settle::Reply(json!("replay")))
+            )
+            .await,
+            Err(SettleError::Unknown(AgentRequestId::new(201)))
+        );
+        assert_eq!(
+            run(
+                resumed.interpreter(),
+                "assert '201' not in runtime.continuation.restored"
+            )
+            .await,
+            ok("")
+        );
+        assert!(
+            mock_http::drain(&mut model_requests).is_empty(),
+            "no model rounds or replay"
+        );
+        within(resumed.shutdown(DEFAULT_DRAIN)).await;
+    }
+
+    #[tokio::test]
+    async fn saved_unread_gap_survives_fresh_ack_and_another_resume() {
+        let (interpreter, channels) = fixture().await;
+        channels
+            .restore(&[json!({"name":"inbox", "kind":"plain",
+            "unread":[item("a",102), item("b",103)]})])
+            .unwrap();
+        within(channels.declare(&interpreter, Duration::from_secs(10)))
+            .await
+            .unwrap();
+        within(interpreter.open(PRIMARY)).await.unwrap();
+        let inbox = channels.handle("inbox").unwrap();
+        let delivered = within(inbox.deliver(Inbound::message("fresh", "backend", json!("fresh"))))
+            .await
+            .unwrap();
+        let Delivered::Queued {
+            delivery: DeliveryId::Message(fresh),
+        } = delivered
+        else {
+            panic!("fresh item was not queued: {delivered:?}");
+        };
+        assert!(fresh.get() > 103);
+        assert_eq!(
+            run(
+                &interpreter,
+                "print((await runtime.channels['inbox'].receive()).body)"
+            )
+            .await,
+            ok("fresh\n")
+        );
+        let mut state = channels.0.state.subscribe();
+        within(state.wait_for(|s| {
+            s.find("inbox").unwrap().items.get("fresh")
+                == Some(&Taken::Queued(
+                    DeliveryId::Message(fresh),
+                    Position::Acknowledged,
+                ))
+        }))
+        .await
+        .unwrap();
+        let snapshot = channels.snapshot();
+        assert!(snapshot[0].consumed.is_none());
+        assert!(snapshot[0].acknowledged.is_none());
+        assert_eq!(
+            snapshot[0].acknowledged_items[0].delivery,
+            DeliveryId::Message(fresh)
+        );
+        let positions = channels.0.state.borrow().find("inbox").unwrap().positions();
+        assert_eq!(positions.unread.len(), 2);
+        assert_eq!(positions.acknowledged_items, snapshot[0].acknowledged_items);
+        // Portable save descriptor, before either old payload has returned.
+        let descriptors = channels.restore_descriptors();
+        interpreter.stop_live();
+        let (resumed, restored) = fixture().await;
+        let mut invalid = descriptors.clone();
+        invalid[0]["consumed"] = item("fresh", fresh.get());
+        assert!(
+            restored
+                .restore(&invalid)
+                .unwrap_err()
+                .contains("unread item")
+        );
+        restored.restore(&descriptors).unwrap();
+        assert_eq!(restored.restore_descriptors(), descriptors);
+        within(restored.declare(&resumed, Duration::from_secs(10)))
+            .await
+            .unwrap();
+        within(resumed.open(PRIMARY)).await.unwrap();
+        let inbox = restored.handle("inbox").unwrap();
+        assert_eq!(
+            within(inbox.deliver(Inbound::message("fresh", "backend", json!("duplicate"))))
+                .await
+                .unwrap(),
+            Delivered::Repeat {
+                delivery: DeliveryId::Message(fresh),
+                position: Position::Acknowledged
+            }
+        );
+        for (name, id) in [("a", 102), ("b", 103)] {
+            assert_eq!(
+                within(inbox.deliver(Inbound::message(name, "backend", json!(name))))
+                    .await
+                    .unwrap(),
+                Delivered::Queued {
+                    delivery: DeliveryId::Message(MessageId::new(id))
+                }
+            );
+            assert_eq!(
+                run(
+                    &resumed,
+                    "d = await runtime.channels['inbox'].receive(); print(d.id, d.body)"
+                )
+                .await,
+                ok(&format!("{id} {name}\n"))
+            );
+        }
+        let mut state = restored.0.state.subscribe();
+        within(state.wait_for(|s| {
+            s.find("inbox")
+                .unwrap()
+                .acknowledged
+                .as_ref()
+                .is_some_and(|i| i.delivery == DeliveryId::Message(fresh))
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            restored.snapshot()[0].consumed.as_ref().unwrap().delivery,
+            DeliveryId::Message(fresh)
+        );
+        let final_descriptors = restored.restore_descriptors();
+        let (third, third_channels) = fixture().await;
+        third_channels.restore(&final_descriptors).unwrap();
+        assert!(
+            third_channels
+                .handle("inbox")
+                .unwrap()
+                .awaiting_redelivery()
+                .is_empty()
+        );
+        third.stop_live();
+        resumed.stop_live();
+    }
+
+    #[tokio::test]
+    async fn restored_outgoing_unobserved_result_blocks_cut_until_mapping_observation() {
+        let (interpreter, channels) = fixture().await;
+        channels
+            .restore(&[
+                json!({"name":"requests", "kind":"request", "direction":"outbound",
+            "outstanding":[{"request":201,"item":104,"agent":"old-root","state":"waiting"}]}),
+            ])
+            .unwrap();
+        within(channels.declare(&interpreter, Duration::from_secs(10)))
+            .await
+            .unwrap();
+        within(interpreter.open(PRIMARY)).await.unwrap();
+        let requests = channels.handle("requests").unwrap();
+        within(requests.settle(
+            AgentRequestId::new(201),
+            Settle::Reply(json!("accepted reply")),
+        ))
+        .await
+        .unwrap();
+        assert!(channels.snapshot()[1].outstanding.is_empty());
+        assert!(
+            channels
+                .cut_blockers()
+                .iter()
+                .any(|s| s.contains("unobserved result"))
+        );
+        assert_eq!(run(&interpreter, "assert '201' in runtime.continuation.restored\nassert '201' in list(runtime.continuation.restored)").await, ok(""));
+        assert!(
+            channels
+                .cut_blockers()
+                .iter()
+                .any(|s| s.contains("unobserved result"))
+        );
+        assert_eq!(
+            within(requests.settle(AgentRequestId::new(201), Settle::Reply(json!("again")))).await,
+            Err(SettleError::Ended(RequestEnd::Accepted))
+        );
+        assert_eq!(
+            run(&interpreter, "print(runtime.continuation.restored['201'])").await,
+            ok("accepted reply\n")
+        );
+        within(channels.drained()).await;
+        assert!(channels.cut_blockers().is_empty());
+        assert!(
+            channels.restore_descriptors()[1]["outstanding"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        interpreter.stop_live();
+    }
+
+    #[tokio::test]
+    async fn restored_outgoing_retries_until_late_root_installs_handles() {
+        use crate::python::testing::{Flag, until};
+        let (interpreter, channels) = fixture().await;
+        channels
+            .restore(&[
+                json!({"name":"requests", "kind":"request", "direction":"outbound",
+            "outstanding":[{"request":201,"item":104,"agent":"old-root","state":"waiting"}]}),
+            ])
+            .unwrap();
+        within(channels.declare(&interpreter, Duration::from_secs(10)))
+            .await
+            .unwrap();
+        let requests = channels.handle("requests").unwrap();
+        // Startup has no primary, and the owner has not constructed a root.
+        assert_eq!(
+            within(requests.settle(AgentRequestId::new(201), Settle::Reply(json!("yes")))).await,
+            Err(SettleError::NotReady)
+        );
+        let entered = Flag::new();
+        let release = Flag::new();
+        let app = tempfile::tempdir().unwrap();
+        std::fs::write(
+            app.path().join("late_holder.py"),
+            format!(
+                r#"
+import outrig, __main__ as engine, pathlib, time
+class Holder(outrig.Agent):
+    '''A late owner-created root.'''
+    @outrig.agent
+    async def ask(self, prompt: str) -> str:
+        '''Answer the prompt.'''
+        ...
+original_attach = engine._Outbound._attach
+def paused_attach(endpoint):
+    pathlib.Path({entered}).touch()
+    {waiting}
+    original_attach(endpoint)
+engine._Outbound._attach = paused_attach
+"#,
+                entered = entered.py(),
+                waiting = release.blocked().replace('\n', "\n    ")
+            ),
+        )
+        .unwrap();
+        within(interpreter.provision(
+            &[app.path().to_str().unwrap().to_string()],
+            &["late_holder".into()],
+            Duration::from_secs(10),
+            |_| {},
+        ))
+        .await
+        .unwrap();
+        within(interpreter.open_child(
+            "c1",
+            json!({"kind":"request", "construct":"Holder",
+            "model":"test", "requests_max":2}),
+        ))
+        .await
+        .unwrap();
+        let root = interpreter.for_agent("c1");
+        assert_eq!(
+            within(requests.settle(AgentRequestId::new(201), Settle::Reply(json!("yes")))).await,
+            Err(SettleError::NotReady)
+        );
+        let constructing = {
+            let root = root.clone();
+            tokio::spawn(async move {
+                root.construct(&json!({"class":"late_holder:Holder", "args":[{"name":"facilities",
+                    "facilities":{"requests":{"kind":"channel","name":"requests"}}}], "aliases":[]})).await
+            })
+        };
+        until("root paused before installing restored handles", || {
+            entered.exists()
+        })
+        .await;
+        let mut state = channels.0.state.subscribe();
+        within(state.wait_for(|s| s.find("requests").unwrap().holder.as_deref() == Some("c1")))
+            .await
+            .unwrap();
+        // Even channel.attached is too early: no work handle exists in this window.
+        assert_eq!(
+            within(requests.settle(AgentRequestId::new(201), Settle::Reply(json!("yes")))).await,
+            Err(SettleError::NotReady)
+        );
+        assert_eq!(channels.snapshot()[1].outstanding.len(), 1);
+        release.raise();
+        within(constructing).await.unwrap().unwrap().unwrap();
+        within(requests.settle(AgentRequestId::new(201), Settle::Reply(json!("yes"))))
+            .await
+            .unwrap();
+        assert_eq!(
+            run(&root, "print(runtime.continuation.restored['201'])").await,
+            ok("yes\n")
+        );
+        assert!(channels.cut_blockers().is_empty());
+        interpreter.stop_live();
+    }
+
+    #[tokio::test]
+    async fn restored_descriptors_round_trip_and_invalid_seed_is_atomic() {
+        let (interpreter, channels) = fixture().await;
+        let mut invalid = seeds();
+        invalid[1]["outstanding"][0]["request"] = json!(0);
+        assert!(
+            channels
+                .restore(&invalid)
+                .unwrap_err()
+                .contains("request identity")
+        );
+        assert!(
+            channels
+                .handle("inbox")
+                .unwrap()
+                .awaiting_redelivery()
+                .is_empty()
+        );
+        channels.restore(&seeds()).unwrap();
+        let descriptors = channels.restore_descriptors();
+        assert_eq!(descriptors[0]["unread"].as_array().unwrap().len(), 2);
+        assert_eq!(descriptors[0]["consumed"]["delivery"]["id"], 101);
+        assert_eq!(descriptors[1]["outstanding"][0]["reference"], "ticket-201");
+        let (fresh_interpreter, fresh_channels) = fixture().await;
+        fresh_channels.restore(&descriptors).unwrap();
+        assert_eq!(fresh_channels.restore_descriptors(), descriptors);
+        fresh_interpreter.stop_live();
+        assert!(
+            channels
+                .restore(&descriptors)
+                .unwrap_err()
+                .contains("not fresh")
+        );
+        interpreter.stop_live();
+    }
+
+    #[tokio::test]
+    async fn inbound_received_and_answered_identities_never_reenter_the_window() {
+        let interpreter = start_on_host_rpyc(Events::off(), None).await;
+        let lifecycle = Lifecycle::starting(Events::off());
+        let channels = Channels::new(
+            vec![(
+                ChannelDefinition::new("inbound")
+                    .kind(ChannelKind::Request(Direction::Inbound))
+                    .bound(2),
+                Arc::new(Backend),
+            )],
+            &interpreter,
+            &lifecycle,
+            None,
+        );
+        let mut descriptors = vec![
+            json!({"name":"inbound", "kind":"request", "direction":"inbound",
+            "unread":[{"item":"unread", "delivery":{"kind":"request", "id":401}},
+                      {"item":"answered", "delivery":{"kind":"request", "id":402}}],
+            "received":[{"request":400,"item":"received","reference":"row-received"}]}),
+        ];
+        let facts = serde_json::from_value::<Vec<super::super::ReconciliationFact>>(
+            json!([{"source":"owner", "kind":"request_answered",
+            "channel":"inbound", "request_id":"402", "answer":"done"}]),
+        )
+        .unwrap();
+        Channels::reconcile_positions(&mut descriptors, &facts).unwrap();
+        channels.restore(&descriptors).unwrap();
+        let channel = channels.handle("inbound").unwrap();
+        assert_eq!(channels.snapshot()[0].received[0].request.get(), 400);
+        within(channels.declare(&interpreter, Duration::from_secs(10)))
+            .await
+            .unwrap();
+        // Even before any holder attaches, the received request occupies its request bound.
+        assert_eq!(
+            within(channel.deliver(Inbound::request("unread", "backend", json!("question"))))
+                .await
+                .unwrap(),
+            Delivered::Queued {
+                delivery: DeliveryId::Request(AgentRequestId::new(401))
+            }
+        );
+        assert!(matches!(
+            within(channel.deliver(Inbound::request("new", "backend", json!("question")))).await,
+            Err(DeliverError::Full)
+        ));
+        for (item, id, position) in [
+            ("received", 400, Position::Consumed),
+            ("answered", 402, Position::Settled),
+        ] {
+            assert_eq!(
+                within(channel.deliver(Inbound::request(item, "backend", json!("not reposted"))))
+                    .await
+                    .unwrap(),
+                Delivered::Repeat {
+                    delivery: DeliveryId::Request(AgentRequestId::new(id)),
+                    position
+                }
+            );
+        }
+        within(interpreter.open(PRIMARY)).await.unwrap();
+        assert_eq!(run(&interpreter, "ch = runtime.channels['inbound']; print(ch.pending()); print((await ch.receive()).id)").await,
+            ok("1\n401\n"));
+        interpreter.stop_live();
+    }
+
+    #[tokio::test]
+    async fn unresolved_builtin_question_seed_is_refused_unless_reconciled() {
+        let interpreter = start_on_host_rpyc(Events::off(), None).await;
+        let lifecycle = Lifecycle::starting(Events::off());
+        let channels = Channels::new(
+            vec![(
+                ChannelDefinition::new(super::super::QUESTION_CHANNEL)
+                    .kind(ChannelKind::Request(Direction::Outbound)),
+                Arc::new(Backend),
+            )],
+            &interpreter,
+            &lifecycle,
+            None,
+        );
+        let mut descriptors = vec![
+            json!({"name":"__questions", "kind":"request", "direction":"outbound",
+            "outstanding":[{"request":403,"item":404,"agent":"old-root","state":"waiting"}]}),
+        ];
+        assert!(
+            channels
+                .restore(&descriptors)
+                .unwrap_err()
+                .contains("original question contracts")
+        );
+        assert!(channels.snapshot()[0].outstanding.is_empty());
+        let facts = serde_json::from_value::<Vec<super::super::ReconciliationFact>>(json!([
+            {"source":"owner", "kind":"request_answered", "channel":"__questions", "request_id":"403", "answer":"yes"}
+        ])).unwrap();
+        Channels::reconcile_positions(&mut descriptors, &facts).unwrap();
+        channels.restore(&descriptors).unwrap();
+        assert!(channels.snapshot()[0].outstanding.is_empty());
+        interpreter.stop_live();
+    }
+
+    #[tokio::test]
+    async fn newer_unknown_items_are_suppressed_even_without_saved_channel_positions() {
+        let definitions = || {
+            vec![
+                (
+                    ChannelDefinition::new("inbox"),
+                    Arc::new(Backend) as Arc<dyn ChannelBackend>,
+                ),
+                (
+                    ChannelDefinition::new("requests")
+                        .kind(ChannelKind::Request(Direction::Outbound)),
+                    Arc::new(Backend),
+                ),
+                (
+                    ChannelDefinition::new("saved_inbound")
+                        .kind(ChannelKind::Request(Direction::Inbound)),
+                    Arc::new(Backend),
+                ),
+                (ChannelDefinition::new("fresh_messages"), Arc::new(Backend)),
+                (
+                    ChannelDefinition::new("fresh_requests")
+                        .kind(ChannelKind::Request(Direction::Inbound)),
+                    Arc::new(Backend),
+                ),
+            ]
+        };
+        let mut descriptors = seeds();
+        descriptors.push(json!({"name":"saved_inbound", "kind":"request", "direction":"inbound"}));
+        let facts = serde_json::from_value::<Vec<super::super::ReconciliationFact>>(json!([
+            {"source":"owner", "kind":"message_consumed", "channel":"inbox", "item_id":"newer-message"},
+            {"source":"owner", "kind":"request_answered", "channel":"saved_inbound", "request_id":"newer-request", "answer":"done"},
+            {"source":"owner", "kind":"message_consumed", "channel":"fresh_messages", "item_id":"fresh-message"},
+            {"source":"owner", "kind":"request_answered", "channel":"fresh_requests", "request_id":"fresh-request", "answer":"done"},
+            {"source":"owner", "kind":"request_answered", "channel":"requests", "request_id":"201", "answer":"yes"}
+        ])).unwrap();
+        Channels::reconcile_positions(&mut descriptors, &facts).unwrap();
+        let once = descriptors.clone();
+        Channels::reconcile_positions(&mut descriptors, &facts).unwrap();
+        assert_eq!(descriptors, once, "facts must be idempotent");
+        let interpreter = start_on_host_rpyc(Events::off(), None).await;
+        let lifecycle = Lifecycle::starting(Events::off());
+        let channels = Channels::new(definitions(), &interpreter, &lifecycle, None);
+        channels.restore(&descriptors).unwrap();
+        let inbox = &channels.snapshot()[0];
+        assert_eq!(
+            inbox
+                .consumed
+                .as_ref()
+                .unwrap()
+                .delivery
+                .message()
+                .unwrap()
+                .get(),
+            101
+        );
+        assert_eq!(
+            inbox
+                .acknowledged
+                .as_ref()
+                .unwrap()
+                .delivery
+                .message()
+                .unwrap()
+                .get(),
+            100
+        );
+        assert_eq!(
+            inbox.unacknowledged.len(),
+            1,
+            "suppression is not a fabricated consumption receipt"
+        );
+        assert!(inbox.unread.is_empty());
+        assert_eq!(inbox.awaiting_redelivery.len(), 2);
+        let portable = channels.restore_descriptors();
+        let high = portable
+            .iter()
+            .flat_map(|s| s["reconciled"].as_array().unwrap())
+            .map(|i| i["delivery"]["id"].as_u64().unwrap())
+            .max()
+            .unwrap();
+        assert!(high > 202);
+        within(channels.declare(&interpreter, Duration::from_secs(10)))
+            .await
+            .unwrap();
+        within(interpreter.open(PRIMARY)).await.unwrap();
+        assert_eq!(run(&interpreter, "print([runtime.channels[n].pending() for n in ['inbox','saved_inbound','fresh_messages','fresh_requests']])").await,
+            ok("[0, 0, 0, 0]\n"));
+        for (name, item, request) in [
+            ("inbox", "newer-message", false),
+            ("saved_inbound", "newer-request", true),
+            ("fresh_messages", "fresh-message", false),
+            ("fresh_requests", "fresh-request", true),
+        ] {
+            let incoming = if request {
+                Inbound::request(item, "backend", json!("must not queue"))
+            } else {
+                Inbound::message(item, "backend", json!("must not queue"))
+            };
+            let handle = channels.handle(name).unwrap();
+            let one = within(handle.deliver(incoming.clone())).await.unwrap();
+            assert!(
+                matches!(one, Delivered::Repeat { position, .. } if position == if request { Position::Settled } else { Position::Consumed })
+            );
+            assert_eq!(within(handle.deliver(incoming)).await.unwrap(), one);
+        }
+        assert_eq!(run(&interpreter, "print([runtime.channels[n].pending() for n in ['inbox','saved_inbound','fresh_messages','fresh_requests']])").await,
+            ok("[0, 0, 0, 0]\n"));
+        let fresh = within(
+            channels
+                .handle("fresh_messages")
+                .unwrap()
+                .deliver(Inbound::message("live", "backend", json!("live"))),
+        )
+        .await
+        .unwrap();
+        assert!(fresh.delivery().message().unwrap().get() > high);
+        let fresh = within(
+            channels
+                .handle("fresh_requests")
+                .unwrap()
+                .deliver(Inbound::request("live", "backend", json!("live"))),
+        )
+        .await
+        .unwrap();
+        assert!(fresh.delivery().request().unwrap().get() > high);
+        // A subsequent save/resume retains the newer facts, not only the original checkpoint's IDs.
+        let next_interpreter = start_on_host_rpyc(Events::off(), None).await;
+        let next_lifecycle = Lifecycle::starting(Events::off());
+        let next = Channels::new(definitions(), &next_interpreter, &next_lifecycle, None);
+        next.restore(&portable).unwrap();
+        assert_eq!(next.restore_descriptors(), portable);
+        assert!(matches!(
+            within(
+                next.handle("fresh_requests")
+                    .unwrap()
+                    .deliver(Inbound::request(
+                        "fresh-request",
+                        "backend",
+                        json!("not reposted")
+                    ))
+            )
+            .await
+            .unwrap(),
+            Delivered::Repeat {
+                position: Position::Settled,
+                ..
+            }
+        ));
+        interpreter.stop_live();
+        next_interpreter.stop_live();
+    }
+
+    fn consumed_fact(channel: &str, item: impl Into<String>) -> super::super::ReconciliationFact {
+        super::super::ReconciliationFact::new(
+            "owner",
+            super::super::ReconciledFact::MessageConsumed {
+                channel: channel.into(),
+                item_id: item.into(),
+            },
+        )
+    }
+
+    fn answered_fact(channel: &str, request: &str) -> super::super::ReconciliationFact {
+        super::super::ReconciliationFact::new(
+            "owner",
+            super::super::ReconciledFact::RequestAnswered {
+                channel: channel.into(),
+                request_id: request.into(),
+                answer: None,
+            },
+        )
+    }
+
+    #[test]
+    fn hundred_thousand_acknowledged_receipts_reconcile_repeated_facts_without_rescanning() {
+        const N: u64 = 100_000;
+        let receipt = |id| item(&format!("receipt-{id}"), id);
+        let mut descriptors = vec![json!({
+            "name":"inbox", "kind":"plain",
+            "unread": (1..=N).map(receipt).collect::<Vec<_>>(),
+            "acknowledged_items": (N + 1..=2 * N).map(receipt).collect::<Vec<_>>(),
+        })];
+        let mut facts = Vec::new();
+        for id in N + 1..=2 * N {
+            facts.push(consumed_fact("inbox", format!("receipt-{id}")));
+            facts.push(consumed_fact("inbox", format!("receipt-{id}")));
+        }
+        // Reverse order exercises first-gap maintenance and avoids hiding a
+        // repeated vector scan behind removal of its first element.
+        for id in (1..=N).rev() {
+            facts.push(consumed_fact("inbox", format!("receipt-{id}")));
+        }
+        facts.push(consumed_fact("inbox", "newer"));
+        facts.push(consumed_fact("inbox", "newer"));
+        Channels::reconcile_positions(&mut descriptors, &facts).unwrap();
+        let seed = &descriptors[0];
+        assert!(seed["unread"].as_array().unwrap().is_empty());
+        let unacknowledged = seed["unacknowledged"].as_array().unwrap();
+        assert_eq!(unacknowledged.len(), N as usize);
+        for (offset, record) in unacknowledged.iter().enumerate() {
+            assert_eq!(record["delivery"]["id"], N - offset as u64);
+        }
+        let acknowledged = seed["acknowledged_items"].as_array().unwrap();
+        assert_eq!(acknowledged.len(), N as usize);
+        for (offset, record) in acknowledged.iter().enumerate() {
+            assert_eq!(record["delivery"]["id"], N + 1 + offset as u64);
+        }
+        // Reconciliation preserves its conservative fact-by-fact prefix rule:
+        // consuming the last gap advances to that receipt, not to a later one.
+        assert_eq!(seed["consumed"]["delivery"]["id"], 1);
+        assert_eq!(seed["reconciled"].as_array().unwrap().len(), 1);
+        assert_eq!(seed["reconciled"][0]["delivery"]["id"], 2 * N + 1);
+        let once = descriptors.clone();
+        Channels::reconcile_positions(&mut descriptors, &facts).unwrap();
+        assert_eq!(descriptors, once, "repeated inherited facts are idempotent");
+    }
+
+    #[tokio::test]
+    async fn hundred_thousand_reconciled_request_receipts_snapshot_without_rescanning() {
+        const N: u64 = 100_000;
+        let interpreter = start_on_host_rpyc(Events::off(), None).await;
+        let channels = Channels::new(
+            vec![(
+                ChannelDefinition::new("inbound").kind(ChannelKind::Request(Direction::Inbound)),
+                Arc::new(Backend),
+            )],
+            &interpreter,
+            &Lifecycle::starting(Events::off()),
+            None,
+        );
+        let reconciled: Vec<_> = (1..=N)
+            .map(|id| {
+                json!({
+                    "item": format!("request-{id}"), "delivery": {"kind":"request", "id":id}
+                })
+            })
+            .collect();
+        channels
+            .restore(&[json!({
+                "name":"inbound", "kind":"request", "direction":"inbound",
+                "reconciled":reconciled,
+                "settled":[{"item":"ordinary", "request":N + 1}],
+            })])
+            .unwrap();
+        let descriptors = channels.restore_descriptors();
+        assert_eq!(
+            descriptors[0]["reconciled"].as_array().unwrap().len(),
+            N as usize
+        );
+        assert_eq!(descriptors[0]["settled"].as_array().unwrap().len(), 1);
+        assert_eq!(descriptors[0]["settled"][0]["item"], "ordinary");
+        for (offset, receipt) in descriptors[0]["reconciled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(receipt["delivery"]["id"], offset as u64 + 1);
+        }
+        interpreter.stop_live();
+    }
+
+    #[tokio::test]
+    async fn reconciliation_indexes_do_not_hide_malformed_duplicate_records() {
+        let (interpreter, channels) = fixture().await;
+        for mut descriptors in [
+            vec![json!({"name":"inbox", "kind":"plain",
+                "acknowledged_items":[item("duplicate",1),item("duplicate",2)]})],
+            vec![json!({"name":"inbox", "kind":"plain",
+                "unread":[item("duplicate",1),item("duplicate",2)]})],
+            vec![
+                json!({"name":"inbox", "kind":"plain"}),
+                json!({"name":"inbox", "kind":"plain"}),
+            ],
+        ] {
+            let before = descriptors.clone();
+            let facts = [
+                consumed_fact("inbox", "duplicate"),
+                consumed_fact("inbox", "duplicate"),
+            ];
+            match Channels::reconcile_positions(&mut descriptors, &facts) {
+                Ok(()) => assert!(
+                    channels.restore(&descriptors).is_err(),
+                    "identity indexes must not make malformed duplicates valid"
+                ),
+                Err(_) => assert_eq!(descriptors, before, "validation is atomic"),
+            }
+        }
+        interpreter.stop_live();
+    }
+
+    #[test]
+    fn reconciliation_rejects_duplicates_before_answered_facts_can_erase_them() {
+        let outstanding = json!({"request":201,"item":104,"agent":"old","state":"waiting"});
+        let released = json!({"request":201,"item":104,"agent":"old","outcome":"accepted",
+            "disposition":"released_unobserved"});
+        for mut descriptors in [
+            vec![
+                json!({"name":"requests","kind":"request","direction":"outbound",
+                "outstanding":[outstanding,outstanding]}),
+            ],
+            vec![
+                json!({"name":"requests","kind":"request","direction":"outbound",
+                "outstanding":[outstanding],"released_results":[released]}),
+            ],
+            vec![
+                json!({"name":"requests","kind":"request","direction":"outbound",
+                "outstanding":[outstanding]}),
+                json!({"name":"other","kind":"request","direction":"outbound",
+                    "outstanding":[outstanding]}),
+            ],
+        ] {
+            let before = descriptors.clone();
+            assert!(
+                Channels::reconcile_positions(
+                    &mut descriptors,
+                    &[
+                        answered_fact("requests", "201"),
+                        answered_fact("other", "201"),
+                    ]
+                )
+                .is_err()
+            );
+            assert_eq!(descriptors, before);
+        }
+        // Prefix aliases are not duplicate primary records. An explicit sparse
+        // acknowledgement remains authoritative over its consumed-prefix alias.
+        let mut descriptors = vec![json!({"name":"inbox","kind":"plain",
+            "consumed":item("sparse",2), "acknowledged":item("prefix",1),
+            "acknowledged_items":[item("sparse",2)]})];
+        Channels::reconcile_positions(&mut descriptors, &[consumed_fact("inbox", "sparse")])
+            .unwrap();
+        assert_eq!(
+            descriptors[0]["acknowledged_items"],
+            json!([item("sparse", 2)])
+        );
+        assert!(
+            descriptors[0]["unacknowledged"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(descriptors[0]["reconciled"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reconciliation_index_errors_leave_descriptors_unchanged() {
+        for (mut descriptors, facts) in [
+            (
+                vec![
+                    json!({"name":"incoming", "kind":"request", "direction":"inbound",
+                "unread":[{"item":"a", "delivery":{"kind":"request", "id":1}}]}),
+                ],
+                vec![consumed_fact("incoming", "a")],
+            ),
+            (
+                vec![json!({"name":"inbox", "kind":"plain",
+                "acknowledged_items":[item("last",i64::MAX as u64)]})],
+                vec![consumed_fact("inbox", "new")],
+            ),
+        ] {
+            let before = descriptors.clone();
+            assert!(Channels::reconcile_positions(&mut descriptors, &facts).is_err());
+            assert_eq!(descriptors, before);
+        }
+    }
+
+    #[test]
+    fn reconciliation_indexes_preserve_alias_order_prefixes_released_results_and_ids() {
+        let request = |name: &str, id| {
+            json!({
+                "item":name, "delivery":{"kind":"request", "id":id}, "reference":null
+            })
+        };
+        let released = json!([{"request":33, "item":43, "agent":"old-root",
+            "outcome":"accepted", "reference":"result", "disposition":"released_unobserved"}]);
+        let mut descriptors = vec![
+            json!({"name":"inbox", "kind":"plain", "consumed":item("prefix-only",1),
+                "unread":[item("four",4),item("two",2),item("six",6)],
+                "acknowledged_items":[item("eight",8)]}),
+            json!({"name":"incoming", "kind":"request", "direction":"inbound",
+                "unread":[request("alias",20),request("23",21),request("stay",22)],
+                "received":[{"request":23,"item":"20"},{"request":24,"item":"stay-received"}],
+                "settled":[{"request":25,"item":"settled"}]}),
+            json!({"name":"outgoing", "kind":"request", "direction":"outbound",
+                "released_results":released,
+                "outstanding":[
+                    {"request":30,"item":40,"agent":"old","state":"waiting"},
+                    {"request":31,"item":41,"agent":"old","state":"waiting"},
+                    {"request":32,"item":42,"agent":"old","state":"waiting"}]}),
+        ];
+        let facts = vec![
+            consumed_fact("inbox", "four"),
+            consumed_fact("inbox", "two"),
+            consumed_fact("inbox", "four"),
+            consumed_fact("inbox", "unknown"),
+            consumed_fact("inbox", "six"),
+            consumed_fact("inbox", "prefix-only"),
+            answered_fact("incoming", "20"),
+            answered_fact("incoming", "23"),
+            answered_fact("incoming", "alias"),
+            answered_fact("incoming", "022"),
+            answered_fact("incoming", "022"),
+            answered_fact("outgoing", "31"),
+            answered_fact("outgoing", "33"),
+            answered_fact("outgoing", "33"),
+            answered_fact("missing", "999"),
+        ];
+        Channels::reconcile_positions(&mut descriptors, &facts).unwrap();
+        assert_eq!(descriptors[0]["consumed"]["item"], "six");
+        assert_eq!(
+            descriptors[0]["acknowledged_items"],
+            json!([item("eight", 8)])
+        );
+        assert_eq!(descriptors[0]["reconciled"][0]["delivery"]["id"], 1000);
+        assert_eq!(descriptors[0]["reconciled"].as_array().unwrap().len(), 1);
+        assert!(
+            descriptors[0]["unacknowledged"]
+                .as_array()
+                .unwrap()
+                .contains(&item("prefix-only", 1)),
+            "advancing a legacy prefix preserves its actual receipt instead of inventing a tombstone"
+        );
+        assert_eq!(
+            descriptors[1]["settled"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["request"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![25, 23, 20, 21]
+        );
+        assert_eq!(descriptors[1]["received"][0]["request"], 24);
+        assert_eq!(descriptors[1]["unread"], json!([request("stay", 22)]));
+        assert_eq!(descriptors[1]["reconciled"][0]["delivery"]["id"], 1001);
+        assert_eq!(
+            descriptors[2]["outstanding"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["request"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![30, 32]
+        );
+        assert_eq!(descriptors[2]["released_results"], released);
+        assert_eq!(descriptors[2]["reconciled"].as_array().unwrap().len(), 1);
+        assert_eq!(descriptors[2]["reconciled"][0]["delivery"]["id"], 1002);
+        assert_eq!(descriptors[3]["name"], "missing");
+        assert_eq!(descriptors[3]["reconciled"][0]["delivery"]["id"], 1003);
+        let once = descriptors.clone();
+        Channels::reconcile_positions(&mut descriptors, &facts).unwrap();
+        assert_eq!(descriptors, once);
+    }
+
+    #[test]
+    fn reconciliation_suppresses_consumed_items_and_answered_requests() {
+        let mut descriptors = seeds();
+        let facts = serde_json::from_value::<Vec<super::super::ReconciliationFact>>(json!([
+            {"source":"owner database", "kind":"message_consumed", "channel":"inbox", "item_id":"a"},
+            {"source":"owner database", "kind":"request_answered", "channel":"requests", "request_id":"201", "answer":"yes"}
+        ])).unwrap();
+        Channels::reconcile_positions(&mut descriptors, &facts).unwrap();
+        assert_eq!(descriptors[0]["unread"].as_array().unwrap().len(), 1);
+        assert_eq!(descriptors[0]["unread"][0]["item"], "b");
+        assert_eq!(descriptors[0]["consumed"]["item"], "a");
+        assert_eq!(descriptors[1]["outstanding"].as_array().unwrap().len(), 1);
+        assert_eq!(descriptors[1]["outstanding"][0]["request"], 202);
+    }
+
+    // The Python value can be fetched before its channel.ended notice reaches the reader.
+    // Drive those two wire notices explicitly rather than relying on scheduler timing.
+    #[tokio::test]
+    async fn restored_result_lifecycle_observation_orders_and_authority() {
+        for observe_first in [true, false] {
+            let (interpreter, channels) = fixture().await;
+            channels.restore(&[lifecycle_outgoing_seed()]).unwrap();
+            let table = &channels.0;
+            table.attached("holder", "requests");
+            let observe = |agent: &str, id| {
+                table.line(json!({
+                    "t":"channel.observed", "channel":"requests", "agent":agent, "request":id
+                }))
+            };
+            observe("holder", 999);
+            observe("intruder", 201);
+            observe("old-root", 201);
+            table.with(|state| {
+                let chan = state.find("requests").unwrap();
+                assert_eq!(chan.restored_results.len(), 1);
+                assert_eq!(
+                    chan.restored_results[&201].observation,
+                    RestoredObservation::Awaiting
+                );
+            });
+            if observe_first {
+                observe("holder", 201);
+                observe("holder", 201);
+                table.with(|state| {
+                    assert_eq!(
+                        state.find("requests").unwrap().restored_results[&201].observation,
+                        RestoredObservation::ObservedEarly,
+                    )
+                });
+                assert!(
+                    !channels.cut_blockers().is_empty(),
+                    "early observation cannot settle a request"
+                );
+            }
+            table.outbound_ended("holder", "requests", 201, &json!({"outcome":"accepted"}));
+            if !observe_first {
+                observe("intruder", 201);
+                observe("old-root", 201);
+                assert_eq!(channels.counts_of("holder")["requests"].restored, vec![201]);
+                assert!(
+                    channels
+                        .cut_blockers()
+                        .iter()
+                        .any(|b| b.contains("unobserved result"))
+                );
+            }
+            observe("holder", 201);
+            observe("holder", 201);
+            table.outbound_ended("holder", "requests", 201, &json!({"outcome":"accepted"}));
+            assert!(channels.cut_blockers().is_empty());
+            table.with(|state| {
+                let chan = state.find("requests").unwrap();
+                assert_eq!(
+                    chan.restored_results[&201].observation,
+                    RestoredObservation::Observed
+                );
+                let (delivered, unread) = &chan.question_changes["holder"];
+                assert_eq!(*delivered, 1, "duplicate terminal notices are not arrivals");
+                assert!(unread.is_empty());
+                assert!(chan.released_results.is_empty());
+            });
+            interpreter.stop_live();
+        }
+    }
+
+    fn lifecycle_outgoing_seed() -> Value {
+        json!({"name":"requests", "kind":"request", "direction":"outbound", "outstanding":[{
+            "request":201, "item":104, "agent":"old-root", "state":"waiting", "reference":"ticket-201"
+        }]})
+    }
+
+    #[derive(Default)]
+    struct LifecycleWithdrawal {
+        entered: tokio::sync::Notify,
+        acknowledge: tokio::sync::Notify,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl ChannelBackend for LifecycleWithdrawal {
+        fn send(&self, _: Outbound) -> BackendFuture<'_, SendAnswer> {
+            panic!("restored work must not be sent again")
+        }
+        fn consumed(&self, _: Consumed) -> BackendFuture<'_, io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn settled(&self, _: Settled) -> BackendFuture<'_, io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn withdrawn(
+            &self,
+            withdrawal: Withdrawal,
+        ) -> BackendFuture<'_, io::Result<WithdrawAnswer>> {
+            assert_eq!(withdrawal.request, AgentRequestId::new(201));
+            assert_eq!(withdrawal.end, WithdrawEnd::Released);
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.entered.notify_one();
+            Box::pin(async {
+                self.acknowledge.notified().await;
+                Ok(WithdrawAnswer::Withdrawn)
+            })
+        }
+        fn resolve_send(&self, _: Query) -> BackendFuture<'_, SendAnswer> {
+            panic!("no automatic resolution")
+        }
+        fn resolve_withdrawal(&self, _: Query) -> BackendFuture<'_, io::Result<WithdrawAnswer>> {
+            panic!("no automatic resolution")
+        }
+        fn positions(&self, _: Positions) -> BackendFuture<'_, io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn restored_result_lifecycle_detach_retains_withdrawal_debt_and_rejects_late_notices() {
+        for handoff_before_detach in [false, true] {
+            let interpreter = start_on_host_rpyc(Events::off(), None).await;
+            let backend = Arc::new(LifecycleWithdrawal::default());
+            let lifecycle = Lifecycle::starting(Events::off());
+            let channels = Channels::new(
+                vec![(
+                    ChannelDefinition::new("requests")
+                        .kind(ChannelKind::Request(Direction::Outbound)),
+                    backend.clone(),
+                )],
+                &interpreter,
+                &lifecycle,
+                None,
+            );
+            channels.restore(&[lifecycle_outgoing_seed()]).unwrap();
+            channels.0.attached("holder", "requests");
+            if handoff_before_detach {
+                channels.0.attached("replacement", "requests");
+            } else {
+                channels.0.detached("holder", "requests");
+            }
+            within(backend.entered.notified()).await;
+            let descriptor = channels.restore_descriptors().remove(0);
+            assert_eq!(
+                descriptor["released_results"],
+                json!([{
+                    "request":201, "item":104, "agent":"holder", "outcome":"released",
+                    "reference":"ticket-201", "disposition":"released_unobserved"
+                }])
+            );
+            assert!(descriptor["outstanding"].as_array().unwrap().is_empty());
+            assert!(
+                channels
+                    .cut_blockers()
+                    .iter()
+                    .any(|b| b.contains("open or reserved work")),
+                "a durable release does not discharge backend withdrawal debt"
+            );
+            channels.0.attached("replacement", "requests");
+            for agent in ["holder", "replacement"] {
+                channels
+                    .0
+                    .line(json!({"t":"channel.observed", "channel":"requests",
+                "agent":agent, "request":201}));
+                channels
+                    .0
+                    .outbound_ended(agent, "requests", 201, &json!({"outcome":"accepted"}));
+            }
+            channels.0.detached("holder", "requests");
+            channels.0.attached("holder", "requests"); // stale ownership cannot revive disposed work
+            channels.0.with(|state| {
+                let chan = state.find("requests").unwrap();
+                assert_eq!(chan.holder.as_deref(), Some("replacement"));
+                assert_eq!(
+                    chan.restored_results[&201].observation,
+                    RestoredObservation::Released
+                );
+                assert!(
+                    chan.question_changes
+                        .values()
+                        .all(|(_, unread)| unread.is_empty())
+                );
+                assert_eq!(chan.withdrawing, 1);
+            });
+            assert_eq!(
+                channels.restore_descriptors()[0]["released_results"],
+                descriptor["released_results"]
+            );
+            backend.acknowledge.notify_one();
+            within(channels.drained()).await;
+            assert!(channels.cut_blockers().is_empty());
+            assert_eq!(backend.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            interpreter.stop_live();
+        }
+    }
+
+    fn lifecycle_root_spec() -> crate::harness::ConstructSpec {
+        use crate::harness::{Argument, ConstructSpec, Facility};
+        ConstructSpec::new("lifecycle_holder:Holder", "mock").arg(
+            "facilities",
+            Argument::Facilities(
+                [
+                    ("requests".into(), Facility::channel("requests")),
+                    ("inbox".into(), Facility::channel("inbox")),
+                ]
+                .into(),
+            ),
+        )
+    }
+
+    fn lifecycle_owner_package() -> crate::harness::Package {
+        use crate::harness::{Designation, Manifest, Package};
+        Package::new(
+            Manifest {
+                version: 1,
+                identity: "lifecycle-owner-seed".into(),
+                sequence: 0,
+                designation: Designation::default(),
+                files: vec![],
+                unsupported: vec![],
+                quiesced: vec![],
+                uncontrolled: vec![],
+                dispositions: vec![],
+                uncertainty: vec![],
+                obligations: json!({"channels":["requests"], "positions":[lifecycle_outgoing_seed()]}),
+            },
+            [(
+                "old-root".into(),
+                serde_json::from_value(json!({
+                    "format":"outrig.conversation", "version":1, "turns":[],
+                    "agent":{"id":"old-root", "depth":1, "parent":"owner", "model":"mock"}
+                }))
+                .unwrap(),
+            )]
+            .into(),
+            Default::default(),
+        )
+    }
+
+    async fn lifecycle_assert_empty_root(
+        session: &crate::harness::Session,
+        root: &crate::harness::RootHandle,
+    ) {
+        let mut execution = session
+            .interpreter()
+            .for_agent(root.agent().unwrap())
+            .submit(
+                r#"
+assert '201' not in runtime.continuation.restored
+channel = runtime.channels['requests']
+assert channel.pending() == 0
+assert not channel._question_unread
+assert not channel._restored_handles
+assert not channel._open
+"#,
+            )
+            .unwrap();
+        assert_eq!(within(execution.outcome()).await, ok(""));
+        assert!(channel_snapshot(session, "requests").outstanding.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restored_result_lifecycle_root_release_survives_save_sleep_and_storage_resume() {
+        use crate::harness::{
+            ApplicationSpec, CutStatus, DEFAULT_DRAIN, Reconciliation, SleepPreparation, Storage,
+        };
+        for settled_before_release in [false, true] {
+            let expected_end = if settled_before_release {
+                RequestEnd::Accepted
+            } else {
+                RequestEnd::Released
+            };
+            let workspace = tempfile::tempdir().unwrap();
+            let app = tempfile::tempdir().unwrap();
+            std::fs::write(
+                app.path().join("lifecycle_holder.py"),
+                r#"
+import outrig
+class Holder(outrig.Agent):
+    "Hold external channels without reading restored replies."
+    def __init__(self, facilities=None):
+        super().__init__(facilities=facilities)
+"#,
+            )
+            .unwrap();
+            let application = ApplicationSpec::directory(app.path()).imports(["lifecycle_holder"]);
+            // Text only: the mock cannot observe a restored result on our behalf.
+            let (addr, _model_requests) =
+                crate::agent::mock_http::start(vec![crate::agent::mock_http::text_reply("Ready.")])
+                    .await;
+            let storage = Arc::new(CountedStorage::default());
+            let builder = |id: &str| {
+                session_builder(addr, id, workspace.path(), storage.clone())
+                    .no_primary()
+                    .application(application.clone())
+            };
+            let session = within(
+                builder("lifecycle-root-a")
+                    .resume(lifecycle_owner_package(), Reconciliation::default())
+                    .start_on_host(),
+            )
+            .await
+            .unwrap();
+            let root = within(session.construct(lifecycle_root_spec()))
+                .await
+                .unwrap();
+            within(root.ready()).await.unwrap();
+            let original_agent = root.agent().unwrap().to_string();
+            if settled_before_release {
+                within(session.channel("requests").unwrap().settle(
+                    AgentRequestId::new(201),
+                    Settle::Reply(json!("unread accepted reply")),
+                ))
+                .await
+                .unwrap();
+                // Membership is intentionally nonobserving; the mock never executes Python.
+                let mut execution = session
+                    .interpreter()
+                    .for_agent(&original_agent)
+                    .submit("assert '201' in runtime.continuation.restored")
+                    .unwrap();
+                assert_eq!(within(execution.outcome()).await, ok(""));
+            }
+            let refused = within(session.save(capture_options())).await;
+            assert_eq!(refused.status, CutStatus::Refused, "{refused:?}");
+            assert!(
+                refused
+                    .blockers
+                    .iter()
+                    .any(|b| b.contains(if settled_before_release {
+                        "unobserved result"
+                    } else {
+                        "open or reserved work"
+                    }))
+            );
+            assert_eq!(storage.stages.load(std::sync::atomic::Ordering::SeqCst), 0);
+            within(root.release()).await;
+            let channel = session.channel("requests").unwrap();
+            within(Channels(Arc::clone(&channel.table)).drained()).await;
+            // Disposing a result does not permit an empty-history checkpoint after releasing
+            // the last required root. This refusal is remedied by constructing a replacement.
+            let without_root = within(session.save(capture_options())).await;
+            assert_eq!(without_root.status, CutStatus::Refused, "{without_root:?}");
+            assert!(
+                without_root
+                    .blockers
+                    .iter()
+                    .any(|b| b.contains("required resumed root"))
+            );
+            assert!(!without_root.staged);
+            assert!(matches!(
+                within(session.prepare_sleep(capture_options())).await,
+                SleepPreparation::NotStaged { .. }
+            ));
+            let replacement = within(session.construct(lifecycle_root_spec()))
+                .await
+                .unwrap();
+            within(replacement.ready()).await.unwrap();
+            assert_ne!(replacement.agent(), Some(original_agent.as_str()));
+            lifecycle_assert_empty_root(&session, &replacement).await;
+            let saved = saved_checkpoint(&session).await;
+            let package = storage
+                .read(&format!("{}-{}", saved.session, saved.sequence))
+                .await
+                .unwrap()
+                .unwrap();
+            let position = package.manifest().obligations["positions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == "requests")
+                .unwrap();
+            let disposition = json!([{
+                "request":201, "item":104, "agent":original_agent, "outcome":expected_end,
+                "reference":"ticket-201", "disposition":"released_unobserved"
+            }]);
+            assert_eq!(position["released_results"], disposition);
+            assert!(position["outstanding"].as_array().unwrap().is_empty());
+            let sleep = within(session.prepare_sleep(capture_options())).await;
+            let SleepPreparation::Committed { checkpoint, .. } = sleep else {
+                panic!("released unobserved reply must not permanently block sleep")
+            };
+            within(session.shutdown(DEFAULT_DRAIN)).await;
+            // Actual Storage lookup and SessionBuilder restore, not map-only serialization.
+            let resumed = within(
+                builder("lifecycle-root-b")
+                    .resume(checkpoint, Reconciliation::default())
+                    .start_on_host(),
+            )
+            .await
+            .unwrap();
+            let root = within(resumed.construct(lifecycle_root_spec()))
+                .await
+                .unwrap();
+            within(root.ready()).await.unwrap();
+            lifecycle_assert_empty_root(&resumed, &root).await;
+            assert_eq!(
+                within(resumed.channel("requests").unwrap().settle(
+                    AgentRequestId::new(201),
+                    Settle::Reply(json!("must not replay"))
+                ))
+                .await,
+                Err(SettleError::Ended(expected_end))
+            );
+            let before_delivery = root.status().seq;
+            let delivery = within(resumed.channel("inbox").unwrap().deliver(Inbound::message(
+                "after-release-resume",
+                "backend",
+                json!("new"),
+            )))
+            .await
+            .unwrap()
+            .delivery();
+            assert!(
+                delivery.message().unwrap().get() > 201,
+                "released identities stay reserved"
+            );
+            within(root.next_stop(before_delivery)).await;
+            let second = saved_checkpoint(&resumed).await;
+            let second_package = storage
+                .read(&format!("{}-{}", second.session, second.sequence))
+                .await
+                .unwrap()
+                .unwrap();
+            let position = second_package.manifest().obligations["positions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == "requests")
+                .unwrap();
+            assert_eq!(
+                position["released_results"], disposition,
+                "next checkpoint retains the disposition"
+            );
+            within(resumed.shutdown(DEFAULT_DRAIN)).await;
+        }
+    }
+    #[tokio::test]
+    async fn advancing_a_legacy_consumed_prefix_keeps_its_original_receipt() {
+        let mut descriptors = vec![json!({"name":"inbox","kind":"plain",
+            "consumed":item("prior",1),"unread":[item("new",2)]})];
+        let facts = ["new", "prior", "new", "prior"].map(|name| {
+            crate::harness::ReconciliationFact::new(
+                "owner",
+                crate::harness::ReconciledFact::MessageConsumed {
+                    channel: "inbox".into(),
+                    item_id: name.into(),
+                },
+            )
+        });
+        Channels::reconcile_positions(&mut descriptors, &facts).unwrap();
+        assert_eq!(descriptors[0]["consumed"]["item"], "new");
+        assert_eq!(descriptors[0]["consumed"]["delivery"]["id"], 2);
+        assert!(
+            descriptors[0]["reconciled"].as_array().unwrap().is_empty(),
+            "no invented identity for a known receipt"
+        );
+        assert_eq!(
+            descriptors[0]["unacknowledged"],
+            json!([item("prior", 1), item("new", 2)])
+        );
+        let once = descriptors.clone();
+        Channels::reconcile_positions(&mut descriptors, &facts).unwrap();
+        assert_eq!(descriptors, once);
+        let (interpreter, channels) = fixture().await;
+        channels.restore(&descriptors).unwrap();
+        let channel = channels.handle("inbox").unwrap();
+        let repeated =
+            within(channel.deliver(Inbound::message("prior", "backend", json!("not queued"))))
+                .await
+                .unwrap();
+        assert_eq!(
+            repeated,
+            Delivered::Repeat {
+                delivery: DeliveryId::Message(MessageId::new(1)),
+                position: Position::Consumed
+            }
+        );
+        assert_eq!(channels.snapshot()[0].unacknowledged.len(), 2);
+        interpreter.stop_live();
+    }
+
+    #[test]
+    fn reconciliation_cannot_hide_an_inconsistent_legacy_prefix_identity() {
+        let mut descriptors = vec![json!({"name":"inbox","kind":"plain",
+            "consumed":item("prior",1),"acknowledged_items":[item("prior",9)],
+            "unread":[item("new",2)]})];
+        let original = descriptors.clone();
+        let facts = [crate::harness::ReconciliationFact::new(
+            "owner",
+            crate::harness::ReconciledFact::MessageConsumed {
+                channel: "inbox".into(),
+                item_id: "new".into(),
+            },
+        )];
+        assert!(
+            Channels::reconcile_positions(&mut descriptors, &facts)
+                .unwrap_err()
+                .contains("prefix receipt identity")
+        );
+        assert_eq!(descriptors, original);
+    }
+    /// A real Python terminal can be delayed after its work leaves _open. Release must
+    /// flush that terminal before detachment, not let the host synthesize Released.
+    #[tokio::test]
+    async fn restored_result_lifecycle_release_flushes_accepted_terminal_before_detach() {
+        use std::sync::atomic::Ordering;
+        for boundary in ["removed", "published"] {
+            let interpreter = start_on_host_rpyc(Events::off(), None).await;
+            let lifecycle = Lifecycle::starting(Events::off());
+            let backend = Arc::new(LifecycleWithdrawal::default());
+            let channels = Channels::new(
+                vec![(
+                    ChannelDefinition::new("requests")
+                        .kind(ChannelKind::Request(Direction::Outbound)),
+                    backend.clone(),
+                )],
+                &interpreter,
+                &lifecycle,
+                None,
+            );
+            channels.restore(&[lifecycle_outgoing_seed()]).unwrap();
+            within(channels.declare(&interpreter, Duration::from_secs(10)))
+                .await
+                .unwrap();
+            // No primary: the trusted publisher survives the holder kernel's loop ending.
+            // Its gates are module-owned, accessible from the replacement kernel.
+            let application = tempfile::tempdir().unwrap();
+            std::fs::write(
+                application.path().join("terminal_release_gate.py"),
+                r#"
+import __main__ as engine
+import threading
+
+entered = threading.Event()
+resume = threading.Event()
+finished = threading.Event()
+errors = []
+worker = work = None
+
+def arm(endpoint, boundary):
+    global worker, work
+    work = endpoint._restored_handles['201']._work
+    base = engine._RequestChannel if boundary == 'removed' else engine._Outbound
+    original = base.settled
+    def paused(channel, ending):
+        original(channel, ending)
+        if ending is work:
+            assert work.id not in endpoint._open
+            assert work.reason is None and work.notice['outcome'] == 'accepted'
+            if boundary == 'published':
+                assert str(work.id) in work.sender.runtime.continuation.restored
+                assert work.id in endpoint._question_unread
+            entered.set()
+            assert resume.wait(20), 'host never released the terminal publication gate'
+    base.settled = paused
+    def publish():
+        try:
+            assert work.end(None, value={'answer': 'accepted'})
+        except BaseException as error:
+            errors.append(repr(error))
+        finally:
+            base.settled = original
+            finished.set()
+    worker = threading.Thread(target=publish, name='accepted-terminal-publisher', daemon=True)
+    worker.start()
+
+
+def finish():
+    resume.set()
+    assert finished.wait(10), 'publisher did not finish after release'
+    worker.join(10)
+    assert not worker.is_alive()
+    assert not errors, errors
+    assert work.reason is None and work.value == {'answer': 'accepted'}
+    assert work.id not in engine._works
+    # A repeated old-holder observation is harmless even after its terminal was flushed.
+    engine._notify({'t': 'channel.observed', 'channel': 'requests',
+                    'agent': work.sender.agent, 'request': work.id})
+"#,
+            )
+            .unwrap();
+            within(interpreter.provision(
+                &[application.path().to_str().unwrap().to_string()],
+                &["terminal_release_gate".into()],
+                Duration::from_secs(10),
+                |_| {},
+            ))
+            .await
+            .unwrap();
+            within(interpreter.open("holder")).await.unwrap();
+            let holder = interpreter.for_agent("holder");
+            assert_eq!(
+                run(
+                    &holder,
+                    &format!(
+                        r#"
+import terminal_release_gate as gate
+gate.arm(runtime.channels['requests'], {boundary:?})
+assert gate.entered.wait(10), 'publisher did not reach the terminal boundary'
+print('publisher gated')
+"#
+                    )
+                )
+                .await,
+                ok("publisher gated\n")
+            );
+            channels.0.with(|state| {
+                let chan = state.find("requests").unwrap();
+                assert!(chan.outgoing.contains_key(&201));
+                assert!(!chan.finished.contains_key(&201));
+            });
+            // This invokes real Kernel.end -> endpoint._drop -> unclaim -> detached
+            // on the reader thread, while the accepted publisher remains gated.
+            assert!(within(interpreter.end("holder", Duration::from_secs(10))).await);
+            let mut state = channels.0.state.subscribe();
+            within(state.wait_for(|state| state.find("requests").unwrap().holder.is_none()))
+                .await
+                .unwrap();
+            let expected = json!([{
+                "request":201, "item":104, "agent":"holder", "outcome":"accepted",
+                "reference":"ticket-201", "disposition":"released_unobserved"
+            }]);
+            let assert_retired = || {
+                channels.0.with(|state| {
+                    let chan = state.find("requests").unwrap();
+                    assert_eq!(chan.finished[&201].end, RequestEnd::Accepted, "{boundary}");
+                    assert!(chan.outgoing.is_empty());
+                    assert_eq!(chan.withdrawing, 0, "accepted work must not be withdrawn");
+                    assert_eq!(chan.question_changes["holder"].0, 1, "one terminal arrival");
+                    assert!(
+                        chan.question_changes
+                            .values()
+                            .all(|(_, unread)| unread.is_empty())
+                    );
+                });
+                assert_eq!(
+                    channels.restore_descriptors()[0]["released_results"],
+                    expected
+                );
+                assert!(channels.cut_blockers().is_empty());
+                assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+            };
+            assert_retired();
+            within(interpreter.open("replacement")).await.unwrap();
+            let replacement = interpreter.for_agent("replacement");
+            assert_eq!(
+                run(
+                    &replacement,
+                    r#"
+import terminal_release_gate as gate
+channel = runtime.channels['requests']
+assert not channel._restored_handles and not channel._open
+assert not channel._question_unread
+assert '201' not in runtime.continuation.restored
+gate.finish()
+assert not channel._restored_handles and not channel._question_unread
+print('late publisher finished')
+"#
+                )
+                .await,
+                ok("late publisher finished\n")
+            );
+            // The execution result follows the worker's terminal and stale observation on
+            // the real interpreter wire, so both have passed the Rust reader by this point.
+            assert_retired();
+            within(channels.drained()).await;
+            interpreter.stop_live();
+        }
+    }
+    struct ReferenceBackend {
+        initial: Option<String>,
+        ticket: Option<String>,
+        gated: bool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        queries: std::sync::atomic::AtomicUsize,
+        withdrawals: std::sync::Mutex<Vec<Option<String>>>,
+    }
+
+    impl ChannelBackend for ReferenceBackend {
+        fn send(&self, _: Outbound) -> BackendFuture<'_, SendAnswer> {
+            panic!("recovery never resends")
+        }
+        fn consumed(&self, _: Consumed) -> BackendFuture<'_, io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn settled(&self, _: Settled) -> BackendFuture<'_, io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn withdrawn(
+            &self,
+            withdrawal: Withdrawal,
+        ) -> BackendFuture<'_, io::Result<WithdrawAnswer>> {
+            assert_eq!(withdrawal.request, AgentRequestId::new(201));
+            self.withdrawals.lock().unwrap().push(withdrawal.reference);
+            Box::pin(async { Ok(WithdrawAnswer::Withdrawn) })
+        }
+        fn resolve_send(&self, query: Query) -> BackendFuture<'_, SendAnswer> {
+            assert_eq!(query.request, Some(AgentRequestId::new(201)));
+            assert_eq!(query.reference, self.initial);
+            self.queries
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.entered.notify_one();
+            Box::pin(async move {
+                if self.gated {
+                    self.release.notified().await;
+                }
+                SendAnswer::Accepted {
+                    reference: self.ticket.clone(),
+                }
+            })
+        }
+        fn resolve_withdrawal(&self, _: Query) -> BackendFuture<'_, io::Result<WithdrawAnswer>> {
+            panic!("not resolving withdrawal")
+        }
+        fn positions(&self, _: Positions) -> BackendFuture<'_, io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn uncertain_reference_package(reference: Option<&str>) -> crate::harness::Package {
+        let mut package = serde_json::to_value(lifecycle_owner_package()).unwrap();
+        let request = &mut package["manifest"]["obligations"]["positions"][0]["outstanding"][0];
+        request["state"] = json!("uncertain_send");
+        request["reference"] = json!(reference);
+        serde_json::from_value(package).unwrap()
+    }
+
+    fn released_reference(package: &crate::harness::Package) -> Value {
+        package.manifest().obligations["positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|position| position["name"] == "requests")
+            .unwrap()["released_results"][0]
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn restored_result_reference_survives_waiting_and_accepted_release_checkpoints() {
+        use crate::harness::{ApplicationSpec, DEFAULT_DRAIN, Reconciliation, Storage};
+        for initial in [None, Some("obsolete-ticket")] {
+            for accepted_unread in [false, true] {
+                let workspace = tempfile::tempdir().unwrap();
+                let app = tempfile::tempdir().unwrap();
+                std::fs::write(app.path().join("lifecycle_holder.py"),
+                    "import outrig\nclass Holder(outrig.Agent):\n    \"Hold channels without reading restored replies.\"\n    def __init__(self, facilities=None):\n        super().__init__(facilities=facilities)\n").unwrap();
+                let application =
+                    ApplicationSpec::directory(app.path()).imports(["lifecycle_holder"]);
+                let (addr, _requests) =
+                    crate::agent::mock_http::start(vec![crate::agent::mock_http::text_reply(
+                        "Ready.",
+                    )])
+                    .await;
+                let backend = Arc::new(ReferenceBackend {
+                    initial: initial.map(str::to_owned),
+                    ticket: Some("resolved-ticket".into()),
+                    gated: false,
+                    entered: Default::default(),
+                    release: Default::default(),
+                    queries: Default::default(),
+                    withdrawals: Default::default(),
+                });
+                let storage = Arc::new(CountedStorage::default());
+                let build = |id: &str| {
+                    session_builder_with_backend(
+                        addr,
+                        id,
+                        workspace.path(),
+                        storage.clone(),
+                        backend.clone(),
+                    )
+                    .no_primary()
+                    .application(application.clone())
+                };
+                let session = within(
+                    build("reference-a")
+                        .resume(
+                            uncertain_reference_package(initial),
+                            Reconciliation::default(),
+                        )
+                        .start_on_host(),
+                )
+                .await
+                .unwrap();
+                let root = within(session.construct(lifecycle_root_spec()))
+                    .await
+                    .unwrap();
+                within(root.ready()).await.unwrap();
+                let mut execution=session.interpreter().for_agent(root.agent().unwrap()).submit(
+                    "resolution = await runtime.channels['requests'].resolve(201)\nassert resolution.outcome == 'accepted'\nassert resolution.reference == 'resolved-ticket'").unwrap();
+                assert_eq!(within(execution.outcome()).await, ok(""));
+                assert_eq!(
+                    channel_snapshot(&session, "requests").outstanding[0]
+                        .reference
+                        .as_deref(),
+                    Some("resolved-ticket")
+                );
+                if accepted_unread {
+                    within(session.channel("requests").unwrap().settle(
+                        AgentRequestId::new(201),
+                        Settle::Reply(json!("unread answer")),
+                    ))
+                    .await
+                    .unwrap();
+                    assert!(
+                        channel_snapshot(&session, "requests")
+                            .outstanding
+                            .is_empty(),
+                        "terminal removal must not lose the reference"
+                    );
+                }
+                within(root.release()).await;
+                let channel = session.channel("requests").unwrap();
+                within(Channels(Arc::clone(&channel.table)).drained()).await;
+                assert_eq!(
+                    *backend.withdrawals.lock().unwrap(),
+                    if accepted_unread {
+                        vec![]
+                    } else {
+                        vec![Some("resolved-ticket".into())]
+                    }
+                );
+                let replacement = within(session.construct(lifecycle_root_spec()))
+                    .await
+                    .unwrap();
+                within(replacement.ready()).await.unwrap();
+                let checkpoint = saved_checkpoint(&session).await;
+                let package = storage
+                    .read(&format!("{}-{}", checkpoint.session, checkpoint.sequence))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let disposition = released_reference(&package);
+                assert_eq!(disposition["reference"], "resolved-ticket");
+                assert_eq!(
+                    disposition["outcome"],
+                    if accepted_unread {
+                        "accepted"
+                    } else {
+                        "released"
+                    }
+                );
+                within(session.shutdown(DEFAULT_DRAIN)).await;
+
+                let resumed = within(
+                    build("reference-b")
+                        .resume(checkpoint, Reconciliation::default())
+                        .start_on_host(),
+                )
+                .await
+                .unwrap();
+                let notice = resumed.resumed().unwrap().notice;
+                assert!(notice.contains("resolved-ticket"), "{notice}");
+                assert!(!notice.contains("obsolete-ticket"), "{notice}");
+                let root = within(resumed.construct(lifecycle_root_spec()))
+                    .await
+                    .unwrap();
+                within(root.ready()).await.unwrap();
+                let next = saved_checkpoint(&resumed).await;
+                let next_package = storage
+                    .read(&format!("{}-{}", next.session, next.sequence))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(released_reference(&next_package), disposition);
+                assert_eq!(
+                    backend.queries.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "resume does not resolve or resend again"
+                );
+                within(resumed.shutdown(DEFAULT_DRAIN)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn restored_result_reference_resolution_after_release_is_retained_before_cut() {
+        use crate::python::testing::until;
+        for accepted_before_release in [false, true] {
+            let interpreter = start_on_host_rpyc(Events::off(), None).await;
+            let lifecycle = Lifecycle::starting(Events::off());
+            let backend = Arc::new(ReferenceBackend {
+                initial: Some("obsolete-ticket".into()),
+                ticket: Some("late-ticket".into()),
+                gated: true,
+                entered: Default::default(),
+                release: Default::default(),
+                queries: Default::default(),
+                withdrawals: Default::default(),
+            });
+            let channels = Channels::new(
+                vec![(
+                    ChannelDefinition::new("requests")
+                        .kind(ChannelKind::Request(Direction::Outbound)),
+                    backend.clone(),
+                )],
+                &interpreter,
+                &lifecycle,
+                None,
+            );
+            let mut seed = lifecycle_outgoing_seed();
+            seed["outstanding"][0]["state"] = json!("uncertain_send");
+            seed["outstanding"][0]["reference"] = json!("obsolete-ticket");
+            channels.restore(&[seed]).unwrap();
+            within(channels.declare(&interpreter, Duration::from_secs(2)))
+                .await
+                .unwrap();
+            within(interpreter.open(PRIMARY)).await.unwrap();
+            let started = run(
+                &interpreter,
+                "resolution_task = asyncio.create_task(runtime.channels['requests'].resolve(201))",
+            )
+            .await;
+            assert_eq!(started, ok(""));
+            within(backend.entered.notified()).await;
+            if accepted_before_release {
+                within(
+                    channels
+                        .handle("requests")
+                        .unwrap()
+                        .settle(AgentRequestId::new(201), Settle::Reply(json!("unread"))),
+                )
+                .await
+                .unwrap();
+            }
+            assert!(within(interpreter.end(PRIMARY, Duration::from_secs(2))).await);
+            until("released result disposition", || {
+                channels.restore_descriptors()[0]["released_results"]
+                    .as_array()
+                    .is_some_and(|v| !v.is_empty())
+            })
+            .await;
+            assert_eq!(
+                channels.restore_descriptors()[0]["released_results"][0]["reference"],
+                "obsolete-ticket"
+            );
+            assert!(
+                !channels.cut_blockers().is_empty(),
+                "resolution remains an outstanding cut debt"
+            );
+            backend.release.notify_one();
+            within(channels.drained()).await;
+            assert!(channels.cut_blockers().is_empty());
+            let descriptors = channels.restore_descriptors();
+            assert_eq!(
+                descriptors[0]["released_results"][0]["reference"],
+                "late-ticket"
+            );
+            assert_eq!(
+                descriptors[0]["released_results"][0]["outcome"],
+                if accepted_before_release {
+                    "accepted"
+                } else {
+                    "released"
+                }
+            );
+            assert!(descriptors[0]["outstanding"].as_array().unwrap().is_empty());
+            assert_eq!(
+                *backend.withdrawals.lock().unwrap(),
+                if accepted_before_release {
+                    vec![]
+                } else {
+                    vec![Some("obsolete-ticket".into())]
+                },
+                "withdrawal used what was known then; later recovery metadata must still advance"
+            );
+            let saved: Vec<Value> =
+                serde_json::from_slice(&serde_json::to_vec(&descriptors).unwrap()).unwrap();
+            let (next, restored) = fixture().await;
+            restored.restore(&saved).unwrap();
+            let again = restored.restore_descriptors();
+            let requests = again.iter().find(|v| v["name"] == "requests").unwrap();
+            assert_eq!(
+                requests["released_results"],
+                descriptors[0]["released_results"]
+            );
+            interpreter.stop_live();
+            next.stop_live();
+        }
+    }
+
+    #[tokio::test]
+    async fn restored_result_reference_can_be_cleared_without_reviving_the_saved_ticket() {
+        let (interpreter, channels) = fixture().await;
+        let mut seed = lifecycle_outgoing_seed();
+        seed["outstanding"][0]["state"] = json!("uncertain_send");
+        channels.restore(&[seed]).unwrap();
+        channels.0.attached("holder", "requests");
+        channels.0.with(|state| {
+            let channel = state.find_mut("requests").unwrap();
+            channel.settle_by(
+                &Query {
+                    channel: "requests".into(),
+                    item: MessageId::new(104),
+                    request: Some(AgentRequestId::new(201)),
+                    reference: Some("ticket-201".into()),
+                },
+                &Resolution::Accepted { reference: None },
+            );
+        });
+        channels
+            .0
+            .outbound_ended("holder", "requests", 201, &json!({"outcome":"accepted"}));
+        channels.0.detached("holder", "requests");
+        let descriptor = channels
+            .restore_descriptors()
+            .into_iter()
+            .find(|v| v["name"] == "requests")
+            .unwrap();
+        assert!(descriptor["released_results"][0]["reference"].is_null());
+        interpreter.stop_live();
+    }
+    #[tokio::test]
+    async fn restored_result_reference_updates_do_not_reopen_intervening_request_states() {
+        for state in [Out::Waiting, Out::Withdrawing, Out::Doubtful, Out::Ending] {
+            let (interpreter, channels) = fixture().await;
+            channels.restore(&[lifecycle_outgoing_seed()]).unwrap();
+            channels.0.attached("holder", "requests");
+            channels.0.with(|table| {
+                let channel = table.find_mut("requests").unwrap();
+                channel.outgoing.get_mut(&201).unwrap().state = state;
+                let told = channel.settle_by(
+                    &Query {
+                        channel: "requests".into(),
+                        item: MessageId::new(104),
+                        request: Some(AgentRequestId::new(201)),
+                        reference: Some("ticket-201".into()),
+                    },
+                    &Resolution::Accepted {
+                        reference: Some("updated-ticket".into()),
+                    },
+                );
+                assert!(
+                    told.is_none(),
+                    "metadata update must not move {state:?} back to waiting"
+                );
+                assert_eq!(channel.outgoing[&201].state, state);
+                assert_eq!(
+                    channel.outgoing[&201].reference.as_deref(),
+                    Some("updated-ticket")
+                );
+                assert_eq!(
+                    channel.restored_results[&201].reference.as_deref(),
+                    Some("updated-ticket")
+                );
+            });
+            channels
+                .0
+                .outbound_ended("holder", "requests", 201, &json!({"outcome":"accepted"}));
+            channels.0.detached("holder", "requests");
+            let descriptor = channels
+                .restore_descriptors()
+                .into_iter()
+                .find(|v| v["name"] == "requests")
+                .unwrap();
+            assert_eq!(
+                descriptor["released_results"][0]["reference"],
+                "updated-ticket"
+            );
+            assert_eq!(descriptor["released_results"][0]["outcome"], "accepted");
+            interpreter.stop_live();
+        }
     }
 }

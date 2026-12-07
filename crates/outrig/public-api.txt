@@ -1663,6 +1663,8 @@ pub outrig::harness::event::Payload::ContinuationDesignated::revision: u64
 #[non_exhaustive] pub outrig::harness::event::Payload::ContinuationPublished
 pub outrig::harness::event::Payload::ContinuationPublished::acknowledged: bool
 pub outrig::harness::event::Payload::ContinuationPublished::checkpoint: outrig::harness::Checkpoint
+#[non_exhaustive] pub outrig::harness::event::Payload::ContinuationResumed
+pub outrig::harness::event::Payload::ContinuationResumed::outcome: outrig::harness::ResumeOutcome
 #[non_exhaustive] pub outrig::harness::event::Payload::ContinuationStorage
 pub outrig::harness::event::Payload::ContinuationStorage::identity: alloc::string::String
 pub outrig::harness::event::Payload::ContinuationStorage::method: alloc::string::String
@@ -2612,6 +2614,10 @@ pub outrig::harness::Direction::Inbound
 pub outrig::harness::Direction::Outbound
 impl core::fmt::Display for outrig::harness::Direction
 pub fn outrig::harness::Direction::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub enum outrig::harness::EffectOutcome
+pub outrig::harness::EffectOutcome::Completed
+pub outrig::harness::EffectOutcome::Failed
+pub outrig::harness::EffectOutcome::Uncertain
 #[non_exhaustive] pub enum outrig::harness::ExecutionStatus
 pub outrig::harness::ExecutionStatus::Error
 pub outrig::harness::ExecutionStatus::Ok
@@ -2758,6 +2764,27 @@ pub outrig::harness::QuiesceOutcome::Quiesced::how: outrig::harness::Quiesce
 pub outrig::harness::QuiesceOutcome::Quiesced::services: alloc::vec::Vec<alloc::string::String>
 #[non_exhaustive] pub outrig::harness::QuiesceOutcome::Uncontrolled
 pub outrig::harness::QuiesceOutcome::Uncontrolled::why: alloc::string::String
+#[non_exhaustive] pub enum outrig::harness::ReconciledFact
+pub outrig::harness::ReconciledFact::Effect
+pub outrig::harness::ReconciledFact::Effect::detail: core::option::Option<alloc::string::String>
+pub outrig::harness::ReconciledFact::Effect::outcome: outrig::harness::EffectOutcome
+pub outrig::harness::ReconciledFact::Effect::ticket: alloc::string::String
+pub outrig::harness::ReconciledFact::MessageConsumed
+pub outrig::harness::ReconciledFact::MessageConsumed::channel: alloc::string::String
+pub outrig::harness::ReconciledFact::MessageConsumed::item_id: alloc::string::String
+pub outrig::harness::ReconciledFact::Note
+pub outrig::harness::ReconciledFact::Note::text: alloc::string::String
+pub outrig::harness::ReconciledFact::RequestAnswered
+pub outrig::harness::ReconciledFact::RequestAnswered::answer: core::option::Option<serde_json::value::Value>
+pub outrig::harness::ReconciledFact::RequestAnswered::channel: alloc::string::String
+pub outrig::harness::ReconciledFact::RequestAnswered::request_id: alloc::string::String
+#[non_exhaustive] pub enum outrig::harness::ResumeSource
+pub outrig::harness::ResumeSource::Checkpoint(outrig::harness::Checkpoint)
+pub outrig::harness::ResumeSource::Package(outrig::harness::Package)
+impl core::convert::From<outrig::harness::Checkpoint> for outrig::harness::ResumeSource
+pub fn outrig::harness::ResumeSource::from(outrig::harness::Checkpoint) -> Self
+impl core::convert::From<outrig::harness::Package> for outrig::harness::ResumeSource
+pub fn outrig::harness::ResumeSource::from(outrig::harness::Package) -> Self
 #[non_exhaustive] pub enum outrig::harness::RootError
 pub outrig::harness::RootError::Budget(alloc::string::String)
 pub outrig::harness::RootError::Cancelled(alloc::string::String)
@@ -2841,6 +2868,7 @@ pub outrig::harness::Settle::Reply(serde_json::value::Value)
 pub outrig::harness::SettleError::Ended(outrig::harness::event::RequestEnd)
 pub outrig::harness::SettleError::Gone
 pub outrig::harness::SettleError::InvalidAnswer(alloc::string::String)
+pub outrig::harness::SettleError::NotReady
 pub outrig::harness::SettleError::Rejected(alloc::vec::Vec<alloc::string::String>)
 pub outrig::harness::SettleError::Unknown(outrig::harness::event::AgentRequestId)
 #[non_exhaustive] pub enum outrig::harness::Settlement
@@ -3003,6 +3031,7 @@ pub outrig::harness::CapturedFile::path: std::path::PathBuf
 pub outrig::harness::CapturedFile::size: u64
 pub struct outrig::harness::Channel
 impl outrig::harness::Channel
+pub fn outrig::harness::Channel::awaiting_redelivery(&self) -> alloc::vec::Vec<outrig::harness::InboundItem>
 pub fn outrig::harness::Channel::cancel(&self, outrig::harness::event::AgentRequestId) -> core::result::Result<(), outrig::harness::SettleError>
 pub fn outrig::harness::Channel::close(&self, &str)
 pub fn outrig::harness::Channel::deliver(&self, outrig::harness::Inbound) -> impl core::future::future::Future<Output = core::result::Result<outrig::harness::Delivered, outrig::harness::DeliverError>> + core::marker::Send + 'static + use<>
@@ -3043,6 +3072,8 @@ pub outrig::harness::ChannelRequestAtClose::item: core::option::Option<alloc::st
 pub outrig::harness::ChannelRequestAtClose::request: outrig::harness::event::AgentRequestId
 #[non_exhaustive] pub struct outrig::harness::ChannelSnapshot
 pub outrig::harness::ChannelSnapshot::acknowledged: core::option::Option<outrig::harness::InboundItem>
+pub outrig::harness::ChannelSnapshot::acknowledged_items: alloc::vec::Vec<outrig::harness::InboundItem>
+pub outrig::harness::ChannelSnapshot::awaiting_redelivery: alloc::vec::Vec<outrig::harness::InboundItem>
 pub outrig::harness::ChannelSnapshot::bound: usize
 pub outrig::harness::ChannelSnapshot::closed: core::option::Option<alloc::string::String>
 pub outrig::harness::ChannelSnapshot::consumed: core::option::Option<outrig::harness::InboundItem>
@@ -3070,6 +3101,12 @@ pub outrig::harness::Checkpoint::since: u64
 impl outrig::harness::Checkpoint
 pub fn outrig::harness::Checkpoint::follows(&self, &outrig::harness::Checkpoint) -> bool
 pub fn outrig::harness::Checkpoint::for_package(alloc::string::String, u64, core::option::Option<alloc::boxed::Box<outrig::harness::Checkpoint>>, &outrig::harness::Package) -> Self
+impl core::convert::From<outrig::harness::Checkpoint> for outrig::harness::ResumeSource
+pub fn outrig::harness::ResumeSource::from(outrig::harness::Checkpoint) -> Self
+impl serde_core::ser::Serialize for outrig::harness::Checkpoint
+pub fn outrig::harness::Checkpoint::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
+impl<'de> serde_core::de::Deserialize<'de> for outrig::harness::Checkpoint
+pub fn outrig::harness::Checkpoint::deserialize<D: serde_core::de::Deserializer<'de>>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
 #[non_exhaustive] pub struct outrig::harness::ChildRequest
 pub outrig::harness::ChildRequest::agent: alloc::string::String
 pub outrig::harness::ChildRequest::channel: core::option::Option<alloc::string::String>
@@ -3348,6 +3385,9 @@ impl outrig::harness::Package
 pub fn outrig::harness::Package::file(&self, &std::path::Path) -> core::option::Option<&[u8]>
 pub fn outrig::harness::Package::histories(&self) -> &alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::harness::history::Conversation>
 pub fn outrig::harness::Package::manifest(&self) -> &outrig::harness::Manifest
+pub fn outrig::harness::Package::validate_resume(&self) -> core::result::Result<(), alloc::string::String>
+impl core::convert::From<outrig::harness::Package> for outrig::harness::ResumeSource
+pub fn outrig::harness::ResumeSource::from(outrig::harness::Package) -> Self
 impl serde_core::ser::Serialize for outrig::harness::Package
 pub fn outrig::harness::Package::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
 impl<'de> serde_core::de::Deserialize<'de> for outrig::harness::Package
@@ -3393,8 +3433,10 @@ pub outrig::harness::PlanSummary::id: alloc::string::String
 pub outrig::harness::PlanSummary::revision: u64
 #[non_exhaustive] pub struct outrig::harness::Positions
 pub outrig::harness::Positions::acknowledged: core::option::Option<outrig::harness::InboundItem>
+pub outrig::harness::Positions::acknowledged_items: alloc::vec::Vec<outrig::harness::InboundItem>
 pub outrig::harness::Positions::channel: alloc::string::String
 pub outrig::harness::Positions::consumed: core::option::Option<outrig::harness::InboundItem>
+pub outrig::harness::Positions::unacknowledged: alloc::vec::Vec<outrig::harness::InboundItem>
 pub outrig::harness::Positions::unread: alloc::vec::Vec<outrig::harness::InboundItem>
 #[non_exhaustive] pub struct outrig::harness::Preparation
 pub outrig::harness::Preparation::designation: outrig::harness::Designation
@@ -3462,6 +3504,15 @@ pub outrig::harness::ReceivedRequest::item: alloc::string::String
 pub outrig::harness::ReceivedRequest::reference: core::option::Option<alloc::string::String>
 pub outrig::harness::ReceivedRequest::request: outrig::harness::event::AgentRequestId
 pub outrig::harness::ReceivedRequest::waited: core::time::Duration
+#[non_exhaustive] pub struct outrig::harness::Reconciliation
+pub outrig::harness::Reconciliation::facts: alloc::vec::Vec<outrig::harness::ReconciliationFact>
+impl outrig::harness::Reconciliation
+pub fn outrig::harness::Reconciliation::with_fact(self, impl core::convert::Into<alloc::string::String>, outrig::harness::ReconciledFact) -> Self
+#[non_exhaustive] pub struct outrig::harness::ReconciliationFact
+pub outrig::harness::ReconciliationFact::fact: outrig::harness::ReconciledFact
+pub outrig::harness::ReconciliationFact::source: alloc::string::String
+impl outrig::harness::ReconciliationFact
+pub fn outrig::harness::ReconciliationFact::new(impl core::convert::Into<alloc::string::String>, outrig::harness::ReconciledFact) -> Self
 #[non_exhaustive] pub struct outrig::harness::RequestChannel
 pub outrig::harness::RequestChannel::doc: core::option::Option<alloc::string::String>
 pub outrig::harness::RequestChannel::name: alloc::string::String
@@ -3481,6 +3532,20 @@ pub outrig::harness::RequestOutcome::channel: core::option::Option<alloc::string
 pub outrig::harness::RequestOutcome::child: alloc::string::String
 pub outrig::harness::RequestOutcome::outcome: outrig::harness::event::RequestEnd
 pub outrig::harness::RequestOutcome::request: outrig::harness::event::AgentRequestId
+#[non_exhaustive] pub struct outrig::harness::ResumeOptions
+pub outrig::harness::ResumeOptions::model_request_limit: core::option::Option<u32>
+pub outrig::harness::ResumeOptions::overwrite: bool
+#[non_exhaustive] pub struct outrig::harness::ResumeOutcome
+pub outrig::harness::ResumeOutcome::alias_fallback: core::option::Option<alloc::string::String>
+pub outrig::harness::ResumeOutcome::changed: alloc::vec::Vec<alloc::string::String>
+pub outrig::harness::ResumeOutcome::checkpoint: core::option::Option<outrig::harness::Checkpoint>
+pub outrig::harness::ResumeOutcome::identity: alloc::string::String
+pub outrig::harness::ResumeOutcome::kept: alloc::vec::Vec<alloc::string::String>
+pub outrig::harness::ResumeOutcome::lost: alloc::vec::Vec<alloc::string::String>
+pub outrig::harness::ResumeOutcome::notice: alloc::string::String
+pub outrig::harness::ResumeOutcome::notice_omitted: usize
+pub outrig::harness::ResumeOutcome::omitted: alloc::vec::Vec<alloc::string::String>
+pub outrig::harness::ResumeOutcome::restored: alloc::vec::Vec<alloc::string::String>
 pub struct outrig::harness::RootHandle(_)
 impl outrig::harness::RootHandle
 pub fn outrig::harness::RootHandle::agent(&self) -> core::option::Option<&str>
@@ -3633,6 +3698,7 @@ pub fn outrig::harness::Session::python_version(&self) -> &str
 pub fn outrig::harness::Session::raise_model_request_limit(&self, &str, core::num::nonzero::NonZeroU32) -> core::result::Result<outrig::harness::ModelRequests, outrig::harness::SessionError>
 pub fn outrig::harness::Session::reader(&self) -> outrig::harness::SessionReader
 pub fn outrig::harness::Session::reset_model_requests(&self, &str, core::option::Option<core::num::nonzero::NonZeroU32>) -> core::result::Result<outrig::harness::ModelRequests, outrig::harness::SessionError>
+pub fn outrig::harness::Session::resumed(&self) -> core::option::Option<outrig::harness::ResumeOutcome>
 pub fn outrig::harness::Session::root(&self, outrig::harness::event::AgentInstanceId) -> core::option::Option<outrig::harness::RootHandle>
 pub fn outrig::harness::Session::roster(&self) -> outrig::harness::Roster
 pub async fn outrig::harness::Session::round(&mut self) -> core::result::Result<outrig::harness::RoundOutcome, outrig::harness::SessionError>
@@ -3661,6 +3727,8 @@ pub fn outrig::harness::SessionBuilder::progress(self, impl core::ops::function:
 pub fn outrig::harness::SessionBuilder::question_backend(self, alloc::sync::Arc<dyn outrig::harness::ChannelBackend>) -> Self
 pub fn outrig::harness::SessionBuilder::record_events(self) -> Self
 pub fn outrig::harness::SessionBuilder::repo_root(self, impl core::convert::Into<std::path::PathBuf>) -> Self
+pub fn outrig::harness::SessionBuilder::resume(self, impl core::convert::Into<outrig::harness::ResumeSource>, outrig::harness::Reconciliation) -> Self
+pub fn outrig::harness::SessionBuilder::resume_options(self, outrig::harness::ResumeOptions) -> Self
 pub fn outrig::harness::SessionBuilder::save_cadence(self, outrig::harness::SaveCadence) -> Self
 pub fn outrig::harness::SessionBuilder::secrets(self, impl outrig::config::Secrets + 'static) -> Self
 pub fn outrig::harness::SessionBuilder::serve(self, impl core::convert::Into<alloc::string::String>, alloc::sync::Arc<dyn outrig::harness::Service>) -> Self

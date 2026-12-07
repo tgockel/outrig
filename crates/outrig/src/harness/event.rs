@@ -978,6 +978,12 @@ pub enum Payload {
         /// `ok` or the reported failure.
         outcome: String,
     },
+    /// A new session restored a checkpoint; no saved execution was replayed.
+    #[non_exhaustive]
+    ContinuationResumed {
+        /// Restoration outcome, including named restored/omitted/lost state and bounded notice.
+        outcome: super::ResumeOutcome,
+    },
     /// The adapter's publication answer for a checkpoint. This diagnostic event is not itself
     /// proof of persistence; the adapter's acknowledgement is authoritative.
     #[non_exhaustive]
@@ -2049,6 +2055,7 @@ impl Payload {
             Payload::ContinuationCutDegraded { .. } => "continuation.cut.degraded",
             Payload::ContinuationStorage { .. } => "continuation.storage",
             Payload::ContinuationPublished { .. } => "continuation.published",
+            Payload::ContinuationResumed { .. } => "continuation.resumed",
             Payload::ContinuationDesignated { .. } => "continuation.designated",
             Payload::HistoryImported { .. } => "history.imported",
             Payload::AgentCallStarted { .. } => "agent.call.started",

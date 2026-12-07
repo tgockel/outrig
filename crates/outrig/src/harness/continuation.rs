@@ -424,6 +424,33 @@ impl Selections {
         }
     }
 
+    /// Carry forward the explicit selection, remapping only through this session's mounts.
+    /// Omitted paths are not selected again; the new model must review the changed world.
+    pub(crate) fn restore_designation(&self, saved: &Designation) {
+        let mut restored = saved.clone();
+        restored.reviewed_at = None;
+        restored.paths = saved
+            .paths
+            .iter()
+            .filter_map(|path| {
+                let mount = self
+                    .mounts
+                    .iter()
+                    .find(|mount| path.path.starts_with(&mount.container))?;
+                let relative = path.path.strip_prefix(&mount.container).ok()?;
+                Some(DesignatedPath {
+                    path: path.path.clone(),
+                    host_path: mount.host.join(relative),
+                    agent: path.agent.clone(),
+                })
+            })
+            .collect();
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .designation = restored;
+    }
+
     /// Choose the stream cut while the exact selected revision is held against mutation.
     pub(crate) fn cut_sequence(
         &self,

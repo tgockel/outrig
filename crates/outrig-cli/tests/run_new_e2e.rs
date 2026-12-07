@@ -3579,3 +3579,89 @@ async fn ctrl_c_cancels_a_checkpoint_queued_behind_a_round() {
         );
     }
 }
+
+/// Saving and restoring use the same directory adapter; neither operation calls the model.
+#[tokio::test]
+async fn resume_restores_a_designated_file_into_a_fresh_workspace() {
+    let (addr, mut requests) = start_mock_http(vec![
+        submit("designate", "from pathlib import Path\nPath('/workspace/state').write_bytes(b'resumed bytes')\nruntime.continuation.designate(paths=['/workspace/state'])"),
+        text_reply("ready for checkpoint"),
+    ]).await;
+    let original = repo(addr);
+    let sessions = tempfile::tempdir().unwrap();
+    let mut first = Session::start(original.path(), sessions.path());
+    first.type_line("designate state").await;
+    wait_for(&first.stderr, "ready for checkpoint", STEP_TIMEOUT).await;
+    let _first_cleanup = RemoveOnDrop(format!(
+        "outrig-{}",
+        banner_session_id(&first.stderr.lock().unwrap())
+    ));
+    assert_eq!(
+        std::fs::read(original.path().join("state")).unwrap(),
+        b"resumed bytes"
+    );
+    first.type_line("/save").await;
+    wait_for(&first.stderr, "committed checkpoint", STEP_TIMEOUT).await;
+    first.type_line("/quit").await;
+    let (status, _, stderr) = first.exit(false).await;
+    assert!(status.success(), "{stderr}");
+    let old = std::fs::read_dir(sessions.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let checkpoint = old.join("continuation/1");
+    let fresh = repo(addr);
+    let new_sessions = tempfile::tempdir().unwrap();
+    assert!(!fresh.path().join("state").exists());
+    let mut child = run_new_command(
+        fresh.path(),
+        new_sessions.path(),
+        &global_config(fresh.path()),
+        &[],
+    )
+    .arg("--resume")
+    .arg(&checkpoint)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let stderr = Arc::new(Mutex::new(String::new()));
+    let draining = tokio::spawn(stream_lines(
+        child.stderr.take().unwrap(),
+        Arc::clone(&stderr),
+        "stderr",
+    ));
+    wait_for(&stderr, "(Ctrl-D to exit", TEST_TIMEOUT).await;
+    let _second_cleanup = RemoveOnDrop(format!(
+        "outrig-{}",
+        banner_session_id(&stderr.lock().unwrap())
+    ));
+    assert!(
+        fresh.path().join("state").exists(),
+        "file missing after resume started"
+    );
+    assert_eq!(
+        std::fs::read(fresh.path().join("state")).unwrap(),
+        b"resumed bytes"
+    );
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/quit\n")
+        .await
+        .unwrap();
+    let status = timeout(TEST_TIMEOUT, child.wait()).await.unwrap().unwrap();
+    draining.await.unwrap();
+    assert!(status.success(), "{}", stderr.lock().unwrap());
+    let notice = stderr.lock().unwrap();
+    assert!(notice.contains("new interpreter"), "{notice}");
+    assert!(notice.contains("/workspace/state"), "{notice}");
+    assert_eq!(
+        drain_recorded(&mut requests).len(),
+        2,
+        "restore must not replay saved turns"
+    );
+}

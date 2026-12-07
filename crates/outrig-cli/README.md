@@ -45,6 +45,7 @@ outrig run                # start an interactive agent session
 outrig run-legacy         # the same interactive session
 outrig run-new            # preview: a session whose agent acts by writing Python
 outrig run-new worker.py  # preview: run a Python program on the host
+outrig run-new --resume /path/to/session/continuation/1  # resume a published checkpoint
 outrig mcp                # serve the configured MCP servers as one MCP over stdio
 outrig design prompt      # generate AI-assisted design prompts
 outrig build              # build (or cache-hit) the session image
@@ -53,6 +54,13 @@ outrig image init|build   # create / build a standalone image project
 outrig image inspect      # read an image's OCI labels without starting it
 outrig ls|logs|discard|clean   # inspect and prune sessions
 ```
+
+`run-new --resume` starts a new interpreter from a published checkpoint directory. It restores
+selected files and history and opens with a reset notice; it never replays previous executions.
+Existing workspace files with different content are kept and reported. Supply bindings and services
+again for fresh authority. A missing or damaged checkpoint fails before a container starts.
+For host programs, use `outrig.Session(resume=package_or_checkpoint, reconciliation={"facts": [...]})`;
+checkpoint identities also require the owner's `storage` adapter.
 
 ## Documentation
 

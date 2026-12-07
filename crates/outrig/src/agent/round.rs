@@ -88,7 +88,8 @@ pub(crate) struct Finished {
 ///
 /// An interrupt relayed through `interrupts` while a call waits on Python
 /// stops that execution, and the round goes on: the model reads how it ended.
-/// The turn's later calls are not run.
+/// The turn's later calls are not run. The boolean says whether rig accepted a model turn,
+/// rather than merely attempting a request that the provider rejected.
 pub(crate) async fn round(
     agent: &RigAgent,
     opening: Message,
@@ -96,7 +97,7 @@ pub(crate) async fn round(
     tool_call_max: usize,
     interrupts: &Interrupts,
     quiet: Option<&Quiet>,
-) -> Result<Finished, AgentError> {
+) -> (Result<Finished, AgentError>, bool) {
     let slot = agent.model.slot().clone();
     slot.open_round(history.round());
     let hook = RoundHook::new(
@@ -148,7 +149,8 @@ pub(crate) async fn round(
     // The round's total is its attempts', rather than rig's: rig cannot see
     // a usage recorded after the run, nor the attempts that failed.
     hook.record_end(&ended);
-    ended
+    let opening_read = hook.journal().accepted;
+    (ended, opening_read)
 }
 
 /// The text parts of `content`, joined: what a model said, less its tool
@@ -386,6 +388,9 @@ struct RoundHook {
 /// handing back its messages -- a failed model call, or the round's future
 /// dropped.
 struct Journal {
+    /// Whether rig accepted a model turn. A rejected HTTP request is not evidence that the
+    /// model read this round's duties, even though its attempt belongs in the ledger.
+    accepted: bool,
     /// How many of the round's messages the store holds. At least one: rig's
     /// first is the round's opening, which the store holds from the start.
     committed: usize,
@@ -464,6 +469,7 @@ impl RoundHook {
             stopped: Arc::default(),
             max,
             journal: Arc::new(Mutex::new(Journal {
+                accepted: false,
                 committed: 1,
                 ran: false,
                 issuers: Vec::new(),
@@ -754,6 +760,7 @@ impl AgentHook for RoundHook {
         event: ModelTurnFinished<'_>,
     ) -> ModelTurnAction {
         let mut journal = self.journal();
+        journal.accepted = true;
         let answer = journal.latest.answer.take();
         let text = spoken(event.content);
         if !is_blank(&text) {

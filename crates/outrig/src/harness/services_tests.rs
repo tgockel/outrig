@@ -1337,3 +1337,145 @@ asyncio.get_running_loop().call_later(0.005, poll)
     let session = Arc::try_unwrap(session).unwrap_or_else(|_| panic!("still held"));
     stop(session).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn degraded_call_uncertainty_survives_a_fresh_save_without_model_rounds() {
+    use super::{CutStatus, Reconciliation, SaveOptions, Storage};
+    struct HeldCall {
+        started: std::sync::mpsc::Sender<()>,
+        release: tokio::sync::Notify,
+    }
+    impl Service for HeldCall {
+        fn describe(&self) -> ServiceDescription {
+            ServiceDescription::new("A controlled unfinished call").with_method(
+                MethodDescription::new(
+                    "hold",
+                    "Wait until released",
+                    json!({"type":"object","properties":{}}),
+                ),
+            )
+        }
+        fn call(&self, _method: &str, _args: Value, _cx: CallContext) -> ServiceFuture<'_> {
+            Box::pin(async move {
+                self.started.send(()).unwrap();
+                self.release.notified().await;
+                Ok(Value::Null)
+            })
+        }
+    }
+    let (started, ready) = std::sync::mpsc::channel();
+    let fixture = Arc::new(HeldCall {
+        started,
+        release: tokio::sync::Notify::new(),
+    });
+    let storage: Arc<dyn Storage> = Arc::new(super::cut::MemoryStorage::default());
+    let (session, _events) = served_with(
+        builder()
+            .host_id("degraded-origin")
+            .serve("svc", fixture.clone() as Arc<dyn Service>)
+            .storage(storage.clone()),
+        quick(Duration::from_secs(30)),
+    )
+    .await;
+    let flag = Flag::new();
+    output(
+        &session,
+        &format!(
+            r#"
+from pathlib import Path
+def poll():
+    if Path({:?}).exists(): svc.hold()
+    else: asyncio.get_running_loop().call_later(0.005, poll)
+asyncio.get_running_loop().call_later(0.005, poll)
+"#,
+            flag.path()
+        ),
+    )
+    .await;
+    let trigger = flag.path().to_path_buf();
+    let ready = Mutex::new(ready);
+    // Hold the cut at its existing test hook until the post-drain call really started. The
+    // second runtime worker services its protocol; no sleep duration decides the assertion.
+    let saved = within(session.save(SaveOptions {
+        preparation: None,
+        allow_degraded: true,
+        barrier: Duration::from_millis(10),
+        before_execution: Some(super::cut::BeforeExecution(Arc::new(move || {
+            std::fs::write(&trigger, "go").unwrap();
+            ready
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        }))),
+        ..Default::default()
+    }))
+    .await;
+    fixture.release.notify_one();
+    assert_eq!(saved.status, CutStatus::Degraded, "{saved:?}");
+    let original = storage
+        .read(saved.identity.as_ref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        original
+            .manifest()
+            .uncontrolled
+            .iter()
+            .any(|entry| entry.contains("unfinished service call svc.hold"))
+    );
+    let origin = original.manifest().identity.clone();
+    stop(session).await;
+
+    // No service is rebound and no model round is run; a fresh inventory knows no old call.
+    let resumed = within(
+        builder()
+            .host_id("degraded-resave")
+            .storage(storage.clone())
+            .resume(original, Reconciliation::default())
+            .start_on_host(),
+    )
+    .await
+    .unwrap();
+    let saved_again = within(resumed.save(SaveOptions {
+        preparation: None,
+        barrier: Duration::from_millis(10),
+        ..Default::default()
+    }))
+    .await;
+    assert_eq!(saved_again.status, CutStatus::Staged, "{saved_again:?}");
+    let package = storage
+        .read(saved_again.identity.as_ref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        package.manifest().uncontrolled.is_empty(),
+        "old calls are not current writers"
+    );
+    assert!(package.manifest().uncertainty.iter().any(|record| {
+        record["checkpoint"] == origin
+            && record["description"]
+                .as_str()
+                .is_some_and(|description| description.contains("svc.hold"))
+    }));
+    stop(resumed).await;
+    let again = within(
+        builder()
+            .host_id("degraded-third")
+            .resume(package, Reconciliation::default())
+            .start_on_host(),
+    )
+    .await
+    .unwrap();
+    let notice = again.resumed().unwrap().notice;
+    assert!(
+        notice.contains("svc.hold")
+            && notice.contains(&origin)
+            && notice.contains("Uncertain operation"),
+        "{notice}"
+    );
+    assert!(!notice.contains("current writer svc.hold"), "{notice}");
+    stop(again).await;
+}

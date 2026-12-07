@@ -278,6 +278,28 @@ pub(crate) fn announcement(channels: &Channels) -> Option<String> {
         .iter()
         .filter(|(_, counts)| counts.pending > 0)
         .map(|(channel, counts)| {
+            if !counts.restored.is_empty() {
+                let ids = counts
+                    .restored
+                    .iter()
+                    .take(8)
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let omitted = counts
+                    .restored_omitted
+                    .saturating_add(counts.restored.len().saturating_sub(8));
+                let more = if omitted == 0 {
+                    String::new()
+                } else {
+                    format!("; {omitted} more IDs omitted")
+                };
+                let channel: String = channel.chars().take(160).collect();
+                return format!(
+                    "restored request(s) {ids} settled on runtime.channels[{channel:?}]{more}; \
+                    inspect their results at runtime.continuation.restored[str(request_id)]"
+                );
+            }
             if channel == "__child_questions" {
                 let verb = if counts.pending == 1 {
                     "question is"
@@ -453,10 +475,33 @@ mod tests {
                         pending,
                         delivered,
                         requests,
+                        restored: Vec::new(),
+                        restored_omitted: 0,
                     },
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn restored_arrival_names_bounded_ids_and_result_surface() {
+        let channels = Channels::from([(
+            "requests".into(),
+            Counts {
+                pending: 20,
+                delivered: 20,
+                requests: false,
+                restored: (1..=20).collect(),
+                restored_omitted: 3,
+            },
+        )]);
+        let notice = super::announcement(&channels).unwrap();
+        assert!(
+            notice.contains("1, 2, 3, 4, 5, 6, 7, 8 settled on runtime.channels[\"requests\"]")
+        );
+        assert!(notice.contains("15 more IDs omitted"));
+        assert!(notice.contains("runtime.continuation.restored[str(request_id)]"));
+        assert!(!notice.contains("9, 10"));
     }
 
     /// A message announced and left unread is no news again because a request arrived and was

@@ -574,6 +574,12 @@ three times for one call before the rejection ends it.
 
 - `continuation.storage` -- an owner adapter call ended: package `identity`, `method` (`stage`,
   `read` or `publish`), and `outcome`. A successful stage is not publication.
+- `continuation.resumed` -- `outcome` identifies the checkpoint and lists `restored`, `omitted`,
+  `kept` conflicting paths, `lost` names and `changed` identities. Each list's length is its count.
+  `notice` is the bounded first-round opening; `notice_omitted` counts entries left out of it.
+  `alias_fallback` names a saved alias member replaced by the head. No saved execution is replayed.
+  An owner-constructed root can emit an updated outcome when its model choice and freshly injected
+  facilities become known; this is the same checkpoint and interpreter, not another restore.
 - `continuation.published` -- `checkpoint` identifies the staged package by session, cut sequence,
   stream sequence, digest and parent checkpoint; `acknowledged` says whether the adapter confirmed
   durable publication. The returned outcome and the adapter's acknowledgement query, not this lossy
