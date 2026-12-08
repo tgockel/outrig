@@ -489,6 +489,7 @@ impl Session {
             turns: agents.iter().map(|id| (id.clone(), Vec::new())).collect(),
             turns_omitted: agents.into_iter().map(|id| (id, Some(0))).collect(),
             designation: self.selections.snapshot(),
+            dispositions: Vec::new(),
             write_attempts: Vec::new(),
             omitted: 0,
             incomplete: true,
@@ -666,6 +667,7 @@ impl Session {
             .into_iter()
             .map(|(id, history)| (id, history.try_len()))
             .collect();
+        let mut cut_effects = Vec::new();
         let operation = async {
             // A constructor may still be waiting on application code. Do not wait for its
             // rounds or run preparation before reporting that its required history is pending.
@@ -727,7 +729,7 @@ impl Session {
             let reserve = options
                 .barrier
                 .clamp(Duration::from_millis(10), Duration::from_secs(1))
-                + Duration::from_millis(50);
+                + Duration::from_millis(150);
             let drain_end = end
                 .checked_sub(reserve)
                 .unwrap_or_else(tokio::time::Instant::now);
@@ -749,7 +751,9 @@ impl Session {
             let mut uncontrolled = Vec::new();
             if !drained {
                 uncontrolled.extend(self.cut_deadline_blockers().into_iter().skip(1));
-                if !options.allow_degraded || !self.interpreter.occupied_slots().is_empty() {
+                if !options.allow_degraded
+                    || (!sleep && !self.interpreter.occupied_slots().is_empty())
+                {
                     return Err(uncontrolled);
                 }
             }
@@ -841,11 +845,156 @@ impl Session {
                     }),
                 );
             }
-            let mut blockers = self.open_cut_work();
+            let mut blockers = {
+                let _admission = self.lifecycle.cut_admission();
+                self.open_cut_work_guarded(false)
+            };
             if !blockers.is_empty() {
                 return Err(blockers);
             }
-            let mut writer_names = self.cut_loop_writers(&designation, &mut holds.loops).await;
+            if !options.allow_degraded {
+                let mut uncertain = self.bindings.cut_uncertainty();
+                uncertain.extend(self.services.cut_uncertainty());
+                if !uncertain.is_empty() {
+                    return Err(uncertain
+                        .iter()
+                        .map(|call| format!("uncertain call: {call}"))
+                        .collect());
+                }
+            }
+            // Keep the roster before releases: the package retains every child's history as a record.
+            let cut_agents: Vec<_> = self
+                .children
+                .effect_histories()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            let live_roots: Vec<_> = self
+                .roster()
+                .agents
+                .into_iter()
+                .filter(|row| row.depth == 1)
+                .map(|row| row.id)
+                .collect();
+            let selected_root = (live_roots.len() == 1).then(|| live_roots[0].clone());
+            let mut dispositions = Vec::new();
+            if sleep {
+                cut_effects.push(
+                    serde_json::json!({"kind":"sleep", "disposition":"effects_started",
+                    "reason":"suspension and release may persist even if this cut fails"}),
+                );
+            }
+            let mut channel_cut = self
+                .channels
+                .cut_positions(sleep)
+                .await
+                .map_err(|why| vec![why])?;
+            if sleep {
+                let suspended = self
+                    .children
+                    .suspend_roots_for_cut()
+                    .await
+                    .map_err(|why| vec![why])?;
+                cut_effects.extend(suspended.clone());
+                dispositions.extend(suspended);
+            }
+            let mut writer_names = self
+                .cut_loop_writers(&designation, &mut holds.loops)
+                .await?;
+            let snapshot = self
+                .interpreter
+                .cut_snapshot()
+                .await
+                .map_err(|why| vec![why.to_string()])?
+                .map_err(|why| vec![why])?;
+            let (positions, position_records) = self.channels.cut_position_snapshot(sleep);
+            channel_cut["positions"] = serde_json::json!(positions);
+            dispositions.extend(self.children.cut_records(sleep));
+            dispositions.extend(
+                channel_cut["dispositions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|record| record.get("position").is_none())
+                    .cloned(),
+            );
+            for record in position_records {
+                if !dispositions
+                    .iter()
+                    .any(|ended| ended["kind"] == record["kind"] && ended["id"] == record["id"])
+                {
+                    dispositions.push(record);
+                }
+            }
+            channel_cut["accepted_results"] =
+                serde_json::json!(self.channels.current_cut_results());
+            let mut accepted = snapshot["accepted_results"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            for result in channel_cut["accepted_results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if !accepted.iter().any(|saved| saved["id"] == result["id"]) {
+                    let mut result = result.clone();
+                    if result.get("value").is_none() {
+                        result["value"] = serde_json::json!({"outcome":result["outcome"], "error":result["error"]});
+                    }
+                    accepted.push(result);
+                }
+            }
+            for result in &accepted {
+                let result_id = result["id"].to_string();
+                if designation.data.iter().any(|datum| datum.name == result_id) {
+                    return Err(vec![format!(
+                        "accepted result {} collides with a designated datum",
+                        result["id"]
+                    )]);
+                }
+                dispositions.push(serde_json::json!({"kind":"result", "id":result["id"],
+                    "disposition":"accepted_uncollected", "agent":result["agent"]}));
+            }
+            for message in snapshot["user_messages"].as_array().into_iter().flatten() {
+                dispositions.push(
+                    serde_json::json!({"kind":"user_message", "id":message["id"],
+                    "disposition":"redeliver"}),
+                );
+            }
+            for (agent, id) in self.interpreter.occupied_slots() {
+                dispositions.push(
+                    serde_json::json!({"kind":"execution", "id":id.public().get(),
+                    "agent":agent, "disposition":"unknown"}),
+                );
+            }
+            let mut uncertainty = self.bindings.cut_uncertainty();
+            uncertainty.extend(self.services.cut_uncertainty());
+            if !uncertainty.is_empty() && !options.allow_degraded {
+                return Err(uncertainty
+                    .iter()
+                    .map(|call| format!("uncertain call: {call}"))
+                    .collect());
+            }
+            if sleep {
+                // Child teardown needs its loop. The primary stays held; no child can open
+                // another round under the pause. Preserve uncollected results before teardown.
+                holds.loops.retain(|hold| hold.agent() == PRIMARY);
+                self.children
+                    .release_for_cut()
+                    .await
+                    .map_err(|why| vec![why])?;
+                cut_effects.extend(
+                    dispositions
+                        .iter()
+                        .filter(|record| record["kind"] == "child")
+                        .cloned(),
+                );
+            }
+            for call in &mut uncertainty {
+                call["session"] = serde_json::json!(self.id);
+                uncontrolled.push(format!("uncertain call: {call}"));
+            }
             #[cfg(test)]
             if let Some(hook) = &options.before_execution {
                 (hook.0)();
@@ -933,7 +1082,7 @@ impl Session {
             }
             let (sequence, histories) = {
                 let _admission = self.lifecycle.cut_admission();
-                blockers = self.open_cut_work_guarded();
+                blockers = self.open_cut_work_guarded(sleep && selected_root.is_some());
                 if !blockers.is_empty() {
                     return Err(blockers);
                 }
@@ -991,30 +1140,69 @@ impl Session {
                         uncontrolled.dedup();
                     }
                 }
+                let mut current_uncertainty = self.bindings.cut_uncertainty();
+                current_uncertainty.extend(self.services.cut_uncertainty());
+                for mut call in current_uncertainty {
+                    call["session"] = serde_json::json!(self.id);
+                    if let Some(prior) = uncertainty
+                        .iter_mut()
+                        .find(|prior| prior["kind"] == call["kind"] && prior["id"] == call["id"])
+                    {
+                        *prior = call;
+                    } else {
+                        uncertainty.push(call);
+                    }
+                }
+                if !uncertainty.is_empty() && !options.allow_degraded {
+                    return Err(uncertainty
+                        .iter()
+                        .map(|call| format!("uncertain call: {call}"))
+                        .collect());
+                }
+                for record in dispositions.iter().chain(&uncertainty) {
+                    if record["kind"]
+                        .as_str()
+                        .is_some_and(|kind| kind.starts_with("external_") || kind == "request")
+                        && record["disposition"] == "suspended"
+                    {
+                        continue; // terminal mutation already emitted this, including failed cuts
+                    }
+                    self.lifecycle
+                        .events()
+                        .emit(Payload::ContinuationDisposition {
+                            kind: record["kind"].as_str().unwrap_or("work").into(),
+                            id: record["id"]
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| record["id"].to_string()),
+                            disposition: record["disposition"]
+                                .as_str()
+                                .unwrap_or("uncertain")
+                                .into(),
+                        });
+                }
                 let sequence = self
                     .selections
                     .cut_sequence(&designation, self.interpreter.events())
                     .map_err(|why| vec![why])?;
-                let limits: std::collections::BTreeMap<_, _> = self
-                    .roster()
-                    .agents
-                    .into_iter()
+                let limits: std::collections::BTreeMap<_, _> = cut_agents
+                    .iter()
                     .map(|row| {
-                        let limit = self.model_requests(&row.id);
-                        (row.id, limit)
+                        let limit = self.model_requests(row);
+                        (row.clone(), limit)
                     })
                     .collect();
                 // Promotion/demotion and limit mutation take this fence through both their
                 // event and their state write. Keep it until the exports have copied the
                 // conversation, not merely until their sequence has been chosen.
                 let mut histories = std::collections::BTreeMap::new();
-                for row in self.roster().agents {
+                for row in &cut_agents {
                     let mut history = self
-                        .export_history(&row.id)
+                        .export_history_at_cut(row, sleep && options.allow_degraded)
                         .map_err(|e| vec![e.to_string()])?;
                     history.sequence = Some(sequence);
-                    history.continuation.model_requests = limits.get(&row.id).cloned().flatten();
-                    histories.insert(row.id, history);
+                    history.continuation.model_requests = limits.get(row).cloned().flatten();
+                    histories.insert(row.clone(), history);
                 }
                 (sequence, histories)
             };
@@ -1030,6 +1218,10 @@ impl Session {
                 .as_ref()
                 .and_then(|outcome| outcome.checkpoint.clone());
             let mut obligations = self.resume_obligations();
+            obligations["root_id"] = serde_json::json!(selected_root);
+            obligations["positions"] = channel_cut["positions"].clone();
+            obligations["user_messages"] = snapshot["user_messages"].clone();
+            obligations["accepted_results"] = serde_json::json!(accepted);
             obligations["resumed_from"] = serde_json::json!(resumed_from);
             obligations["saved_at"] = serde_json::json!(
                 std::time::SystemTime::now()
@@ -1037,18 +1229,27 @@ impl Session {
                     .ok()
                     .map(|time| time.as_secs_f64())
             );
-            let (dispositions, uncertainty) = if let Some(resume) = &self.resume_context {
-                obligations["reconciliation"] = serde_json::json!(resume.reconciliation);
-                obligations["historical_writer_observations"] =
-                    serde_json::json!(resume.historical_writer_observations());
-                let saved = resume.package.manifest();
-                (
-                    resume.unresolved(&saved.dispositions),
-                    resume.carried_uncertainty(),
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
+            let (carried_dispositions, carried_uncertainty) =
+                if let Some(resume) = &self.resume_context {
+                    obligations["reconciliation"] = serde_json::json!(resume.reconciliation);
+                    obligations["historical_writer_observations"] =
+                        serde_json::json!(resume.historical_writer_observations());
+                    let saved = resume.package.manifest();
+                    (
+                        resume.unresolved(&saved.dispositions),
+                        resume.carried_uncertainty(),
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+            dispositions.extend(carried_dispositions);
+            for call in &uncertainty {
+                let diagnostic = format!("uncertain call: {call}");
+                if !uncontrolled.contains(&diagnostic) {
+                    uncontrolled.push(diagnostic);
+                }
+            }
+            uncertainty.extend(carried_uncertainty);
             let manifest = crate::harness::Manifest {
                 version: 1,
                 identity: identity.clone(),
@@ -1153,7 +1354,22 @@ impl Session {
                 }
             }
         }
-        if outcome.status == CutStatus::Cancelled {
+        if sleep {
+            cut_effects.extend(self.children.cut_effects());
+            cut_effects.extend(self.channels.cut_effects());
+            cut_effects = cut_effects
+                .into_iter()
+                .map(|record| {
+                    (
+                        (record["kind"].to_string(), record["id"].to_string()),
+                        record,
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+                .into_values()
+                .collect();
+        }
+        if outcome.status == CutStatus::Cancelled || !cut_effects.is_empty() {
             let mut turns = std::collections::BTreeMap::new();
             let mut turns_omitted = std::collections::BTreeMap::new();
             let (mut turn_budget, mut byte_budget) = (16, 64 << 10);
@@ -1174,6 +1390,7 @@ impl Session {
             outcome.effects = Some(crate::harness::PreparationEffects {
                 turns,
                 turns_omitted,
+                dispositions: cut_effects,
                 designation: self.selections.snapshot(),
                 write_attempts,
                 omitted,
@@ -1284,10 +1501,7 @@ impl Session {
         &self,
         designation: &crate::harness::Designation,
         held: &mut Vec<crate::python::host::TaskHold>,
-    ) -> Vec<String> {
-        if designation.paths.is_empty() {
-            return Vec::new();
-        }
+    ) -> Result<Vec<String>, Vec<String>> {
         let mut writers = Vec::new();
         for agent in self.interpreter.loop_agents() {
             match self
@@ -1307,8 +1521,11 @@ impl Session {
                         writers.push(format!("{} has additional unnamed tasks", agent));
                     }
                 }
-                Err(error) => writers.push(format!("{} writers unknown: {error}", agent)),
+                Err(error) => return Err(vec![format!("{} loop hold failed: {error}", agent)]),
             }
+        }
+        if designation.paths.is_empty() {
+            return Ok(Vec::new());
         }
         match self.interpreter.writers().await {
             Ok(inventory) => {
@@ -1330,44 +1547,21 @@ impl Session {
             }
             None => writers.push("native threads could not be verified outside Python".into()),
         }
-        writers
+        Ok(writers)
     }
 
     pub(crate) fn open_cut_work(&self) -> Vec<String> {
         let _admission = self.lifecycle.cut_admission();
-        self.open_cut_work_guarded()
+        self.open_cut_work_guarded(false)
     }
 
-    fn open_cut_work_guarded(&self) -> Vec<String> {
-        // Check before reading the live roster: successful construction registers its history
-        // before clearing this latch, so a concurrent handoff cannot make both stores absent.
-        if let Some(reason) = self.pending_resume_cut_blocker() {
+    fn open_cut_work_guarded(&self, root_captured: bool) -> Vec<String> {
+        // A sleep has deliberately released its captured root. Its retained history is
+        // exported below; only an absent root at initial admission prevents the cut.
+        if !root_captured && let Some(reason) = self.pending_resume_cut_blocker() {
             return vec![reason];
         }
-        let mut blockers: Vec<_> = self
-            .children
-            .request_positions()
-            .into_iter()
-            .map(|request| {
-                format!(
-                    "child {} request {} ({})",
-                    request.agent, request.id, request.position
-                )
-            })
-            .collect();
-        for row in self.roster().agents {
-            if row.id != PRIMARY
-                && !matches!(
-                    row.state,
-                    Some(crate::harness::roster::RosterState::Agent(
-                        crate::harness::stop::AgentState::Idle { .. }
-                    ))
-                )
-            {
-                blockers.push(format!("child {} is not idle: {:?}", row.id, row.state));
-            }
-        }
-        blockers.extend(self.children.pending_owner_requests());
+        let mut blockers = self.children.cut_blockers();
         blockers.extend(self.channels.cut_blockers());
         blockers
     }

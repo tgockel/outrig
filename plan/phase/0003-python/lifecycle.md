@@ -126,7 +126,18 @@ model call, and a request it had not answered is cancelled with it. Every caller
 something cancelled or refused here is woken with an error that says the session is closing, so
 nothing is left waiting. A request open at a sleep's cut has ended `suspended` before this close
 reaches it, so the close settles nothing it should have recorded (`0003-65`; `continuation.md`,
-"Open work at the cut").
+"Open work at the cut"). Its handle or late `reply`/`fail` raises `outrig.SessionSuspended`, an
+`AgentError` distinct from `SessionClosing`, and the late answer is refused and evented.
+`ShutdownReport.requests` retains the `suspended` end even though it preceded admission closing.
+Eligible idle or limit-reached children are released at the cut, before the close; busy local
+children or children holding requests refuse the cut instead. Other child histories are records,
+not reconstructed agents on resume.
+
+A sleep's dispositions are irreversible even if staging or publication fails or is cancelled.
+Releasing its pause with `continue_sleep()` does not revive handles or released children. The
+owner must reconcile effects already applied; neither an unacknowledged checkpoint nor a later
+ordinary close rolls them back. Open built-in owner questions (`__questions`) refuse the cut,
+since their answer contracts cannot be reattached by durable id.
 
 A child's waiters are all settled alike: an `await` on its handle, a `runtime.wait` or
 `asyncio.wait` over it, and a second await of the same handle each raise the same documented
@@ -387,6 +398,11 @@ A call of one waiting on a cut's hold at the close is refused, admission closed,
   parent, and the program's handles settle with the closing error, as a Rust owner's
   `RootHandle` and `RequestHandle` do.
 
+- *An idle local child released at the sleep cut.* Outcome: already released before `closing`,
+  holding no open request for close to settle. Invoked: no new boundary request. Effects: its
+  history travels as a record only. A limit-reached child follows the same rule; its old `limit`
+  ends and spent-count record are preserved, with no `suspended` replacement or warning round.
+
 **Agents at their model-request limit** (`0003-50`)
 
 - *Idle at its limit, holding nothing* -- a child whose limit ended what it held, or the primary
@@ -429,6 +445,16 @@ session.
 
 **Requests on external channels** (`0003-52`)
 
+- *A request ended at a sleep cut.* Outcome: `suspended`, applied and evented before `closing`;
+  the report retains that end. An inbound backend's `settled` or an outbound backend's `withdrawn`
+  was told `suspended` under the durable id, not cancelled. If the outbound backend had already
+  recorded a reply or failure, that outcome won instead. Invoked: the cut's backend notification,
+  not another close settlement. Effects: the backend still owns an outstanding request; resume
+  reattaches its identity, never the old handle or proxy. The old handle or delivery raises
+  `SessionSuspended`; a late answer is refused with `ended: suspended` and changes nothing.
+
+The following rows describe ordinary close for positions not already ended at a sleep cut.
+
 - *An inbound request waiting unread, or received and unanswered.* Outcome: ended `closed` as the
   interpreter's close ends every request: an unread one leaves the window, and a received one's
   `reply` or `fail` then raises `outrig.RequestEnded`; the backend's `settled` is told `closed`
@@ -444,8 +470,8 @@ session.
   unanswered, once the send is answered and only if the backend took it; for one its code
   cancelled already, not at all, that withdrawal standing for this one -- listed in its channel's
   `requests`, `acknowledged` once the backend answered the withdrawal. Invoked: yes, `withdrawn`,
-  once per request. Effects: what a withdrawal does at the request's peer is the backend's; the handle
-  has ended and its answer changes nothing.
+  once per request. Effects: what a withdrawal does at the request's peer is the backend's; the
+  handle has ended and its answer changes nothing.
 - *A settlement notice the backend has not acknowledged.* Outcome: told again through the drain,
   in order with the channel's consumed notices, a growing pause between tries; still
   unacknowledged when the drain ends, its request is listed with `acknowledged` false. Invoked:
@@ -529,8 +555,9 @@ own task. It holds:
 - whether owned execution is proven stopped: the bindings process reaped with its group empty,
   and the container stopped, which takes the interpreter and its kernels with it;
 - an outcome for each execution, each hosted call, each call of a service, each child work item
-  and each request on a child's request channel that was live at the close. The hosted calls and
-  the service calls are read last, once the container has stopped, and none is recorded after
+  and each request on a child's request channel that was live at the close or ended `suspended`
+  at the sleep cut. The hosted calls and the service calls are read last, once the container has
+  stopped, and none is recorded after
   them, so `session.report` lists every such outcome the stream holds from after the close;
 - event delivery: the last sequence the stream published, and how many events each subscriber
   missed (`observability.md`). The stream never waits on a subscriber, so a stalled one cannot

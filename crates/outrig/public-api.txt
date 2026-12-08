@@ -1660,6 +1660,10 @@ pub outrig::harness::event::Payload::ContinuationDesignated::refusals: alloc::ve
 pub outrig::harness::event::Payload::ContinuationDesignated::refusals_omitted: u64
 pub outrig::harness::event::Payload::ContinuationDesignated::reviewed_at: core::option::Option<f64>
 pub outrig::harness::event::Payload::ContinuationDesignated::revision: u64
+#[non_exhaustive] pub outrig::harness::event::Payload::ContinuationDisposition
+pub outrig::harness::event::Payload::ContinuationDisposition::disposition: alloc::string::String
+pub outrig::harness::event::Payload::ContinuationDisposition::id: alloc::string::String
+pub outrig::harness::event::Payload::ContinuationDisposition::kind: alloc::string::String
 #[non_exhaustive] pub outrig::harness::event::Payload::ContinuationPublished
 pub outrig::harness::event::Payload::ContinuationPublished::acknowledged: bool
 pub outrig::harness::event::Payload::ContinuationPublished::checkpoint: outrig::harness::Checkpoint
@@ -2094,6 +2098,7 @@ pub outrig::harness::event::RequestEnd::Failed
 pub outrig::harness::event::RequestEnd::Limit
 pub outrig::harness::event::RequestEnd::Rejected
 pub outrig::harness::event::RequestEnd::Released
+pub outrig::harness::event::RequestEnd::Suspended
 pub outrig::harness::event::RequestEnd::Terminated
 #[non_exhaustive] pub enum outrig::harness::event::Resolved
 pub outrig::harness::event::Resolved::Accepted
@@ -2590,6 +2595,7 @@ pub outrig::harness::CutStatus::Staged
 pub outrig::harness::DeliverError::Closed(alloc::string::String)
 pub outrig::harness::DeliverError::Contract(alloc::vec::Vec<alloc::string::String>)
 pub outrig::harness::DeliverError::Full
+pub outrig::harness::DeliverError::Paused
 pub outrig::harness::DeliverError::Unanswered
 pub outrig::harness::DeliverError::UnknownChannel(alloc::string::String)
 pub outrig::harness::DeliverError::UnknownSkill(alloc::string::String)
@@ -2802,6 +2808,7 @@ pub outrig::harness::RootError::Rejected::last: alloc::string::String
 pub outrig::harness::RootError::Rejected::message: alloc::string::String
 pub outrig::harness::RootError::Rejected::problems: alloc::vec::Vec<outrig::harness::Problem>
 pub outrig::harness::RootError::Released(alloc::string::String)
+pub outrig::harness::RootError::Suspended(alloc::string::String)
 pub outrig::harness::RootError::Terminated(alloc::string::String)
 #[non_exhaustive] pub enum outrig::harness::RosterState
 pub outrig::harness::RosterState::Agent(outrig::harness::AgentState)
@@ -2869,6 +2876,7 @@ pub outrig::harness::SettleError::Ended(outrig::harness::event::RequestEnd)
 pub outrig::harness::SettleError::Gone
 pub outrig::harness::SettleError::InvalidAnswer(alloc::string::String)
 pub outrig::harness::SettleError::NotReady
+pub outrig::harness::SettleError::Paused
 pub outrig::harness::SettleError::Rejected(alloc::vec::Vec<alloc::string::String>)
 pub outrig::harness::SettleError::Unknown(outrig::harness::event::AgentRequestId)
 #[non_exhaustive] pub enum outrig::harness::Settlement
@@ -2881,6 +2889,7 @@ pub outrig::harness::Settlement::Refused
 pub outrig::harness::Settlement::Refused::ended: outrig::harness::event::RequestEnd
 pub outrig::harness::Settlement::Released
 pub outrig::harness::Settlement::Replied(serde_json::value::Value)
+pub outrig::harness::Settlement::Suspended
 #[non_exhaustive] pub enum outrig::harness::SleepOutcome
 pub outrig::harness::SleepOutcome::NotStaged
 pub outrig::harness::SleepOutcome::NotStaged::cut: alloc::boxed::Box<outrig::harness::SaveOutcome>
@@ -2935,6 +2944,7 @@ pub outrig::harness::WithdrawAnswer::Withdrawn
 #[non_exhaustive] pub enum outrig::harness::WithdrawEnd
 pub outrig::harness::WithdrawEnd::Cancelled
 pub outrig::harness::WithdrawEnd::Released
+pub outrig::harness::WithdrawEnd::Suspended
 #[non_exhaustive] pub struct outrig::harness::Advice
 pub outrig::harness::Advice::agent: alloc::string::String
 pub outrig::harness::Advice::text: outrig::harness::Fact<alloc::string::String>
@@ -3446,6 +3456,7 @@ pub outrig::harness::Preparation::refusals_omitted: u64
 pub outrig::harness::Preparation::rounds: alloc::vec::Vec<outrig::harness::Advice>
 #[non_exhaustive] pub struct outrig::harness::PreparationEffects
 pub outrig::harness::PreparationEffects::designation: outrig::harness::Designation
+pub outrig::harness::PreparationEffects::dispositions: alloc::vec::Vec<serde_json::value::Value>
 pub outrig::harness::PreparationEffects::incomplete: bool
 pub outrig::harness::PreparationEffects::omitted: u64
 pub outrig::harness::PreparationEffects::turns: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::vec::Vec<outrig::harness::history::Turn>>

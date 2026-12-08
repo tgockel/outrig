@@ -1343,10 +1343,10 @@ class RequestOutcome:
     outcome: str
 ```
 
-A request made of a child agent that was open when a session's admission closed: its
-`request` id, the `child` it was made of, the `channel` it was sent on -- `None` for a
-submission -- and its `outcome`: `"closed"`, or whatever ended it first, or `"terminated"`
-when the interpreter died before anything did.
+A request open at close or ended at a sleep cut: its `request` id, the `child` it was made
+of, the `channel` it was sent on -- `None` for a submission -- and its `outcome`: `"closed"`,
+`"suspended"` at a sleep cut, whatever ended it first, or `"terminated"` when the interpreter
+died before anything did.
 
 ### `BindingStop`
 
@@ -1690,9 +1690,9 @@ channel, and `accepted` or `failed` once it has ended; a request on a channel of
 session's owner is `sending` until the channel's far end has taken it, then `waiting`, or
 `uncertain` while it is not known whether it took it or what became of a `cancel()`. `reason`
 says why a failed one failed -- `rejected`, `failed`, `cancelled`, `released`, `budget`,
-`closed`, `terminated`, or `limit` for a typed call whose child a limit refused, or a request
-its child's model-request limit ended -- and is `None` otherwise. `child` is its child's
-state: `running`, `idle`, `limit-reached`, `wedged` or `released`; `None` for a request on a
+`closed`, `suspended`, `terminated`, or `limit` for a typed call whose child a limit refused,
+or a request its child's model-request limit ended -- and is `None` otherwise. `child` is its
+child's state: `running`, `idle`, `limit-reached`, `wedged` or `released`; `None` for a request on a
 channel of the session's owner, which no child answers. Fixed once the request has ended.
 
 ### `outrig.Section`
@@ -1729,9 +1729,9 @@ class AgentError(Exception): ...
 The base of every error OutRig's child agents end work with.
 
 `except outrig.AgentError` around `await handle` catches the child's failure -- rejected,
-failed, cancelled, released, out of budget, the session closing, a limit -- and lets the
-caller's own errors through: what a typed call's `validate=` raised, say, or the `ValueError`
-of a model that is not configured.
+failed, cancelled, released, out of budget, the session closing or suspending, a limit -- and
+lets the caller's own errors through: what a typed call's `validate=` raised, say, or the
+`ValueError` of a model that is not configured.
 
 ### `outrig.CompletionRejected`
 
@@ -1805,6 +1805,17 @@ class SessionClosing(AgentError): ...
 ```
 
 The session closed to new work before the child answered, or before this could start.
+
+### `outrig.SessionSuspended`
+
+```python
+class SessionSuspended(AgentError): ...
+```
+
+The request ended at a sleep cut before the session closed.
+
+A durable external request may resume under its logical id in a new session; this handle
+or delivery has ended and does not resume with it.
 
 ### `outrig.RequestEnded`
 

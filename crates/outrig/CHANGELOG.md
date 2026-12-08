@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Give open work explicit continuation-cut dispositions. Sleep suspends durable external requests
+  before closing, preserves unread user deliveries and uncollected accepted replies, and releases
+  idle or limit-reached children while retaining their histories as records. Resume reattaches
+  durable request identities without reposting work. `SessionSuspended` and `RootError::Suspended`
+  distinguish these terminal ends from closing; degraded cuts retain uncertain call receipts.
+  Suspension and release remain effective if staging or publication fails.
+
 - Resume checkpoints in fresh sessions with imported history, selected files/data and an explicit
   reconciliation notice. Keep differing workspace files by default, use the owner's current trusted
   application code, and bind resources afresh rather than replaying saved executions.

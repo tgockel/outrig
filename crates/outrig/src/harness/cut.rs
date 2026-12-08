@@ -413,7 +413,7 @@ pub struct WriteAttempt {
     pub operation: String,
 }
 
-/// What preparation had visibly done when cancelled. Work already running can finish later.
+/// Preparation observations and retained irreversible cut effects. Running work can finish later.
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
 pub struct PreparationEffects {
@@ -421,6 +421,8 @@ pub struct PreparationEffects {
     pub turns: BTreeMap<String, Vec<super::history::Turn>>,
     /// Omitted new turns per agent; `None` when a busy store prevented counting them.
     pub turns_omitted: BTreeMap<String, Option<u64>>,
+    /// Retained irreversible cut effects, including prior failed attempts and unacknowledged work.
+    pub dispositions: Vec<Value>,
     /// Standing selection at cancellation, not a captured selection.
     pub designation: Designation,
     /// Bounded observations of mutation attempts, not a workspace scan.
@@ -469,9 +471,9 @@ pub struct Manifest {
     pub uncontrolled: Vec<String>,
     /// Application and named facilities/services/channels the owner must supply on restore.
     pub obligations: Value,
-    /// Reserved for open-work dispositions.
+    /// Recorded positions and terminal dispositions of work at the cut.
     pub dispositions: Vec<Value>,
-    /// Reserved for external-operation uncertainty.
+    /// Calls whose effects are unknown; never automatically replayed.
     pub uncertainty: Vec<Value>,
 }
 

@@ -450,6 +450,22 @@ impl Bindings {
             .collect()
     }
 
+    /// Unfinished hosted and live-object call receipts, excluding post-pause deferred work.
+    pub(crate) fn cut_uncertainty(&self) -> Vec<serde_json::Value> {
+        let mut calls: Vec<_> = self
+            .relay
+            .iter()
+            .flat_map(|relay| relay.cut_uncertainty(false))
+            .chain(
+                self.live
+                    .iter()
+                    .flat_map(|relay| relay.cut_uncertainty(true)),
+            )
+            .collect();
+        calls.sort_by_key(|call| call["id"].as_u64());
+        calls
+    }
+
     /// Each hosted request whose outcome came after admission closed, and that outcome. Read
     /// last: nothing hosted is published after.
     pub(crate) fn report(&self) -> Vec<HostedCall> {

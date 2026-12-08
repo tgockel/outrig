@@ -272,7 +272,11 @@ pub(crate) async fn load(
             }
         }
     }
+    let selected_root = package.manifest().obligations["root_id"].as_str();
     let mut candidates = package.histories().iter().filter(|(id, h)| {
+        if selected_root.is_some_and(|selected| selected != id.as_str()) {
+            return false;
+        }
         if primary {
             id.as_str() == "primary"
         } else {
@@ -303,6 +307,27 @@ pub(crate) async fn load(
         requests.limit = Some(limit);
         requests.warned.clear();
     }
+    let mut result_ids = BTreeSet::new();
+    for result in package.manifest().obligations["accepted_results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let id = result["id"]
+            .as_u64()
+            .filter(|id| *id > 0 && *id <= i64::MAX as u64)
+            .ok_or("invalid accepted result request id")?;
+        let agent = result["agent"]
+            .as_str()
+            .ok_or("accepted result has no holder")?;
+        if !package.histories().contains_key(agent)
+            || result.get("value").is_none()
+            || !result_ids.insert(id)
+            || datum_names.contains(id.to_string().as_str())
+        {
+            return Err("invalid, duplicate, or colliding accepted result".into());
+        }
+    }
     let root_id = root_id.clone();
     Ok(Prepared {
         package,
@@ -317,6 +342,32 @@ pub(crate) async fn load(
 
 pub(crate) fn validate(package: &Package) -> Result<(), String> {
     let manifest = package.manifest();
+    if let Some(messages) = manifest
+        .obligations
+        .get("user_messages")
+        .filter(|value| !value.is_null())
+    {
+        let messages = messages
+            .as_array()
+            .ok_or("saved user messages are not an array")?;
+        let mut ids = BTreeSet::new();
+        for message in messages {
+            let id = message["id"]
+                .as_u64()
+                .filter(|id| *id > 0 && *id <= i64::MAX as u64)
+                .ok_or("invalid saved user delivery id")?;
+            if !ids.insert(id)
+                || !message["body"].is_string()
+                || message["sender"] != "user"
+                || !(message["skill"].is_null() || message["skill"].is_string())
+                || message["received_at"]
+                    .as_str()
+                    .is_none_or(|time| time.parse::<jiff::Timestamp>().is_err())
+            {
+                return Err("invalid or duplicate saved user delivery".into());
+            }
+        }
+    }
     if manifest.version != 1 {
         return Err(format!(
             "unsupported continuation manifest version {}",
@@ -440,13 +491,24 @@ impl Prepared {
     pub(crate) fn data(&self) -> Map<String, Value> {
         // Answers supplied as reconciliation remain sourced facts in the notice/manifest.
         // They are not extra designated data: backend ids may be equal on different channels.
-        self.package
+        let mut data: Map<String, Value> = self
+            .package
             .manifest()
             .designation
             .data
             .iter()
             .map(|datum| (datum.name.clone(), datum.value.clone()))
-            .collect()
+            .collect();
+        for result in self.package.manifest().obligations["accepted_results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if result["agent"].as_str() == Some(self.root_id.as_str()) {
+                data.insert(result["id"].to_string(), result["value"].clone());
+            }
+        }
+        data
     }
 
     pub(crate) fn outcome(
@@ -474,6 +536,30 @@ impl Prepared {
                 .iter()
                 .map(|d| format!("datum {:?}", d.name)),
         );
+        for result in manifest.obligations["accepted_results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if result["agent"].as_str() == Some(self.root_id.as_str()) {
+                outcome.restored.push(format!(
+                    "accepted result {} in runtime.continuation.restored",
+                    result["id"]
+                ));
+            } else {
+                outcome.omitted.push(format!(
+                    "result {} belongs to a child retained only as a record",
+                    result["id"]
+                ));
+            }
+        }
+        if let Some(messages) = manifest.obligations["user_messages"].as_array() {
+            outcome.restored.extend(
+                messages
+                    .iter()
+                    .map(|message| format!("unread user message {}", message["id"])),
+            );
+        }
         outcome.omitted.extend(manifest.unsupported.clone());
         for (id, _) in self
             .package
@@ -700,7 +786,7 @@ impl Prepared {
     }
 
     pub(crate) fn runtime_manifest(&self, outcome: &ResumeOutcome) -> Value {
-        json!({"saved":self.package.manifest(),"positions":self.positions,"reconciliation":self.reconciliation,"resume":outcome})
+        json!({"saved":self.package.manifest(),"positions":self.positions,"reconciliation":self.reconciliation,"resume":outcome,"root_id":self.root_id})
     }
 }
 
@@ -756,6 +842,58 @@ mod tests {
             Default::default(),
         )
     }
+    #[test]
+    fn validates_preserved_user_deliveries_before_starting_an_interpreter() {
+        let package = package();
+        let message = json!({"id":42,"body":"hello","sender":"user","skill":null,
+            "received_at":"2026-06-10T12:00:00+00:00"});
+        let mut manifest = package.manifest().clone();
+        manifest.obligations["user_messages"] = json!([message]);
+        let build =
+            |manifest| Package::new(manifest, package.histories().clone(), Default::default());
+        assert!(validate(&build(manifest.clone())).is_ok());
+        for (field, value) in [
+            ("id", json!(0)),
+            ("body", json!({})),
+            ("sender", json!("backend")),
+            ("skill", json!(42)),
+            ("received_at", json!("bad")),
+        ] {
+            let mut invalid = manifest.clone();
+            invalid.obligations["user_messages"][0][field] = value;
+            assert!(validate(&build(invalid)).is_err(), "{field}");
+        }
+        manifest.obligations["user_messages"] = json!([message, message]);
+        assert!(
+            validate(&build(manifest))
+                .unwrap_err()
+                .contains("duplicate")
+        );
+    }
+
+    #[tokio::test]
+    async fn accepted_result_ids_are_bounded_before_reserving_fresh_ids() {
+        for id in [0, u64::MAX] {
+            let original = package();
+            let mut manifest = original.manifest().clone();
+            manifest.obligations["accepted_results"] = json!([
+                {"id":id, "agent":"primary", "value":"reply"}
+            ]);
+            let invalid = Package::new(manifest, original.histories().clone(), Default::default());
+            let result = load(
+                invalid.into(),
+                None,
+                Reconciliation::default(),
+                &ResumeOptions::default(),
+                true,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(ref reason) if reason.contains("invalid accepted result request id"))
+            );
+        }
+    }
+
     #[tokio::test]
     async fn validation_refuses_unknown_versions_and_missing_history_before_start() {
         let package = package();

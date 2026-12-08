@@ -126,6 +126,38 @@ async fn may_have_dispatched_is_never_replayed() {
         ),
         ("fs", "write", "primary", Some(McpFailureKind::Transport))
     );
+    let session = session.with_storage(Some(Arc::new(super::cut::MemoryStorage::default())));
+    let mut options = super::SaveOptions {
+        preparation: None,
+        ..Default::default()
+    };
+    let clean = within(session.save(options.clone())).await;
+    assert_eq!(clean.status, super::CutStatus::Refused, "{clean:?}");
+    assert!(
+        clean
+            .blockers
+            .iter()
+            .any(|reason| reason.contains("uncertain call"))
+    );
+    options.allow_degraded = true;
+    let degraded = within(session.save(options)).await;
+    assert_eq!(degraded.status, super::CutStatus::Degraded, "{degraded:?}");
+    let package = session
+        .read_package(degraded.identity.as_deref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let receipt = package
+        .manifest()
+        .uncertainty
+        .iter()
+        .find(|receipt| receipt["service"] == "fs")
+        .unwrap();
+    assert_eq!(receipt["disposition"], "uncertain");
+    assert_eq!(receipt["dispatch_state"], "may_have_dispatched");
+    assert!(receipt["execid"].is_number());
+    assert!(receipt.get("arguments").is_some());
+    assert!(receipt.get("invocation").is_some());
     let report = stop(session).await;
     assert_eq!(report.mcp_uncertain, uncertain);
     assert_eq!(report.verdict(), Verdict::StoppedWithUnknown, "{report:?}");

@@ -356,6 +356,11 @@ pub(crate) struct TaskHold {
     interpreter: Interpreter,
     hold: ExecId,
 }
+impl TaskHold {
+    pub(crate) fn agent(&self) -> &str {
+        &self.interpreter.agent
+    }
+}
 impl Drop for TaskHold {
     fn drop(&mut self) {
         self.interpreter
@@ -617,7 +622,8 @@ enum Query {
     /// Bindings declared: every kernel has a stub of each.
     Bound(oneshot::Sender<()>),
     /// Restored data installed before any construction or round.
-    Restored(oneshot::Sender<()>),
+    Restored(oneshot::Sender<Result<(), String>>),
+    CutSnapshot(oneshot::Sender<Result<Value, String>>),
     /// The application declared: the answer for each module imported at start, as it comes.
     Imported(mpsc::UnboundedSender<Imported>),
     /// A root constructed in its kernel: what its child is made of, or why it was not.
@@ -672,8 +678,14 @@ struct Greeting {
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 enum Reply {
+    CutSnapshot {
+        id: ExecId,
+        snapshot: Option<Value>,
+        error: Option<String>,
+    },
     Restored {
         id: ExecId,
+        error: Option<String>,
     },
     /// The interpreter's greeting, which names no agent, or an opened kernel's
     /// answer: built, or the error that kept it from being built.
@@ -1345,6 +1357,36 @@ impl Interpreter {
         self.lines.send(format!("{message}\n"));
     }
 
+    /// Read portable queue/result state while the cut holds every kernel loop.
+    pub(crate) async fn cut_snapshot(&self) -> Result<Result<Value, String>, InterpreterError> {
+        let receiver = self.request(
+            json!({"t": "continuation.snapshot"}),
+            Query::CutSnapshot,
+            |_, _| {},
+        )?;
+        answer(&self.table, receiver).await
+    }
+
+    /// End a request before closing. Suspension runs on the protocol thread; decoding a
+    /// backend's already-accepted typed reply requires the holder loop to remain running.
+    pub(crate) async fn suspend_channel_request(
+        &self,
+        agent: &str,
+        request: u64,
+        outcome: &str,
+        value: Value,
+    ) -> Result<(), InterpreterError> {
+        let receiver = self.request(
+            json!({"t":"channel.suspend", "agent":agent, "request":request,
+                "outcome":outcome, "value":value}),
+            Query::Restored,
+            |_, _| {},
+        )?;
+        answer(&self.table, receiver)
+            .await?
+            .map_err(InterpreterError::Refused)
+    }
+
     /// Install decoded JSON recovery data and its full manifest before any kernel runs.
     pub(crate) async fn restore_continuation(
         &self,
@@ -1361,7 +1403,8 @@ impl Interpreter {
             .map_err(|_| InterpreterError::Import {
                 module: "restored continuation data".into(),
                 reason: "was not installed within 30 seconds".into(),
-            })?
+            })??
+            .map_err(InterpreterError::Refused)
     }
 
     /// Queue `line` for the kernel it names, as it is: one the session sends
@@ -1524,6 +1567,21 @@ impl Interpreter {
         impl Future<Output = Result<usize, InterpreterError>> + Send + use<>,
         InterpreterError,
     > {
+        let lifecycle = lock(&self.table)
+            .context_fence
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        let _admission = lifecycle
+            .as_ref()
+            .map(|lifecycle| lifecycle.cut_admission());
+        if lifecycle
+            .as_ref()
+            .is_some_and(|lifecycle| lifecycle.paused())
+        {
+            return Err(InterpreterError::Refused(
+                "the session is paused for a continuation cut; retry after it resumes".into(),
+            ));
+        }
         if body.len() > MESSAGE_MAX {
             return Err(InterpreterError::Refused(format!(
                 "the message is {} bytes, past the {MESSAGE_MAX} a channel carries",
@@ -3034,9 +3092,19 @@ fn dispatch(table: &Mutex<Table>, lines: &Lines, line: &[u8]) {
             }
             _ => tracing::warn!("ignored construction {id}, which nothing asked for"),
         },
-        Reply::Restored { id } => match lock(table).queries.remove(&id) {
+        Reply::CutSnapshot {
+            id,
+            snapshot,
+            error,
+        } => match lock(table).queries.remove(&id) {
+            Some(Query::CutSnapshot(waiter)) => {
+                let _ = waiter.send(error.map_or_else(|| Ok(snapshot.unwrap_or_default()), Err));
+            }
+            _ => tracing::warn!("ignored cut snapshot under {id}, which nothing asked for"),
+        },
+        Reply::Restored { id, error } => match lock(table).queries.remove(&id) {
             Some(Query::Restored(waiter)) => {
-                let _ = waiter.send(());
+                let _ = waiter.send(error.map_or(Ok(()), Err));
             }
             _ => tracing::warn!("ignored restored data under {id}, which nothing asked for"),
         },
@@ -3415,6 +3483,26 @@ mod context_fence_drop_tests {
         assert!(
             table.upgrade().is_none(),
             "the interpreter table is retained"
+        );
+    }
+}
+
+#[cfg(test)]
+mod cut_protocol_tests {
+    #[test]
+    fn cut_snapshot_protocol() {
+        let output = std::process::Command::new(super::super::testing::python())
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/python/cut_snapshot_test.py"
+            ))
+            .output()
+            .expect("run cut protocol tests");
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

@@ -176,6 +176,7 @@ SECTIONS = [
             "outrig.AgentLimitReached",
             "outrig.BudgetExhausted",
             "outrig.SessionClosing",
+            "outrig.SessionSuspended",
             "outrig.RequestEnded",
         ],
     ),

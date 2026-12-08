@@ -3138,3 +3138,258 @@ async fn resumed_late_root_announces_fresh_inbox_even_when_first_reply_is_only_t
     assert!(!opening(calls[1]).contains("fresh-inbox reset"));
     assert!(kind(&events, "channel.consumed", None).is_empty());
 }
+
+/// An owner request whose root is at rest has a sleep disposition, not a close error.
+/// Its old progress baseline is absent from the fresh root after resume.
+#[tokio::test]
+async fn a_root_request_is_suspended_before_sleep_close_and_not_warned_after_resume() {
+    use super::mock_http::Style;
+    use crate::harness::event::{Payload, SessionState};
+    use crate::harness::{
+        AgentState, CutStatus, Reconciliation, SaveOptions, SleepPreparation, Storage,
+    };
+
+    let storage = Arc::new(crate::harness::cut::MemoryStorage::default());
+    let (tree, _app) = owned(
+        "OUTRIG_TEST_ROOT_SLEEP_SUSPENSION",
+        "",
+        vec![(
+            "ROLE reviewer",
+            ready_then(scripted(vec![
+                submit(
+                    "take-for-sleep",
+                    "d = await runtime.channels['review'].receive()",
+                ),
+                Style::Messages.empty("refusal"),
+                Style::Messages.empty("refusal"),
+            ])),
+        )],
+        |builder| builder.storage(storage.clone()),
+    )
+    .await;
+    let root = within(tree.session.construct(reviewer())).await.unwrap();
+    within(root.ready()).await.unwrap();
+    let seq = root.status().seq;
+    let request = root.request("review", json!("old.py")).unwrap();
+    let stopped = within(root.next_stop(seq)).await;
+    assert!(
+        matches!(stopped.state, AgentState::Refused { .. }),
+        "{stopped:?}"
+    );
+    let request_id = request.id().expect("the request was taken");
+    let agent = agent_of(&root);
+    let options = SaveOptions {
+        preparation: None,
+        ..Default::default()
+    };
+
+    // Save records the local handle's limitation, but does not settle it.
+    let saved = within(tree.session.save(options.clone())).await;
+    assert_eq!(saved.status, CutStatus::Staged, "{saved:?}");
+    let saved_package = storage
+        .read(saved.identity.as_deref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        saved_package
+            .manifest()
+            .dispositions
+            .iter()
+            .any(|record| record["kind"] == "request"
+                && record["id"] == request_id.get()
+                && record["disposition"] == "resident"
+                && record["reattach"] == false)
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), request.outcome())
+            .await
+            .is_err()
+    );
+
+    let checkpoint = match within(tree.session.prepare_sleep(options)).await {
+        SleepPreparation::Committed { checkpoint, .. } => checkpoint,
+        SleepPreparation::NotStaged { cut } | SleepPreparation::Paused { cut, .. } => {
+            panic!("sleep must commit: {cut:?}")
+        }
+    };
+    assert!(matches!(
+        within(request.outcome()).await,
+        Err(RootError::Suspended(_))
+    ));
+    let package = storage
+        .read(&format!("{}-{}", checkpoint.session, checkpoint.sequence))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(package.histories().contains_key(&agent));
+    assert!(
+        package
+            .manifest()
+            .dispositions
+            .iter()
+            .any(|record| record["kind"] == "request"
+                && record["id"] == request_id.get()
+                && record["disposition"] == "suspended")
+    );
+    let (report, events, _) = tree.end().await;
+    let ended: Vec<_> = report
+        .requests
+        .iter()
+        .filter(|record| record.request == request_id)
+        .collect();
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].outcome, RequestEnd::Suspended);
+    let settlements: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(event.payload,
+        Payload::AgentRequestEnded { request, .. } if request == request_id)
+        })
+        .collect();
+    assert_eq!(settlements.len(), 1, "close never overwrites suspension");
+    assert!(matches!(
+        settlements[0].payload,
+        Payload::AgentRequestEnded {
+            outcome: RequestEnd::Suspended,
+            ..
+        }
+    ));
+    let closing = events
+        .iter()
+        .find(|event| {
+            matches!(
+                event.payload,
+                Payload::SessionState {
+                    state: SessionState::Closing
+                }
+            )
+        })
+        .unwrap();
+    assert!(settlements[0].id < closing.id);
+
+    let (resumed, _app) = owned(
+        "OUTRIG_TEST_ROOT_SLEEP_SUSPENSION_RESUME",
+        "",
+        vec![(
+            "ROLE reviewer",
+            scripted(vec![
+                text_reply("resumed without old work"),
+                submit("fresh-review", REVIEWS),
+                text_reply("reviewed fresh work"),
+            ]),
+        )],
+        |builder| builder.resume(package, Reconciliation::default()),
+    )
+    .await;
+    let root = within(resumed.session.construct(reviewer())).await.unwrap();
+    within(root.ready()).await.unwrap();
+    let fresh_seq = root.status().seq;
+    let fresh = root.request("review", json!("new.py")).unwrap();
+    let reply = within(fresh.outcome()).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Reviewed>(&reply).unwrap().path,
+        "new.py"
+    );
+    super::stop_tests::reached(&root, fresh_seq, |state| {
+        matches!(state, AgentState::Idle { .. })
+    })
+    .await;
+    let (_, events, requests) = resumed.end().await;
+    assert_eq!(
+        kind(&events, "agent.request.sent", None).len(),
+        1,
+        "only the fresh request exists"
+    );
+    assert!(kind(&events, "agent.request.cancelled", None).is_empty());
+    assert_eq!(
+        of_agent(&requests, "ROLE reviewer").len(),
+        3,
+        "no old warning round opens"
+    );
+}
+
+/// Kernel termination and runner/drop completion are separate barriers: the
+/// retained History must not escape between them, even after residency ends.
+#[tokio::test]
+async fn released_root_export_waits_for_the_runner_to_commit_its_final_history() {
+    let model = Arc::new(Hold::default());
+    let (tree, _app) = owned(
+        "OUTRIG_TEST_RELEASE_EXPORT_COMMIT",
+        "",
+        vec![(
+            "ROLE reviewer",
+            ready_then({
+                let first = scripted(vec![submit(
+                    "before-release",
+                    &py("print('pending final history')"),
+                )]);
+                let pending = held(vec![text_reply("too late")], Arc::clone(&model));
+                Arc::new(move |request: &RecordedRequest| {
+                    if super::children_tests::after_result(request) {
+                        pending(request)
+                    } else {
+                        first(request)
+                    }
+                })
+            }),
+        )],
+        |builder| builder,
+    )
+    .await;
+    let root = within(tree.session.construct(reviewer())).await.unwrap();
+    within(root.ready()).await.unwrap();
+    let _request = root.request("review", json!("file")).unwrap();
+    within(model.arrived.notified()).await;
+
+    // The provider keeps the round pending; the second barrier prevents the
+    // release deadline from aborting it until all Busy assertions are made.
+    let finish = Arc::new(tokio::sync::Notify::new());
+    super::children::RELEASE_HOLD.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&finish)));
+    let releasing = root.clone();
+    let release = tokio::spawn(async move { releasing.release().await });
+    tree.seen("agent.stopped", 1).await;
+    let agent = agent_of(&root);
+    assert!(
+        !tree
+            .session
+            .roster()
+            .agents
+            .iter()
+            .any(|row| row.id == agent),
+        "kernel is gone"
+    );
+    match tree.session.export_history(&agent) {
+        Err(SessionError::Busy(why)) => assert!(why.contains("is in round 2"), "{why}"),
+        other => panic!("runner still owns uncommitted history: {other:?}"),
+    }
+    assert!(matches!(
+        tree.session.children().exportable_at_cut(&agent, true),
+        Err(super::children::NotExportable::Busy(_))
+    ));
+    finish.notify_one();
+    within(release).await.unwrap();
+    let history = tree
+        .session
+        .export_history(&agent)
+        .expect("runner finished");
+    assert_eq!(
+        history.turns.len(),
+        2,
+        "the interrupted round committed its tool turn"
+    );
+    assert!(
+        serde_json::to_string(&history)
+            .unwrap()
+            .contains("pending final history")
+    );
+    assert!(
+        tree.session
+            .children()
+            .exportable_at_cut(&agent, true)
+            .is_ok(),
+        "sleep exports after end_released has joined the runner"
+    );
+    model.go.notify_one();
+    tree.end().await;
+}

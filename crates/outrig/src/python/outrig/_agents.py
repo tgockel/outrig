@@ -55,6 +55,7 @@ __all__ = [
     "SendRefused",
     "SendUncertain",
     "SessionClosing",
+    "SessionSuspended",
     "Status",
     "UnreadableDelivery",
     "agent",
@@ -123,9 +124,9 @@ class AgentError(Exception):
     """The base of every error OutRig's child agents end work with.
 
     `except outrig.AgentError` around `await handle` catches the child's failure -- rejected,
-    failed, cancelled, released, out of budget, the session closing, a limit -- and lets the
-    caller's own errors through: what a typed call's `validate=` raised, say, or the `ValueError`
-    of a model that is not configured.
+    failed, cancelled, released, out of budget, the session closing or suspending, a limit -- and
+    lets the caller's own errors through: what a typed call's `validate=` raised, say, or the
+    `ValueError` of a model that is not configured.
     """
 
 
@@ -190,6 +191,14 @@ class BudgetExhausted(AgentError):
 
 class SessionClosing(AgentError):
     """The session closed to new work before the child answered, or before this could start."""
+
+
+class SessionSuspended(AgentError):
+    """The request ended at a sleep cut before the session closed.
+
+    A durable external request may resume under its logical id in a new session; this handle
+    or delivery has ended and does not resume with it.
+    """
 
 
 class ChannelError(Exception):
@@ -289,9 +298,9 @@ class Status:
     session's owner is `sending` until the channel's far end has taken it, then `waiting`, or
     `uncertain` while it is not known whether it took it or what became of a `cancel()`. `reason`
     says why a failed one failed -- `rejected`, `failed`, `cancelled`, `released`, `budget`,
-    `closed`, `terminated`, or `limit` for a typed call whose child a limit refused, or a request
-    its child's model-request limit ended -- and is `None` otherwise. `child` is its child's
-    state: `running`, `idle`, `limit-reached`, `wedged` or `released`; `None` for a request on a
+    `closed`, `suspended`, `terminated`, or `limit` for a typed call whose child a limit refused,
+    or a request its child's model-request limit ended -- and is `None` otherwise. `child` is its
+    child's state: `running`, `idle`, `limit-reached`, `wedged` or `released`; `None` for a request on a
     channel of the session's owner, which no child answers. Fixed once the request has ended.
     """
 
@@ -360,14 +369,14 @@ class Handle:
         return self._work.id
 
     def __await__(self):
-        return _view(self._work.future).__await__()
+        return _view(self._work.future, getattr(self._work, "observed", None)).__await__()
 
     @property
     def future(self):
         """A future that settles as the request ends; cancelling it cancels nothing else."""
         future = self._future
         if future is None or future.cancelled():
-            future = self._future = _view(self._work.future)
+            future = self._future = _view(self._work.future, getattr(self._work, "observed", None))
         return future
 
     def done(self):
@@ -382,6 +391,9 @@ class Handle:
             state, value, error = work.state, work.value, work.error
         if state not in _ENDED:
             raise asyncio.InvalidStateError(f"{work} has not ended")
+        observed = getattr(work, "observed", None)
+        if observed is not None:
+            observed()
         if error is not None:
             raise error
         return value
@@ -410,20 +422,67 @@ class Handle:
         return f"<handle of {self._work}: {self._work.status()}>"
 
 
-def _view(future):
+class _ObservedView(asyncio.Future):
+    """Only retrieval observes a result; completion, copying and cancellation do not."""
+
+    def __init__(self, loop, observed):
+        super().__init__(loop=loop)
+        self._observed = observed
+
+    def result(self):
+        try:
+            return super().result()
+        finally:
+            if self.done() and not self.cancelled():
+                self._observed()
+
+    def __await__(self):
+        # Task wakeup calls result() even when a racing cancellation wins. It
+        # must read a plain transfer future, not this observing subclass.
+        waiting = asyncio.Future(loop=self.get_loop())
+        def transfer(source):
+            _copy_future_result(source, waiting)
+        if self.done():
+            transfer(self)
+        else:
+            self.add_done_callback(transfer)
+        try:
+            value = yield from waiting.__await__()
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            self._observed()
+            raise
+        else:
+            self._observed()
+            return value
+        finally:
+            self.remove_done_callback(transfer)
+
+
+def _copy_future_result(source, target):
+    """Copy without invoking a subclass's public observation hooks."""
+    if target.done():
+        return
+    if asyncio.Future.cancelled(source):
+        target.cancel()
+        return
+    error = asyncio.Future.exception(source)
+    if error is None:
+        target.set_result(asyncio.Future.result(source))
+    else:
+        target.set_exception(error)
+        asyncio.Future.exception(target)
+
+
+def _view(future, observed=None):
     """A future of `future`'s loop that settles as `future` does, and whose cancelling cancels
     nothing else."""
-    view = future.get_loop().create_future()
+    view = (future.get_loop().create_future() if observed is None else
+            _ObservedView(future.get_loop(), observed))
 
     def settle(future):
-        if view.done():
-            return
-        error = future.exception()
-        if error is None:
-            view.set_result(future.result())
-        else:
-            view.set_exception(error)
-            view.exception()
+        _copy_future_result(future, view)
 
     if future.done():
         settle(future)

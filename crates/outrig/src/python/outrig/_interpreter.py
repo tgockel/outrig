@@ -4803,28 +4803,17 @@ class _Inbound(_RequestChannel):
         return count, work.id
 
     def _restore_received(self):
-        # Received requests owe an answer but must not re-enter the unread window.
-        for saved in self._restored_descriptor.get("received", []):
-            key = str(saved["request"])
-            if key in self._restored_handles:
-                continue
-            work = _Asked(self, "backend", None, saved["item"], saved.get("reference"), None,
-                          work_id=saved["request"])
-            work.state = "received"
-            delivery = RequestDelivery(
-                work.id, None, "backend", datetime.datetime.now(datetime.timezone.utc), work)
-            with self._lock:
-                # Reader-thread close must see the whole reservation, or restoration must
-                # apply its recorded close. Never register work after close already ended it.
-                reason = self._closed
-                self._restored_handles[key] = delivery
-                if reason is None:
-                    self._open[work.id] = work
-                    with _works_lock:
-                        _works[work.id] = work
-            if reason is not None:
-                # _Asked reports the saved backend identity even without an attached holder.
-                self._close_work(work, reason)
+        # Receipt in the old interpreter proves nothing about a body in this one.
+        # Keep only the durable identity until the backend redelivers it. Normalize
+        # once so repeated attachment cannot recreate an already delivered request.
+        with self._lock:
+            received = self._restored_descriptor.pop("received", [])
+            unread = self._restored_descriptor.setdefault("unread", [])
+            for saved in received:
+                item = {"item": saved["item"], "reference": saved.get("reference"),
+                        "delivery": {"kind": "request", "id": saved["request"]}}
+                unread.append(item)
+                self._awaiting_redelivery[saved["item"]] = item
 
     def _attach(self):
         self._restore_received()
@@ -5118,11 +5107,11 @@ def _declaring_channels(reply, entries):
             endpoint = made[name]
             restored = entry.get("restored") or {}
             endpoint._restored_descriptor = restored
+            endpoint._awaiting_redelivery = {item["item"]: item for item in restored.get("unread", [])}
             if type(endpoint) is _Inbound:
                 endpoint._restore_received()
             if restored.get("outstanding"):
                 endpoint._counted = True
-            endpoint._awaiting_redelivery = {item["item"]: item for item in restored.get("unread", [])}
             # Declaration precedes kernel construction, so no request allocator is racing this.
             saved_ids = [item["delivery"]["id"] for field in ("unread", "reconciled")
                          for item in restored.get(field, [])]
@@ -5294,8 +5283,11 @@ def _channel_settle(kernel, request_id, message):
     with _works_lock:
         work = _works.get(request_id)
     if type(work) is _Sent:
-        with contextlib.suppress(RuntimeError):  # its kernel has ended, and the request with it
-            kernel.loop.call_soon_threadsafe(work.settle, message)
+        if message.get("outcome") == "suspended":
+            _settle_work(kernel, request_id, message)
+        else:
+            with contextlib.suppress(RuntimeError):  # its kernel has ended, and the request with it
+                kernel.loop.call_soon_threadsafe(work.settle, message)
 
 
 # What `return_when` may be: asyncio's own constants, which in CPython are strings.
@@ -5392,6 +5384,69 @@ def _continuation_value(value, depth=0):
 # own values, so mutating a nested datum cannot change another agent's restored view.
 _RESTORED_CONTINUATION = "{}"
 _RESTORED_MANIFEST = "null"
+_RESTORED_USER_MESSAGES = collections.deque()
+
+
+def _restore_user_messages(kernel):
+    """Redeliver the saved primary inbox before its first round, with its original identity.
+
+    Reader thread only, just like ordinary host deliveries. _enqueue updates both pending and
+    delivered counts and wakes receivers, so the normal announcer sees these as arrivals too.
+    """
+    endpoint = kernel.channels.get("user")
+    if endpoint is None:
+        return
+    while _RESTORED_USER_MESSAGES:
+        delivery = _RESTORED_USER_MESSAGES[0]
+        endpoint._enqueue(delivery.id, delivery)
+        _RESTORED_USER_MESSAGES.popleft()
+
+
+def _cut_snapshot(message):
+    """Copy inbox obligations and accepted, uncollected answers on the reader thread.
+
+    The host holds every kernel loop before asking. Kernels retain serialized answers, not
+    handles or live result objects; dropping an unawaited handle does not collect its answer.
+    Looking here observes nothing, and an oversized or unencodable answer explicitly refuses
+    the cut rather than silently dropping any obligation.
+    """
+    reply = {"t": "cutsnapshot", "id": message["id"], "agent": message.get("agent", "primary"),
+             "snapshot": {"user_messages": [], "accepted_results": []}}
+    try:
+        snapshot = reply["snapshot"]
+        endpoint = None if _primary is None else _primary.channels.get("user")
+        if endpoint is not None:
+            with endpoint._lock:
+                deliveries = [delivery for _, delivery in endpoint._queue]
+            snapshot["user_messages"] = [
+                {"id": delivery.id, "body": delivery.body, "sender": delivery.sender,
+                 "skill": delivery.skill, "received_at": delivery.received_at.isoformat()}
+                for delivery in deliveries
+            ]
+        results = {}
+        for kernel in list(_kernels.values()):
+            for key, value in kernel._continuation_uncollected.items():
+                request = int(key)
+                results[request] = {"id": request, "agent": kernel.agent,
+                                    "value": json.loads(value)}
+            with kernel._result_lock:
+                accepted = list(kernel._accepted_results.items())
+            for request, (encoded, error) in accepted:
+                if error is not None or encoded is None:
+                    raise ValueError(f"accepted result {request} cannot be saved: {error}")
+                results[request] = {"id": request, "agent": kernel.agent,
+                                    "value": json.loads(encoded)}
+        snapshot["accepted_results"] = [results[request] for request in sorted(results)]
+        _continuation_value(snapshot)
+        encoded = _refuse_long(reply, "cut snapshot", "collect results or read queued messages",
+                               MESSAGE_MAX, _encode_strict)
+    except Exception as error:
+        # Do not send a partial snapshot that could look like a faithful cut. Keep even error
+        # diagnostics bounded: schema errors may include a large value or many field paths.
+        reply["snapshot"] = {"user_messages": [], "accepted_results": []}
+        reply["error"] = f"{type(error).__name__}: {error}"[:2000]
+        encoded = _encode(reply)
+    _write_line(encoded)
 
 
 class _RestoredResults(collections.abc.Mapping):
@@ -5408,6 +5463,7 @@ class _RestoredResults(collections.abc.Mapping):
 
     def __getitem__(self, key):
         value = self._values[key]
+        self._kernel._continuation_uncollected.pop(key, None)
         for endpoint in self._kernel.externals.values():
             if type(endpoint) is _Outbound:
                 handle = endpoint._restored_handles.get(key)
@@ -5455,6 +5511,7 @@ class _Continuation:
         if not hasattr(kernel, "_continuation_values"):
             kernel._continuation_values = {}
             kernel._continuation_results = {}
+            kernel._continuation_uncollected = {}
             initializing = False
         if not initializing:
             kernel._continuation_values.clear()
@@ -5463,6 +5520,18 @@ class _Continuation:
         self._restored_values = kernel._continuation_values
         self._restored = _RestoredResults(kernel, self._restored_values)
         manifest = json.loads(_RESTORED_MANIFEST)
+        if not initializing:
+            kernel._continuation_uncollected.clear()
+            root = kernel.child is None or kernel.child.parent is _OWNER
+            if manifest is not None and root:
+                original = manifest.get("root_id", kernel.agent)
+                saved = manifest.get("saved", {}).get("obligations", {})
+                for result in saved.get("accepted_results", []):
+                    if result["agent"] == original and str(result["id"]) in self._restored_values:
+                        # Independent of both the public manifest and the mutable restored
+                        # values. Replacing a runtime wrapper must not reset observations.
+                        kernel._continuation_uncollected[str(result["id"])] = _encode_strict(
+                            result["value"])
         self._manifest = None if manifest is None else types.MappingProxyType(manifest)
 
     def _settled(self, request_id, result):
@@ -6089,6 +6158,9 @@ _GIVEN_RUNTIMES = {
 
 _ids = itertools.count(1)  # every id the interpreter gives: a request, an ask, a message, a wait
 _works = {}  # each request open, or ended and the host not yet told so (`_Work.tell`), by id
+# Weak lookup for cut settlement of work whose terminal notice has left _works. Snapshot
+# obligations live in each sender kernel's serialized ledger, independently of handle lifetime.
+_cut_works = weakref.WeakValueDictionary()
 _launching = {}  # each typed call (`outrig.agent`) not yet ended, by its id, the submission's
 _works_lock = threading.Lock()
 # What a typed call's status reads when its launch -- its spawn, or its submission -- was refused.
@@ -6492,6 +6564,10 @@ class _Work:
         self.replies = 0
         self.notice = None  # the host's notice of its end, once it has ended
         self.recorded = False  # whether the host may hold a record of it to settle, told of it
+        self.collected = False
+        self._cut_result = (None, "accepted result has no cached JSON representation")
+        with _works_lock:
+            _cut_works[self.id] = self
 
     def __str__(self):
         if self.channel is None:
@@ -6504,6 +6580,26 @@ class _Work:
                 return self.final
             return _agents.Status(self.state, None, self.child.state)
 
+    def _cache_result(self, value):
+        """Freeze recovery JSON at acceptance, never by running a schema on the reader thread.
+
+        A declared dataclass can override attribute access. Encoding belongs on the answering
+        or receiving loop, just like decoding. Cache failures refuse a later cut, not an otherwise
+        valid answer; immutable bytes also keep subsequent private mutation out of the snapshot.
+        """
+        if self.sender is _OWNER:
+            return None, None  # host-owned handles have no kernel recovery obligation
+        if threading.current_thread() is _reader_thread:
+            return None, "accepted result was not encoded on an application thread"
+        try:
+            value = self.declared.encode(value)
+            _continuation_value(value)
+            encoded = _refuse_long(value, "accepted result", "return less data",
+                                   MESSAGE_MAX, _encode_strict)
+            return encoded, None
+        except Exception as error:
+            return None, f"{type(error).__name__}: {error}"[:2000]
+
     def end(self, reason, *, value=None, error=None, reply=None, **said):
         """End the request: accepted with `value` when `reason` is `None` -- for a root child's
         request, the reply numbered `reply` -- failed with `error` for `reason` otherwise. Whether
@@ -6513,13 +6609,17 @@ class _Work:
         state = "accepted" if reason is None else "failed"
         final = _agents.Status(state, reason, self.child.state)
         notice = self._notice(reason, error, reply, said)
+        cached = self._cache_result(value) if reason is None else (None, None)
         with self.lock:
             if self.state in _ENDED:
                 return False
             unread = self.state in ("queued", "waiting")
+            if reason is None:
+                self._record_result(cached)
             self.state = state
             self.reason = reason
             self.value, self.error = value, error
+            self._cut_result = cached
             self.final = final
             self.notice = notice
         # A request the child never read -- one the host ended because the child will not -- is not
@@ -6605,11 +6705,33 @@ class _Work:
             # a mistake in the code that dropped it.
             self.future.exception()
 
+    def _record_result(self, cached=None):
+        """Publish immutable recovery data to its owner, never a reference to this work.
+
+        Called under the work lock before publishing acceptance: allocation failure must not
+        accept an answer without its ledger entry. A typed call's internal submission and final
+        handle share one id and one entry. Each entry is bounded by MESSAGE_MAX; all uncollected
+        entries remain until observed, and their aggregate can explicitly refuse a cut.
+        """
+        if isinstance(self.sender, Kernel):
+            with self.sender._result_lock:
+                self.sender._accepted_results[self.id] = self._cut_result if cached is None else cached
+
+    def observed(self):
+        """A handle retrieved its result, not merely inspected readiness or started waiting."""
+        with self.lock:
+            self.collected = True
+            if isinstance(self.sender, Kernel):
+                with self.sender._result_lock:
+                    self.sender._accepted_results.pop(self.id, None)
+
     def refused(self):
         """What an answer to this request, which has ended, raises; the host is told."""
         reason = self.reason
         _notify({"t": "agent.refused", "agent": self.child.id, "request": self.id,
                  "ended": reason or "accepted", **self._external()})
+        if reason == "suspended":
+            return _agents.SessionSuspended(f"{self.error}; it takes no answer")
         if reason == "cancelled":
             # Its error says who cancelled it, and the host's why.
             return _agents.RequestCancelled(f"{self.error}; it takes no answer")
@@ -6863,8 +6985,10 @@ class _Sent(_Work):
             self._terminal_done = True
 
     def observed(self):
+        super().observed()
         with self.child._lock:
-            first = self.id in self.child._question_unread
+            first = self.id in self.child._question_unread or getattr(self, "cut_receipt", False)
+            self.cut_receipt = False
             self.child._question_unread.discard(self.id)
         if first:
             _notify({"t": "channel.observed", "agent": self.sender.agent,
@@ -6899,6 +7023,8 @@ class _Sent(_Work):
             return
         if outcome == "failed":
             reason, error = "failed", _agents.AgentRequestFailed(text)
+        elif outcome == "suspended":
+            reason, error = "suspended", _agents.SessionSuspended(text or f"{self} was suspended")
         elif outcome == "cancelled":
             reason = "cancelled"
             error = _agents.RequestCancelled(f"{self} was cancelled{': ' + text if text else ''}")
@@ -7090,6 +7216,10 @@ def _submit(child, kernel, inputs, result, attempts, call=None):
         work.arguments = call.arguments
     with _works_lock:
         _works[work.id] = work
+        if call is not None:
+            # A typed call and its internal submission share an id and a ledger entry. Weak
+            # settlement lookup should identify the public call, not its implementation work.
+            _cut_works[work.id] = call
     # Queued and told of in one step against the assign that gives the child its next
     # submission: the host hears of it once it is queued, and the child takes it only once the
     # host has heard, so what the child says of it names a request the host knows. A settle takes
@@ -7148,12 +7278,19 @@ class _Call(_Work):
     def end(self, reason, *, value=None, error=None, **said):
         """Record how the call ended, which its handle reads at once; the future is the task's to
         settle, once the child is released. Whether this ended it. Any thread."""
+        cached = (None, None)
+        if reason is None:
+            cached = (self.work._cut_result if self.work is not None and
+                      self.work.state == "accepted" else self._cache_result(value))
         with self.lock:
             if self.state in _ENDED:
                 return False
+            if reason is None:
+                self._record_result(cached)
             self.state = "accepted" if reason is None else "failed"
             self.reason = reason
             self.value, self.error = value, error
+            self._cut_result = cached
             self.final = _agents.Status(
                 self.state, reason, "released" if self.child is None else self.child.state
             )
@@ -7779,6 +7916,7 @@ class _ChildQuestion(_Work):
         self.delegated = None
 
     def observed(self):
+        super().observed()
         with self.child._lock:
             self.child._unread.discard(self.id)
         _notify({"t": "agent.question.observed", "agent": self.sender.agent,
@@ -7959,6 +8097,10 @@ class Kernel:
         self.asks = {}
         self.loop = _Loop()
         self.loop.set_exception_handler(_attributed_exception)
+        # Accepted but uncollected answers outlive discarded handles. Values contain only
+        # bounded immutable JSON bytes or an explicit cache failure, never work/live objects.
+        self._result_lock = threading.Lock()
+        self._accepted_results = {}
         self.module = types.ModuleType(_module_name(agent))
         self.globals = self.module.__dict__
         self.globals["__builtins__"] = builtins
@@ -9558,6 +9700,7 @@ def _open(agent, main, child=None):
         _children[agent] = record
     if main:
         _primary = kernel
+        _restore_user_messages(kernel)
         _onto_main.put(kernel)
     kernel.attached()
     kernel.announce(getattr(record, "instance", None))
@@ -9979,6 +10122,7 @@ def _assign(kernel, assign_id, _message):
 # token budget was spent first, the child reached its model-request limit, or the child's model
 # failed for good.
 _HOST_ENDS = {
+    "suspended": "SessionSuspended",
     "cancelled": "RequestCancelled",
     "budget": "BudgetExhausted",
     "limit": "AgentLimitReached",
@@ -10011,6 +10155,46 @@ def _settle_work(kernel, work_id, message):
     # the host ended before it did.
     received = not work.child.withdraw(work)
     work.end(outcome, error=error, message=text, cause=cause, received=received)
+
+
+def _suspend_channel(message):
+    """Apply a cut's external request disposition and acknowledge after its terminal notice.
+
+    Suspension executes on the reader thread, even with loops held. A backend's already-known
+    reply is decoded on the holder's loop: constructing its dataclasses may run agent code. The
+    host must reconcile these replies before holding loops, or time out and refuse the cut.
+    """
+    reply = {"t": "restored", "agent": message.get("agent"), "id": message["id"]}
+    with _works_lock:
+        work = _cut_works.get(message["request"])
+
+    def finish():
+        try:
+            if work is None:
+                raise ValueError(f"no request {message['request']} to settle at the cut")
+            outcome = message["outcome"]
+            if outcome == "suspended":
+                _settle_work(None, work.id, {"outcome": outcome,
+                             "message": "the session was suspended at a continuation cut"})
+            elif outcome in ("accepted", "failed") and type(work) is _Sent:
+                work.cut_receipt = True
+                work.settle({"outcome": "replied" if outcome == "accepted" else "failed",
+                             "value": message.get("value"),
+                             "message": message.get("value") if outcome == "failed" else None})
+            else:
+                raise ValueError(f"unsupported cut settlement {outcome!r}")
+        except Exception as error:
+            reply["error"] = f"{type(error).__name__}: {error}"[:2000]
+        _send(reply)
+
+    if work is not None and message["outcome"] in ("accepted", "failed"):
+        try:
+            work.sender.loop.call_soon_threadsafe(finish)
+        except RuntimeError as error:
+            reply["error"] = str(error)[:2000]
+            _send(reply)
+    else:
+        finish()
 
 
 def _oriented(kernel, instance_id, message):
@@ -10346,6 +10530,9 @@ def _route(line):
     if kind == "channel.close":
         _channel_close(message)
         return
+    if kind == "channel.suspend":
+        _suspend_channel(message)
+        return
     if kind == "channel.cancel":
         _channel_cancel(message)
         return
@@ -10362,10 +10549,25 @@ def _route(line):
         _send({"t": "tasks", "agent": agent, "id": message["id"], "names": [], "more": 0,
                "writers": writers[:TASKS_MAX], "writers_more": max(len(writers) - TASKS_MAX, 0)})
         return
+    if kind == "continuation.snapshot":
+        _cut_snapshot(message)
+        return
     if kind == "continuation.restore":
-        global _RESTORED_CONTINUATION, _RESTORED_MANIFEST
+        global _RESTORED_CONTINUATION, _RESTORED_MANIFEST, _ids
         _RESTORED_CONTINUATION = json.dumps(message["data"], allow_nan=False)
         _RESTORED_MANIFEST = json.dumps(message["manifest"], allow_nan=False)
+        saved = message["manifest"].get("saved", {}).get("obligations", {})
+        result_ids = [result["id"] for result in saved.get("accepted_results", [])]
+        if result_ids:
+            _ids = itertools.count(max(next(_ids), max(result_ids) + 1))
+        deliveries = [Delivery(
+            item["id"], item["body"], item["sender"],
+            datetime.datetime.fromisoformat(item["received_at"]), skill=item.get("skill")
+        ) for item in saved.get("user_messages", [])]
+        _RESTORED_USER_MESSAGES.clear()
+        _RESTORED_USER_MESSAGES.extend(deliveries)
+        if _primary is not None:
+            _restore_user_messages(_primary)
         for kernel in list(_kernels.values()):
             kernel.runtime.continuation._restore()
         _send({"t": "restored", "agent": agent, "id": message["id"]})

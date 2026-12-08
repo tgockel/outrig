@@ -24,7 +24,7 @@ use crate::harness::event::{AgentRequestId, RequestEnd};
 use crate::harness::{
     AgentState, CancelledBy, ChannelBackend, ChannelDefinition, ChannelKind, ChannelOperation,
     Contract, DeliverError, Delivered, DeliveryId, Direction, Inbound, OutboundState, RosterState,
-    Settle, SettleError, Settled, Settlement, Verdict, WithdrawAnswer, WithdrawEnd,
+    Settle, SettleError, Settled, Settlement, Storage, Verdict, WithdrawAnswer, WithdrawEnd,
 };
 use crate::python::testing::until;
 use crate::python::testing::{Flag, py, within};
@@ -1357,7 +1357,7 @@ async fn the_close_ends_every_request_and_tells_the_backend() {
 }
 
 #[tokio::test]
-async fn save_refuses_an_external_request_without_silently_disposing_it() {
+async fn save_records_an_external_request_without_disposing_it() {
     use crate::harness::{CutStatus, SaveOptions};
     let backend = Arc::new(Backend::default());
     let given: Arc<dyn ChannelBackend> = backend.clone();
@@ -1375,13 +1375,17 @@ async fn save_refuses_an_external_request_without_silently_disposing_it() {
         ..Default::default()
     };
     let result = within(tree.session.save(options)).await;
-    assert_eq!(result.status, CutStatus::Refused, "{result:?}");
+    assert_eq!(result.status, CutStatus::Staged, "{result:?}");
+    let package = tree
+        .session
+        .read_package(result.identity.as_deref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
-        result
-            .blockers
-            .iter()
-            .any(|why| why.contains("external channel questions")),
-        "{result:?}"
+        package.manifest().obligations["positions"]
+            .to_string()
+            .contains("still-owed")
     );
     assert!(backend.settlements().is_empty());
     assert_eq!(
@@ -1487,4 +1491,431 @@ async fn a_backend_withdrawal_outliving_owner_settlement_still_blocks_the_cut() 
         "{outcome:?}"
     );
     tree.end().await;
+}
+
+fn external_cut_options() -> crate::harness::SaveOptions {
+    crate::harness::SaveOptions {
+        preparation: None,
+        barrier: Duration::from_millis(10),
+        ..Default::default()
+    }
+}
+
+fn external_cut_position<'a>(package: &'a crate::harness::Package, name: &str) -> &'a Value {
+    package.manifest().obligations["positions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|position| position["name"] == name)
+        .unwrap()
+}
+
+/// The whole coordinator preserves an owed durable request at save, ends only its old
+/// handle at sleep, and accepts the backend's same-ID redelivery in a fresh interpreter.
+#[tokio::test]
+async fn cut_external_inbound_save_sleep_and_same_id_redelivery() {
+    use crate::harness::{CutStatus, PublicationOutcome, Reconciliation, SleepPreparation};
+    let workspace = tempfile::tempdir().unwrap();
+    let storage = Arc::new(crate::harness::cut::MemoryStorage::default());
+    let backend = Arc::new(Backend::default());
+    let mock = mock_http::routed(
+        vec![(
+            "",
+            from_launch(&[
+                "d = await runtime.channels['questions'].receive()\nprint('taken', d.id)",
+            ]),
+        )],
+        None,
+    )
+    .await;
+    let mut tree = tree_watched(
+        "OUTRIG_TEST_CUT_INBOUND_FIRST",
+        "",
+        mock,
+        Watch::Gathered,
+        |builder| {
+            builder
+                .host_id("cut-inbound-first")
+                .host_workspace(workspace.path())
+                .host_no_children()
+                .storage(storage.clone())
+                .channel(questions(), backend.clone())
+        },
+    )
+    .await;
+    let channel = tree.session.channel("questions").unwrap();
+    let request = ask(
+        &channel,
+        "durable-question",
+        "owner",
+        json!("answer after resume"),
+    )
+    .await;
+    within(tree.session.round()).await.unwrap();
+    tree.seen("agent.request.received", 1).await;
+    assert!(backend.settlements().is_empty());
+    let mut saved = within(tree.session.save(external_cut_options())).await;
+    assert_eq!(saved.status, CutStatus::Staged, "{saved:?}");
+    assert!(matches!(
+        within(saved.publication.as_mut().unwrap().outcome()).await,
+        PublicationOutcome::Committed { .. }
+    ));
+    let saved_package = within(
+        tree.session
+            .read_package(saved.identity.as_deref().unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let received = &external_cut_position(&saved_package, "questions")["received"];
+    assert_eq!(received.as_array().unwrap().len(), 1);
+    assert_eq!(received[0]["request"], request);
+    assert_eq!(received[0]["item"], "durable-question");
+    assert!(
+        backend.settlements().is_empty(),
+        "save must not end the handle"
+    );
+    let sleeping = within(tree.session.prepare_sleep(external_cut_options())).await;
+    let checkpoint = match sleeping {
+        SleepPreparation::Committed { checkpoint, .. } => checkpoint,
+        SleepPreparation::NotStaged { cut } => panic!("sleep did not stage: {cut:?}"),
+        SleepPreparation::Paused { cut, publication } => {
+            panic!("sleep stayed paused: {cut:?}; {publication:?}")
+        }
+    };
+    let package = within(storage.read(&format!("{}-{}", checkpoint.session, checkpoint.sequence)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        external_cut_position(&package, "questions")["received"],
+        *received
+    );
+    assert_eq!(backend.settlements().len(), 1);
+    let suspended = &backend.settlements()[0];
+    assert_eq!(suspended.request.get(), request);
+    assert_eq!(suspended.item.as_deref(), Some("durable-question"));
+    assert_eq!(suspended.outcome, Settlement::Suspended);
+    let (report, events, _) = tree.end().await;
+    assert_eq!(
+        exec_outputs(&events, "agent/primary"),
+        [format!("taken {request}\n")]
+    );
+    assert!(
+        report
+            .requests
+            .iter()
+            .any(|row| row.request.get() == request && row.outcome == RequestEnd::Suspended),
+        "{report:?}"
+    );
+    let ended = data_of(&events, "agent.request.ended", "agent/primary");
+    assert_eq!(
+        ended
+            .iter()
+            .filter(|row| row["request"] == request)
+            .map(|row| row["outcome"].clone())
+            .collect::<Vec<_>>(),
+        [json!("suspended")]
+    );
+    let request_text = request.to_string();
+    let closing = events
+        .iter()
+        .position(|event| {
+            event.kind() == "session.state"
+                && super::children_tests::data(event)["state"] == "closing"
+        })
+        .unwrap();
+    let disposition = events
+        .iter()
+        .position(|event| {
+            event.kind() == "continuation.disposition"
+                && super::children_tests::data(event)["id"] == request_text
+        })
+        .unwrap();
+    let terminal = events
+        .iter()
+        .position(|event| {
+            event.kind() == "agent.request.ended"
+                && super::children_tests::data(event)["request"] == request
+        })
+        .unwrap();
+    assert!(disposition < closing && terminal < closing);
+    assert_eq!(
+        backend.settlements().len(),
+        1,
+        "close must not cancel it again"
+    );
+
+    let source = format!(
+        "d = await runtime.channels['questions'].receive()\nassert d.id == {request}\nassert d.body == 'answer after resume'\nawait d.reply('resumed answer')\nprint('replied same durable request')"
+    );
+    let mock = mock_http::routed(vec![("", from_launch(&[&source]))], None).await;
+    let mut resumed = tree_watched(
+        "OUTRIG_TEST_CUT_INBOUND_RESUMED",
+        "",
+        mock,
+        Watch::Gathered,
+        |builder| {
+            builder
+                .host_id("cut-inbound-resumed")
+                .host_workspace(workspace.path())
+                .host_no_children()
+                .storage(storage)
+                .channel(questions(), backend.clone())
+                .resume(package, Reconciliation::default())
+        },
+    )
+    .await;
+    let redelivered = ask(
+        &resumed.session.channel("questions").unwrap(),
+        "durable-question",
+        "owner",
+        json!("answer after resume"),
+    )
+    .await;
+    assert_eq!(redelivered, request);
+    within(resumed.session.round()).await.unwrap();
+    resumed.seen("channel.settled", 1).await;
+    let (_, events, requests) = resumed.end().await;
+    assert_eq!(
+        exec_outputs(&events, "agent/primary"),
+        ["replied same durable request\n"]
+    );
+    let notices = backend.settlements();
+    assert_eq!(notices.len(), 2);
+    assert_eq!(notices[1].request.get(), request);
+    assert_eq!(notices[1].item.as_deref(), Some("durable-question"));
+    assert_eq!(
+        notices[1].outcome,
+        Settlement::Replied(json!("resumed answer"))
+    );
+    assert!(!openings(&requests, "")[0].contains("your last round ended with requests unanswered"));
+}
+
+async fn external_outbound_cut_roundtrip(answer: WithdrawAnswer, key: &'static str) {
+    use crate::harness::{Reconciliation, SleepPreparation};
+    let workspace = tempfile::tempdir().unwrap();
+    let storage = Arc::new(crate::harness::cut::MemoryStorage::default());
+    let backend = Arc::new(Backend::default());
+    backend
+        .verdicts
+        .lock()
+        .unwrap()
+        .push_back(Some(answer.clone()));
+    let mock = mock_http::routed(vec![("", from_launch(&[
+        "import asyncio\nh = runtime.channels['asks'].request('permission?')\nwhile h.status.state == 'sending': await asyncio.sleep(0.005)\nprint('outstanding', h.id)",
+    ]))], None).await;
+    let mut tree = tree_watched(key, "", mock, Watch::Gathered, |builder| {
+        builder
+            .host_id("cut-outbound-first")
+            .host_workspace(workspace.path())
+            .host_no_children()
+            .storage(storage.clone())
+            .channel(asks(), backend.clone())
+    })
+    .await;
+    super::agent_tests::post(&tree.session, "ask permission").await;
+    within(tree.session.round()).await.unwrap();
+    let outstanding = outstanding(&tree, "asks");
+    assert_eq!(outstanding.len(), 1);
+    assert_eq!(outstanding[0].1, OutboundState::Waiting);
+    let request = outstanding[0].0;
+    let sent = backend.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].request, Some(request));
+    let reference = tree
+        .session
+        .channels()
+        .into_iter()
+        .find(|channel| channel.name == "asks")
+        .unwrap()
+        .outstanding[0]
+        .reference
+        .clone();
+    assert!(reference.is_some());
+    let sleeping = within(tree.session.prepare_sleep(external_cut_options())).await;
+    let checkpoint = match sleeping {
+        SleepPreparation::Committed { checkpoint, .. } => checkpoint,
+        SleepPreparation::NotStaged { cut } => panic!("sleep did not stage: {cut:?}"),
+        SleepPreparation::Paused { cut, publication } => {
+            panic!("sleep stayed paused: {cut:?}; {publication:?}")
+        }
+    };
+    let package = within(storage.read(&format!("{}-{}", checkpoint.session, checkpoint.sequence)))
+        .await
+        .unwrap()
+        .unwrap();
+    let withdrawals = backend.withdrawals();
+    assert_eq!(withdrawals.len(), 1);
+    assert_eq!(withdrawals[0].request, request);
+    assert_eq!(withdrawals[0].end, WithdrawEnd::Suspended);
+    assert_eq!(withdrawals[0].reference, reference);
+    let is_outstanding = answer == WithdrawAnswer::Withdrawn;
+    let expected = match &answer {
+        WithdrawAnswer::Withdrawn => json!("settled after resume"),
+        WithdrawAnswer::Replied(value) => value.clone(),
+        WithdrawAnswer::Failed(error) => json!({"outcome":"failed", "error":error}),
+    };
+    let position = external_cut_position(&package, "asks");
+    assert_eq!(
+        position["outstanding"].as_array().unwrap().len(),
+        usize::from(is_outstanding)
+    );
+    if is_outstanding {
+        assert_eq!(position["outstanding"][0]["request"], request.get());
+        assert_eq!(position["outstanding"][0]["reference"], json!(reference));
+        assert_eq!(position["outstanding"][0]["state"], "waiting");
+    } else {
+        let results = package.manifest().obligations["accepted_results"]
+            .as_array()
+            .unwrap();
+        assert!(
+            results
+                .iter()
+                .any(|result| result["id"] == request.get() && result["value"] == expected),
+            "{results:?}"
+        );
+    }
+    let (report, events, _) = tree.end().await;
+    assert_eq!(
+        exec_outputs(&events, "agent/primary"),
+        [format!("outstanding {}\n", request.get())]
+    );
+    let terminal = data_of(&events, "channel.request.ended", "agent/primary");
+    let expected_end = if is_outstanding {
+        "suspended"
+    } else if matches!(answer, WithdrawAnswer::Replied(_)) {
+        "accepted"
+    } else {
+        "failed"
+    };
+    assert_eq!(
+        terminal
+            .iter()
+            .filter(|row| row["request"] == request.get())
+            .map(|row| row["outcome"].clone())
+            .collect::<Vec<_>>(),
+        [json!(expected_end)]
+    );
+    if is_outstanding {
+        assert!(
+            report.requests.iter().any(|row| row.request == request
+                && row.channel.as_deref() == Some("asks")
+                && row.outcome == RequestEnd::Suspended),
+            "{report:?}"
+        );
+        assert!(
+            report
+                .channels
+                .iter()
+                .flat_map(|channel| &channel.requests)
+                .any(|row| row.request == request && row.end == RequestEnd::Suspended),
+            "{report:?}"
+        );
+    }
+    let request_text = request.to_string();
+    let closing = events
+        .iter()
+        .position(|event| {
+            event.kind() == "session.state"
+                && super::children_tests::data(event)["state"] == "closing"
+        })
+        .unwrap();
+    let ended_at = events
+        .iter()
+        .position(|event| {
+            event.kind() == "channel.request.ended"
+                && super::children_tests::data(event)["request"] == request.get()
+        })
+        .unwrap();
+    assert!(ended_at < closing);
+    if !is_outstanding {
+        assert!(
+            !report
+                .requests
+                .iter()
+                .any(|row| row.request == request && row.outcome == RequestEnd::Suspended)
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.kind() == "continuation.disposition"
+                    && super::children_tests::data(event)["id"] == request_text
+                    && super::children_tests::data(event)["disposition"] == "suspended")
+        );
+    }
+    assert_eq!(backend.withdrawals().len(), 1);
+    let source = format!(
+        "import json\nvalue = runtime.continuation.restored[{}]\nassert value == json.loads({:?}), value\nprint('restored external result')",
+        json!(request.get().to_string()),
+        expected.to_string()
+    );
+    let mock = mock_http::routed(vec![("", from_launch(&[&source]))], None).await;
+    let mut resumed = tree_watched(key, "", mock, Watch::Gathered, |builder| {
+        builder
+            .host_id("cut-outbound-resumed")
+            .host_workspace(workspace.path())
+            .host_no_children()
+            .storage(storage)
+            .channel(asks(), backend.clone())
+            .resume(package, Reconciliation::default())
+    })
+    .await;
+    if is_outstanding {
+        let notice = &resumed.session.resumed().unwrap().notice;
+        assert!(
+            notice.contains("asks") && notice.contains(&request.to_string()),
+            "{notice}"
+        );
+        within(
+            resumed
+                .session
+                .channel("asks")
+                .unwrap()
+                .settle(request, Settle::Reply(expected.clone())),
+        )
+        .await
+        .unwrap();
+    }
+    within(resumed.session.round()).await.unwrap();
+    let (_, events, requests) = resumed.end().await;
+    assert_eq!(
+        exec_outputs(&events, "agent/primary"),
+        ["restored external result\n"]
+    );
+    let opened = openings(&requests, "");
+    assert_eq!(opened.len(), 1);
+    assert!(opened[0].contains(&request.to_string()), "{}", opened[0]);
+    if is_outstanding {
+        assert!(opened[0].contains("asks"), "{}", opened[0]);
+    }
+    assert_eq!(backend.sent().len(), 1, "resume must not repost");
+    assert_eq!(backend.withdrawals().len(), 1, "close must not rewithdraw");
+}
+
+#[tokio::test]
+async fn cut_external_outbound_outstanding_resumes_by_identity() {
+    external_outbound_cut_roundtrip(
+        WithdrawAnswer::Withdrawn,
+        "OUTRIG_TEST_CUT_OUTBOUND_WAITING",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cut_external_outbound_recorded_reply_restores_without_resending() {
+    external_outbound_cut_roundtrip(
+        WithdrawAnswer::Replied(json!("permission granted")),
+        "OUTRIG_TEST_CUT_OUTBOUND_REPLIED",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cut_external_outbound_recorded_failure_restores_without_resending() {
+    external_outbound_cut_roundtrip(
+        WithdrawAnswer::Failed("permission refused".into()),
+        "OUTRIG_TEST_CUT_OUTBOUND_FAILED",
+    )
+    .await;
 }

@@ -1273,7 +1273,7 @@ fn the_configured_result_bound_is_the_default_policys() {
 }
 
 #[tokio::test]
-async fn a_service_call_started_after_the_drain_is_not_a_clean_history_cut() {
+async fn a_history_cut_holds_a_loop_call_until_after_the_cut() {
     use super::event::{Payload, Received};
     let fixture = Fixture::new();
     let (session, mut events) = served(&fixture, quick(Duration::from_secs(5))).await;
@@ -1326,14 +1326,15 @@ asyncio.get_running_loop().call_later(0.005, poll)
     })
     .await;
     let outcome = within(saving).await.unwrap();
-    assert_eq!(outcome.status, super::CutStatus::Refused, "{outcome:?}");
-    assert!(
-        outcome
-            .blockers
-            .iter()
-            .any(|why| why.contains("unfinished service call svc.sleep")),
-        "{outcome:?}"
-    );
+    // The portable-state snapshot now holds loops even without selected files. The
+    // callback could start only after that hold was released, not within this clean cut.
+    assert_eq!(outcome.status, super::CutStatus::Staged, "{outcome:?}");
+    let package = session
+        .read_package(outcome.identity.as_deref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(package.manifest().uncertainty.is_empty());
     let session = Arc::try_unwrap(session).unwrap_or_else(|_| panic!("still held"));
     stop(session).await;
 }
@@ -1383,10 +1384,11 @@ async fn degraded_call_uncertainty_survives_a_fresh_save_without_model_rounds() 
         &format!(
             r#"
 from pathlib import Path
+import time, threading
 def poll():
-    if Path({:?}).exists(): svc.hold()
-    else: asyncio.get_running_loop().call_later(0.005, poll)
-asyncio.get_running_loop().call_later(0.005, poll)
+    while not Path({:?}).exists(): time.sleep(0.005)
+    svc.hold()
+threading.Thread(target=poll, daemon=True).start()
 "#,
             flag.path()
         ),

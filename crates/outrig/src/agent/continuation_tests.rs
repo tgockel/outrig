@@ -3171,3 +3171,112 @@ async fn resumed_opening_that_cannot_fit_keeps_reset_for_a_later_real_round() {
         within(session.shutdown(DEFAULT_DRAIN)).await;
     }
 }
+
+#[tokio::test]
+async fn sleep_preserves_unread_user_delivery_ids_bodies_and_order() {
+    use crate::harness::{Reconciliation, SaveOptions, SleepOutcome, Storage};
+    let workspace = tempfile::tempdir().unwrap();
+    let (session, _requests, _events) = selected_session(vec![], workspace.path()).await;
+    session
+        .user_channel()
+        .unwrap()
+        .send("first unread")
+        .await
+        .unwrap();
+    session
+        .user_channel()
+        .unwrap()
+        .send("second unread")
+        .await
+        .unwrap();
+    let storage = std::sync::Arc::new(MemoryStorage::default());
+    let session = session.with_storage(Some(storage.clone()));
+    let options = SaveOptions {
+        preparation: None,
+        ..SaveOptions::default()
+    };
+    let SleepOutcome::Stopped { checkpoint, .. } = within(session.sleep(options)).await else {
+        panic!("sleep did not stop");
+    };
+    let identity = format!("{}-{}", checkpoint.session, checkpoint.sequence);
+    let package = storage.read(&identity).await.unwrap().unwrap();
+    let messages = package.manifest().obligations["user_messages"]
+        .as_array()
+        .unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["body"], "first unread");
+    assert_eq!(messages[1]["body"], "second unread");
+    let ids = serde_json::json!([messages[0]["id"], messages[1]["id"]]);
+    let source = format!(
+        r#"
+assert runtime.channels['user'].pending() == 2
+messages = [await runtime.channels['user'].receive(), await runtime.channels['user'].receive()]
+assert [m.body for m in messages] == ['first unread', 'second unread']
+assert [m.id for m in messages] == {ids}
+assert runtime.channels['user'].pending() == 0
+"#
+    );
+    let (addr, mut requests) = mock_http::start(vec![
+        submit("read-restored", &checked_py(&source)),
+        text_reply("done"),
+    ])
+    .await;
+    let var = "OUTRIG_TEST_UNREAD_USER_RESUME_KEY";
+    let cfg = config(addr, var, MODEL, "max-tokens = 4096");
+    let (events, _subscription) = watched(None).await;
+    let mut resumed = host_session(&cfg, Some("coding"), None, events)
+        .host_workspace(workspace.path())
+        .host_no_children()
+        .secrets(keyed(var))
+        .resume(package, Reconciliation::default())
+        .start_on_host()
+        .await
+        .unwrap();
+    assert!(matches!(
+        within(resumed.round()).await,
+        Ok(crate::harness::RoundOutcome::Ended(_))
+    ));
+    scripts_succeeded(&resumed).unwrap();
+    let calls = mock_http::drain(&mut requests);
+    assert!(crate::agent::children_tests::opening(&calls[0]).contains("2 messages"));
+    within(resumed.shutdown(DEFAULT_DRAIN)).await;
+}
+
+#[tokio::test]
+async fn running_execution_refuses_save_but_degraded_sleep_records_unknown() {
+    use crate::harness::{CutStatus, SaveOptions, SleepPreparation, Storage};
+    let workspace = tempfile::tempdir().unwrap();
+    let (session, _requests, _events) = selected_session(vec![], workspace.path()).await;
+    let storage = std::sync::Arc::new(MemoryStorage::default());
+    let session = session.with_storage(Some(storage.clone()));
+    let _execution = session
+        .interpreter()
+        .submit("import asyncio\nawait asyncio.sleep(30)")
+        .unwrap();
+    let options = SaveOptions {
+        preparation: None,
+        allow_degraded: true,
+        deadline: std::time::Duration::from_millis(600),
+        ..Default::default()
+    };
+    let save = within(session.save(options.clone())).await;
+    assert_eq!(save.status, CutStatus::Refused, "{save:?}");
+    let SleepPreparation::Committed { checkpoint, .. } =
+        within(session.prepare_sleep(options)).await
+    else {
+        panic!("degraded sleep did not commit a running execution");
+    };
+    let package = storage
+        .read(&format!("{}-{}", checkpoint.session, checkpoint.sequence))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        package
+            .manifest()
+            .dispositions
+            .iter()
+            .any(|d| d["kind"] == "execution" && d["disposition"] == "unknown")
+    );
+    within(session.shutdown(DEFAULT_DRAIN)).await;
+}

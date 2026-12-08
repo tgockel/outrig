@@ -1211,3 +1211,151 @@ async fn a_call_a_sticky_alias_moved_counts_once() {
     assert_eq!(kind(&events, "model.selection.moved", None).len(), 1);
     assert_eq!(calls_answered(&events, "agent/primary"), (2, 0));
 }
+
+/// A model limit has already ended the local work: neither save nor sleep suspends it,
+/// and the child's history and limit counters survive as records rather than a live tree.
+#[tokio::test]
+async fn a_limit_reached_child_is_resident_at_save_and_released_before_sleep_close() {
+    use super::children_tests::tree_built;
+    use crate::harness::event::{Payload, RequestEnd, SessionState};
+    use crate::harness::{CutStatus, SaveOptions, SleepPreparation, Storage};
+
+    let storage = Arc::new(crate::harness::cut::MemoryStorage::default());
+    let mut tree = tree_built(
+        "OUTRIG_TEST_LIMIT_CHILD_CUT",
+        "",
+        vec![
+            (
+                "ROLE cut-limit",
+                scripted(vec![submit(
+                    "take-to-limit",
+                    "d = await runtime.channels['fizz'].receive()",
+                )]),
+            ),
+            (
+                "",
+                primary_waits(
+                    r#"
+                child = await runtime.spawn('limited', prompt='ROLE cut-limit',
+                                            requests={'fizz': (str, Thing)}, model_requests=(1, []))
+                request = child.channels['fizz'].request('held until limit')
+                try:
+                    await request
+                except outrig.AgentLimitReached:
+                    print('limit ended the request')
+                "#,
+                ),
+            ),
+        ],
+        None,
+        |builder| builder.storage(storage.clone()),
+    )
+    .await;
+    round(&mut tree.session, "go").await;
+    let counted = tree.session.model_requests("c1").unwrap();
+    assert_eq!((counted.spent, counted.limit), (1, Some(1)));
+    let options = SaveOptions {
+        preparation: None,
+        ..Default::default()
+    };
+    let saved = within(tree.session.save(options.clone())).await;
+    assert_eq!(saved.status, CutStatus::Staged, "{saved:?}");
+    assert!(tree.session.roster().agents.iter().any(|row| row.id == "c1"
+        && matches!(
+            row.state,
+            Some(RosterState::Agent(AgentState::LimitReached {
+                spent: 1,
+                limit: 1,
+                ..
+            }))
+        )));
+    let saved_package = storage
+        .read(saved.identity.as_deref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let record = saved_package
+        .manifest()
+        .dispositions
+        .iter()
+        .find(|record| record["kind"] == "child" && record["id"] == "c1")
+        .unwrap();
+    assert_eq!(record["disposition"], "resident");
+    assert_eq!(record["state"], "limit-reached");
+    assert_eq!(record["model_requests"]["spent"], 1);
+    assert_eq!(record["model_requests"]["limit"], 1);
+    let ended_ids = record["limit_requests"].as_array().unwrap().clone();
+    assert_eq!(ended_ids.len(), 1);
+    let saved_history = saved_package.histories()["c1"].clone();
+    assert!(!saved_history.turns.is_empty());
+
+    let checkpoint = match within(tree.session.prepare_sleep(options)).await {
+        SleepPreparation::Committed { checkpoint, .. } => checkpoint,
+        SleepPreparation::NotStaged { cut } | SleepPreparation::Paused { cut, .. } => {
+            panic!("sleep must commit: {cut:?}")
+        }
+    };
+    assert!(
+        tree.session
+            .roster()
+            .agents
+            .iter()
+            .all(|row| row.id != "c1")
+    );
+    let package = storage
+        .read(&format!("{}-{}", checkpoint.session, checkpoint.sequence))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(package.histories()["c1"].turns, saved_history.turns);
+    let record = package
+        .manifest()
+        .dispositions
+        .iter()
+        .find(|record| record["kind"] == "child" && record["id"] == "c1")
+        .unwrap();
+    assert_eq!(record["disposition"], "released");
+    assert_eq!(record["model_requests"]["spent"], 1);
+    assert_eq!(record["model_requests"]["limit"], 1);
+    assert_eq!(record["limit_requests"], json!(ended_ids));
+    let (report, events, requests) = tree.end().await;
+    assert!(
+        report
+            .requests
+            .iter()
+            .all(|record| record.outcome != RequestEnd::Suspended)
+    );
+    assert_eq!(
+        field_of(&events, "agent.request.ended", "agent/c1", "outcome"),
+        ["limit"]
+    );
+    assert_eq!(
+        field_of(&events, "agent.request.ended", "agent/c1", "request"),
+        ended_ids
+    );
+    assert!(kind(&events, "agent.request.cancelled", None).is_empty());
+    assert_eq!(
+        of_agent(&requests, "ROLE cut-limit").len(),
+        1,
+        "no warning round or suspension call"
+    );
+    let released = events
+        .iter()
+        .find(|event| {
+            matches!(&event.payload,
+        Payload::AgentReleased { ended, .. } if ended.iter().any(|id| id == "c1"))
+        })
+        .unwrap();
+    let closing = events
+        .iter()
+        .find(|event| {
+            matches!(
+                event.payload,
+                Payload::SessionState {
+                    state: SessionState::Closing
+                }
+            )
+        })
+        .unwrap();
+    assert!(released.id < closing.id);
+}

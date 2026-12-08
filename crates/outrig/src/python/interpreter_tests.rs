@@ -10279,98 +10279,68 @@ for request, boundary in enumerate(('entry', 'before', 'after', 'retry', 'uncert
     );
 }
 
-/// Restored received reservations never reopen after a recorded close, including when
-/// the reader closes exactly at installation. The unheld backend still hears the saved IDs.
+/// A saved receipt is only a redelivery identity, not a bodyless request of the new holder.
+/// Closing before or after restoring that identity creates no work or terminal notice.
 #[test]
-fn restored_inbound_received_close_is_atomic_with_attachment() {
+fn restored_inbound_receipts_close_without_fabricating_bodyless_work() {
     let mut k = Interpreter::start();
     let (said, notices) = k.noted(
         PRIMARY,
         1,
         r#"
-import __main__ as engine, threading, outrig
+import __main__ as engine, threading
 from outrig import schema
-for request, boundary in enumerate(('before', 'constructed', 'installed'), 95000):
+for request, boundary in enumerate(('before', 'after'), 95000):
     endpoint = engine._Inbound('saved', schema._JSON, schema._JSON, 3, 'wake', '')
+    item = 'durable-' + boundary
     endpoint._restored_descriptor = {'received': [{
-        'request': request, 'item': request + 100, 'reference': 'backend-' + boundary}]}
+        'request': request, 'item': item, 'reference': 'backend-' + boundary}]}
     def close_on_reader():
         reader = threading.Thread(target=lambda: endpoint._close('first close'))
         reader.start()
         reader.join(5)
-        assert not reader.is_alive(), 'close deadlocked with received restoration'
+        assert not reader.is_alive(), 'close deadlocked with receipt restoration'
     original_init = engine._Asked.__init__
-    if boundary == 'before':
-        close_on_reader()
-        endpoint._close('later close')
-    elif boundary == 'constructed':
-        def construct(work, *args, **kwargs):
-            original_init(work, *args, **kwargs)
-            close_on_reader()
-        engine._Asked.__init__ = construct
-    else:
-        class CloseAfterInstallation:
-            def __init__(self):
-                self.lock = threading.Lock()
-                self.once = True
-            def __enter__(self):
-                self.lock.acquire()
-            def __exit__(self, *exc):
-                once, self.once = self.once, False
-                self.lock.release()
-                if once:
-                    close_on_reader()
-        endpoint._lock = CloseAfterInstallation()
+    def no_bodyless_work(*args, **kwargs):
+        raise AssertionError('a receipt must not fabricate request work')
+    engine._Asked.__init__ = no_bodyless_work
     try:
+        if boundary == 'before':
+            close_on_reader()
+        endpoint._restore_received()
         endpoint._attach()
+        if boundary == 'after':
+            close_on_reader()
+        endpoint._close('later close')
+        endpoint._restore_received()
+        endpoint._attach()
+        assert endpoint.awaiting_redelivery == (item,)
+        assert endpoint._awaiting_redelivery[item]['delivery']['id'] == request
+        assert endpoint._awaiting_redelivery[item]['reference'] == 'backend-' + boundary
+        assert not endpoint._restored_handles and not endpoint._open
+        assert request not in engine._works
+        assert not endpoint._queue and endpoint.pending() == 0
+        try:
+            endpoint._ask({'body': 'arrives after close'}, 'backend', item, None, None,
+                          work_id=request)
+        except engine._Refused as error:
+            assert error.code == 'closed'
+        else:
+            raise AssertionError('closed endpoint accepted redelivery')
     finally:
         engine._Asked.__init__ = original_init
-    delivery = endpoint._restored_handles[str(request)]
-    work = delivery._work
-    assert work.id == request and work.item == request + 100
-    assert work.reference == 'backend-' + boundary
-    assert work.state == 'failed' and work.reason == 'cancelled'
-    assert isinstance(work.error, outrig.RequestCancelled) and 'first close' in str(work.error)
-    assert not work.recorded, 'closed reservation became an agent obligation'
-    assert not endpoint._open and request not in engine._works
-    assert not endpoint._queue and endpoint.pending() == 0
-    assert endpoint._claimant is None and endpoint._kernel is None
-    endpoint._close('another close')
-    endpoint._restore_received()
-    endpoint._attach()
-    assert endpoint._restored_handles[str(request)] is delivery
-    assert not endpoint._open and request not in engine._works
-    print(boundary, 'cancelled without holder or redelivery')
+    print(boundary, 'closed without inventing work')
 "#,
     );
     assert_eq!(
         said,
-        "before cancelled without holder or redelivery\nconstructed cancelled without holder or redelivery\ninstalled cancelled without holder or redelivery\n"
+        "before closed without inventing work\nafter closed without inventing work\n"
     );
-    let ends: Vec<_> = notices.iter().filter(|n| n["t"] == "agent.ended").collect();
-    assert_eq!(ends.len(), 3, "{notices:?}");
-    for (i, boundary) in ["before", "constructed", "installed"].iter().enumerate() {
-        let ended = ends[i];
-        assert_eq!(ended["agent"], "");
-        assert_eq!(ended["request"], 95000 + i);
-        assert_eq!(ended["outcome"], "cancelled");
-        assert_eq!(ended["by"], "peer");
-        assert_eq!(ended["received"], true);
-        assert_eq!(
-            ended["message"],
-            "the channel's far end closed it: first close"
-        );
-        assert_eq!(
-            ended["external"],
-            json!({
-                "channel": "saved", "item": 95100 + i, "reference": format!("backend-{boundary}")
-            })
-        );
-    }
     assert!(
-        notices.iter().all(|n| n["t"] != "agent.request"
-            && n["t"] != "agent.received"
-            && n["t"] != "channel.request"),
+        notices.iter().all(|notice| !matches!(
+            notice["t"].as_str(),
+            Some("agent.ended" | "agent.request" | "agent.received" | "channel.request")
+        )),
         "{notices:?}"
     );
 }

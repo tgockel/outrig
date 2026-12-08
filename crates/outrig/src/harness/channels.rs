@@ -91,7 +91,7 @@ pub trait ChannelBackend: Send + Sync + 'static {
     fn settled(&self, notice: Settled) -> BackendFuture<'_, io::Result<()>>;
 
     /// The holder's side ended outbound request `withdrawal` names -- its code
-    /// cancelled it, or its holder was released or the session closed -- and
+    /// cancelled it, its holder was released, or the session slept or closed -- and
     /// asks the backend to withdraw it: answer [`WithdrawAnswer::Withdrawn`],
     /// or the reply or failure already recorded, which the request then
     /// settles with instead; a request with no record here is answered
@@ -644,6 +644,9 @@ pub enum Position {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum DeliverError {
+    /// A continuation cut holds admission. Nothing was queued; retry after the cut.
+    #[error("the session is paused for a continuation cut; retry after the cut")]
+    Paused,
     /// The window holds its bound unread: deliver it later, once
     /// [`Channel::room`] resolves.
     #[error("the channel's window is full")]
@@ -771,6 +774,8 @@ pub enum Settlement {
         /// Why, as OutRig says it; empty for the owner's own cancel.
         reason: String,
     },
+    /// The session sleeps; the backend retains the request for a later session.
+    Suspended,
     /// The session closed with it open.
     Closed,
     /// Its holder was released with it open.
@@ -817,6 +822,8 @@ pub struct Withdrawal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum WithdrawEnd {
+    /// The session sleeps; retain the durable request for a later session.
+    Suspended,
     /// The holder's code cancelled it, and its handle settles on the answer.
     Cancelled,
     /// Its holder was released, or the session closed: the handle has ended
@@ -960,6 +967,9 @@ pub enum Settle {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SettleError {
+    /// A continuation cut holds admission. Nothing changed; retry after the cut.
+    #[error("the session is paused for a continuation cut; retry after the cut")]
+    Paused,
     /// The channel has no such request open: none of that id, or not one
     /// the call ends -- an inbound request for [`Channel::cancel`], an
     /// outbound one for [`Channel::settle`].
@@ -1227,6 +1237,15 @@ struct Table {
     settles: std::sync::atomic::AtomicU64,
 }
 
+/// Keeps the irreversible cut's asynchronous work visible to later cuts and shutdown.
+struct SuspensionGuard(Arc<Table>);
+
+impl Drop for SuspensionGuard {
+    fn drop(&mut self) {
+        self.0.with(|state| state.suspending -= 1);
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// Each channel, in the order the owner declared them.
@@ -1235,6 +1254,8 @@ struct State {
     /// step that lists each message whose send is uncertain in the close's
     /// report, so what is decided under this lock has one close to go by.
     closed: bool,
+    /// Bounded suspension tasks survive a caller abandoning its cut.
+    suspending: usize,
 }
 
 impl State {
@@ -1249,6 +1270,33 @@ impl State {
             .iter_mut()
             .find(|chan| chan.definition.name == name)
     }
+}
+
+/// A cut records stable positions too, not only requests it terminally suspended.
+fn cut_position_records(seeds: &[ChannelSeed], sleep: bool) -> Vec<Value> {
+    let mut records = Vec::new();
+    for seed in seeds {
+        for item in &seed.unread {
+            records.push(json!({"kind":if item.delivery.kind == "request" {"external_inbound"} else {"external_message"},
+                "id":item.delivery.id.to_string(),"channel":seed.name,"item":item.item,
+                "position":"unread","disposition":"awaiting_redelivery"}));
+        }
+        for item in &seed.received {
+            records.push(
+                json!({"kind":"external_inbound","id":item.request.to_string(),
+                "channel":seed.name,"item":item.item,"position":"taken",
+                "disposition":if sleep {"reattach"} else {"recorded_taken"}}),
+            );
+        }
+        for request in &seed.outstanding {
+            records.push(
+                json!({"kind":"external_outbound","id":request.request.to_string(),
+                "channel":seed.name,"reference":request.reference,"position":request.state,
+                "disposition":if sleep {"reattach"} else {"recorded_outstanding"}}),
+            );
+        }
+    }
+    records
 }
 
 /// Portable identities only: no payload, endpoint, token or suspended Python object.
@@ -1407,6 +1455,7 @@ impl ChannelSeed {
                 .iter()
                 .chain(&snapshot.awaiting_redelivery)
                 .map(SeedItem::from_item)
+                .chain(chan.suspended.unread.values().cloned())
                 .collect(),
             unacknowledged: snapshot
                 .unacknowledged
@@ -1422,6 +1471,7 @@ impl ChannelSeed {
                     item: r.item.clone(),
                     reference: r.reference.clone(),
                 })
+                .chain(chan.suspended.received.values().cloned())
                 .collect(),
             settled: chan
                 .items
@@ -1430,11 +1480,16 @@ impl ChannelSeed {
                     Taken::Queued(
                         DeliveryId::Request(id),
                         Position::Settled | Position::Acknowledged,
-                    ) if !reconciled_items.contains(item.as_str()) => Some(SeedReceived {
-                        request: id.get(),
-                        item: item.clone(),
-                        reference: chan.asked.get(&id.get()).and_then(|r| r.reference.clone()),
-                    }),
+                    ) if !reconciled_items.contains(item.as_str())
+                        && !chan.suspended.unread.contains_key(&id.get())
+                        && !chan.suspended.received.contains_key(&id.get()) =>
+                    {
+                        Some(SeedReceived {
+                            request: id.get(),
+                            item: item.clone(),
+                            reference: chan.asked.get(&id.get()).and_then(|r| r.reference.clone()),
+                        })
+                    }
                     _ => None,
                 })
                 .collect(),
@@ -1458,6 +1513,7 @@ impl ChannelSeed {
                     }
                     .into(),
                 })
+                .chain(chan.suspended.outstanding.values().cloned())
                 .collect(),
         }
     }
@@ -1638,6 +1694,14 @@ impl ChannelSeed {
     }
 }
 
+/// Payload-free obligations retained after irreversible suspension, including failed cuts.
+#[derive(Default)]
+struct SuspendedPositions {
+    unread: BTreeMap<u64, SeedItem>,
+    received: BTreeMap<u64, SeedReceived>,
+    outstanding: BTreeMap<u64, SeedOutstanding>,
+}
+
 struct Chan {
     definition: ChannelDefinition,
     /// The JSON Schema text of each typed direction, receiving and sending, as
@@ -1671,12 +1735,22 @@ struct Chan {
     /// Each inbound request the channel took, by the request's id, until its
     /// backend has acknowledged how it ended: where it is, `items` says.
     asked: BTreeMap<u64, Asked>,
+    /// Owner cancellations admitted but not yet terminal in the interpreter.
+    ending_inbound: BTreeSet<u64>,
+    /// Owner settlements admitted but not yet terminal in the interpreter.
+    ending_outbound: BTreeSet<u64>,
     /// Each outbound request outstanding, by its id.
     outgoing: BTreeMap<u64, Outgoing>,
     /// How each request on the channel ended, by its id: what a later settle
     /// or cancel of it is answered with.
     finished: HashMap<u64, Finished>,
-    /// Each request that ended after admission closed, and how, in order.
+    suspended: SuspendedPositions,
+    /// Bounded backend results captured by a sleep, until observation or session end.
+    cut_results: BTreeMap<u64, Value>,
+    /// Sleep withdrawals' backend acknowledgements, independent of kernel terminal/ack order.
+    /// Retained after the outgoing handle ends so late terminals use the same provenance.
+    cut_withdrawals: HashMap<u64, bool>,
+    /// Requests ended after admission closed, plus suspensions recorded before that close.
     requests_after_close: Vec<ChannelRequestAtClose>,
     /// How many withdrawals its backend has not answered.
     withdrawing: usize,
@@ -1869,6 +1943,17 @@ impl Chan {
         !std::mem::replace(&mut self.notifying, true)
     }
 
+    /// A cached backend result is exportable only if it agrees with the terminal winner.
+    fn reconcile_cut_result(&mut self, id: u64) {
+        if let Some(finished) = self.finished.get(&id)
+            && self.cut_results.get(&id).is_some_and(|result| {
+                RequestEnd::named(result["outcome"].as_str().unwrap_or_default()) != finished.end
+            })
+        {
+            self.cut_results.remove(&id);
+        }
+    }
+
     /// Request `id` ended as `finished`: whether this is the first word of
     /// its end, recorded once; `at_close` lists it at the close.
     fn end_request(
@@ -1877,18 +1962,57 @@ impl Chan {
         finished: Finished,
         at_close: Option<ChannelRequestAtClose>,
     ) -> bool {
-        match self.finished.entry(id) {
-            std::collections::hash_map::Entry::Occupied(_) => false,
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(finished);
-                self.requests_after_close.extend(at_close);
-                true
+        if self.finished.contains_key(&id) {
+            return false;
+        }
+        if finished.end == RequestEnd::Suspended {
+            if let Some(out) = self.outgoing.get(&id) {
+                self.suspended.outstanding.insert(
+                    id,
+                    SeedOutstanding {
+                        request: id,
+                        item: out.item.get(),
+                        agent: out.agent.clone(),
+                        state: "waiting".into(),
+                        reference: out.reference.clone(),
+                    },
+                );
+            }
+            if let Some(asked) = self.asked.get(&id) {
+                match self.position_of(id) {
+                    Some(Position::Unread) => {
+                        self.suspended.unread.insert(
+                            id,
+                            SeedItem {
+                                item: asked.item.clone(),
+                                reference: asked.reference.clone(),
+                                delivery: SeedDelivery {
+                                    kind: "request".into(),
+                                    id,
+                                },
+                            },
+                        );
+                    }
+                    Some(Position::Consumed) => {
+                        self.suspended.received.insert(
+                            id,
+                            SeedReceived {
+                                request: id,
+                                item: asked.item.clone(),
+                                reference: asked.reference.clone(),
+                            },
+                        );
+                    }
+                    _ => {}
+                }
             }
         }
+        self.finished.insert(id, finished);
+        self.requests_after_close.extend(at_close);
+        true
     }
 
-    /// Request `id`'s entry in what the close left, if it ended after the
-    /// close.
+    /// Request `id`'s entry in what the close left, including a prior suspension.
     fn at_close(&mut self, id: u64) -> Option<&mut ChannelRequestAtClose> {
         self.requests_after_close
             .iter_mut()
@@ -2677,11 +2801,16 @@ impl Channels {
                 }
                 for request in &seed.received {
                     high = high.max(request.request);
-                    chan.place(
-                        request.request,
-                        &request.item,
-                        request.reference.clone(),
-                        Position::Consumed,
+                    // The old holder consumed this payload, not the fresh interpreter.
+                    // Preserve its durable identity until the backend redelivers its body;
+                    // do not suppress that first delivery or invent a bodyless handle.
+                    chan.awaiting_redelivery.insert(
+                        request.item.clone(),
+                        InboundItem {
+                            item: request.item.clone(),
+                            delivery: DeliveryId::Request(AgentRequestId::new(request.request)),
+                            reference: request.reference.clone(),
+                        },
                     );
                 }
                 for request in &seed.settled {
@@ -3118,6 +3247,297 @@ impl Channels {
         Ok(())
     }
 
+    /// Capture durable positions before ending local handles. The caller holds the
+    /// lifecycle pause and interpreter cut hold; suspension is irreversible even if
+    /// staging or publication subsequently fails. Backend calls and kernel acks are bounded.
+    pub(crate) async fn cut_positions(&self, sleep: bool) -> Result<Value, String> {
+        if !sleep {
+            return self.cut_positions_inner(false).await;
+        }
+        // Dropping a save's deadline future cannot undo a withdrawal already dispatched.
+        // The bounded task owns its registry debt until backend and kernel acknowledgements.
+        let channels = self.clone();
+        tokio::spawn(async move { channels.cut_positions_inner(true).await })
+            .await
+            .map_err(|error| format!("external suspension task failed: {error}"))?
+    }
+
+    async fn cut_positions_inner(&self, sleep: bool) -> Result<Value, String> {
+        let (mut seeds, inbound, outbound, _suspension) = {
+            let _admission = self.0.lifecycle.cut_admission();
+            let blockers = self.cut_blockers();
+            if !blockers.is_empty() {
+                return Err(blockers.join("; "));
+            }
+            let state = self.0.state.borrow();
+            let seeds: Vec<_> = state
+                .channels
+                .iter()
+                .map(ChannelSeed::from_channel)
+                .collect();
+            let mut inbound = Vec::new();
+            let mut outbound = Vec::new();
+            for chan in &state.channels {
+                for (&id, asked) in &chan.asked {
+                    if chan.open(id) {
+                        inbound.push((
+                            chan.definition.name.clone(),
+                            id,
+                            chan.holder.clone().unwrap_or_default(),
+                            asked.item.clone(),
+                            chan.definition.call_timeout,
+                        ));
+                    }
+                }
+                for (&id, out) in &chan.outgoing {
+                    outbound.push((
+                        out.withdrawal(&chan.definition.name, id, WithdrawEnd::Suspended),
+                        out.agent.clone(),
+                        chan.calls(),
+                    ));
+                }
+            }
+            drop(state);
+            let suspension = sleep.then(|| {
+                self.0.with(|state| state.suspending += 1);
+                SuspensionGuard(Arc::clone(&self.0))
+            });
+            (seeds, inbound, outbound, suspension)
+        };
+        let mut dispositions = Vec::new();
+        if sleep {
+            for (channel, id, agent, item, bound) in inbound {
+                tokio::time::timeout(
+                    POST_TIMEOUT,
+                    self.0.interpreter.suspend_channel_request(
+                        &agent,
+                        id,
+                        "suspended",
+                        Value::Null,
+                    ),
+                )
+                .await
+                .map_err(|e| {
+                    format!("external request {id} suspension acknowledgement timed out: {e}")
+                })?
+                .map_err(|e| {
+                    format!("external request {id} suspension may have taken effect: {e}")
+                })?;
+                // agent.ended queues the ordered, idempotent Settled notice. Wait only
+                // a bounded time, not for the session-long notice retry loop.
+                let mut state = self.0.state.subscribe();
+                tokio::time::timeout(bound, state.wait_for(|state| {
+                    state.find(&channel).is_some_and(|chan| {
+                        chan.finished.contains_key(&id) && !chan.asked.contains_key(&id)
+                    })
+                })).await.map_err(|_| format!(
+                    "external request {id} remains suspended; backend suspension acknowledgement timed out"
+                ))?.map_err(|e| format!("external request {id} remains suspended: {e}"))?;
+                let end = {
+                    let state = self.0.state.borrow();
+                    let chan = state.find(&channel).expect("declared channel");
+                    let end = chan
+                        .finished
+                        .get(&id)
+                        .expect("terminal acknowledgement")
+                        .end;
+                    // A reply may have won before the cut's terminal control line. Its
+                    // settled receipt, not the old open position, is authoritative.
+                    if end != RequestEnd::Suspended
+                        && let Some(seed) = seeds.iter_mut().find(|seed| seed.name == channel)
+                    {
+                        *seed = ChannelSeed::from_channel(chan);
+                    }
+                    end
+                };
+                dispositions.push(json!({"kind":"external_inbound", "id":id.to_string(),
+                    "channel":channel,"item":item,"disposition":end}));
+            }
+            for (withdrawal, agent, calls) in outbound {
+                let channel = withdrawal.channel.clone();
+                let id = withdrawal.request.get();
+                // Reserve withdrawal once before awaiting: cancellation or shutdown
+                // must not ask the backend a second time for the same local handle.
+                let reserved = self.0.with(|state| {
+                    let chan = state.find_mut(&channel)?;
+                    let out = chan.outgoing.get_mut(&id)?;
+                    if out.state != Out::Waiting {
+                        return None;
+                    }
+                    out.state = Out::Withdrawing;
+                    chan.cut_withdrawals.insert(id, false);
+                    chan.withdrawing += 1;
+                    Some(())
+                });
+                if reserved.is_none() {
+                    return Err(format!(
+                        "external request {id} changed while preparing suspension"
+                    ));
+                }
+                let answer = self
+                    .0
+                    .call(&calls, || calls.backend.withdrawn(withdrawal))
+                    .await;
+                self.0.with(|state| {
+                    if let Some(chan) = state.find_mut(&channel) {
+                        chan.withdrawing -= 1;
+                        chan.cut_withdrawals.insert(id, answer.is_ok());
+                        if let Some(row) = chan.at_close(id)
+                            && matches!(
+                                row.end,
+                                RequestEnd::Suspended | RequestEnd::Released | RequestEnd::Closed
+                            )
+                        {
+                            row.acknowledged = answer.is_ok();
+                        }
+                        if let Some(out) = chan.outgoing.get_mut(&id) {
+                            out.state = if answer.is_ok() {
+                                Out::Ending
+                            } else {
+                                Out::Doubtful
+                            };
+                        }
+                    }
+                });
+                let (outcome, value) = match &answer {
+                    Ok(WithdrawAnswer::Replied(value)) => ("accepted", value.clone()),
+                    Ok(WithdrawAnswer::Failed(error)) => ("failed", json!(error)),
+                    Ok(WithdrawAnswer::Withdrawn) | Err(_) => ("suspended", Value::Null),
+                };
+                // Register the bounded result before waking its waiter: an observation
+                // can reach the reader before the control acknowledgement does. Any prior
+                // terminal belongs to another winner, even if its outcome kind is the same:
+                // never overwrite or recreate that winner's (possibly observed) result.
+                if outcome != "suspended" {
+                    let result = if value.to_string().len() > MESSAGE_MAX {
+                        json!({"id":id,"agent":agent,"channel":channel,"outcome":outcome,
+                            "unsupported":"backend result exceeds the message bound"})
+                    } else if outcome == "accepted" {
+                        json!({"id":id,"agent":agent,"channel":channel,"outcome":outcome,"value":value})
+                    } else {
+                        json!({"id":id,"agent":agent,"channel":channel,"outcome":outcome,"error":value})
+                    };
+                    self.0.with(|state| {
+                        if let Some(chan) = state.find_mut(&channel)
+                            && !chan.finished.contains_key(&id)
+                        {
+                            chan.cut_results.insert(id, result);
+                        }
+                    });
+                }
+                let acknowledged = tokio::time::timeout(POST_TIMEOUT, self.0.interpreter.suspend_channel_request(&agent, id, outcome, value.clone()))
+                    .await.map_err(|e| format!("external request {id} withdrawal took effect; kernel end acknowledgement timed out: {e}"))
+                    .and_then(|ack| ack.map_err(|e| format!("external request {id} withdrawal took effect; kernel end unconfirmed: {e}")));
+                // A terminal may beat the backend answer, or arrive before an acknowledgement
+                // that fails (including missing work). Reconcile on every return path, not only
+                // successful controls. With no terminal yet, keep the receipt for a late end.
+                let end = self.0.with(|state| {
+                    let chan = state.find_mut(&channel)?;
+                    chan.reconcile_cut_result(id);
+                    chan.finished.get(&id).map(|finished| finished.end)
+                });
+                acknowledged?;
+                if end != Some(RequestEnd::named(outcome)) {
+                    return Err(format!(
+                        "external request {id} withdrawal took effect but its terminal end was {end:?}"
+                    ));
+                }
+                if outcome != "suspended" {
+                    self.0.with(|state| {
+                        if let Some(chan) = state.find_mut(&channel) {
+                            chan.observe_restored(&agent, id);
+                        }
+                    });
+                    if let Some(seed) = seeds.iter_mut().find(|seed| seed.name == channel) {
+                        seed.outstanding.retain(|request| request.request != id);
+                    }
+                    if value.to_string().len() > MESSAGE_MAX {
+                        return Err(format!(
+                            "external request {id} ended {outcome}, but its result exceeds the message bound"
+                        ));
+                    }
+                }
+                dispositions.push(json!({"kind":"external_outbound", "id":id.to_string(),
+                    "channel":channel,"disposition":outcome}));
+                if let Err(error) = answer {
+                    return Err(format!(
+                        "external request {id} remains suspended; backend withdrawal unconfirmed: {error}"
+                    ));
+                }
+            }
+        }
+        for record in cut_position_records(&seeds, sleep) {
+            if !dispositions
+                .iter()
+                .any(|ended| ended["kind"] == record["kind"] && ended["id"] == record["id"])
+            {
+                dispositions.push(record);
+            }
+        }
+        let results = self.current_cut_results();
+        Ok(json!({"positions": seeds, "accepted_results": results, "dispositions": dispositions}))
+    }
+
+    /// One post-hold view of identities and their nonterminal dispositions.
+    pub(crate) fn cut_position_snapshot(&self, sleep: bool) -> (Vec<Value>, Vec<Value>) {
+        let state = self.0.state.borrow();
+        let seeds: Vec<_> = state
+            .channels
+            .iter()
+            .map(ChannelSeed::from_channel)
+            .collect();
+        let records = cut_position_records(&seeds, sleep);
+        (seeds.into_iter().map(|seed| json!(seed)).collect(), records)
+    }
+
+    /// Accepted backend results still uncollected now, not a pre-hold clone.
+    pub(crate) fn current_cut_results(&self) -> Vec<Value> {
+        self.0
+            .state
+            .borrow()
+            .channels
+            .iter()
+            .flat_map(|chan| chan.cut_results.values().cloned())
+            .collect()
+    }
+
+    /// Effects already applied, including work finishing after its save waiter was dropped.
+    pub(crate) fn cut_effects(&self) -> Vec<Value> {
+        let state = self.0.state.borrow();
+        let mut effects = Vec::new();
+        for chan in &state.channels {
+            let channel = &chan.definition.name;
+            for id in chan
+                .suspended
+                .unread
+                .keys()
+                .chain(chan.suspended.received.keys())
+            {
+                effects.push(json!({"kind":"external_inbound","id":id.to_string(),
+                    "channel":channel,"disposition":"suspended"}));
+            }
+            for id in chan.suspended.outstanding.keys() {
+                effects.push(json!({"kind":"external_outbound","id":id.to_string(),
+                    "channel":channel,"disposition":"suspended"}));
+            }
+            for (id, result) in &chan.cut_results {
+                if !chan.finished.get(id).is_some_and(|finished| {
+                    finished.end
+                        == RequestEnd::named(result["outcome"].as_str().unwrap_or_default())
+                }) {
+                    continue;
+                }
+                effects.push(json!({"kind":"external_outbound","id":id.to_string(),
+                    "channel":channel,"disposition":result["outcome"]}));
+            }
+        }
+        if state.suspending != 0 {
+            effects.push(json!({"kind":"external","id":"suspension",
+                "disposition":"in_progress"}));
+        }
+        effects
+    }
+
     /// Registry descriptors captured at a continuation cut, with no live authority or payloads.
     pub(crate) fn restore_descriptors(&self) -> Vec<Value> {
         self.0.with(|state| {
@@ -3166,8 +3586,13 @@ impl Channels {
                 restored_results: HashMap::new(),
                 released_results: BTreeMap::new(),
                 asked: BTreeMap::new(),
+                ending_inbound: BTreeSet::new(),
+                ending_outbound: BTreeSet::new(),
                 outgoing: BTreeMap::new(),
                 finished: HashMap::new(),
+                suspended: SuspendedPositions::default(),
+                cut_results: BTreeMap::new(),
+                cut_withdrawals: HashMap::new(),
                 requests_after_close: Vec::new(),
                 withdrawing: 0,
                 deliveries: BTreeMap::new(),
@@ -3198,6 +3623,7 @@ impl Channels {
             state: watch::Sender::new(State {
                 channels,
                 closed: false,
+                suspending: 0,
             }),
             rounds: OnceLock::new(),
             closing: CancellationToken::new(),
@@ -3434,25 +3860,35 @@ impl Channels {
     /// Called under the lifecycle cut fence. One table borrow covers reservations and
     /// delivered positions, so Pushing -> Queued cannot disappear between separate snapshots.
     pub(crate) fn cut_blockers(&self) -> Vec<String> {
+        if self.0.state.borrow().suspending != 0 {
+            return vec!["external request suspension is still in progress".into()];
+        }
         self.0
             .state
             .borrow()
             .channels
             .iter()
             .filter_map(|channel| {
+                if let Some((id, result)) = channel.cut_results.iter().find(|(_, result)| result.get("unsupported").is_some()) {
+                    return Some(format!("external channel {} request {id}: {}", channel.definition.name, result["unsupported"]));
+                }
                 if let Some((&id, _)) = channel.restored_results.iter()
                     .find(|(_, result)|result.observation == RestoredObservation::Unread) {
                     return Some(format!(
                         "external channel {} restored request {id} has an unobserved result; read runtime.continuation.restored[\"{id}\"] before saving",
                         channel.definition.name));
                 }
-                let open = channel.withdrawing != 0
+                let open = (channel.definition.name == super::QUESTION_CHANNEL
+                    && !channel.outgoing.is_empty())
+                    || channel.withdrawing != 0
                     || channel.resolving != 0
                     || channel.pushing != 0
+                    || !channel.ending_inbound.is_empty()
+                    || !channel.ending_outbound.is_empty()
                     || !channel.notices.is_empty()
                     || !channel.flights.is_empty()
-                    || !channel.asked.is_empty()
-                    || !channel.outgoing.is_empty()
+                    || channel.outgoing.values().any(|out| out.state != Out::Waiting)
+                    || channel.restored_results.values().any(|result| result.observation == RestoredObservation::ObservedEarly)
                     || !channel.uncertain.is_empty();
                 open.then(|| {
                     format!(
@@ -3499,13 +3935,14 @@ impl Channels {
         async move {
             let _ = state
                 .wait_for(|state| {
-                    state.channels.iter().all(|chan| {
-                        chan.flights.is_empty()
-                            && chan.notices.is_empty()
-                            && chan.withdrawing == 0
-                            && chan.resolving == 0
-                            && !chan.requests_open()
-                    })
+                    state.suspending == 0
+                        && state.channels.iter().all(|chan| {
+                            chan.flights.is_empty()
+                                && chan.notices.is_empty()
+                                && chan.withdrawing == 0
+                                && chan.resolving == 0
+                                && !chan.requests_open()
+                        })
                 })
                 .await;
         }
@@ -3679,6 +4116,13 @@ impl Table {
                     let Some(id) = line["request"].as_u64() else {
                         return;
                     };
+                    if chan
+                        .cut_results
+                        .get(&id)
+                        .is_some_and(|result| result["agent"] == agent)
+                    {
+                        chan.cut_results.remove(&id);
+                    }
                     if chan.restored_results.contains_key(&id) {
                         chan.observe_restored(&agent, id);
                     } else if let Some((_, unread)) = chan.question_changes.get_mut(&agent) {
@@ -3832,6 +4276,7 @@ impl Table {
         // Read before the channels' state is locked: the close is the host's
         // table's, which is locked before it, never after.
         let closing = self.lifecycle.closed().is_some();
+        let paused = self.lifecycle.paused();
         // `None` once the item is reserved, to post.
         let begun = self.with(|state| {
             let Some(chan) = state.find_mut(name) else {
@@ -3848,6 +4293,9 @@ impl Table {
                     })));
                 }
                 None => {}
+            }
+            if paused {
+                return Some(Push::Answered(Err(DeliverError::Paused)));
             }
             let unfit = match (chan.definition.kind, item.kind) {
                 (ChannelKind::Plain, ItemKind::Message)
@@ -4312,6 +4760,7 @@ impl Table {
         // Read before the channels' state is locked, as `push` reads the close.
         let round = self.rounds.get().and_then(|rounds| (rounds.round)(agent));
         let closing = self.lifecycle.closed().is_some();
+        let paused = self.lifecycle.paused();
         let text = body.to_string();
         // Checked here whatever the holder's code checked: what it did to its own endpoint, or
         // a line it wrote itself, never gives the backend what the channel does not send.
@@ -4366,6 +4815,12 @@ impl Table {
             }
             if closing {
                 return Err(Ended::refused("closing", "the session is closing"));
+            }
+            if paused {
+                return Err(Ended::refused(
+                    "refused",
+                    "the session is paused for a continuation cut; retry after the cut",
+                ));
             }
             if let Some(why) = refused {
                 return Err(Ended::refused("refused", &why));
@@ -4888,13 +5343,25 @@ impl Table {
                     (owed, acknowledged)
                 }
             };
-            let at_close = closed.then_some(ChannelRequestAtClose {
-                request,
-                direction: Direction::Outbound,
-                item: None,
+            let acknowledged = if matches!(
                 end,
-                acknowledged,
-            });
+                RequestEnd::Suspended | RequestEnd::Released | RequestEnd::Closed
+            ) {
+                chan.cut_withdrawals
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(acknowledged)
+            } else {
+                acknowledged
+            };
+            let at_close =
+                (closed || end == RequestEnd::Suspended).then_some(ChannelRequestAtClose {
+                    request,
+                    direction: Direction::Outbound,
+                    item: None,
+                    end,
+                    acknowledged,
+                });
             let (now, later) = match state {
                 Some(Out::Sending { .. }) => (None, owed),
                 _ => (owed, None),
@@ -4906,18 +5373,21 @@ impl Table {
                 problems,
                 owed: later,
             };
+            chan.ending_outbound.remove(&id);
             if !chan.end_request(id, finished, at_close) {
                 return None;
             }
+            chan.reconcile_cut_result(id);
             let restored = chan.restored_results.contains_key(&id);
             if end == RequestEnd::Released && restored {
                 chan.release_restored(agent, id);
             }
             let make_unread = if let Some(result) = chan.restored_results.get_mut(&id) {
-                result.observation = match result.observation {
-                    RestoredObservation::Awaiting => RestoredObservation::Unread,
-                    RestoredObservation::ObservedEarly => RestoredObservation::Observed,
-                    other => other,
+                result.observation = match (end, result.observation) {
+                    (RequestEnd::Suspended, _) => RestoredObservation::Observed,
+                    (_, RestoredObservation::Awaiting) => RestoredObservation::Unread,
+                    (_, RestoredObservation::ObservedEarly) => RestoredObservation::Observed,
+                    (_, other) => other,
                 };
                 result.observation == RestoredObservation::Unread
             } else {
@@ -4943,6 +5413,13 @@ impl Table {
         let Some(giving) = given else {
             return;
         };
+        if end == RequestEnd::Suspended {
+            self.events.emit(Payload::ContinuationDisposition {
+                kind: "external_outbound".into(),
+                id: id.to_string(),
+                disposition: "suspended".into(),
+            });
+        }
         let restored_unread = self.with(|state| {
             state
                 .find(channel)
@@ -5041,6 +5518,7 @@ impl Table {
                         reason: said_why(line),
                     },
                     RequestEnd::Released => Settlement::Released,
+                    RequestEnd::Suspended => Settlement::Suspended,
                     RequestEnd::Closed | RequestEnd::Terminated => Settlement::Closed,
                     _ => Settlement::Failed(said_why(line)),
                 };
@@ -5054,13 +5532,15 @@ impl Table {
                         problems: Vec::new(),
                         owed: None,
                     };
-                    let at_close = closed.then(|| ChannelRequestAtClose {
-                        request,
-                        direction: Direction::Inbound,
-                        item: Some(item.to_string()),
-                        end,
-                        acknowledged: false,
-                    });
+                    let at_close =
+                        (closed || end == RequestEnd::Suspended).then(|| ChannelRequestAtClose {
+                            request,
+                            direction: Direction::Inbound,
+                            item: Some(item.to_string()),
+                            end,
+                            acknowledged: false,
+                        });
+                    chan.ending_inbound.remove(&id);
                     // Told again, for a settle sent again: it ended once.
                     if !chan.end_request(id, finished, at_close) {
                         return None;
@@ -5071,6 +5551,13 @@ impl Table {
                     Some(chan.push_notice(Notice::Settled(notice(outcome), agent)))
                 });
                 if let Some(start) = start {
+                    if end == RequestEnd::Suspended {
+                        self.events.emit(Payload::ContinuationDisposition {
+                            kind: "external_inbound".into(),
+                            id: id.to_string(),
+                            disposition: "suspended".into(),
+                        });
+                    }
                     self.notifying(channel, start);
                 }
             }
@@ -5091,6 +5578,10 @@ impl Table {
     /// it. One that names nothing uncertain is refused, the backend not
     /// asked.
     fn resolve_asked(self: &Arc<Self>, agent: &str, ask: u64, channel: &str, line: &Value) {
+        let _admission = self.lifecycle.cut_admission();
+        if self.lifecycle.paused() {
+            return self.tell("channel.resolved", agent, ask, json!({"error":"the session is paused for a continuation cut; retry after the cut"}));
+        }
         let operation = match line["operation"].as_str() {
             Some("withdrawal") => ChannelOperation::Withdrawal,
             _ => ChannelOperation::Send,
@@ -5186,6 +5677,7 @@ impl Table {
 
     /// The owner cancelled inbound request `id` on `name`.
     fn cancel(&self, name: &str, id: AgentRequestId) -> Result<(), SettleError> {
+        let _admission = self.lifecycle.cut_admission();
         {
             let state = self.state.borrow();
             let chan = state.find(name).ok_or(SettleError::Unknown(id))?;
@@ -5196,6 +5688,14 @@ impl Table {
                 return Err(SettleError::Unknown(id));
             }
         }
+        if self.lifecycle.paused() || self.state.borrow().suspending != 0 {
+            return Err(SettleError::Paused);
+        }
+        self.with(|state| {
+            if let Some(chan) = state.find_mut(name) {
+                chan.ending_inbound.insert(id.get());
+            }
+        });
         (self.to_interpreter)(json!({"t": "channel.cancel", "channel": name, "request": id}));
         Ok(())
     }
@@ -5277,9 +5777,19 @@ impl Table {
             }
             None => return Err(SettleError::Unknown(id)),
         };
+        if self.lifecycle.paused() || self.state.borrow().suspending != 0 {
+            return Err(SettleError::Paused);
+        }
         if let Settle::Reply(value) = &mut settle {
             self.validate_reply(name, id, &agent, value)?;
         }
+        // A settlement admitted before the cut remains a reservation until the
+        // interpreter publishes its terminal notice, even though its send is stable.
+        self.with(|state| {
+            if let Some(chan) = state.find_mut(name) {
+                chan.ending_outbound.insert(id.get());
+            }
+        });
         let mut line = settle_line(settle);
         line["by"] = json!("owner");
         line["settle"] = json!(number);
@@ -7197,7 +7707,7 @@ engine._Outbound._attach = paused_attach
     }
 
     #[tokio::test]
-    async fn inbound_received_and_answered_identities_never_reenter_the_window() {
+    async fn received_requests_await_redelivery_and_answered_requests_stay_suppressed() {
         let interpreter = start_on_host_rpyc(Events::off(), None).await;
         let lifecycle = Lifecycle::starting(Events::off());
         let channels = Channels::new(
@@ -7225,40 +7735,54 @@ engine._Outbound._attach = paused_attach
         Channels::reconcile_positions(&mut descriptors, &facts).unwrap();
         channels.restore(&descriptors).unwrap();
         let channel = channels.handle("inbound").unwrap();
-        assert_eq!(channels.snapshot()[0].received[0].request.get(), 400);
+        assert!(channels.snapshot()[0].received.is_empty());
+        assert_eq!(channels.snapshot()[0].awaiting_redelivery.len(), 2);
         within(channels.declare(&interpreter, Duration::from_secs(10)))
             .await
             .unwrap();
-        // Even before any holder attaches, the received request occupies its request bound.
-        assert_eq!(
-            within(channel.deliver(Inbound::request("unread", "backend", json!("question"))))
-                .await
-                .unwrap(),
-            Delivered::Queued {
-                delivery: DeliveryId::Request(AgentRequestId::new(401))
-            }
-        );
-        assert!(matches!(
-            within(channel.deliver(Inbound::request("new", "backend", json!("question")))).await,
-            Err(DeliverError::Full)
-        ));
-        for (item, id, position) in [
-            ("received", 400, Position::Consumed),
-            ("answered", 402, Position::Settled),
+        // Neither saved receipt invents a live request before its payload arrives.
+        for (item, id, body) in [
+            ("unread", 401, "question"),
+            ("received", 400, "backend body"),
         ] {
             assert_eq!(
-                within(channel.deliver(Inbound::request(item, "backend", json!("not reposted"))))
+                within(channel.deliver(Inbound::request(item, "backend", json!(body))))
+                    .await
+                    .unwrap(),
+                Delivered::Queued {
+                    delivery: DeliveryId::Request(AgentRequestId::new(id))
+                }
+            );
+            assert_eq!(
+                within(channel.deliver(Inbound::request(item, "backend", json!("repeat ignored"))))
                     .await
                     .unwrap(),
                 Delivered::Repeat {
                     delivery: DeliveryId::Request(AgentRequestId::new(id)),
-                    position
+                    position: Position::Unread
                 }
             );
         }
+        assert!(matches!(
+            within(channel.deliver(Inbound::request("new", "backend", json!("question")))).await,
+            Err(DeliverError::Full)
+        ));
+        assert_eq!(
+            within(channel.deliver(Inbound::request(
+                "answered",
+                "backend",
+                json!("not reposted")
+            )))
+            .await
+            .unwrap(),
+            Delivered::Repeat {
+                delivery: DeliveryId::Request(AgentRequestId::new(402)),
+                position: Position::Settled
+            }
+        );
         within(interpreter.open(PRIMARY)).await.unwrap();
-        assert_eq!(run(&interpreter, "ch = runtime.channels['inbound']; print(ch.pending()); print((await ch.receive()).id)").await,
-            ok("1\n401\n"));
+        assert_eq!(run(&interpreter, "ch = runtime.channels['inbound']; print(ch.pending()); one = await ch.receive(); two = await ch.receive(); print(one.id, one.body, two.id, two.body)").await,
+            ok("2\n401 question 400 backend body\n"));
         interpreter.stop_live();
     }
 
@@ -8086,19 +8610,33 @@ class Holder(outrig.Agent):
                     .unwrap();
                 assert_eq!(within(execution.outcome()).await, ok(""));
             }
-            let refused = within(session.save(capture_options())).await;
-            assert_eq!(refused.status, CutStatus::Refused, "{refused:?}");
-            assert!(
-                refused
-                    .blockers
-                    .iter()
-                    .any(|b| b.contains(if settled_before_release {
-                        "unobserved result"
-                    } else {
-                        "open or reserved work"
-                    }))
+            let captured = within(session.save(capture_options())).await;
+            if settled_before_release {
+                assert_eq!(captured.status, CutStatus::Refused, "{captured:?}");
+                assert!(
+                    captured
+                        .blockers
+                        .iter()
+                        .any(|b| b.contains("unobserved result"))
+                );
+            } else {
+                // A stable external obligation is now portable at a save, without ending it.
+                assert_eq!(captured.status, CutStatus::Staged, "{captured:?}");
+                assert_eq!(
+                    Channels(Arc::clone(&session.channel("requests").unwrap().table))
+                        .snapshot()
+                        .iter()
+                        .find(|chan| chan.name == "requests")
+                        .unwrap()
+                        .outstanding
+                        .len(),
+                    1
+                );
+            }
+            assert_eq!(
+                storage.stages.load(std::sync::atomic::Ordering::SeqCst),
+                usize::from(!settled_before_release)
             );
-            assert_eq!(storage.stages.load(std::sync::atomic::Ordering::SeqCst), 0);
             within(root.release()).await;
             let channel = session.channel("requests").unwrap();
             within(Channels(Arc::clone(&channel.table)).drained()).await;
@@ -8142,8 +8680,11 @@ class Holder(outrig.Agent):
             assert_eq!(position["released_results"], disposition);
             assert!(position["outstanding"].as_array().unwrap().is_empty());
             let sleep = within(session.prepare_sleep(capture_options())).await;
-            let SleepPreparation::Committed { checkpoint, .. } = sleep else {
-                panic!("released unobserved reply must not permanently block sleep")
+            let checkpoint = match sleep {
+                SleepPreparation::Committed { checkpoint, .. } => checkpoint,
+                SleepPreparation::NotStaged { cut } | SleepPreparation::Paused { cut, .. } => {
+                    panic!("released unobserved reply must not permanently block sleep: {cut:?}")
+                }
             };
             within(session.shutdown(DEFAULT_DRAIN)).await;
             // Actual Storage lookup and SessionBuilder restore, not map-only serialization.
@@ -8829,3 +9370,7 @@ print('late publisher finished')
         }
     }
 }
+
+#[cfg(test)]
+#[path = "channels_cut_tests.rs"]
+mod cut_tests;

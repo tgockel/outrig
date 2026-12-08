@@ -308,6 +308,9 @@ pub enum RootError {
     /// The session closed first.
     #[error("{0}")]
     Closed(String),
+    /// The request ended at a sleep cut before the session closed.
+    #[error("{0}")]
+    Suspended(String),
     /// The session's interpreter ended first.
     #[error("{0}")]
     Terminated(String),
@@ -344,6 +347,7 @@ impl RootError {
             "limit" => Self::Limit(message),
             "released" => Self::Released(message),
             "closed" => Self::Closed(message),
+            "suspended" => Self::Suspended(message),
             "terminated" => Self::Terminated(message),
             "budget" => Self::Budget(message),
             "failed" => Self::Failed(message),

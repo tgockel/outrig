@@ -193,6 +193,7 @@ there is none:
   limit (see [Limits](#limits)).
 - `BudgetExhausted` -- the session's `token-budget` was spent.
 - `SessionClosing` -- the session closed to new work.
+- `SessionSuspended` -- a sleep cut ended the request before the session closed.
 
 A typed call and an agent class's request (both below) can also fail on the caller's side, and
 their handles then raise what is not an `outrig.AgentError`: a typed call whose `validate=`
@@ -870,7 +871,10 @@ past its cut. Release forwards held work in order. The terminal
 `close_admission()` still refuses new work; it supersedes a pause and never returns to idle.
 
 After rounds finish, the save drains executions and calls, quiesces relevant MCP placements, and
-reads only designated files from the host mount twice. Before reading, a host-controlled
+reads only designated files from the host mount twice. Even a history-only cut holds the primary
+interpreter loops while reading portable state such as unread user messages and uncollected
+results; omitting files does not permit those queues to race the snapshot. Before reading, a
+host-controlled
 execution hold freezes the owned primary container's cgroup, descendants included, and keeps
 it held through capture and storage staging. Descendant quiescence is established by host
 containment, never by absence from Python's process records. This is independent of Python task
@@ -924,11 +928,17 @@ and failed primary holds retain their command-specific uncertainty.
 
 Bindings, owner services, and live objects can have background writers even with no RPC in flight.
 Such uncertainty refuses a clean save; `allow_degraded=True` explicitly accepts it with the writers
-named. Open child or external requests, pending backend settlement notices, or a child that is not
-idle refuse until open-work disposition exists. Pending backend withdrawals and resolutions
-remain open work even after their request is logically settled. Service calls still in flight at the
-final
-decision refuse a clean cut (or are explicitly named in a degraded cut).
+named. Supported external requests receive the dispositions below rather than refusing the cut.
+Busy local children and their open requests still refuse. Pending backend withdrawals, resolutions,
+settlement notices, send acknowledgements, and push reservations remain blockers even after a
+request is logically settled. Built-in owner questions (`__questions`) also refuse while open:
+their answer contracts cannot be resumed. Degradation does not waive these blockers.
+
+Calls unfinished at the drain deadline, including live-object calls in the host program, and MCP
+calls already reported possibly dispatched refuse a clean cut. With `allow_degraded=True`, the
+manifest records them `uncertain`, with receipt fields identifying the binding or service,
+operation/member, bounded argument previews, execution and invocation where available. This is
+not cancellation or rollback: a call may still take effect. Neither the cut nor resume replays it.
 
 Directory selections that span another container mount are refused; designate mount-local
 paths separately. Capture reads the effective mount table and root through host-held `/proc`
@@ -978,6 +988,49 @@ They do not snapshot retained delivery history or scan acknowledged item IDs und
 fence. Queued unread plain messages are still allowed; unresolved push reservations are not.
 
 Closing during capture fails the operation; a package already handed to storage is not discarded.
+
+### Open work at the cut
+
+A save records supported positions without ending requests or releasing children. A sleep applies
+terminal dispositions before closing admission; `continuation.disposition` records each item,
+and `agent.request.ended` records `suspended` rather than `closed`. These ends also appear in
+`ShutdownReport.requests`. Waiting on the old handle, including a host program's `handle.future`,
+raises `outrig.SessionSuspended`, an `AgentError` distinct from `SessionClosing`. A late `reply`
+or `fail` raises the same exception and records the refusal. An end never changes on a later close.
+
+- An inbound external request owed a reply ends `suspended`; the backend's `settled` receives
+  that end under its durable id. Its descriptor retains the channel and id. On resume, the
+  backend redelivers it under that same id and a new delivery can answer it.
+- An outbound external request waiting for its backend ends `suspended`; `withdrawn` is told
+  `suspended` under its durable id. If the backend instead returns a reply or failure it already
+  recorded, that outcome wins; an accepted result not collected is preserved, not suspended.
+  Outstanding requests retain their channel, reference and state for registry reattachment.
+  Resume never reposts them; a later owner settlement arrives by the saved id.
+- External unread messages carry ids and positions, not bodies. The backend redelivers them.
+  The primary's unread `user` messages instead carry their bodies and delivery ids, since the
+  host authored them. Resume queues them in order, so `pending()` and `receive()` see them again.
+- A local child must be idle with no unread or taken request. A busy child or open request refuses
+  the cut with its ids. Eligible children are released at sleep and left resident at save.
+  Limit-reached children with nothing open are eligible too: their requests already ended `limit`,
+  never `suspended`. Their records retain spent count, limit and the request the limit ended.
+  A root request the owner holds can end `suspended`, but its local handle is not reattached.
+- Accepted results not collected by their handles are copied within the message bound. Resume
+  exposes their JSON values under `runtime.continuation.restored[request_id]`; it does not restore
+  their futures or recreate application objects. Request ids are string keys in that mapping.
+  Dropping an unawaited handle does not discard its serialized result. Each value and the aggregate
+  snapshot must fit the message bound; a cut refuses rather than truncating obligations. Collect
+  results or read queued messages to make room.
+
+Only the selected root's history is resumed. Other child histories travel as records, not live
+agents or a reconstructed tree. Local request bodies never reached the host, so their bounded
+event previews cannot reconstruct that tree. The manifest and reset notice name this limitation,
+released children, preserved results, outstanding obligations and uncertain effects. Executions
+still running at a sleep are recorded `unknown`; a save still refuses running executions.
+
+Suspension and child release are irreversible cut effects, not storage transactions. Staging or
+publication can fail after some effects occurred; cancellation does not undo them either.
+`continue_sleep()` releases the pause but does not revive ended handles or released children.
+The owner must reconcile those effects even when no recoverable checkpoint was acknowledged.
 
 ## Agent TODO lists
 
@@ -1084,9 +1137,10 @@ or publishing at once. `prepare=True` asks the agent for a designation round fir
 `await session.sleep(...)` uses the same cut but holds its pause through publication. On durable
 acknowledgement it closes admission, stops resources and returns `checkpoint`, `publication`, and
 `report` separately. If publication fails or its answer is lost, it returns `state="paused"`;
-`continue_sleep()` releases the pause without rolling back preparation, `save()` releases and
-retries, and exiting the context forces a stop. The report's `continuation` names the last
-committed checkpoint, changed or unverified designated paths and work a resume would not know,
+`continue_sleep()` releases the pause without rolling back preparation, suspension or child
+release, `save()` releases and retries, and exiting the context forces a stop. The report's
+`continuation` names the last committed checkpoint, changed or unverified designated paths and work
+a resume would not know,
 or `None` without an acknowledged save. Its `publications` list names uploads pending at
 close and what was known by the drain deadline. The event stream is diagnostic, never a
 substitute for the adapter's acknowledgment.
@@ -1117,8 +1171,9 @@ back undesignated files or external effects. Restoration errors name paths alrea
 completed writes are not undone.
 
 Copied data is available in the read-only `runtime.continuation.restored` mapping, by designated
-name, not as injected globals. Nested values are ordinary JSON data, not recreated application
-objects. `runtime.continuation.manifest` holds the saved manifest and the resume/reconciliation
+name; accepted results not collected are available by request id. Neither is injected as globals.
+Nested values are ordinary JSON data, not recreated application objects.
+`runtime.continuation.manifest` holds the saved manifest and the resume/reconciliation
 records, including entries omitted from the bounded notice. The saved root's history is imported;
 other agents' histories are records, not recreated live agents.
 

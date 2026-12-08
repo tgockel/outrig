@@ -73,6 +73,9 @@ const REASON_MAX: usize = 1 << 10;
 const CALLS_MAX: usize = 1024;
 /// Bytes of a member or target name the relay keeps from what the interpreter says of a request.
 const NAME_MAX: usize = 256;
+// Match the serving process's bounded previews; retain no raw RPC argument values.
+const PREVIEW_CHARS: usize = 200;
+const PREVIEW_ITEMS: usize = 16;
 const NO_ROOM: &str =
     "the bindings process is not reading, and its queue has no room for the frame";
 const OUTRUN: &str = "a frame's parts outran the size its label declared";
@@ -161,6 +164,8 @@ struct Call {
     op: Operation,
     member: Option<String>,
     target: Option<String>,
+    arguments: Vec<String>,
+    keywords: BTreeMap<String, String>,
     /// When the relay first saw it, which its duration counts from.
     since: Instant,
     /// Forwarded to the process, or received by it.
@@ -563,6 +568,8 @@ impl Relay {
                 op: Operation::named(&notice.operation),
                 member: bounded(notice.member.as_deref()),
                 target: bounded(notice.target.as_deref()),
+                arguments: Vec::new(),
+                keywords: BTreeMap::new(),
                 since: Instant::now(),
                 sent: false,
                 deferred_by: None,
@@ -670,6 +677,33 @@ impl Relay {
             .collect();
         calls.sort_by_key(|call| call.id.get());
         calls
+    }
+
+    /// Receipts of unfinished calls at a cut, never an instruction to cancel or replay them.
+    /// Calls admitted only during the current pause have not run and belong after this cut.
+    pub(crate) fn cut_uncertainty(&self, live: bool) -> Vec<Value> {
+        let state = self.0.state.borrow();
+        let mut calls: Vec<_> = state
+            .calls
+            .values()
+            .filter(|call| {
+                !state.paused || call.sent || call.deferred_by != Some(state.pause_sequence)
+            })
+            .collect();
+        calls.sort_by_key(|call| call.id.get());
+        calls
+            .into_iter()
+            .map(|call| {
+                json!({
+                    "kind": "hosted_call", "id": call.id, "disposition": "uncertain",
+                    "agent": call.agent, "binding": call.binding, "live": live,
+                    "operation": call.op, "member": call.member, "target": call.target,
+                    "arguments": call.arguments, "keywords": call.keywords,
+                    "execid": call.exec, "invocation": call.invocation,
+                    "received": call.received, "dispatched": call.dispatched,
+                })
+            })
+            .collect()
     }
 
     /// Pre-pause admissions, including unsent frames, are not deferred work.
@@ -839,6 +873,8 @@ impl Relay {
                     op,
                     member: bounded(rpc.member.as_deref()),
                     target: bounded(rpc.target.as_deref()),
+                    arguments: Vec::new(),
+                    keywords: BTreeMap::new(),
                     since: Instant::now(),
                     sent: false,
                     deferred_by: s.paused.then_some(s.pause_sequence),
@@ -1024,6 +1060,8 @@ impl Relay {
                             op,
                             member: r.member.clone(),
                             target: r.target.clone(),
+                            arguments: Vec::new(),
+                            keywords: BTreeMap::new(),
                             since: Instant::now(),
                             sent: true,
                             deferred_by: None,
@@ -1035,6 +1073,23 @@ impl Relay {
                     let call = s.calls.get_mut(&key).expect("inserted above");
                     call.sent = true;
                     call.received = true;
+                    call.arguments = r
+                        .arguments
+                        .iter()
+                        .take(PREVIEW_ITEMS)
+                        .map(|value| value.chars().take(PREVIEW_CHARS).collect())
+                        .collect();
+                    call.keywords = r
+                        .keywords
+                        .iter()
+                        .take(PREVIEW_ITEMS)
+                        .map(|(key, value)| {
+                            (
+                                key.chars().take(PREVIEW_CHARS).collect(),
+                                value.chars().take(PREVIEW_CHARS).collect(),
+                            )
+                        })
+                        .collect();
                     if call.member.is_none() {
                         call.member = bounded(r.called_member.as_deref());
                     }
@@ -1293,5 +1348,107 @@ fn reason(name: &str) -> Option<HostedReason> {
         "closed" => Some(HostedReason::Closed),
         "disconnected" => Some(HostedReason::Disconnected),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+
+    fn call(id: u64, deferred_by: Option<u64>, sent: bool) -> Call {
+        Call {
+            id: RequestId::new(id),
+            agent: "primary".into(),
+            binding: "fx".into(),
+            exec: Some(ExecId::new(7)),
+            invocation: Some(InvocationId::new(8)),
+            op: Operation::Call,
+            member: Some("record".into()),
+            target: None,
+            arguments: Vec::new(),
+            keywords: BTreeMap::new(),
+            since: Instant::now(),
+            sent,
+            deferred_by,
+            received: false,
+            dispatched: false,
+        }
+    }
+
+    #[test]
+    fn cut_receipts_retain_bounded_arguments_and_execution_without_replaying() {
+        let relay = Relay::new(
+            Arc::new(|_| panic!("snapshot must not send")),
+            Events::default(),
+            vec![],
+        );
+        let key = ("primary".into(), "fx".into(), 1, 1);
+        relay.with(|s| {
+            s.calls.insert(key, call(11, None, true));
+        });
+        let long = "é".repeat(1000);
+        let keywords: BTreeMap<_, _> = (0..32).map(|i| (format!("key{i}"), long.clone())).collect();
+        relay.event(json!({"kind":"received", "agent":"primary", "binding":"fx",
+            "conn":1, "seq":1, "operation":"call", "member":"record",
+            "arguments":vec![long; 32], "keywords":keywords}));
+        let receipts = relay.cut_uncertainty(false);
+        assert_eq!(receipts, relay.cut_uncertainty(false));
+        assert_eq!(receipts.len(), 1);
+        let receipt = &receipts[0];
+        assert_eq!(receipt["kind"], "hosted_call");
+        assert_eq!(receipt["id"], 11);
+        assert_eq!(receipt["execid"], 7);
+        assert_eq!(receipt["invocation"], 8);
+        assert_eq!(receipt["disposition"], "uncertain");
+        assert_eq!(receipt["operation"], "call");
+        assert_eq!(
+            receipt["arguments"].as_array().unwrap().len(),
+            PREVIEW_ITEMS
+        );
+        assert_eq!(
+            receipt["arguments"][0].as_str().unwrap().chars().count(),
+            PREVIEW_CHARS
+        );
+        assert_eq!(
+            receipt["keywords"].as_object().unwrap().len(),
+            PREVIEW_ITEMS
+        );
+        assert!(
+            receipt["keywords"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|value| value.as_str().unwrap().chars().count() == PREVIEW_CHARS)
+        );
+        assert_eq!(relay.cut_uncertainty(true)[0]["live"], true);
+        assert_eq!(relay.open_calls(false).len(), 1);
+    }
+
+    #[test]
+    fn cut_receipts_exclude_only_calls_deferred_by_the_current_pause() {
+        let relay = Relay::new(Arc::new(|_| {}), Events::default(), vec![]);
+        relay.with(|s| {
+            s.paused = true;
+            s.pause_sequence = 2;
+            for (id, deferred, sent) in [
+                (1, None, false),
+                (2, Some(1), false),
+                (3, Some(2), false),
+                (4, Some(2), true),
+            ] {
+                s.calls.insert(
+                    ("primary".into(), "fx".into(), 1, id),
+                    call(id, deferred, sent),
+                );
+            }
+        });
+        let ids = |rows: Vec<Value>| {
+            rows.into_iter()
+                .map(|r| r["id"].as_u64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(relay.cut_uncertainty(false)), [1, 2, 4]);
+        relay.with(|s| s.paused = false);
+        assert_eq!(ids(relay.cut_uncertainty(false)), [1, 2, 3, 4]);
     }
 }

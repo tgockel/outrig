@@ -183,6 +183,10 @@ struct State {
     pending_owner: BTreeMap<u64, String>,
     /// Host-opened rounds requested by the owner, independent of request baselines.
     host_rounds: HashMap<String, VecDeque<HostRound>>,
+    /// Owner asks whose request announcement has arrived.
+    owner_requests: BTreeMap<u64, u64>,
+    /// Children whose irreversible release was initiated by a continuation cut.
+    cut_released: BTreeSet<String>,
     /// Child-to-parent questions, retained for attribution and settlement notices.
     questions: BTreeMap<u64, ChildQuestion>,
     /// How many children have been launched: the next is `c` and one more.
@@ -254,7 +258,7 @@ pub(crate) struct Exportable {
 
 /// Why an agent's conversation is not exported now.
 pub(crate) enum NotExportable {
-    /// The session holds no such agent, or released it.
+    /// The session holds no such agent or no retained conversation for it.
     NoAgent(String),
     /// A round or an execution of its runs.
     Busy(String),
@@ -336,6 +340,10 @@ impl Life {
 
 struct Record {
     child: String,
+    /// The local origin, distinct from the destination (which may be the primary).
+    sender: String,
+    /// Durable external channels supply their own cut descriptors.
+    external: bool,
     channel: Option<String>,
     state: Req,
     attempts: u32,
@@ -633,6 +641,7 @@ impl Children {
     }
 
     /// The ids and positions of non-ended requests, under the registry's lock.
+    #[cfg(test)]
     pub(crate) fn pending_owner_requests(&self) -> Vec<String> {
         self.0
             .state()
@@ -670,6 +679,110 @@ impl Children {
     /// [`Roster`].
     pub(crate) fn roster(&self) -> Roster {
         self.0.state().roster()
+    }
+
+    /// Unsupported local work, read without changing any child or request.
+    /// Root requests have host-visible identities and receive their own cut disposition.
+    pub(crate) fn cut_blockers(&self) -> Vec<String> {
+        self.0.state().cut_blockers(false)
+    }
+
+    /// Records are captured before release removes children from the live roster.
+    /// Their stores remain records only: local request bodies cannot reconstruct a tree.
+    pub(crate) fn cut_records(&self, sleep: bool) -> Vec<Value> {
+        self.0.state().cut_records(sleep)
+    }
+
+    /// Suspend root obligations before closing admission, leaving already ended requests alone.
+    /// The caller must not hold cut admission: settlement notices acquire it themselves.
+    pub(crate) async fn suspend_roots_for_cut(&self) -> Result<Vec<Value>, String> {
+        let requests = {
+            let state = self.0.state();
+            state
+                .requests
+                .iter()
+                .filter(|(_, record)| {
+                    state.is_owner_request(record)
+                        && !record.external
+                        && !matches!(record.state, Req::Ended(_))
+                })
+                .map(|(id, record)| (*id, record.child.clone()))
+                .collect::<Vec<_>>()
+        };
+        let mut records = Vec::new();
+        for (id, agent) in requests {
+            // An external channel may already have settled this request at the cut.
+            if self
+                .0
+                .state()
+                .requests
+                .get(&id)
+                .is_none_or(|record| matches!(record.state, Req::Ended(_)))
+            {
+                continue;
+            }
+            self.0
+                .interpreter
+                .suspend_channel_request(&agent, id, "suspended", Value::Null)
+                .await
+                .map_err(|error| format!("suspend root {agent} request {id}: {error}"))?;
+            let state = self.0.state();
+            match state.requests.get(&id).map(|record| record.state) {
+                Some(Req::Ended(RequestEnd::Suspended)) => records.push(json!({
+                    "id": id, "kind": "request", "agent": agent,
+                    "disposition": "suspended", "reattach": false,
+                    "reason": "local root request handles are not restored",
+                })),
+                Some(Req::Ended(_)) => {}
+                _ => {
+                    return Err(format!(
+                        "root {agent} request {id} did not settle at the cut"
+                    ));
+                }
+            }
+        }
+        Ok(records)
+    }
+
+    /// Revalidate and mark the whole local tree in one lock hold, or change none of it.
+    /// Accepted results must be captured first, and kernel loops must not yet be frozen.
+    pub(crate) async fn release_for_cut(&self) -> Result<(), String> {
+        let inner = Arc::clone(&self.0);
+        // Once a subtree is marked, this owned task must end every kernel even if the
+        // cut's deadline drops its waiter partway through the deepest-first teardown.
+        tokio::spawn(async move {
+            let (ids, subtree) = inner.state().mark_cut_released()?;
+            if !ids.is_empty() {
+                inner.end_released(OWNER, &ids, subtree).await;
+                inner.owned_said(&ids, "agent.instance.released", "released");
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| format!("cut release task failed: {error}"))?
+    }
+
+    /// Actual irreversible effects, also available when a deadline dropped their waiter.
+    pub(crate) fn cut_effects(&self) -> Vec<Value> {
+        let state = self.0.state();
+        let mut effects: Vec<_> = state
+            .requests
+            .iter()
+            .filter(|(_, request)| {
+                !request.external && request.state == Req::Ended(RequestEnd::Suspended)
+            })
+            .map(|(id, request)| {
+                json!({"kind":"request", "id":id,
+            "agent":request.child,"disposition":"suspended", "reattach":false})
+            })
+            .collect();
+        effects.extend(state.cut_released.iter().map(|id| {
+            let resident = state.agents.get(id).and_then(|node| node.child.as_ref())
+                .is_some_and(|child| child.resident);
+            json!({"kind":"child","id":id,"disposition":if resident {"release_started"} else {"released"},
+                "reason":"child history is a record; live child is not restored"})
+        }));
+        effects
     }
 
     /// Every agent with lists, including released agents, from one hold of the tree lock.
@@ -809,7 +922,17 @@ impl Children {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn exportable(&self, agent: &str) -> Result<Exportable, NotExportable> {
+        self.exportable_at_cut(agent, false)
+    }
+
+    /// A held sleep may record history while an execution is explicitly disposed unknown.
+    pub(crate) fn exportable_at_cut(
+        &self,
+        agent: &str,
+        held_sleep: bool,
+    ) -> Result<Exportable, NotExportable> {
         let absent = || NotExportable::NoAgent(format!("the session holds no agent {agent:?}"));
         let exportable = {
             let state = self.0.state();
@@ -820,9 +943,11 @@ impl Children {
                 .ok_or_else(absent)?;
             let child = node.child.as_ref();
             match child.map(|child| (child.life, child.round)) {
-                Some((Life::Released | Life::Wedged, _)) => {
-                    return Err(NotExportable::NoAgent(format!(
-                        "agent {agent:?} was released"
+                Some((Life::Released | Life::Wedged, _))
+                    if child.is_some_and(|child| child.resident) =>
+                {
+                    return Err(NotExportable::Busy(format!(
+                        "agent {agent:?}'s release is still ending its kernel"
                     )));
                 }
                 Some((Life::Launching, _)) => {
@@ -855,7 +980,7 @@ impl Children {
             }
         };
         // Not under the state's lock: the host takes its table's before it.
-        if let Some(execution) = self.0.interpreter.for_agent(agent).holding() {
+        if !held_sleep && let Some(execution) = self.0.interpreter.for_agent(agent).holding() {
             return Err(NotExportable::Busy(format!(
                 "agent {agent:?}'s execution {execution} holds its interpreter"
             )));
@@ -957,23 +1082,24 @@ impl Children {
 
     /// Each request open when admission closed -- or heard of after it, made before the
     /// interpreter heard of the close -- and how it ended: what the close or an answer ended it
-    /// with, or `terminated` for one nothing ended -- the interpreter died first.
+    /// with, or `terminated` for one nothing ended -- the interpreter died first. A request
+    /// suspended at the cut is also listed, even though it ended before admission closed.
     pub(crate) fn report(&self) -> Vec<RequestOutcome> {
         let state = lock(&self.0.state);
         state
-            .at_close
+            .requests
             .iter()
-            .filter_map(|id| {
-                let record = state.requests.get(id)?;
-                Some(RequestOutcome {
-                    request: AgentRequestId::new(*id),
-                    child: record.child.clone(),
-                    channel: record.channel.clone(),
-                    outcome: match record.state {
-                        Req::Ended(outcome) => outcome,
-                        _ => RequestEnd::Terminated,
-                    },
-                })
+            .filter(|(id, record)| {
+                state.at_close.contains(id) || record.state == Req::Ended(RequestEnd::Suspended)
+            })
+            .map(|(id, record)| RequestOutcome {
+                request: AgentRequestId::new(*id),
+                child: record.child.clone(),
+                channel: record.channel.clone(),
+                outcome: match record.state {
+                    Req::Ended(outcome) => outcome,
+                    _ => RequestEnd::Terminated,
+                },
             })
             .collect()
     }
@@ -989,6 +1115,155 @@ impl Children {
 }
 
 impl State {
+    fn is_root(&self, id: &str) -> bool {
+        id != OWNER
+            && self
+                .agents
+                .get(id)
+                .is_some_and(|node| node.parent.as_deref().is_none_or(|parent| parent == OWNER))
+    }
+
+    /// Only requests actually sent by the host owner get a root cut disposition.
+    fn is_owner_request(&self, record: &Record) -> bool {
+        record.sender == OWNER && self.is_root(&record.child)
+    }
+
+    fn cut_blockers(&self, releasing: bool) -> Vec<String> {
+        let mut blockers = Vec::new();
+        for (ask, child) in &self.pending_owner {
+            if !self.owner_requests.contains_key(ask) {
+                blockers.push(format!(
+                    "owner request {ask} to child {child} remains unannounced"
+                ));
+            }
+        }
+        for (id, node) in &self.agents {
+            let Some(child) = &node.child else { continue };
+            if matches!(child.life, Life::Released | Life::Wedged) {
+                continue;
+            }
+            let root = self.is_root(id);
+            let at_rest = matches!(child.life, Life::Idle | Life::LimitReached)
+                || (root && child.life != Life::Launching && child.status.borrow().state.at_rest());
+            if !at_rest || child.round.is_some() {
+                blockers.push(format!("child {id} is busy ({})", child.life.word()));
+            }
+            if self
+                .host_rounds
+                .get(id)
+                .is_some_and(|rounds| !rounds.is_empty())
+            {
+                blockers.push(format!("child {id} has a queued host round"));
+            }
+        }
+        // Requests can target nodes without a ChildNode: in particular, a child's
+        // question to the primary. Neither an idle sender nor a root destination
+        // makes that local obligation an owner request that a cut can preserve.
+        // Durable external root requests instead receive their backend-owned cut
+        // disposition; both classes must be settled before local release.
+        for (request, record) in &self.requests {
+            if matches!(record.state, Req::Ended(_))
+                || (!releasing
+                    && (self.is_owner_request(record)
+                        || (record.external && self.is_root(&record.child))))
+            {
+                continue;
+            }
+            let position = match record.state {
+                Req::Queued => "queued",
+                Req::Unread => "unread",
+                Req::Received(_) => "taken",
+                Req::Ended(_) => unreachable!("only open requests"),
+            };
+            let question = if self.questions.contains_key(request) {
+                " question"
+            } else {
+                ""
+            };
+            blockers.push(format!(
+                "child {} request {request}{question} from child {} ({position})",
+                record.child, record.sender
+            ));
+        }
+        blockers.sort();
+        blockers
+    }
+
+    fn mark_cut_released(&mut self) -> Result<(Vec<String>, Marked), String> {
+        if let Some(by) = &self.closed {
+            return Err(format!("the session is closing -- {by}"));
+        }
+        let blockers = self.cut_blockers(true);
+        if !blockers.is_empty() {
+            return Err(blockers.join("; "));
+        }
+        let mut ids: Vec<_> = self
+            .agents
+            .iter()
+            .filter(|(_, node)| {
+                node.child
+                    .as_ref()
+                    .is_some_and(|child| !matches!(child.life, Life::Released | Life::Wedged))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        // mark_released walks parents before descendants; seed only the top of each subtree.
+        let live: HashSet<_> = ids.iter().cloned().collect();
+        ids.retain(|id| {
+            self.agents[id]
+                .parent
+                .as_ref()
+                .is_none_or(|parent| !live.contains(parent))
+        });
+        ids.sort();
+        let marked = self.mark_released(&ids);
+        self.cut_released
+            .extend(marked.iter().map(|(id, ..)| id.clone()));
+        Ok((ids, marked))
+    }
+
+    fn cut_records(&self, sleep: bool) -> Vec<Value> {
+        let mut children: Vec<_> = self
+            .agents
+            .iter()
+            .filter(|(_, node)| {
+                node.child
+                    .as_ref()
+                    .is_some_and(|child| !matches!(child.life, Life::Released | Life::Wedged))
+            })
+            .collect();
+        children.sort_by_key(|(id, _)| *id);
+        let mut records: Vec<_> = children.into_iter().map(|(id, node)| {
+            let limit_requests: Vec<_> = self.requests.iter().filter(|(_, record)| {
+                record.child == *id && record.state == Req::Ended(RequestEnd::Limit)
+            }).map(|(id, _)| *id).collect();
+            json!({
+                "id": id, "kind": "child",
+                "disposition": if sleep { "released" } else { "resident" },
+                "state": node.child.as_ref().expect("child").life.word(),
+                "reason": if self.is_root(id) {
+                    "root runtime ends; its selected history resumes in a fresh instance, without local request handles"
+                } else {
+                    "root-only histories: child history is a record; local request bodies are unavailable"
+                },
+                "model_requests": node.slot.limit().read(), "limit_requests": limit_requests,
+            })
+        }).collect();
+        if !sleep {
+            records.extend(self.requests.iter().filter(|(_, record)| {
+                self.is_owner_request(record)
+                        && !record.external
+                        && !matches!(record.state, Req::Ended(_))
+            }).map(|(id, record)| json!({
+                "id": id, "kind": "request", "agent": record.child, "channel": record.channel,
+                "position": match record.state { Req::Queued => "queued", Req::Unread => "unread", _ => "taken" },
+                "disposition": "resident", "reattach": false,
+                "reason": "local root request handles are not restored",
+            })));
+        }
+        records
+    }
+
     fn resident(&self) -> usize {
         self.agents
             .values()
@@ -2111,6 +2386,9 @@ impl Inner {
         let Some(id) = line["request"].as_u64() else {
             return;
         };
+        if let Some(ask) = line["ask"].as_u64() {
+            self.state().owner_requests.insert(ask, id);
+        }
         let child = text(&line["child"]);
         let channel = line["channel"].as_str().map(str::to_string);
         let submission = channel.is_none().then(|| Submission {
@@ -2144,6 +2422,8 @@ impl Inner {
             id,
             Record {
                 child: child.clone(),
+                sender: sender.to_string(),
+                external: line["external"].is_object(),
                 channel: channel.clone(),
                 state: if submission.is_some() {
                     Req::Queued
@@ -2531,6 +2811,13 @@ impl Inner {
             rounds,
             cause: line["cause"].as_str().map(str::to_string),
         });
+        if outcome == RequestEnd::Suspended && !line["external"].is_object() {
+            events.emit(Payload::ContinuationDisposition {
+                kind: "request".into(),
+                id: id.to_string(),
+                disposition: "suspended".into(),
+            });
+        }
         if child == crate::python::host::PRIMARY {
             self.primary_ended.notify_one();
         }
@@ -3256,6 +3543,14 @@ impl Inner {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Keep the release's runner deadline from starting until a test has inspected
+    /// the independently terminated kernel. Scoped to the current-thread test runtime.
+    pub(super) static RELEASE_HOLD: std::cell::RefCell<Option<Arc<Notify>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Give a released child's runner [`RELEASE_WAIT`] to end its round and
 /// return, and stop it if it has not. The round it was in is dropped then,
 /// which is the one thing left to end a model call in flight; the stop is
@@ -3264,6 +3559,12 @@ async fn wind_down(runner: Option<JoinHandle<()>>) {
     let Some(mut runner) = runner else {
         return;
     };
+    #[cfg(test)]
+    let hold = RELEASE_HOLD.with(|hold| hold.borrow_mut().take());
+    #[cfg(test)]
+    if let Some(hold) = hold {
+        hold.notified().await;
+    }
     if tokio::time::timeout(RELEASE_WAIT, &mut runner)
         .await
         .is_err()
@@ -3360,6 +3661,165 @@ pub(crate) type Registry = Weak<Inner>;
 mod tests {
     use super::*;
 
+    /// The caller owns only the wait: cancelling it cannot abandon the rest of a marked tree.
+    /// A runner wrapper holds the first teardown deterministically, without a production hook.
+    #[tokio::test]
+    async fn cancelling_a_cut_release_waiter_still_ends_every_marked_kernel() {
+        use crate::agent::children_tests::{Watch, kind};
+        use crate::agent::mock_http::{scripted, text_reply};
+        use crate::agent::root_tests::{agent_of, owned_watched, reviewer};
+        use crate::python::testing::within;
+
+        let (tree, _app) = owned_watched(
+            "OUTRIG_TEST_CANCEL_CUT_RELEASE_WAITER",
+            "",
+            vec![(
+                "ROLE reviewer",
+                scripted(vec![text_reply("ready one"), text_reply("ready two")]),
+            )],
+            Watch::Gathered,
+            |builder| builder,
+        )
+        .await;
+        let first = within(tree.session.construct(reviewer())).await.unwrap();
+        within(first.ready()).await.unwrap();
+        let second = within(tree.session.construct(reviewer())).await.unwrap();
+        within(second.ready()).await.unwrap();
+        let (first_id, second_id) = (agent_of(&first), agent_of(&second));
+        assert!(
+            first_id < second_id,
+            "the first teardown is the first sorted root"
+        );
+        let children = tree.session.children();
+        assert_eq!(children.resident(), 2);
+        assert!(children.cut_effects().is_empty());
+        assert_eq!(children.cut_records(true).len(), 2);
+        assert!(
+            children.cut_effects().is_empty(),
+            "a planned release is not an effect"
+        );
+
+        let (entered, entering) = oneshot::channel();
+        let (unhold, held) = oneshot::channel();
+        {
+            let mut state = children.0.state();
+            let child = state.child_mut(&first_id).unwrap();
+            let runner = child.runner.take().expect("a real root runner");
+            let held_runner = tokio::spawn(async move {
+                runner.await.expect("the original runner ends on release");
+                entered.send(()).expect("the test is waiting for teardown");
+                held.await.expect("the test releases the teardown gate");
+            });
+            child.abort = Some(held_runner.abort_handle());
+            child.runner = Some(held_runner);
+        }
+        let releasing = children.clone();
+        let caller = tokio::spawn(async move { releasing.release_for_cut().await });
+        within(entering)
+            .await
+            .expect("the first teardown reached its gate");
+        {
+            let state = children.0.state();
+            for id in [&first_id, &second_id] {
+                assert_eq!(state.child(id).unwrap().life, Life::Released);
+            }
+            assert!(
+                state.child(&second_id).unwrap().resident,
+                "the second kernel cannot end while the first teardown is held"
+            );
+        }
+        let effects = children.cut_effects();
+        assert_eq!(effects.len(), 2);
+        assert!(
+            effects
+                .iter()
+                .any(|effect| effect["id"] == second_id
+                    && effect["disposition"] == "release_started")
+        );
+        caller.abort();
+        assert!(within(caller).await.unwrap_err().is_cancelled());
+        assert!(children.0.state().child(&second_id).unwrap().resident);
+        unhold
+            .send(())
+            .expect("the owned teardown still holds the gate after caller cancellation");
+
+        tree.seen("agent.released", 1).await;
+        assert_eq!(
+            children.resident(),
+            0,
+            "both real kernels ended without the caller"
+        );
+        assert!(children.roster().agents.is_empty());
+        let effects = children.cut_effects();
+        assert_eq!(effects.len(), 2);
+        assert!(
+            effects
+                .iter()
+                .all(|effect| effect["disposition"] == "released")
+        );
+        let (_, events, _) = tree.end().await;
+        let released = kind(&events, "agent.released", None);
+        assert_eq!(released.len(), 1);
+        let Payload::AgentReleased { ended, .. } = &released[0].payload else {
+            unreachable!()
+        };
+        assert_eq!(
+            ended.iter().cloned().collect::<BTreeSet<_>>(),
+            [first_id, second_id].into()
+        );
+        assert_eq!(kind(&events, "agent.stopped", None).len(), 2);
+        assert!(kind(&events, "agent.wedged", None).is_empty());
+    }
+
+    /// Describing a future cut, dropping an unpolled call, or refusing a busy child must not
+    /// claim the irreversible effect that only a successfully marked release actually starts.
+    #[tokio::test]
+    async fn cut_effects_do_not_report_planned_unpolled_or_refused_releases() {
+        use crate::harness::SessionBuilder;
+        use crate::python::testing::within;
+
+        let session = within(
+            SessionBuilder::new(Config::default(), None, None)
+                .no_primary()
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let children = session.children();
+        {
+            let mut state = children.0.state();
+            place(
+                &mut state,
+                "c1",
+                Some("primary"),
+                2,
+                Some(child(ChildKind::Request, "held", None)),
+            );
+            ask(&mut state, 91, "c1", Req::Received(Instant::now()));
+        }
+        let planned = children.cut_records(true);
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0]["disposition"], "released");
+        assert!(children.cut_effects().is_empty());
+        drop(children.release_for_cut());
+        assert!(
+            children.cut_effects().is_empty(),
+            "unpolled async call starts nothing"
+        );
+        let error = within(children.release_for_cut()).await.unwrap_err();
+        assert!(error.contains("c1") && error.contains("91"), "{error}");
+        assert!(
+            children.cut_effects().is_empty(),
+            "failed revalidation marked nothing"
+        );
+        {
+            let state = children.0.state();
+            assert!(state.cut_released.is_empty());
+            assert_eq!(state.child("c1").unwrap().life, Life::Idle);
+        }
+        within(session.shutdown(crate::harness::DEFAULT_DRAIN)).await;
+    }
+
     /// A registry holding one child `c1` of the primary's, in `life`, with one request open on
     /// it.
     fn state_of(life: Life) -> State {
@@ -3372,6 +3832,225 @@ mod tests {
         place(&mut state, "c1", Some("primary"), 2, Some(c1));
         ask(&mut state, 1, "c1", Req::Unread);
         state
+    }
+
+    #[tokio::test]
+    async fn a_cut_release_keeps_history_exportable_after_roster_removal() {
+        use crate::harness::SessionBuilder;
+        use crate::python::testing::within;
+
+        let session = within(
+            SessionBuilder::new(Config::default(), None, None)
+                .no_primary()
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let children = session.children();
+        let history = History::new(children.0.interpreter.for_agent("c1"), Window::default());
+        {
+            let mut state = children.0.state();
+            place(
+                &mut state,
+                "c1",
+                Some(OWNER),
+                1,
+                Some(child(ChildKind::Request, "record", None)),
+            );
+            state.agents.get_mut("c1").unwrap().history = Some(history);
+            state.mark_cut_released().unwrap();
+        }
+        assert!(matches!(
+            children.exportable("c1"),
+            Err(NotExportable::Busy(_))
+        ));
+        children.0.gone("c1");
+        assert!(
+            children
+                .roster()
+                .agents
+                .iter()
+                .all(|agent| agent.id != "c1")
+        );
+        assert!(children.effect_histories().iter().any(|(id, _)| id == "c1"));
+        assert!(children.exportable("c1").is_ok());
+        for life in [Life::Released, Life::Wedged] {
+            {
+                let mut state = children.0.state();
+                let child = state.child_mut("c1").unwrap();
+                child.life = life;
+                child.round = Some(7);
+            }
+            for held_sleep in [false, true] {
+                assert!(matches!(children.exportable_at_cut("c1", held_sleep),
+                    Err(NotExportable::Busy(why)) if why.contains("round 7")));
+            }
+            children.0.round_ended("c1", None);
+            assert!(children.exportable("c1").is_ok());
+        }
+        within(session.shutdown(crate::harness::DEFAULT_DRAIN)).await;
+    }
+
+    #[test]
+    fn cut_refuses_all_open_local_positions_without_releasing_any_child() {
+        for position in [Req::Unread, Req::Queued, Req::Received(Instant::now())] {
+            let mut state = state_of(Life::Idle);
+            state.requests.get_mut(&1).unwrap().state = position;
+            place(
+                &mut state,
+                "c2",
+                Some("primary"),
+                2,
+                Some(child(ChildKind::Work, "idle", None)),
+            );
+            let error = state
+                .mark_cut_released()
+                .expect_err("open child must refuse");
+            assert!(error.contains("c1") && error.contains('1'), "{error}");
+            assert_eq!(state.child("c1").unwrap().life, Life::Idle);
+            assert_eq!(state.child("c2").unwrap().life, Life::Idle);
+        }
+    }
+
+    #[test]
+    fn local_requests_to_roots_have_no_owner_cut_exception() {
+        for destination in ["primary", "c1"] {
+            let mut state = state_of(Life::Idle);
+            state.agents.get_mut("c1").unwrap().parent = Some(OWNER.into());
+            let record = state.requests.get_mut(&1).unwrap();
+            record.child = destination.into();
+            record.sender = "c2".into();
+            assert!(state.is_root(destination));
+            assert!(!state.is_owner_request(&state.requests[&1]));
+            for releasing in [false, true] {
+                let blockers = state.cut_blockers(releasing);
+                assert!(
+                    blockers
+                        .iter()
+                        .any(|why| why.contains("request 1") && why.contains("child c2")),
+                    "{blockers:?}"
+                );
+            }
+            assert!(
+                state
+                    .cut_records(false)
+                    .iter()
+                    .all(|record| record["kind"] != "request")
+            );
+        }
+    }
+
+    #[test]
+    fn cut_revalidates_busy_children_and_queued_rounds_atomically() {
+        let mut state = state_of(Life::Idle);
+        state.requests.get_mut(&1).unwrap().state = Req::Ended(RequestEnd::Accepted);
+        assert!(state.cut_blockers(false).is_empty());
+        assert!(state.open_round("c1", 2));
+        assert!(state.mark_cut_released().err().unwrap().contains("c1"));
+        assert_eq!(state.child("c1").unwrap().life, Life::Running);
+        let node = state.child_mut("c1").unwrap();
+        node.life = Life::Idle;
+        node.round = None;
+        let (reply, _) = oneshot::channel();
+        state
+            .host_rounds
+            .entry("c1".into())
+            .or_default()
+            .push_back(HostRound {
+                opening: "queued".into(),
+                review: None,
+                reply,
+            });
+        assert!(
+            state
+                .mark_cut_released()
+                .err()
+                .unwrap()
+                .contains("queued host round")
+        );
+        assert_eq!(state.child("c1").unwrap().life, Life::Idle);
+    }
+
+    #[test]
+    fn idle_and_limit_reached_children_have_records_but_are_not_restored() {
+        for life in [Life::Idle, Life::LimitReached] {
+            let mut state = state_of(life);
+            state.requests.get_mut(&1).unwrap().state = Req::Ended(RequestEnd::Limit);
+            let save = state.cut_records(false);
+            assert_eq!(save.len(), 1);
+            assert_eq!(save[0]["id"], "c1");
+            assert_eq!(save[0]["kind"], "child");
+            assert_eq!(save[0]["disposition"], "resident");
+            assert_eq!(save[0]["model_requests"]["spent"], 0);
+            assert_eq!(save[0]["limit_requests"], json!([1]));
+            assert!(
+                save[0]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("local request bodies")
+            );
+            assert_eq!(
+                state.child("c1").unwrap().life,
+                life,
+                "save changes nothing"
+            );
+            assert_eq!(state.cut_records(true)[0]["disposition"], "released");
+            let (ids, marked) = state.mark_cut_released().unwrap();
+            assert_eq!(ids, ["c1"]);
+            assert_eq!(marked.len(), 1);
+            assert_eq!(state.child("c1").unwrap().life, Life::Released);
+            assert_eq!(state.requests[&1].state, Req::Ended(RequestEnd::Limit));
+            assert!(state.agents.contains_key("c1"), "store node is retained");
+            assert!(state.cut_records(true).is_empty());
+            assert!(state.mark_cut_released().unwrap().1.is_empty());
+        }
+    }
+
+    #[test]
+    fn cut_marks_nested_children_parent_first_without_duplicates() {
+        let mut state = state_of(Life::Idle);
+        state.requests.clear();
+        place(
+            &mut state,
+            "c2",
+            Some("c1"),
+            3,
+            Some(child(ChildKind::Work, "nested", None)),
+        );
+        let (ids, marked) = state.mark_cut_released().unwrap();
+        assert_eq!(ids, ["c1"]);
+        assert_eq!(
+            marked
+                .iter()
+                .map(|(id, ..)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["c1", "c2"]
+        );
+    }
+
+    #[test]
+    fn roots_keep_requests_at_save_but_must_suspend_before_release() {
+        let mut state = state_of(Life::Idle);
+        state.agents.get_mut("c1").unwrap().parent = Some(OWNER.into());
+        state.requests.get_mut(&1).unwrap().sender = OWNER.into();
+        state.pending_owner.insert(20, "c1".into());
+        assert!(state.cut_blockers(false).iter().any(|b| b.contains("20")));
+        state.owner_requests.insert(20, 1);
+        assert!(state.cut_blockers(false).is_empty());
+        let records = state.cut_records(false);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1]["id"], 1);
+        assert_eq!(records[1]["position"], "unread");
+        assert_eq!(records[1]["reattach"], false);
+        assert!(state.mark_cut_released().is_err());
+        state.requests.get_mut(&1).unwrap().external = true;
+        assert_eq!(
+            state.cut_records(false).len(),
+            1,
+            "backend owns external descriptors"
+        );
+        state.requests.get_mut(&1).unwrap().state = Req::Ended(RequestEnd::Suspended);
+        assert!(state.mark_cut_released().is_ok());
     }
 
     /// A runner that read its child as live, and then lost the race to its
@@ -3451,6 +4130,8 @@ mod tests {
         let channel = (req != Req::Queued).then(|| "ask".to_string());
         Record {
             child: child.to_string(),
+            sender: "primary".to_string(),
+            external: false,
             channel,
             state: req,
             attempts: 0,
@@ -3733,6 +4414,35 @@ mod cut_fence_tests {
     use super::*;
     use crate::harness::{SessionBuilder, event::Received};
     use crate::python::testing::within;
+
+    #[tokio::test]
+    async fn suspended_before_close_is_reported_once_even_after_late_close_notice() {
+        let session = within(
+            SessionBuilder::new(Config::default(), None, None)
+                .no_primary()
+                .start_on_host(),
+        )
+        .await
+        .unwrap();
+        let children = session.children();
+        children.0.requested(
+            OWNER,
+            &json!({"child":"root", "request":777,
+            "channel":"work", "body":"1", "attempts":3}),
+        );
+        children
+            .0
+            .ended(&json!({"request":777, "outcome":"suspended"}));
+        assert_eq!(children.report().len(), 1);
+        assert_eq!(children.report()[0].outcome, RequestEnd::Suspended);
+        children.0.close(&ClosedBy::Owner);
+        children
+            .0
+            .ended(&json!({"request":777, "outcome":"closed"}));
+        assert_eq!(children.report().len(), 1);
+        assert_eq!(children.report()[0].outcome, RequestEnd::Suspended);
+        within(session.shutdown(crate::harness::DEFAULT_DRAIN)).await;
+    }
 
     #[tokio::test]
     async fn new_request_publication_is_strictly_after_the_cut_fence_sequence() {

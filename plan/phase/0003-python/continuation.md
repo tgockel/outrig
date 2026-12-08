@@ -158,7 +158,8 @@ built, the rule also compares the model within a style: rig sends a reply's reas
 reasoning only to the exact model that wrote it, and to any other as the model's own text, so a
 Chat Completions model is sent only its own `reasoning_content` and one Anthropic model none of
 another's thinking (`0003-58`'s `## Decisions`). The rule is the importer's and not the file's, so
-a change to it changes no format version. Nothing is invented, rewritten or promised portable: a signed block goes back only to the
+a change to it changes no format version. Nothing is invented, rewritten or promised portable: a
+signed block goes back only to the
 provider that signed it. `0003-58` makes the view's own `Wire::takes` provenance-aware, so that one
 rule serves both the import and every later call; `potential/cost-aware-commentary-preamble.md`
 records the per-wire rule as it stands today.
@@ -355,8 +356,9 @@ against the close today, and each has a hold the pause can use:
   round opens while paused: a child's runner opens none, as none opens once closed
   (`runner.rs:74-76`), and `Session::round` answers that the session is paused rather than driving
   one. The pause is established when every running round has ended or the operation's deadline
-  passes; a round still running at the deadline makes the cut refuse naming it, or degrade under the
-  options' policy. The session's state gains the pause -- `pausing` while rounds end and the drain
+  passes; a round still running at the deadline makes the cut refuse naming it. Explicit
+  degradation cannot snapshot a running conversation. The session's state gains the pause --
+  `pausing` while rounds end and the drain
   runs, `paused` while the cut is held, or one state; the names are the task's -- with a path back
   to `idle`, published as every state is (`crates/outrig/src/harness/event.rs:1022-1035`,
   `SessionState`; `lifecycle.rs:85-95`, `set`).
@@ -451,7 +453,8 @@ or kept as the policy says.
 
 ## Save and sleep outcomes (`0003-63`)
 
-A save and a sleep share the pause, the cut and the package and differ after staging (OR-SUS4). The
+A save and a sleep share the pause, capture and package. A sleep additionally applies terminal
+open-work dispositions at the cut, then holds the pause through publication (OR-SUS4). The
 outcomes are distinct, and each is reported separately from the cleanup that follows it:
 
 | outcome                    | means                                                              |
@@ -498,7 +501,8 @@ embedder calls.
 
 ## Resume (`0003-64`)
 
-A resume is a new session that takes a package on the builder -- `SessionBuilder::resume(package, reconciliation)`,
+A resume is a new session that takes a package on the builder -- `SessionBuilder::resume(package,
+reconciliation)`,
 the spelling the task's -- and starts as any session does (`crates/outrig/src/harness/builder.rs:
 377-457`, `start`), with four steps added in this order, each refusing or degrading as the
 manifest requires (OR-SUS6):
@@ -541,70 +545,74 @@ shows the notice as the first round's opening. The flag joins `RunNewArgs`
 
 ## Open work at the cut (`0003-65`)
 
-**Reversed here, in part.** `lifecycle.md`, "Closing a session", says closing cancels "child work
-and unanswered requests cancelled, and every waiter on them settled with a documented error", and
-the interpreter's `_close` settles them `SessionClosing`
-(`crates/outrig/src/python/outrig/_interpreter.py:6207-6238`). A sleep that ended in today's close
-would cancel every request the agent holds and tell the owner `SessionClosing`, which is the
-opposite of recording their positions. What is added: a **terminal request end for suspension**,
-recorded before the close settles anything, so the close finds each request already ended and
-settles nothing it should have recorded; the `terminated` end the close uses for an interpreter
-death (`crates/outrig/src/harness/event.rs:1238-1256`, `RequestEnd`; `children.rs:269-287`,
-`report`) is the precedent. And `lifecycle.md`, "The interpreter's death ends the session", says "A
-fresh interpreter inherits no pending handles and no proxies, only the notice". What is narrowed: a
-handle to a **durable external** request is reattached by its logical id through
-`external-channels.md`'s registry, because the backend holds the request and its identity outlives
-the session; every other handle is ended. No proxy is reattached, which OR-AG5 and OR-SUS6 reject
-as the design does. `0003-65` makes both changes and its `## Decisions` records the new end, its
-Python exception, the order against the close, what is reattached and what is ended, and the
-children fork it took.
+**Reversed here, in part.** The ordinary close still ends unanswered requests with
+`SessionClosing`. A sleep instead applies a terminal `RequestEnd::Suspended` before admission
+closes, so close finds the request ended and cannot overwrite it. The request's event and
+`ShutdownReport.requests` say `suspended`. Kernel handles, host-program handles and their
+`future` views raise `outrig.SessionSuspended`, an `AgentError`, not `SessionClosing`. A late
+`reply` or `fail` raises the same error and is recorded as a refused answer with end `suspended`.
+The Rust owner's root control handle reads that end too. The ordinary close rule has not changed
+for work that the cut did not end.
 
-**Dispositions.** Each item open at the cut gets one of these, recorded in the manifest:
+The rule that a fresh interpreter inherits no proxies or live handles still holds. What resumes
+is a **durable external request's identity**, through the external-channel registry, because the
+backend holds the request beyond the session. A new delivery or restored result is not the old
+Python future. No proxy is reattached, and no request or source is replayed.
 
-- **A request on an external channel, reply owed:** `suspended`. The backend is told by durable
-  id, the request stays the backend's, and it is reattached on resume.
-- **A request the agent made on an outbound channel, outstanding:** `suspended` at a sleep. The
-  backend is told under the durable id and the request stays its; the manifest records the id, the
-  channel and the backend's reference. On resume the registry is seeded with it, so the owner's
-  later `settle(request_id, reply)` is accepted and delivered as an arrival announced with the
-  channel and the request id, the reply under `runtime.continuation.restored[request_id]`; the
-  notice lists it as an outstanding obligation. At a save nothing ends: the request stays open and
-  its state is recorded.
-- **An external channel's unread deliveries:** positions recorded by `0003-53`'s descriptors -- ids,
-  never bodies, since the package holds no queue -- and the backend redelivers by id. The resumed
-  registry is seeded with the consumed and acknowledged watermarks and with each unread item id as
-  **awaiting redelivery** under its saved delivery id (`0003-64`): the first push of such an id is
-  queued under that delivery id, so the agent receives it, and only a later push of it, or a push of
-  an item consumed before the save, is a repeat that queues nothing. Until the redelivery arrives
-  the window holds nothing of it, `pending()` says so, and the notice names the ids awaiting
-  redelivery per channel.
-- **The primary's `user` channel, unread:** recorded with their bodies and redelivered, since the
-  host authored them; the task's fork.
-- **A local child, and the requests it holds:** the cut is refused unless the child is idle with
-  nothing open, naming the child and the ids; an idle one is released at a sleep and left running
-  at a save. Under the fork's alternative, a busy child's requests end `suspended` at a sleep and
-  stay open at a save.
-- **A hosted or MCP call still running:** recorded `uncertain`, with its receipt's fields.
-- **A child at its model-request limit** (`0003-50`, OR-A4-3): limit-reached is not open work; it
-  is released at a sleep as an idle child is, stays resident at a save, and the manifest records
-  its spent count and limit so the owner can set a fresh one at resume.
-- **An execution still running:** at a sleep, `unknown`, as the close records it; at a save, the
-  cut is refused or degraded, as "The pause and the cut" says.
+**Dispositions.** Each supported position is recorded in the manifest and named by a
+`continuation.disposition` execution diagnostic:
 
-Why local children's requests end rather than reattach: a message between co-hosted agents never
-reaches the host (`messages.md`, lead; `observability.md`, "Most of this is already on a wire"),
-so the host holds a bounded preview of a local request's body (`event.rs`, `AgentRequestSent`)
-and never the body, and nothing could re-send it. Their positions are recorded from the host's
-request registry -- the ids unread and taken per child (`children.rs:1012-1037`, `summary`;
-`:1041-1072`, `counts`) -- not from queue state, which the host cannot see. Root-only histories are
-the recommendation: a child's history travels as a record, and a child is not restored; the
-alternative, restoring the interacting session tree, is the task's fork, and the adversarial
-review's issue 1 says the choice "must be stated, not assumed". A request child whose request is
-ended `suspended` sees it as `0003-37`'s cancel is seen -- `reply` and `fail` raise -- with an
-exception of its own saying the session was suspended, and a host program's handle (`0003-35`)
-raises the same. An MCP call "possibly dispatched" (`0003-56`) and a hosted call `unknown` are
-recorded as uncertain and never cancelled optimistically or replayed; the notice carries them to
-the resumed agent.
+- **An external request, reply owed:** at sleep it ends `suspended` and the backend's `settled`
+  receives that end under its durable id. The manifest holds its id and channel; on resume the
+  backend redelivers by id and the new delivery answers under it. A save records the position
+  without ending it or telling the backend it was suspended.
+- **An outbound external request, outstanding:** at sleep the backend's `withdrawn` is told
+  `suspended` under the durable id. If it answers with a reply or failure already recorded,
+  that outcome wins instead; an accepted result not collected is preserved. Otherwise the old
+  handle ends `suspended`, and the manifest records its id, channel, reference and state. Resume
+  seeds the registry so a later owner `settle(request_id, reply)` is accepted without reposting
+  the request. The arrival names the channel and id, and the value is available under
+  `runtime.continuation.restored[request_id]`. A save leaves the request open.
+- **External unread deliveries:** ids and positions, never bodies. The backend redelivers by id.
+  The registry restores consumed and acknowledged watermarks and seeds unread items as awaiting
+  redelivery. The first push queues each under its saved delivery id; a later repeat does not.
+  Until redelivery, `pending()` does not count it and the notice names the obligation.
+- **The primary's unread `user` messages:** delivery ids and bodies, since the host authored them.
+  Resume queues them in order before the first round; `pending()` and `receive()` see them again.
+- **A local child:** busy children or children with unread/taken requests refuse the cut, naming
+  the child and request ids. An idle child holding nothing is released at sleep and left resident
+  at save. Its store travels as a record, never as a restored child. A local root request an
+  owner holds may end `suspended`, but its handle is not reattached.
+- **A limit-reached child:** eligible as an idle child when it holds nothing. Its requests already
+  ended `limit`; none is newly suspended. Its record carries spent count, limit and the ended
+  request so the owner can choose a fresh limit. No old warning round is resumed.
+- **Accepted results not collected:** values copied within the message bound and restored as
+  JSON under `runtime.continuation.restored[request_id]`, not as futures or application objects.
+  The notice names them.
+- **Uncertain calls:** unfinished hosted calls, including live objects in a host program, and
+  MCP calls reported possibly dispatched refuse a clean cut. Explicit degradation records them
+  `uncertain`, with receipt fields: binding or service, operation/member, bounded argument
+  previews, execution and invocation where available. Nothing cancels them as if cancellation
+  undid effects, and nothing replays them. The reset notice carries the uncertainty forward.
+- **Executions still running:** at sleep `unknown`, as at close; at save, still a refusal.
+
+**Unsupported positions still refuse.** Pending sends, reservations, withdrawals, resolutions and
+backend settlement notices must finish; degradation does not silently drop them. Open built-in
+owner questions (`__questions`) also refuse: their question/answer contracts cannot be resumed.
+They are not ordinary durable external requests that can be recreated from ids alone.
+
+**Root-only histories are deliberate.** The saved root's history resumes; other children's
+histories are records, not a reconstructed interacting tree. Messages between co-hosted agents
+never reach the host, which holds only bounded previews of local request bodies. Those previews
+cannot reconstruct requests. The manifest and notice state that limitation and name released
+children. A resumed root has no old local request, so old warning/cancel rounds do not run.
+
+**The cut is not a rollback boundary.** Suspension and child release happen before admission
+closes and before storage has confirmed staging/publication. These effects remain if staging or
+publication fails, if a backend acknowledgement is lost, or if the operation is cancelled.
+`continue_sleep()` only releases the pause: it revives neither handles nor children. A partially
+applied cut must be reconciled from its outcome and events even without an acknowledged
+checkpoint. This is distinct from publication uncertainty and from proof that resources stopped.
 
 ## Where the queued 0003 tasks interact
 
@@ -716,7 +724,7 @@ embedder. The manifest records uncertainty; the owner's records resolve it.
 the same paragraph, recommends capturing the interacting session tree. Root-only is the choice here
 because the host never holds a local request's body ("Open work at the cut"), stated as `0003-65`'s
 fork 1, which the adversarial review calls defensible when stated. Children are refused unless idle
-with nothing open, or ended; their histories travel as records.
+with nothing open; eligible children are released at sleep and their histories travel as records.
 
 **Rejected: prescribing copy-on-write for the staged cut.** OR-SUS4 asks for an immutable staged
 package and no more. A copy into a staging area is immutable by construction; a filesystem
@@ -738,7 +746,6 @@ resume one.
 - Whether the resume notice is the first round's opening alone, or also a one-line pointer in the
   preamble that the session was resumed (`0003-64`).
 - What a resume does with a designated file whose path exists with other content (`0003-64`).
-- Initial child support beyond root-only histories (`0003-65`).
 - Whether `turn.committed` carries the canonical form in place of rig's (`0003-58`).
 
 ## Unverified

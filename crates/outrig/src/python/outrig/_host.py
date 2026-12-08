@@ -611,10 +611,10 @@ class ServiceCall:
 
 @dataclasses.dataclass(frozen=True)
 class RequestOutcome:
-    """A request made of a child agent that was open when a session's admission closed: its
-    `request` id, the `child` it was made of, the `channel` it was sent on -- `None` for a
-    submission -- and its `outcome`: `"closed"`, or whatever ended it first, or `"terminated"`
-    when the interpreter died before anything did."""
+    """A request open at close or ended at a sleep cut: its `request` id, the `child` it was made
+    of, the `channel` it was sent on -- `None` for a submission -- and its `outcome`: `"closed"`,
+    `"suspended"` at a sleep cut, whatever ended it first, or `"terminated"` when the interpreter
+    died before anything did."""
 
     request: int
     child: str
@@ -1740,6 +1740,7 @@ _ERRORS = {
     "limit": _agents.AgentLimitReached,
     "released": _agents.AgentReleased,
     "closed": _agents.SessionClosing,
+    "suspended": _agents.SessionSuspended,
     "terminated": _agents.SessionClosing,
     "budget": _agents.BudgetExhausted,
     "failed": _agents.AgentRequestFailed,
@@ -1750,6 +1751,7 @@ _ERRORS = {
 _REASONS = {
     _agents.AgentLimitReached: "limit",
     _agents.SessionClosing: "closed",
+    _agents.SessionSuspended: "suspended",
     _agents.AgentReleased: "released",
 }
 

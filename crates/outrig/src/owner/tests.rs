@@ -3917,7 +3917,15 @@ async fn a_live_call_at_the_cut_is_named_without_cancelling_or_replaying_it() {
                 open('woke', 'w').close()
                 return 'finished once'
         class Storage:
-            def stage(self, identity, package): pass
+            def stage(self, identity, package):
+                receipts = [r for r in package.manifest['uncertainty']
+                            if r.get('binding') == 'slow' and r.get('live')]
+                assert len(receipts) == 1, receipts
+                receipt = receipts[0]
+                assert receipt['disposition'] == 'uncertain', receipt
+                assert receipt['execid'] is not None, receipt
+                assert 'arguments' in receipt and 'invocation' in receipt, receipt
+                assert 'nap' in (receipt.get('member') or receipt.get('target') or ''), receipt
             def read(self, identity): return None
         async def main():
             async with outrig.Session(storage=Storage()) as session:

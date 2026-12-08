@@ -297,9 +297,10 @@ three times for one call before the rejection ends it.
     `<pid> <command> <state>`, and how the process ended when it ended before the stop, as its
     `binding.exited` says, or `null`. A group not proven empty makes `stopped` `not_proven`. A
     host program's live objects are served by the program, not this process, and are not in it.
-  - `requests`: each request made of a child agent that was open at the close, as `{request,
-    child, channel, outcome}`: `channel` is `null` for a submission, and `outcome` is how it
-    ended -- `closed` by the close, or `terminated` when the interpreter died first.
+  - `requests`: each request open at close or ended at a sleep cut, as `{request, child, channel,
+    outcome}`: `channel` is `null` for a submission, and `outcome` is how it ended -- `suspended`
+    at the cut, `closed` by the close, whatever ended it first, or `terminated` when the interpreter
+    died first.
   - `channels`: each external channel the session declared, as `{channel, holder, unread, sends,
     unacknowledged, requests, uncertain}`: the agent holding it at the close, or `null`; the items
     left unread in its window, by the owner's item id, none of them consumed by the close; each send
@@ -456,12 +457,18 @@ three times for one call before the rejection ends it.
   explicitly report an empty selection. `refreshed` distinguishes model preparation from explicit
   save reuse. This is not proof of capture. The preparation rounds have their normal round/turn
   events; a round that outlives the owner's wait still records this result when it ends.
+- `continuation.disposition` -- one item at the cut: `kind`, the kind of work or state; `id`, its
+  logical identity as a string; and `disposition`, what was preserved, ended, or recorded uncertain.
+  It carries no request body or result value. A sleep records these dispositions and terminal
+  `suspended` request ends before `session.state` becomes `closing`. This diagnostic is not proof
+  of staging or publication: suspension and child release are irreversible even if either fails.
 - `continuation.cut.staged` -- an immutable package was staged: `identity`, designated `paths`,
   copied datum identities in `data`, and the unproven `writers` explicitly accepted by the owner.
   This is not publication or an acknowledgement of durable storage. Execution diagnostic.
 - `continuation.cut.refused` -- no cut staging was confirmed: `blockers` names running rounds,
   executions, calls, open work, uncontrolled writers, cancellation, close, or storage failure.
-  Completed preparation effects are not rolled back. This is not emitted after confirmed
+  Completed preparation, suspension, and child-release effects are not rolled back. This is not
+  emitted after confirmed
   staging: a later release failure keeps the staged identity and `staged: true` in the returned
   failed/cancelled outcome. Execution diagnostic.
 - `continuation.cut.degraded` -- the owner explicitly accepted unproven `writers` in a staged
@@ -742,13 +749,16 @@ between a child's failed rounds is in that read and has no event of its own.
   `RequestCancelled` carries.
 - `agent.request.ended` -- how it ended: `request`; `outcome`, which is `accepted`, `rejected`,
   `failed`, `cancelled`, `released`, `budget`, `limit` -- the child's model-request limit was
-  reached first -- `closed`, or `terminated`; `attempts`, the answers
+  reached first -- `closed`, `suspended` at a sleep cut, or `terminated`; `attempts`, the answers
   it took; `rounds`, the child's rounds it was open during; and `cause`, `null`, or, for a
   submission the engine cancelled after a round of the child failed on a model call once its code
   had run, the text of that failure: the sender's `RequestCancelled` carries it as its
-  `__cause__`, an `AgentRequestFailed`.
+  `__cause__`, an `AgentRequestFailed`. A `suspended` end precedes admission closing and remains
+  `suspended` in `ShutdownReport.requests`; close does not replace it with `closed`. Kernel and
+  host-program handles raise `outrig.SessionSuspended`, an `AgentError`, not `SessionClosing`.
 - `agent.request.refused` -- an answer to a request that had already ended, refused: `request`,
-  and `ended`, how it had ended.
+  and `ended`, how it had ended. This includes a late `reply` or `fail` after suspension: the
+  event names `suspended`, and the delivery raises `outrig.SessionSuspended`.
 - `agent.call.started` -- a call of a function declared with `@outrig.agent` launched the
   subject, a child, to do its work: `request`, the id of the submission the call gives it, which
   is the id the call's handle carries; `parent`, the subject of the agent whose code called;
@@ -912,7 +922,8 @@ Question text is untrusted data, not executable markup.
   the owner's, or what its backend had recorded when asked to withdraw it -- `failed` for a
   failure, a reply that did not fit the channel's type, naming each problem, or a send not
   accepted or refused; `cancelled` by the owner, by its withdrawal, or by the channel's close;
-  `released` with its holder; or `closed` by the session's close.
+  `released` with its holder; `closed` by the session's close; or `suspended` at a sleep cut,
+  before close. The suspension preserves the backend's durable request, not the old handle.
 - `channel.request.refused` -- the session's owner settled an outbound request that had already
   ended: `channel`, `request`, and `ended`, how it had ended. Nothing changed, and the owner's
   settle was answered so.

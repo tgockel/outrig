@@ -436,6 +436,14 @@ impl Session {
         manifest: serde_json::Value,
         history: Option<Conversation>,
     ) -> Result<(), SessionError> {
+        let saved = &manifest["saved"]["obligations"];
+        let high = ["user_messages", "accepted_results"]
+            .iter()
+            .flat_map(|key| saved[*key].as_array().into_iter().flatten())
+            .filter_map(|item| item["id"].as_u64())
+            .max()
+            .unwrap_or(0);
+        self.interpreter.reserve_ids_through(high);
         self.interpreter
             .restore_continuation(restored, manifest)
             .await
@@ -1553,9 +1561,17 @@ impl Session {
     /// or an execution of its holds its interpreter. Another agent may run.
     /// Each turn is read as the agent's store holds it, under the lock it
     /// commits under, never from `runtime.history`, which holds less, nor from
-    /// events. [`SessionError::NoAgent`] for an id the session does not hold,
-    /// or released.
+    /// events. Released agents remain exportable as historical records once their kernels
+    /// have ended. [`SessionError::NoAgent`] names an id the session never held.
     pub fn export_history(&self, agent: &str) -> Result<Conversation, SessionError> {
+        self.export_history_at_cut(agent, false)
+    }
+
+    pub(crate) fn export_history_at_cut(
+        &self,
+        agent: &str,
+        held_sleep: bool,
+    ) -> Result<Conversation, SessionError> {
         // A consultation can outlive its owner's wait without occupying the Python slot.
         // Keep its conversation gate until the export finishes, not just until the busy check.
         let _primary_guard = if agent == PRIMARY {
@@ -1577,13 +1593,12 @@ impl Session {
             history,
             slot,
             record,
-        } = self
-            .children
-            .exportable(agent)
-            .map_err(|refused| match refused {
+        } = self.children.exportable_at_cut(agent, held_sleep).map_err(
+            |refused| match refused {
                 NotExportable::NoAgent(why) => SessionError::NoAgent(why),
                 NotExportable::Busy(why) => SessionError::Busy(why),
-            })?;
+            },
+        )?;
         let sequence = self.interpreter.events().tally().last;
         let mut conversation = history.export(&self.id);
         let attempts = slot.attempts();
@@ -2075,7 +2090,31 @@ impl Session {
             })
             .collect();
         let closed_by = gate.closed().unwrap_or(ClosedBy::Owner);
-        let requests = children.report();
+        let mut requests = children.report();
+        // Suspension precedes close, including outbound requests that have no local child
+        // registry entry. Keep the top-level terminal summary alongside channel acknowledgements.
+        for channel in &channel_close {
+            for request in &channel.requests {
+                if request.end == crate::harness::event::RequestEnd::Suspended
+                    && !requests.iter().any(|row| row.request == request.request)
+                {
+                    requests.push(crate::harness::RequestOutcome {
+                        request: request.request,
+                        child: if request.direction == crate::harness::Direction::Outbound {
+                            "backend".into()
+                        } else {
+                            channel
+                                .holder
+                                .clone()
+                                .unwrap_or_else(|| "unattached".into())
+                        },
+                        channel: Some(channel.channel.clone()),
+                        outcome: request.end,
+                    });
+                }
+            }
+        }
+        requests.sort_by_key(|row| row.request.get());
         let committed_state = committed.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut verification_unproven = false;
         let changed = if let Some(state) = committed_state.as_ref() {

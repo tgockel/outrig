@@ -964,3 +964,57 @@ async fn unsupported_python_fails_start_before_the_script_runs() {
         "{error}"
     );
 }
+
+/// A suspension is distinct from close on every host handle view, and a later close cannot
+/// replace its terminal end. Drive the protocol mapping without a model or a live session.
+#[tokio::test]
+async fn suspended_request_raises_session_suspended_on_host_handle_views() {
+    let case = Case::new();
+    case.write(
+        "suspension.py",
+        r#"
+        import asyncio
+        from types import SimpleNamespace
+        import outrig
+        from outrig import _agents, _host
+
+        async def test():
+            assert outrig.SessionSuspended is _agents.SessionSuspended
+            assert "SessionSuspended" in outrig.__all__
+            assert "SessionSuspended" in _agents.__all__
+            assert issubclass(outrig.SessionSuspended, outrig.AgentError)
+            assert not issubclass(outrig.SessionSuspended, outrig.SessionClosing)
+            assert _host._ERRORS["suspended"] is outrig.SessionSuspended
+            assert _host._REASONS[outrig.SessionSuspended] == "suspended"
+            root = SimpleNamespace(loop=asyncio.get_running_loop(), open={}, life="idle")
+            request = _host._Request(root, None, "asks", {})
+            handle = _agents.Handle(request)
+            future = handle.future
+            request.told_ended({"outcome": "suspended", "error": "sleep cut"})
+            assert handle.done()
+            assert handle.status.reason == "suspended"
+            for value in (future, handle, handle):
+                try:
+                    await value
+                except outrig.SessionSuspended as error:
+                    assert str(error) == "sleep cut"
+                else:
+                    raise AssertionError("suspension did not raise")
+            try:
+                handle.result()
+            except outrig.SessionSuspended:
+                pass
+            else:
+                raise AssertionError("result did not raise")
+            assert not request.end("closed", outrig.SessionClosing("close"))
+            assert handle.status.reason == "suspended"
+            assert request.ask not in _host._asks
+            assert not root.open
+        asyncio.run(test())
+        print("suspended")
+        "#,
+    );
+    let ran = case.run("suspension.py", &[]).await;
+    assert_eq!(ran.status.code(), Some(0), "{}", ran.stderr);
+    assert_eq!(ran.stdout.trim(), "suspended");
+}

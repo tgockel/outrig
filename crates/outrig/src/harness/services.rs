@@ -18,7 +18,7 @@
 //! hosted request is (`service.call.*`), and the report lists each whose
 //! outcome came after the close.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -485,6 +485,8 @@ struct State {
     after_close: Vec<ServiceCall>,
     /// Each MCP call that ended may have dispatched, in the order they ended.
     uncertain: Vec<McpUncertainCall>,
+    /// Receipt data for uncertainty that outlives the call; not dependent on event retention.
+    uncertain_receipts: BTreeMap<ServiceCallId, Value>,
 }
 
 struct Served {
@@ -519,6 +521,10 @@ struct Flight {
     method: String,
     /// What kind of service it calls, when the session serves it.
     kind: Option<ServiceKind>,
+    execution: Option<ExecId>,
+    invocation: Option<InvocationId>,
+    /// Bounded JSON text, present only when the owner's body-recording policy allows it.
+    arguments: Option<String>,
     /// Past every check and any hold: on its way to its service, or there.
     dispatched: bool,
 }
@@ -538,6 +544,17 @@ pub(crate) enum Hold {
 }
 
 impl Flight {
+    fn cut_receipt(&self, call: ServiceCallId) -> Value {
+        json!({
+            "kind": "service_call", "id": call, "disposition": "uncertain",
+            "agent": self.agent, "service": self.service, "service_kind": self.kind,
+            "operation": "call", "member": self.method,
+            "arguments": self.arguments,
+            "execid": self.execution, "invocation": self.invocation,
+            "dispatched": self.dispatched,
+        })
+    }
+
     /// Whether it calls one of `services`.
     fn of(&self, services: &[String]) -> bool {
         services.contains(&self.service)
@@ -909,6 +926,20 @@ impl Services {
         calls
     }
 
+    /// Current call receipts and MCP receipts whose outcome remained possibly dispatched.
+    /// Snapshotting has no cancellation, dispatch, or replay side effects.
+    pub(crate) fn cut_uncertainty(&self) -> Vec<Value> {
+        let state = self.0.state.borrow();
+        let mut calls = state.uncertain_receipts.clone();
+        calls.extend(
+            state
+                .flights
+                .iter()
+                .map(|(id, flight)| (*id, flight.cut_receipt(*id))),
+        );
+        calls.into_values().collect()
+    }
+
     /// The calls of `services` dispatched and not yet ended, in id order.
     pub(crate) fn dispatched(&self, services: &[String]) -> Vec<ServiceCallId> {
         let mut calls = self.calls_where(|flight| flight.dispatched && flight.of(services));
@@ -980,6 +1011,9 @@ impl Services {
                 if flight.kind == Some(ServiceKind::Mcp) && flight.dispatched {
                     let uncertain = flight.uncertain(call, None, Some(ServiceReason::Closed));
                     s.uncertain.push(uncertain);
+                    let mut receipt = flight.cut_receipt(call);
+                    receipt["dispatch_state"] = json!(McpDispatchState::MayHaveDispatched);
+                    s.uncertain_receipts.insert(call, receipt);
                 }
                 let row = flight.row(
                     call,
@@ -1156,6 +1190,9 @@ impl Table {
                     service: request.service.clone(),
                     method: request.method.clone(),
                     kind,
+                    execution: request.execution,
+                    invocation: request.invocation,
+                    arguments: self.policy.record_bodies.then(|| cut(&arguments)),
                     dispatched: false,
                 },
             );
@@ -1531,6 +1568,9 @@ impl Table {
                 return true;
             };
             if state == Some(McpDispatchState::MayHaveDispatched) {
+                let mut receipt = flight.cut_receipt(call);
+                receipt["dispatch_state"] = json!(state);
+                s.uncertain_receipts.insert(call, receipt);
                 s.uncertain
                     .push(flight.uncertain(call, end.failure, end.reason));
             }
@@ -1837,6 +1877,113 @@ fn cut(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cut_services(record_bodies: bool) -> Services {
+        Services(Arc::new(Table {
+            events: Events::default(),
+            lifecycle: Lifecycle::starting(Events::default()),
+            policy: ServicePolicy {
+                record_bodies,
+                ..ServicePolicy::default()
+            },
+            to_interpreter: Arc::new(|_| {}),
+            ids: AtomicU64::new(0),
+            state: watch::Sender::new(State::default()),
+        }))
+    }
+
+    fn cut_call(services: &Services, arguments: &str) -> Request {
+        let line = json!({"agent":"primary", "id":91, "service":"fs", "method":"write",
+            "exec":7, "invocation":8, "arguments":arguments});
+        let request = Request::read(&line);
+        services.0.accept(line);
+        services.0.with(|s| {
+            let flight = s.flights.get_mut(&ServiceCallId::new(1)).unwrap();
+            flight.kind = Some(ServiceKind::Mcp);
+            flight.dispatched = true;
+        });
+        request
+    }
+
+    #[tokio::test]
+    async fn cut_receipts_keep_possibly_dispatched_results_after_the_call_ends() {
+        let services = cut_services(true);
+        let request = cut_call(&services, r#"{"path":"state"}"#);
+        let before = services.cut_uncertainty();
+        assert_eq!(before, services.cut_uncertainty());
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0]["id"], 1);
+        assert_eq!(before[0]["service"], "fs");
+        assert_eq!(before[0]["member"], "write");
+        assert_eq!(before[0]["execid"], 7);
+        assert_eq!(before[0]["invocation"], 8);
+        assert_eq!(before[0]["arguments"], r#"{"path":"state"}"#);
+        services.0.end(
+            ServiceCallId::new(1),
+            "primary",
+            91,
+            &request,
+            ServiceKind::Mcp,
+            Instant::now(),
+            End {
+                state: Some(McpDispatchState::MayHaveDispatched),
+                ..End::new(ServiceOutcome::Unknown, "lost answer".into())
+            },
+        );
+        assert!(services.in_flight().is_empty());
+        let after = services.cut_uncertainty();
+        assert_eq!(after.len(), 1);
+        for (key, value) in before[0].as_object().unwrap() {
+            assert_eq!(&after[0][key], value);
+        }
+        assert_eq!(after[0]["dispatch_state"], "may_have_dispatched");
+        assert_eq!(after, services.cut_uncertainty());
+        assert_eq!(services.uncertain().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cut_receipts_follow_body_policy_and_forget_known_outcomes() {
+        for record_bodies in [false, true] {
+            for dispatch in [
+                McpDispatchState::NotDispatched,
+                McpDispatchState::ResponseReceived,
+            ] {
+                let services = cut_services(record_bodies);
+                let text = "é".repeat(PREVIEW_MAX + 50);
+                let request = cut_call(&services, &text);
+                let receipts = services.cut_uncertainty();
+                assert_eq!(
+                    receipts[0]["arguments"],
+                    json!(record_bodies.then(|| cut(&text)))
+                );
+                services.0.end(
+                    ServiceCallId::new(1),
+                    "primary",
+                    91,
+                    &request,
+                    ServiceKind::Mcp,
+                    Instant::now(),
+                    End {
+                        state: Some(dispatch),
+                        ..End::new(ServiceOutcome::Raised, "known".into())
+                    },
+                );
+                assert!(services.cut_uncertainty().is_empty());
+                assert!(services.uncertain().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cut_receipts_survive_unknown_service_shutdown() {
+        let services = cut_services(false);
+        cut_call(&services, "secret");
+        services.report();
+        let receipts = services.cut_uncertainty();
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0]["arguments"].is_null());
+        assert_eq!(receipts[0]["dispatch_state"], "may_have_dispatched");
+    }
 
     /// How every outcome a call can end with reaches agent code: the fields of the
     /// `outrig.ServiceError` it raises, or its result for a call that returned. A refusal's

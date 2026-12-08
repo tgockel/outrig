@@ -224,3 +224,144 @@ Each is a mock-driven test unless it says otherwise.
 - `crates/outrig/src/agent/children.rs`; `crates/outrig/src/harness/event.rs`, `report.rs`;
   `crates/outrig/src/python/outrig/_interpreter.py`, `host.rs`;
   `crates/outrig/src/agent/channel.rs`.
+
+## Decisions
+
+- Failure-path clarification (owner confirmed): suspension and child release are irreversible
+  cut effects. If staging or publication fails, continuing reopens admission but does not revive
+  old handles or children. Report these effects explicitly; never claim rollback.
+- Use the five recommended forks: restore only root histories as live agents; preserve unread
+  user messages with their bodies and uncollected accepted results; expose `SessionSuspended`
+  as an `AgentError`; notify backends under durable request ids.
+
+- `RequestEnd::Suspended`, `RootError::Suspended`, and Python `SessionSuspended` distinguish
+  suspension from `SessionClosing`. The cut settles requests and releases eligible local children
+  before admission closes; shutdown retains those terminal outcomes rather than relabeling them.
+  This adds an exception to lifecycle.md's close rule that all unanswered requests are cancelled.
+- Resume narrows, rather than reverses, the no-handle-reattachment rule: only durable external
+  identities seed new request holders. No proxy or local child handle is revived. Local root
+  control requests end suspended; their bodies and handles are not replayed. A child's history
+  is a record, not a restored runtime. Idle and limit-reached children release without a warning
+  round; limit counters and ended limit request ids travel in their disposition records.
+- External request suspension is a bounded, cancellation-safe backend operation. A backend's
+  previously recorded reply/failure wins over suspension; otherwise the old handle ends suspended.
+  Suspension receipts survive a failed cut and a later retry, without repeating withdrawals.
+  Saved inbound taken requests now await backend redelivery under the same delivery id rather
+  than being reconstructed as bodyless local handles or suppressed as consumed tombstones.
+  Already settled identities stay suppressed. New external and user-channel admissions are
+  refused while the cut pauses the session, so they
+  can be retried instead of racing the snapshot. Unresolved built-in questions remain an explicit
+  cut refusal because their original contracts are not portable in this format.
+- Portable inbox/result snapshots run on the interpreter reader thread while kernel loops hold;
+  they refuse rather than truncate an oversized or unsupported aggregate. User-message ids,
+  order, bodies and directive metadata survive. Merely checking a handle's readiness does not
+  collect its value; awaiting/result retrieval does. Dropping a handle does not discard its cached
+  serialized result; only observation removes the obligation. No source is replayed on resume.
+- Uncertain hosted/live-object and MCP receipts retain bounded arguments, execution/invocation
+  attribution, and current-session provenance. Clean policy refuses these; degraded policy
+  records them without attempting to cancel away a remote effect.
+
+- Snapshot result values are cached as immutable, bounded JSON at acceptance, not encoded by
+  invoking application dataclass behavior on the reader thread. Result observations remove the
+  cached obligation; discarded Python handles do not. A package selects its live root explicitly
+  when older released roots also travel as historical records.
+- Active model rounds still must reach the pause boundary within the operation deadline. The
+  degraded sleep disposition for a running execution applies once no model round owns the store;
+  it does not fabricate a complete history for a model round that cannot be drained. Local busy
+  children remain a refusal. Child teardown and backend suspension continue to bounded completion
+  if a cut waiter is cancelled; their actual effects remain queryable rather than rolled back.
+- Simplification review used independent code review (no `/simplify` skill is installed here).
+  It caught and corrected pre-hold result cloning, cancellation-unsafe child teardown, missing
+  request error distinctions, and encoding application values on the protocol reader thread.
+
+### Post-review corrections
+
+- A request await uses a plain transfer future and observes only after its coroutine receives
+  the value or terminal failure. CPython's task wakeup may read a future before injecting a
+  racing cancellation; that internal read must not discard recovery data. Explicit `result()`
+  reads still observe, while cancellation and readiness/exception inspection do not.
+- A backend withdrawal reply cannot populate recovery results after any other terminal has
+  won, even if both outcomes have the same end variant. Terminal receipt and every kernel
+  control acknowledgement path reconcile cached results with the winner.
+- Backend withdrawal acknowledgement is retained independently of the kernel's terminal and
+  control acknowledgement. Failed or timed-out withdrawals remain unconfirmed before the kernel
+  is told to suspend; a lost acknowledgement or late terminal cannot turn them into confirmation.
+- Local request origins are recorded separately from destinations. Only actual owner-originated
+  root requests receive the local root exception. Open local requests/questions are scanned
+  independently of child-node presence, including a question waiting on the primary. Durable
+  external root requests keep their separate backend-owned disposition.
+- Kernel termination is not a history-quiescence boundary. Released and wedged agents with an
+  open round remain unexportable until the Rust runner's final commit/drop cleanup finishes.
+- The renderer's catalog-equality sweep includes `continuation.disposition`, with hostile strings
+  in its kind, id, and disposition fields and explicit escaping assertions.
+
+## Acceptance coverage
+
+- External inbound and outbound registry behavior: `harness::channels::cut_tests`, including
+  backend reply/failure winners, durable ids, terminal reports, late settlements, pause admission,
+  failed withdrawals, and dropped cut waiters. Full coordinator round trips are covered alongside
+  `cut_external_inbound_save_sleep_and_same_id_redelivery`,
+  `cut_external_outbound_outstanding_resumes_by_identity`, and the recorded-reply/failure
+  `cut_external_outbound_*_restores_without_resending` tests.
+- Save leaves external requests open: `save_records_an_external_request_without_disposing_it`.
+- Local child refusal: `save_refuses_and_names_a_running_child_and_its_taken_request` and the
+  child registry's queued/unread/taken-position tests. Idle release and record-only histories:
+  `idle_child_and_uncollected_reply_have_save_sleep_and_resume_dispositions`.
+- Suspension exceptions: `cut_snapshot_protocol` (Python protocol cases),
+  `suspended_request_raises_session_suspended_on_host_handle_views`, and
+  `a_root_request_is_suspended_before_sleep_close_and_not_warned_after_resume` (Rust control handle, report, event order,
+  and a fresh request after resume with no inherited warning/cancellation).
+- Limit-reached child: `a_limit_reached_child_is_resident_at_save_and_released_before_sleep_close`
+  records counters and ended request ids, preserves history, and asserts no extra warning, cancellation or suspension.
+- Unread user inbox: `sleep_preserves_unread_user_delivery_ids_bodies_and_order`; protocol cases
+  also preserve directive metadata and timestamps. Invalid saved inboxes are refused before start.
+- Accepted results: the idle-child round trip and `cut_snapshot_protocol` cover observation,
+  repeated cuts, dropped handles, typed values, aggregate bounds, and no live-object retention.
+- Uncertain effects: `cut_receipts` tests cover hosted/live and MCP receipt attribution;
+  `save_names_a_forwarded_hosted_call_that_did_not_drain` and
+  `degraded_call_uncertainty_survives_a_fresh_save_without_model_rounds` exercise policy and carry.
+  `may_have_dispatched_is_never_replayed` also verifies clean refusal and degraded receipt capture
+  after the fixture MCP call has already ended uncertain. The host-program live-object fixture is
+  covered by `a_live_call_at_the_cut_is_named_without_cancelling_or_replaying_it`.
+- Running executions: `running_execution_refuses_save_but_degraded_sleep_records_unknown`.
+- Cancelled local release: `cancelling_a_cut_release_waiter_still_ends_every_marked_kernel`;
+  `cut_effects_do_not_report_planned_unpolled_or_refused_releases` checks factual effect reporting.
+
+## Verification
+
+- Workspace tests passed, including 2,817 library tests, 889 CLI unit tests, integration tests
+  and doc tests (11 existing library tests remain ignored). The final command was:
+  `setpriv --ambient-caps=-dac_read_search --inh-caps=-dac_read_search cargo test --workspace -- --test-threads=4`.
+  The container grants this capability even to its non-root user; without removing it from the
+  test subprocess, the unchanged CLI write/search-only-directory test cannot establish that read
+  access is denied. No test was skipped to accommodate this environment. Four test threads also
+  avoid overloading timing-sensitive owner-startup fixtures during concurrent compiler work.
+- The 81-test cut-focused run and the accepted-result ID-bound regression passed.
+- `cargo clippy --all-targets -- -D warnings` and `cargo fmt -- --check` passed.
+- `scripts/audit-doc-style.py`, `scripts/python-api-reference.py`, and the pinned
+  `scripts/check-public-api.py` check passed. Public API snapshots were regenerated with the
+  repository's pinned nightly/tool version.
+- The existing conservative refusal for an unobserved, settled external result after resume is
+  unchanged; `plan/next/restored-external-result-capture.md` records expanding that supported cut.
+
+- The owner approved the result and staging, including the documented conservative
+  restored-external-result guard and its follow-up entry.
+
+## Review verification
+
+- The cancelled-wakeup regression failed before the correction for both `await handle` and
+  `await handle.future`. All 19 Python cut-protocol tests now pass, including successful/error
+  reads and cancellation immediately after completion but before wakeup.
+- Gated channel regressions cover close-winning terminals with retained/dropped handles, late
+  replies/failures of conflicting and identical end variants, and failed/timed-out withdrawals
+  whose terminal arrives before a lost kernel acknowledgement. All 48 channel tests pass.
+- `cuts_refuse_an_idle_childs_open_question_to_the_primary` exercises both save and sleep.
+  `released_root_export_waits_for_the_runner_to_commit_its_final_history` holds the runner after
+  kernel termination, checks public export remains busy, and verifies the final turn is retained.
+- The capability-adjusted workspace command above passes with 2,823 library tests, 889 CLI tests,
+  integration tests and doc tests; the 11 existing ignored library tests are unchanged.
+- Clippy with warnings denied, formatting, doc-style and Python-reference audits, and the pinned
+  public-API check pass. No public API changed in these corrections.
+- `uv run --script scripts/render-session-test.py` passes all 116 tests, including the unchanged
+  catalog-equality assertion and the new per-field disposition escaping test.
+- The review's two explicitly pre-existing e2e issues were not changed.

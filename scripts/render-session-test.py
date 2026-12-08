@@ -1042,6 +1042,12 @@ def every_event() -> list[tuple[str, dict, str | None]]:
         ("history.exported", {"turns": 3, "sequence": 40}, "agent/c2"),
         ("continuation.assessed", {"sequence": 40, "consulted": True, "hook": False}, None),
         (
+            "continuation.disposition",
+            {"kind": payload("DISPOSITION_KIND"), "id": payload("DISPOSITION_ID"),
+             "disposition": payload("DISPOSITION_VALUE")},
+            "agent/c2",
+        ),
+        (
             "continuation.designated",
             {
                 "operation": "save",
@@ -2087,6 +2093,15 @@ class RenderSession(unittest.TestCase):
         for field in ("restored", "omitted", "kept", "lost", "changed", "alias_fallback", "notice"):
             with self.subTest(field=field):
                 marker = f"RESUME_{field.upper()}"
+                self.assert_escaped(page, marker)
+                self.assertNotIn(payload(marker), page)
+
+    def test_disposition_event_escapes_each_field(self) -> None:
+        page = self.page(every_event())
+        self.assertIn("continuation.disposition", page)
+        for field in ("KIND", "ID", "VALUE"):
+            with self.subTest(field=field):
+                marker = f"DISPOSITION_{field}"
                 self.assert_escaped(page, marker)
                 self.assertNotIn(payload(marker), page)
 

@@ -198,6 +198,7 @@ impl Lifecycle {
     }
 
     pub(crate) fn pause(self: &Arc<Self>) -> Result<PauseGuard, String> {
+        let _admission = self.cut_admission();
         let mut state = self.state();
         if !matches!(self.admission(), Admission::Open) {
             return Err("the session is closing".into());

@@ -37,8 +37,8 @@ pub struct ShutdownReport {
     /// How the process holding the session's bindings stopped, or `None` when the session had
     /// none.
     pub bindings: Option<BindingStop>,
-    /// Each request an agent had made of a child and not seen answered when
-    /// admission closed, and how it ended.
+    /// Requests open at admission close, plus requests suspended at a preceding sleep cut.
+    /// External suspension outcomes are included alongside their channel-specific acknowledgements.
     pub requests: Vec<RequestOutcome>,
     /// Each agent with lists, including released agents: final revisions and declared status counts.
     pub plans: Vec<super::AgentPlanSummary>,
@@ -326,7 +326,8 @@ pub struct UncertainAtClose {
 pub struct RequestOutcome {
     /// The request, as its `agent.request.sent` numbered it.
     pub request: AgentRequestId,
-    /// The child it was made of, as the interpreter's protocol names it.
+    /// The child it was made of, as the interpreter's protocol names it. For a suspended
+    /// external outbound request, `backend`; for an unclaimed inbound request, `unattached`.
     pub child: String,
     /// The channel it was sent on, or `None` for a submission.
     pub channel: Option<String>,

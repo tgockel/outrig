@@ -4733,3 +4733,194 @@ async fn save_refuses_and_names_a_running_child_and_its_taken_request() {
     );
     tree.end().await;
 }
+
+#[tokio::test]
+async fn idle_child_and_uncollected_reply_have_save_sleep_and_resume_dispositions() {
+    use crate::harness::{CutStatus, Reconciliation, SaveOptions, SleepPreparation, Storage};
+    use crate::python::testing::within;
+    let storage = Arc::new(crate::harness::cut::MemoryStorage::default());
+    let mut tree = tree_built("OUTRIG_TEST_CUT_ACCEPTED_CHILD", "", vec![
+        ("ROLE answer", serving("await runtime.complete('durable answer')")),
+        ("", primary_runs("child = await runtime.spawn('answer', prompt='ROLE answer')\nheld = child.submit({}, result=str)\nwhile not held.done():\n    await asyncio.sleep(0.01)\nprint('accepted without collecting')")),
+    ], None, |builder| builder.storage(storage.clone())).await;
+    round(&mut tree.session, "start").await;
+    let options = SaveOptions {
+        preparation: None,
+        ..Default::default()
+    };
+    let saved = within(tree.session.save(options.clone())).await;
+    assert_eq!(saved.status, CutStatus::Staged, "{saved:?}");
+    assert!(
+        tree.session
+            .roster()
+            .agents
+            .iter()
+            .any(|row| row.id == "c1")
+    );
+    let saved_package = storage
+        .read(saved.identity.as_deref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved_package.manifest().obligations["accepted_results"][0]["value"],
+        "durable answer"
+    );
+    let SleepPreparation::Committed { checkpoint, .. } =
+        within(tree.session.prepare_sleep(options)).await
+    else {
+        panic!("sleep did not commit");
+    };
+    let package = storage
+        .read(&format!("{}-{}", checkpoint.session, checkpoint.sequence))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(package.histories().contains_key("c1"));
+    assert!(
+        package
+            .manifest()
+            .dispositions
+            .iter()
+            .any(|d| d["id"] == "c1" && d["disposition"] == "released")
+    );
+    assert_eq!(
+        package.manifest().obligations["accepted_results"][0]["value"],
+        "durable answer"
+    );
+    let (_, events, _) = tree.end().await;
+    let released = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event.payload,
+                crate::harness::event::Payload::AgentReleased { .. }
+            )
+        })
+        .unwrap();
+    let closing = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event.payload,
+                crate::harness::event::Payload::SessionState {
+                    state: crate::harness::event::SessionState::Closing
+                }
+            )
+        })
+        .unwrap();
+    assert!(released < closing);
+    let mut resumed = tree_built(
+        "OUTRIG_TEST_CUT_ACCEPTED_CHILD_RESUME",
+        "",
+        vec![(
+            "",
+            primary_runs(
+                r#"
+records = runtime.continuation.manifest['saved']['obligations']['accepted_results']
+assert len(records) == 1, records
+assert runtime.continuation.restored[str(records[0]['id'])] == 'durable answer'
+print('restored accepted answer')
+"#,
+            ),
+        )],
+        None,
+        |builder| builder.resume(package, Reconciliation::default()),
+    )
+    .await;
+    within(resumed.session.round()).await.unwrap();
+    let (_, events, _) = resumed.end().await;
+    assert!(
+        exec_outputs(&events, "agent/primary")
+            .join("")
+            .contains("restored accepted answer")
+    );
+}
+
+/// An idle request child can still own a question to the primary, which has no
+/// ChildNode. Neither save nor sleep may treat that question as a host request.
+#[tokio::test]
+async fn cuts_refuse_an_idle_childs_open_question_to_the_primary() {
+    use crate::harness::{CutStatus, SaveOptions, SleepPreparation};
+    use crate::python::testing::within;
+
+    let mut tree = tree_built(
+        "OUTRIG_TEST_CUT_PRIMARY_QUESTION",
+        "",
+        vec![
+            (
+                "ROLE asker",
+                serving(
+                    r#"
+import outrig
+d = await runtime.channels['start'].receive()
+await d.reply('accepted')
+question = runtime.ask(outrig.Question('Still need a decision', name='cut-question', other=True))
+"#,
+                ),
+            ),
+            (
+                "",
+                primary_runs(
+                    r#"
+child = await runtime.spawn('asker', prompt='ROLE asker', requests={'start': (str, str)})
+activation = child.channels['start'].request('go')
+await activation
+while not runtime.questions.pending():
+    await asyncio.sleep(0.001)
+"#,
+                ),
+            ),
+        ],
+        None,
+        |builder| builder.storage(Arc::new(crate::harness::cut::MemoryStorage::default())),
+    )
+    .await;
+    round(&mut tree.session, "start").await;
+    crate::python::testing::until("question asker is idle", || {
+        tree.session.roster().agents.iter().any(|row| {
+            row.id == "c1"
+                && matches!(
+                    row.state,
+                    Some(crate::harness::RosterState::Agent(
+                        crate::harness::AgentState::Idle { .. }
+                    ))
+                )
+        })
+    })
+    .await;
+    let options = SaveOptions {
+        preparation: None,
+        ..Default::default()
+    };
+    let saved = within(tree.session.save(options.clone())).await;
+    assert_eq!(saved.status, CutStatus::Refused, "{saved:?}");
+    let SleepPreparation::NotStaged { cut } = within(tree.session.prepare_sleep(options)).await
+    else {
+        panic!("sleep must refuse the local question");
+    };
+    for cut in [saved, cut] {
+        assert!(
+            cut.blockers.iter().any(|why| why.contains("question")
+                && why.contains("request")
+                && why.contains("child c1")
+                && why.contains("primary")),
+            "{cut:?}"
+        );
+    }
+    assert!(
+        tree.session
+            .children()
+            .suspend_roots_for_cut()
+            .await
+            .unwrap()
+            .is_empty(),
+        "a local question is never suspended as an owner request"
+    );
+    let (_, events, _) = tree.end().await;
+    assert!(kind(&events, "agent.question.asked", Some("agent/c1")).len() == 1);
+    assert!(
+        kind(&events, "agent.released", None).is_empty(),
+        "cuts must not release children"
+    );
+}

@@ -944,6 +944,16 @@ pub enum Payload {
         /// Whether the owner asked for application context.
         hook: bool,
     },
+    /// The disposition of one item at a continuation cut. Execution diagnostic.
+    #[non_exhaustive]
+    ContinuationDisposition {
+        /// The kind of work or state the item represents.
+        kind: String,
+        /// The item's logical identity.
+        id: String,
+        /// What the cut preserves, ends, or records as uncertain.
+        disposition: String,
+    },
     /// A cut is immutable and has been handed to storage. Execution diagnostic.
     #[non_exhaustive]
     ContinuationCutStaged {
@@ -2050,6 +2060,7 @@ impl Payload {
             Payload::ModelLimitReset { .. } => "model.limit.reset",
             Payload::HistoryExported { .. } => "history.exported",
             Payload::ContinuationAssessed { .. } => "continuation.assessed",
+            Payload::ContinuationDisposition { .. } => "continuation.disposition",
             Payload::ContinuationCutStaged { .. } => "continuation.cut.staged",
             Payload::ContinuationCutRefused { .. } => "continuation.cut.refused",
             Payload::ContinuationCutDegraded { .. } => "continuation.cut.degraded",
@@ -3176,6 +3187,8 @@ pub enum RequestEnd {
     Limit,
     /// The session closed before it was answered.
     Closed,
+    /// A sleep cut ended it before the session closed.
+    Suspended,
     /// The interpreter died before it was answered.
     Terminated,
 }
@@ -3193,6 +3206,7 @@ impl RequestEnd {
             "budget" => Self::Budget,
             "limit" => Self::Limit,
             "closed" => Self::Closed,
+            "suspended" => Self::Suspended,
             _ => Self::Terminated,
         }
     }
@@ -3317,5 +3331,41 @@ impl fmt::Debug for Subscription {
             .field("capacity", &self.capacity())
             .field("missed", &self.missed())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod suspension_tests {
+    use super::{Payload, RequestEnd, Subject};
+    use serde_json::json;
+
+    #[test]
+    fn suspended_end_has_its_own_protocol_name() {
+        assert_eq!(RequestEnd::named("suspended"), RequestEnd::Suspended);
+        assert_eq!(
+            serde_json::to_value(RequestEnd::Suspended).unwrap(),
+            "suspended"
+        );
+        assert_ne!(RequestEnd::Suspended, RequestEnd::Closed);
+        assert_eq!(RequestEnd::named("unknown"), RequestEnd::Terminated);
+    }
+
+    #[test]
+    fn disposition_names_and_serializes_the_item_without_its_body() {
+        let payload = Payload::ContinuationDisposition {
+            kind: "external_request".into(),
+            id: "request-7".into(),
+            disposition: "suspended".into(),
+        };
+        assert_eq!(payload.kind(), "continuation.disposition");
+        assert_eq!(payload.subject(None), None);
+        assert_eq!(
+            payload.subject(Some(&Subject::PRIMARY)),
+            Some(Subject::PRIMARY)
+        );
+        assert_eq!(
+            serde_json::to_value(payload).unwrap(),
+            json!({"kind": "external_request", "id": "request-7", "disposition": "suspended"})
+        );
     }
 }
