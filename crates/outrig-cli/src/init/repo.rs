@@ -16,7 +16,7 @@ use crate::error::{OutrigError, Result};
 use crate::image_setup::add as image_add;
 use crate::init::prompt::{Field, PromptSource};
 use crate::paths::{
-    find_repo_root_from, ignore_repo_config_locks, load_global_or_empty, lock_config_write,
+    builtin_validation, find_repo_root_from, ignore_repo_config_locks, load_global_or_empty, lock_config_write,
     repo_config_path, report_config_warnings, resolve_global_config, write_atomic_if_absent,
 };
 use outrig::config::{Agent, Config, ImageConfig, LlmProvider, Model, Workspace, merge};
@@ -475,9 +475,9 @@ fn render(
 }
 
 /// Whether the next load would take `text`, asked before it is written: the
-/// steps [`Config::load`] takes -- parse, the repo-file rules, merge over the
+/// steps a CLI load takes -- parse, the repo-file rules, merge over the
 /// global config at `global_path` (an empty one with none), validate against
-/// `repo_root` -- run on the rendered text. Unlike a load, nothing is stamped
+/// `repo_root` with the CLI's known built-in image names -- run on the rendered text. Unlike a load, nothing is stamped
 /// with its source, and nothing needs to be: an unstamped `host-path` resolves
 /// against `repo_root` as a repo-stamped one does, and the wizard writes no
 /// image or mount paths.
@@ -511,7 +511,7 @@ fn check_loads(
         merged.agents.remove(agent);
         merged.default_agent = None;
     }
-    merged.validate(Some(repo_root))
+    merged.validate_with(Some(repo_root), builtin_validation())
 }
 
 // ---- prompt fields --------------------------------------------------------

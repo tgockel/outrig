@@ -354,6 +354,36 @@ async fn fallback_yes_with_a_name_writes_it_as_default_image() {
     assert_eq!(entries(&cwd.join(".agents/outrig/images")), ["coding"]);
 }
 
+/// Fresh-repo image add shares init's preflight: a surviving global agent
+/// pinned to the built-in must not prevent scaffolding another image.
+#[tokio::test]
+async fn bootstrap_accepts_global_agent_pinned_to_builtin_image() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("myproj");
+    std::fs::create_dir_all(cwd.join(".git")).unwrap();
+    let global = tmp.path().join("global.toml");
+    std::fs::write(
+        &global,
+        format!("{GLOBAL}\n[agents.reviewer]\nimage = \"outrig-default\"\n"),
+    )
+    .unwrap();
+
+    add_from(&cwd, &global, Some("coding"), b"\nn\n\n\n\n\n\n\n\n\n")
+        .await
+        .expect("image add should bootstrap alongside the built-in agent");
+    let cfg = Config::load_with(
+        &cwd,
+        Some(&global),
+        outrig::config::ConfigValidationOptions::new().with_known_image_names(&["outrig-default"]),
+    )
+    .unwrap();
+    assert_eq!(
+        cfg.agents["reviewer"].image.as_deref(),
+        Some("outrig-default")
+    );
+    assert!(cfg.images.contains_key("coding"));
+}
+
 /// #1098: a stopped bootstrap leaves a repo config but no image. Resuming
 /// via `image add` must select the first successful image just as an
 /// uninterrupted bootstrap does.

@@ -927,6 +927,7 @@ pub(super) struct ValidationOptions<'a> {
     /// exist to keep an interactive turn from wedging, and a build has no turn
     /// to wedge.
     pub validate_llm: bool,
+    pub known_image_names: &'a [&'a str],
 }
 
 impl Default for ValidationOptions<'_> {
@@ -934,15 +935,9 @@ impl Default for ValidationOptions<'_> {
         Self {
             agent_model_override: None,
             validate_llm: true,
+            known_image_names: &[],
         }
     }
-}
-
-pub(super) fn validate(
-    cfg: &Config,
-    repo_root: Option<&Path>,
-) -> Result<(), ConfigValidationError> {
-    validate_with_options(cfg, repo_root, ValidationOptions::default())
 }
 
 pub(super) fn validate_with_options(
@@ -957,6 +952,7 @@ pub(super) fn validate_with_options(
 
     if let Some(name) = &cfg.default_image
         && !cfg.images.contains_key(name)
+        && !options.known_image_names.contains(&name.as_str())
     {
         return Err(ConfigValidationError::UnknownDefaultImage { name: name.clone() });
     }
@@ -997,6 +993,7 @@ pub(super) fn validate_with_options(
             }
             if let Some(c) = &agent.image
                 && !cfg.images.contains_key(c)
+                && !options.known_image_names.contains(&c.as_str())
             {
                 return Err(ConfigValidationError::UnknownAgentImage {
                     agent: agent_name.clone(),

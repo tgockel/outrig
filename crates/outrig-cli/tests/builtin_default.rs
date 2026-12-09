@@ -145,6 +145,62 @@ async fn the_built_in_is_reachable_by_name_from_run() {
     );
 }
 
+/// A config reference is validated before the built-in is injected; both stages must agree.
+#[tokio::test]
+async fn config_references_to_the_builtin_resolve_for_run_and_build() {
+    for config in [
+        "default-image = \"outrig-default\"\n",
+        "[agents.a]\nimage = \"outrig-default\"\n",
+    ] {
+        let repo = repo_with(config);
+        let sessions = tempfile::tempdir().expect("tempdir sessions");
+        let args = [
+            "--global-config",
+            &global_arg(&repo),
+            "--session-root",
+            sessions.path().to_str().unwrap(),
+            "run",
+        ];
+        let (_, stderr) = run_outrig(repo.path(), &args).await;
+        assert!(
+            !stderr.contains("does not match any [images.<name>]"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("is not an [images.<name>]"), "{stderr}");
+        if config.starts_with("default-image") {
+            let (_, mcp_stderr) = run_outrig(
+                repo.path(),
+                &[
+                    "--global-config",
+                    &global_arg(&repo),
+                    "--session-root",
+                    sessions.path().to_str().unwrap(),
+                    "mcp",
+                ],
+            )
+            .await;
+            assert!(
+                !mcp_stderr.contains("does not match any [images.<name>]"),
+                "{mcp_stderr}"
+            );
+            assert!(
+                !mcp_stderr.contains("is not an [images.<name>]"),
+                "{mcp_stderr}"
+            );
+            let (_, stderr) = run_outrig(
+                repo.path(),
+                &["--global-config", &global_arg(&repo), "build"],
+            )
+            .await;
+            assert!(
+                !stderr.contains("does not match any [images.<name>]"),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("is not an [images.<name>]"), "{stderr}");
+        }
+    }
+}
+
 /// A repo that declares the reserved name keeps it. The built-in steps aside
 /// and says so, rather than silently taking the name over or half-merging into
 /// it.

@@ -558,7 +558,12 @@ pub async fn setup(args: SessionSetupArgs<'_>) -> Result<SessionSetup> {
                 .or(cfg.default_image.as_deref())
                 .map(str::to_string)
             {
-                Some(image) => (image, false),
+                Some(image) => {
+                    if builtin_image::is_reserved(&image) && !cfg.images.contains_key(&image) {
+                        let _ = fall_back_to_builtin(&mut cfg, false);
+                    }
+                    (image, false)
+                }
                 None => match fall_back_to_builtin(&mut cfg, true) {
                     Ok(name) => (name.to_string(), false),
                     // A reserved name other than `[images.outrig-default]` is

@@ -568,6 +568,60 @@ pub struct Config {
     warnings: Vec<ConfigWarning>,
 }
 
+/// Controls config cross-reference validation without adding image definitions to the config.
+/// Known image names are supplied by a caller that will provide them after load.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct ConfigValidationOptions<'a> {
+    agent_flag: Option<&'a str>,
+    model_override: Option<&'a str>,
+    validate_llm: bool,
+    known_image_names: &'a [&'a str],
+}
+
+impl<'a> ConfigValidationOptions<'a> {
+    /// Standard validation (including agent, model, and provider references).
+    pub fn new() -> Self {
+        Self {
+            agent_flag: None,
+            model_override: None,
+            validate_llm: true,
+            known_image_names: &[],
+        }
+    }
+
+    /// Validate as a run with the selected agent and optional model override.
+    pub fn with_run(
+        mut self,
+        agent_flag: Option<&'a str>,
+        model_override: Option<&'a str>,
+    ) -> Self {
+        self.agent_flag = agent_flag;
+        self.model_override = model_override;
+        self.validate_llm = true;
+        self
+    }
+
+    /// Validate as a build, skipping LLM cross-references.
+    pub fn with_build(mut self) -> Self {
+        self.validate_llm = false;
+        self
+    }
+
+    /// Accept these image names as references even when not declared in `[images]`.
+    /// The caller must supply their definitions before resolving an image.
+    pub fn with_known_image_names(mut self, names: &'a [&'a str]) -> Self {
+        self.known_image_names = names;
+        self
+    }
+}
+
+impl Default for ConfigValidationOptions<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Config {
     /// Parse `s` as a config file. A key no table has is dropped and recorded
     /// in [`warnings`](Self::warnings); any other problem fails the parse.
@@ -590,8 +644,17 @@ impl Config {
     /// file is read from `<repo_root>/.agents/outrig/config.toml`; a missing
     /// one loads as empty.
     pub fn load(repo_root: &Path, global_path: Option<&Path>) -> Result<Self> {
+        Self::load_with(repo_root, global_path, ConfigValidationOptions::new())
+    }
+
+    /// Load and validate with caller-provided image names and validation mode.
+    pub fn load_with(
+        repo_root: &Path,
+        global_path: Option<&Path>,
+        options: ConfigValidationOptions<'_>,
+    ) -> Result<Self> {
         let merged = Self::load_unvalidated(repo_root, global_path)?;
-        merged.validate(Some(repo_root))?;
+        merged.validate_with(Some(repo_root), options)?;
         Ok(merged)
     }
 
@@ -603,18 +666,22 @@ impl Config {
         agent_flag: Option<&str>,
         model_override: Option<&str>,
     ) -> Result<Self> {
-        let merged = Self::load_unvalidated(repo_root, global_path)?;
-        merged.validate_for_run(Some(repo_root), agent_flag, model_override)?;
-        Ok(merged)
+        Self::load_with(
+            repo_root,
+            global_path,
+            ConfigValidationOptions::new().with_run(agent_flag, model_override),
+        )
     }
 
     /// Load config for `outrig build`. Image building only needs the image
     /// sections, so this preserves image and general validation while skipping
     /// agent/model/provider cross-reference checks.
     pub fn load_for_build(repo_root: &Path, global_path: Option<&Path>) -> Result<Self> {
-        let merged = Self::load_unvalidated(repo_root, global_path)?;
-        merged.validate_for_build(Some(repo_root))?;
-        Ok(merged)
+        Self::load_with(
+            repo_root,
+            global_path,
+            ConfigValidationOptions::new().with_build(),
+        )
     }
 
     /// [`load`](Self::load), with the repo config read from `repo_cfg` instead
@@ -937,7 +1004,26 @@ impl Config {
     /// config declared, and images no file declared -- hand-built, or read by
     /// [`load_from_str`](Self::load_from_str) -- are not held to it.
     pub fn validate(&self, repo_root: Option<&Path>) -> Result<()> {
-        validate::validate(self, repo_root)?;
+        self.validate_with(repo_root, ConfigValidationOptions::new())
+    }
+
+    /// Validate with caller-provided image names and validation mode.
+    pub fn validate_with(
+        &self,
+        repo_root: Option<&Path>,
+        options: ConfigValidationOptions<'_>,
+    ) -> Result<()> {
+        validate::validate_with_options(
+            self,
+            repo_root,
+            validate::ValidationOptions {
+                agent_model_override: options
+                    .model_override
+                    .and(options.agent_flag.or(self.default_agent.as_deref())),
+                validate_llm: options.validate_llm,
+                known_image_names: options.known_image_names,
+            },
+        )?;
         Ok(())
     }
 
@@ -1187,31 +1273,17 @@ impl Config {
         agent_flag: Option<&str>,
         model_override: Option<&str>,
     ) -> Result<()> {
-        let agent_model_override = model_override.and(agent_flag.or(self.default_agent.as_deref()));
-        validate::validate_with_options(
-            self,
+        self.validate_with(
             repo_root,
-            validate::ValidationOptions {
-                agent_model_override,
-                validate_llm: true,
-            },
-        )?;
-        Ok(())
+            ConfigValidationOptions::new().with_run(agent_flag, model_override),
+        )
     }
 
     /// [`validate`](Self::validate) as [`load_for_build`](Self::load_for_build)
     /// applies it: the image and general rules, without the
     /// agent/model/provider cross-references a build does not use.
     pub fn validate_for_build(&self, repo_root: Option<&Path>) -> Result<()> {
-        validate::validate_with_options(
-            self,
-            repo_root,
-            validate::ValidationOptions {
-                agent_model_override: None,
-                validate_llm: false,
-            },
-        )?;
-        Ok(())
+        self.validate_with(repo_root, ConfigValidationOptions::new().with_build())
     }
 }
 
@@ -3854,6 +3926,46 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_image_names_only_relax_image_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("repo.toml");
+        let known = ConfigValidationOptions::new().with_known_image_names(&["outrig-default"]);
+        fs::write(&file, "default-image = \"outrig-default\"\n").unwrap();
+        assert!(Config::load_file(&file, dir.path(), None).is_err());
+        let cfg = Config::load_from_str("default-image = \"outrig-default\"").unwrap();
+        assert!(cfg.validate(None).is_err());
+        cfg.validate_with(None, known).unwrap();
+        let repo_file = crate::repo::repo_config_path(dir.path());
+        fs::create_dir_all(repo_file.parent().unwrap()).unwrap();
+        fs::write(&repo_file, "default-image = \"outrig-default\"\n").unwrap();
+        Config::load_with(dir.path(), None, known).unwrap();
+        assert!(Config::load_for_build(dir.path(), None).is_err());
+        assert!(Config::load_for_run(dir.path(), None, None, None).is_err());
+        Config::load_with(dir.path(), None, known.with_build()).unwrap();
+
+        let agent = Config::load_from_str(
+            "default-model = \"m\"\n[agents.a]\nimage = \"outrig-default\"\n",
+        )
+        .unwrap();
+        // Missing model is not made valid by known image names.
+        assert!(agent.validate_with(None, known).is_err());
+        let agent = Config::load_from_str("[agents.a]\nimage = \"outrig-default\"\n").unwrap();
+        assert!(agent.validate(None).is_err());
+        agent
+            .validate_with(None, known.with_run(Some("a"), Some("model")))
+            .unwrap();
+        agent.validate_with(None, known.with_build()).unwrap();
+        let unknown = Config::load_from_str("default-image = \"missing\"").unwrap();
+        assert!(
+            unknown
+                .validate_with(None, known)
+                .unwrap_err()
+                .to_string()
+                .contains("missing")
+        );
+    }
 
     #[test]
     fn global_mcp_is_only_global_and_cannot_use_the_primary() {

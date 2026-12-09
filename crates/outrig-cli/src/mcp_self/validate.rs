@@ -105,7 +105,12 @@ pub fn validate_config(toml: &str, scope: ConfigScope) -> ConfigValidation {
                 })
                 .collect(),
             repo_scope_result(&cfg, scope).and_then(|()| {
-                cfg.validate(None).map_err(|err| ValidationMessage {
+                cfg.validate_with(
+                    None,
+                    outrig::config::ConfigValidationOptions::new()
+                        .with_known_image_names(&crate::builtin_image::RESERVED_IMAGES),
+                )
+                .map_err(|err| ValidationMessage {
                     code: "config_invalid",
                     message: err.to_string(),
                     line: None,
@@ -193,6 +198,23 @@ fn is_sleep_infinity_cmd(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn built_in_image_references_are_valid_but_unknown_names_are_not() {
+        for fragment in [
+            "default-image = \"outrig-default\"",
+            "default-model = \"m\"\n[agents.a]\nimage = \"outrig-default\"\n\
+             [models.m]\nprovider = \"p\"\nidentifier = \"model\"\n\
+             [providers.p]\nstyle = \"chat-completions\"\n\
+             base-url = \"https://example.test/v1\"\napi-key = \"${KEY}\"",
+        ] {
+            let out = validate_config(fragment, ConfigScope::Global);
+            assert!(out.valid, "{out:?}");
+        }
+        let out = validate_config("default-image = \"unknown\"", ConfigScope::Repo);
+        assert!(!out.valid);
+        assert!(out.errors[0].message.contains("unknown"));
+    }
 
     #[test]
     fn valid_template_has_no_warnings() {

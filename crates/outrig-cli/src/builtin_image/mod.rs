@@ -33,7 +33,7 @@ pub(crate) const FS_IMAGE: &str = "outrig-default-fs";
 pub(crate) const SHELL_IMAGE: &str = "outrig-default-shell";
 
 /// Reserved `[images.<name>]` names.
-const RESERVED_IMAGES: [&str; 3] = [DEFAULT_IMAGE, FS_IMAGE, SHELL_IMAGE];
+pub(crate) const RESERVED_IMAGES: [&str; 3] = [DEFAULT_IMAGE, FS_IMAGE, SHELL_IMAGE];
 /// Reserved `[sidecars.<name>]` names. `DEFAULT_IMAGE` is not among them --
 /// the built-in declares no sidecar by that name, so a user's would not clash.
 const RESERVED_SIDECARS: [&str; 2] = [FS_IMAGE, SHELL_IMAGE];

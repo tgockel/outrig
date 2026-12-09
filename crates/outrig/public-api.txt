@@ -740,14 +740,24 @@ pub fn outrig::config::Config::load_for_run(&std::path::Path, core::option::Opti
 pub fn outrig::config::Config::load_from_str(&str) -> outrig::error::Result<Self>
 pub fn outrig::config::Config::load_global(&std::path::Path) -> outrig::error::Result<Self>
 pub fn outrig::config::Config::load_unvalidated(&std::path::Path, core::option::Option<&std::path::Path>) -> outrig::error::Result<Self>
+pub fn outrig::config::Config::load_with(&std::path::Path, core::option::Option<&std::path::Path>, outrig::config::ConfigValidationOptions<'_>) -> outrig::error::Result<Self>
 pub fn outrig::config::Config::model_candidates<'a>(&'a self, &str) -> core::result::Result<alloc::vec::Vec<&'a str>, outrig::config::ConfigValidationError>
 pub fn outrig::config::Config::salvage_global_session_root(&std::path::Path) -> outrig::error::Result<core::option::Option<std::path::PathBuf>>
 pub fn outrig::config::Config::validate(&self, core::option::Option<&std::path::Path>) -> outrig::error::Result<()>
 pub fn outrig::config::Config::validate_as_repo(&self) -> outrig::error::Result<()>
 pub fn outrig::config::Config::validate_for_build(&self, core::option::Option<&std::path::Path>) -> outrig::error::Result<()>
 pub fn outrig::config::Config::validate_for_run(&self, core::option::Option<&std::path::Path>, core::option::Option<&str>, core::option::Option<&str>) -> outrig::error::Result<()>
+pub fn outrig::config::Config::validate_with(&self, core::option::Option<&std::path::Path>, outrig::config::ConfigValidationOptions<'_>) -> outrig::error::Result<()>
 pub fn outrig::config::Config::validate_workspace_mounts(&self, core::option::Option<&std::path::Path>) -> outrig::error::Result<()>
 pub fn outrig::config::Config::warnings(&self) -> &[outrig::config::ConfigWarning]
+#[non_exhaustive] pub struct outrig::config::ConfigValidationOptions<'a>
+impl<'a> outrig::config::ConfigValidationOptions<'a>
+pub fn outrig::config::ConfigValidationOptions<'a>::new() -> Self
+pub fn outrig::config::ConfigValidationOptions<'a>::with_build(self) -> Self
+pub fn outrig::config::ConfigValidationOptions<'a>::with_known_image_names(self, &'a [&'a str]) -> Self
+pub fn outrig::config::ConfigValidationOptions<'a>::with_run(self, core::option::Option<&'a str>, core::option::Option<&'a str>) -> Self
+impl core::default::Default for outrig::config::ConfigValidationOptions<'_>
+pub fn outrig::config::ConfigValidationOptions<'_>::default() -> Self
 #[non_exhaustive] pub struct outrig::config::ConfigWarning
 impl outrig::config::ConfigWarning
 pub fn outrig::config::ConfigWarning::file(&self) -> core::option::Option<&std::path::Path>

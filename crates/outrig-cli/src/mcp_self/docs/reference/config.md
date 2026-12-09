@@ -1477,10 +1477,9 @@ file tools over a bind mount, and `shell` is dropped. A shell has no honest degr
 a bind-mounted sidecar sees none of the primary's toolchain, so it would report a different
 environment than the one you have.
 
-**`default-image` cannot name it.** `default-image = "outrig-default"` is still an error: that
-key is validated when the config is loaded, before the built-in is injected. You never need to
-write it -- the built-in is the rung that fires when the key is absent. To pin it explicitly,
-declare `[images.outrig-default]` yourself, which shadows the built-in entirely.
+**Pinning the built-in.** Set `default-image = "outrig-default"` or an agent's
+`image = "outrig-default"` to select it explicitly. A declared `[images.outrig-default]`
+still shadows the built-in.
 
 Notes:
 

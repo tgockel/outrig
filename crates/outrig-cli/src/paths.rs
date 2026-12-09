@@ -711,6 +711,11 @@ pub struct RepoConfig {
     pub file: Option<PathBuf>,
 }
 
+pub(crate) fn builtin_validation() -> outrig::config::ConfigValidationOptions<'static> {
+    outrig::config::ConfigValidationOptions::new()
+        .with_known_image_names(&crate::builtin_image::RESERVED_IMAGES)
+}
+
 impl RepoConfig {
     /// The repo at `root`, reading its own `.agents/outrig/config.toml`.
     pub fn at_root(root: PathBuf) -> Self {
@@ -728,7 +733,7 @@ impl RepoConfig {
     /// `None` is a run without one, which is what a missing file amounts to.
     pub(crate) fn load(&self, global: Option<&Path>) -> Result<Config> {
         let cfg = self.load_unvalidated(global)?;
-        cfg.validate(Some(&self.root))?;
+        cfg.validate_with(Some(&self.root), builtin_validation())?;
         Ok(cfg)
     }
 
@@ -739,13 +744,15 @@ impl RepoConfig {
         model_override: Option<&str>,
     ) -> Result<Config> {
         let cfg = self.load_unvalidated(global)?;
-        cfg.validate_for_run(Some(&self.root), agent_flag, model_override)?;
+        cfg.validate_with(
+            Some(&self.root), builtin_validation().with_run(agent_flag, model_override),
+        )?;
         Ok(cfg)
     }
 
     pub(crate) fn load_for_build(&self, global: Option<&Path>) -> Result<Config> {
         let cfg = self.load_unvalidated(global)?;
-        cfg.validate_for_build(Some(&self.root))?;
+        cfg.validate_with(Some(&self.root), builtin_validation().with_build())?;
         Ok(cfg)
     }
 

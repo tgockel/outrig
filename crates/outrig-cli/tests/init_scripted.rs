@@ -541,6 +541,41 @@ async fn the_repo_phase_takes_a_reference_to_the_image_it_is_about_to_add() {
     assert!(merged.images.contains_key("standard"));
 }
 
+/// A global agent using a CLI built-in image survives the merge when the
+/// wizard creates a different agent and image. Preflight must use the same
+/// image-name policy as the runtime loader, without injecting definitions.
+#[tokio::test]
+async fn repo_phase_accepts_global_agent_pinned_to_builtin_image() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let global = tmp.path().join("global.toml");
+    std::fs::write(&global, global_with_reviewer_image("outrig-default")).unwrap();
+
+    // The new agent and image are both `standard`, leaving reviewer intact.
+    let (mut prompt, _stderr_r) = scripted_prompt(b"n\n\n\n\nstandard\n\n\n\n\n\n\n").await;
+    timeout(
+        TEST_TIMEOUT,
+        run_with(false, Some(&global), &cwd, &mut prompt),
+    )
+    .await
+    .expect("init must not hang")
+    .expect("init should accept a global built-in image reference");
+
+    let cfg = Config::load_with(
+        &cwd,
+        Some(&global),
+        outrig::config::ConfigValidationOptions::new().with_known_image_names(&["outrig-default"]),
+    )
+    .expect("runtime policy validates the merged config");
+    assert_eq!(
+        cfg.agents["reviewer"].image.as_deref(),
+        Some("outrig-default")
+    );
+    assert!(cfg.images.contains_key("standard"));
+    assert!(!cfg.images.contains_key("outrig-default"));
+}
+
 /// Only the image about to be added is taken as resolved: a reference to an
 /// image no config declares is refused as the next load would refuse it.
 #[tokio::test]
