@@ -534,7 +534,7 @@ fn resolve_candidate(
     }) = provider;
     let base_url = base_url.clone();
     let api_key: Redacted = api_key.resolve_with(secrets)?.into();
-    let request_timeout_secs = *request_timeout_secs;
+    let request_timeout_secs = request_timeout_secs.or(cfg.request_timeout_secs);
     let retry_budget_secs = retry_budget_secs.or(cfg.retry_budget_secs);
     let role_alternation = role_alternation.unwrap_or_default();
     let resolved_provider = match model.effective_style(provider) {

@@ -1104,6 +1104,9 @@ pub(super) fn validate_with_options(
             max: HOST_GRACE_SECS_CEILING,
         });
     }
+    if let Some(value) = cfg.request_timeout_secs {
+        validate_request_timeout_secs("top-level request-timeout-secs", value)?;
+    }
     if let Some(value) = cfg.retry_budget_secs {
         validate_retry_budget_secs("top-level retry-budget-secs", value)?;
     }

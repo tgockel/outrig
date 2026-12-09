@@ -11,9 +11,9 @@ use outrig::config::{
     ApiKeyRef, BuildImageNameError, ChatCompletionsOptions, Config, ConfigSource,
     ConfigValidationError, DEFAULT_HOST_GRACE_SECS, EnvValue, EventsMode, HOST_GRACE_SECS_CEILING,
     ImageConfig, LlmProvider, McpServerSpec, MountAccess, MountConfig, MountRuleViolation,
-    NetworkAction, NetworkEntry, NetworkMode, NetworkPolicy, SecurityRuleViolation,
-    SidecarOnFailure, SidecarStart, SidecarView, SidecarWorkspaceAccess, Workspace,
-    check_build_image_name, merge,
+    NetworkAction, NetworkEntry, NetworkMode, NetworkPolicy, REQUEST_TIMEOUT_SECS_CEILING,
+    SecurityRuleViolation, SidecarOnFailure, SidecarStart, SidecarView, SidecarWorkspaceAccess,
+    Workspace, check_build_image_name, merge,
 };
 use outrig::error::OutrigError;
 
@@ -2402,6 +2402,40 @@ identifier = "some-model"
             with_base_url("openai", base_url)
                 .validate(None)
                 .unwrap_or_else(|e| panic!("{base_url:?} is an http(s) URL, got: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn request_timeout_secs_merges_repo_over_global_and_falls_back() {
+        let global = parse("request-timeout-secs = 60\n");
+        let repo = parse("request-timeout-secs = 900\n");
+        assert_eq!(merge(global.clone(), repo).request_timeout_secs, Some(900));
+        assert_eq!(merge(global, parse("")).request_timeout_secs, Some(60));
+        assert_eq!(merge(parse(""), parse("")).request_timeout_secs, None);
+    }
+
+    #[test]
+    fn top_level_request_timeout_secs_out_of_range() {
+        for (secs, zero) in [(0, true), (REQUEST_TIMEOUT_SECS_CEILING + 1, false)] {
+            let cfg = parse(&format!("request-timeout-secs = {secs}\n"));
+            let err = expect_validation_err(&cfg, None);
+            match err {
+                ConfigValidationError::RequestTimeoutSecsZero { path, max } if zero => {
+                    assert_eq!(path, "top-level request-timeout-secs");
+                    assert_eq!(max, REQUEST_TIMEOUT_SECS_CEILING);
+                }
+                ConfigValidationError::RequestTimeoutSecsTooLarge { path, value, max } if !zero => {
+                    assert_eq!(path, "top-level request-timeout-secs");
+                    assert_eq!(value, secs);
+                    assert_eq!(max, REQUEST_TIMEOUT_SECS_CEILING);
+                }
+                other => panic!("unexpected timeout validation error: {other:?}"),
+            }
+        }
+        for secs in [1, REQUEST_TIMEOUT_SECS_CEILING] {
+            parse(&format!("request-timeout-secs = {secs}\n"))
+                .validate(None)
+                .expect("inclusive timeout bound");
         }
     }
 

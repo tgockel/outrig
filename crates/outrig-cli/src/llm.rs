@@ -704,7 +704,7 @@ fn resolve_candidate(
     };
     let base_url = base_url.clone();
     let api_key = api_key.resolve()?;
-    let request_timeout_secs = *request_timeout_secs;
+    let request_timeout_secs = request_timeout_secs.or(cfg.request_timeout_secs);
     let retry_budget_secs = retry_budget_secs.or(cfg.retry_budget_secs);
     let resolved_provider = match model.effective_style(provider) {
         ApiStyle::ChatCompletions => ResolvedProvider::ChatCompletions {
@@ -826,7 +826,8 @@ fn retry_policy(retry_budget_secs: Option<u64>) -> retry::RetryPolicy {
 }
 
 /// The HTTP client every remote provider gets: one per-request timeout, from
-/// the provider's `request-timeout-secs` or [`DEFAULT_REQUEST_TIMEOUT_SECS`],
+/// the provider's `request-timeout-secs`, then the top-level default, then
+/// [`DEFAULT_REQUEST_TIMEOUT_SECS`],
 /// wrapped in the transient-retry loop `policy` bounds. Shared so neither
 /// default can drift between the styles.
 fn remote_http_client(

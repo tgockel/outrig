@@ -485,6 +485,11 @@ pub struct Config {
     /// once each, as the count remaining first falls to it. Unset, none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_request_warnings: Option<Vec<u32>>,
+    /// Default HTTP request timeout for every remote provider, in seconds. A
+    /// `[providers.<name>]` row of its own overrides this. Unset, the
+    /// timeout is 600 seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_secs: Option<u64>,
     /// Default transient-retry budget for every remote provider, in seconds.
     /// A `[providers.<name>]` row of its own overrides this. See
     /// [`DEFAULT_RETRY_BUDGET_SECS`].

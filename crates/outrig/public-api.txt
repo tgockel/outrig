@@ -717,6 +717,7 @@ pub outrig::config::Config::network: outrig::config::NetworkConfig
 pub outrig::config::Config::plugins: alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::Plugin>
 pub outrig::config::Config::providers: alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::LlmProvider>
 pub outrig::config::Config::repo: outrig::config::RepoPolicy
+pub outrig::config::Config::request_timeout_secs: core::option::Option<u64>
 pub outrig::config::Config::requests_max: core::option::Option<u32>
 pub outrig::config::Config::retry_budget_secs: core::option::Option<u64>
 pub outrig::config::Config::service_result_max_bytes: core::option::Option<u64>

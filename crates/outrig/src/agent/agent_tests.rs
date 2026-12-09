@@ -124,6 +124,46 @@ preamble = "You write Python."
     ))
 }
 
+/// The library resolver serves both run-new and SessionBuilder. Its HTTP client
+/// receives the resolved value, with None retaining the built-in 600-second default.
+#[test]
+fn remote_timeout_cascades_in_library_sessions() {
+    let var = "OUTRIG_TEST_LIBRARY_TIMEOUT_CASCADE";
+    with_key(var, || {
+        for style in [Style::ChatCompletions, Style::Responses, Style::Messages] {
+            for (top, provider, expected) in [
+                ("", "", None),
+                ("request-timeout-secs = 30", "", Some(30)),
+                ("request-timeout-secs = 30", "request-timeout-secs = 45", Some(45)),
+            ] {
+                let cfg = load(&format!(
+                    r#"
+default-model = "sonnet"
+{top}
+
+[providers.claude]
+style = "{style}"
+base-url = "https://gateway.example/v1"
+api-key = "${{{var}}}"
+{provider}
+
+[models.sonnet]
+provider = "claude"
+identifier = "model-id"
+"#,
+                    style = style.name(),
+                ));
+                let resolved = resolve_agent(&cfg, None, None, &EnvSecrets).expect("resolves");
+                assert_eq!(
+                    resolved.head().provider.request_timeout_secs(),
+                    expected,
+                    "style {style:?}, top {top:?}, provider {provider:?}"
+                );
+            }
+        }
+    });
+}
+
 /// A `coding` agent over a host-run interpreter, pointed at a mock scripted
 /// with `script`.
 async fn agent_over(

@@ -117,6 +117,7 @@ pub fn merge(global: Config, repo: Config) -> Config {
         model_request_warnings: repo
             .model_request_warnings
             .or(global.model_request_warnings),
+        request_timeout_secs: repo.request_timeout_secs.or(global.request_timeout_secs),
         retry_budget_secs: repo.retry_budget_secs.or(global.retry_budget_secs),
         mcp_call_timeout_secs: repo.mcp_call_timeout_secs.or(global.mcp_call_timeout_secs),
         mcp_connect_budget_secs: repo

@@ -1059,6 +1059,44 @@ fn on_the_gateway(style: &str, request_timeout_secs: Option<u64>) -> ResolvedPro
     }
 }
 
+/// The timeout cascades from provider to top level, then to the HTTP client's
+/// built-in default. All remote styles share the same resolution path.
+#[test]
+fn remote_request_timeout_cascade() {
+    let var = "OUTRIG_TEST_LLM_RESOLVE_TIMEOUT_CASCADE";
+    set_env(var, "test-key");
+    for style in ["chat-completions", "responses", "anthropic"] {
+        for (top, provider, expected) in [
+            ("", "", None),
+            ("request-timeout-secs = 120", "", Some(120)),
+            (
+                "request-timeout-secs = 120",
+                "request-timeout-secs = 45",
+                Some(45),
+            ),
+        ] {
+            let cfg = parse(&format!(
+                r#"
+default-model = "m"
+{top}
+
+[providers.gateway]
+style = "{style}"
+base-url = "https://gateway.example/v1"
+api-key = "${{{var}}}"
+{provider}
+
+[models.m]
+provider = "gateway"
+"#,
+            ));
+            let r = resolve_agent(&cfg, None).expect("resolves");
+            assert_eq!(r.provider(), &on_the_gateway(style, expected));
+        }
+    }
+    unset_env(var);
+}
+
 /// A model is called with its own `style`, else its provider's: on a provider
 /// of each style, a row that sets none resolves as it always did, and a row
 /// that sets one resolves to that one, with the provider's `base-url`, key and

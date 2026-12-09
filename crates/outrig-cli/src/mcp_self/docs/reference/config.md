@@ -49,6 +49,7 @@ requests-max          = 256                           # optional; defaults to 25
 token-budget          = 20000000                      # optional; no cap when unset
 model-request-limit   = 200                           # optional; no limit when unset
 model-request-warnings = [20, 1]                      # optional; no warning when unset
+request-timeout-secs  = 600                           # optional; defaults to 600
 retry-budget-secs     = 600                           # optional; defaults to 600
 mcp-call-timeout-secs = 600                           # optional; defaults to 600
 mcp-connect-budget-secs = 120                         # optional; defaults to 120
@@ -86,6 +87,7 @@ env-allow = ["GITHUB_TOKEN"]                          # optional; global only
 | `token-budget`            | integer | no                     | global | Session token cap.       |
 | `model-request-limit`     | integer | no                     | global | Model requests per agent.|
 | `model-request-warnings`  | array   | no                     | global | Counts warned at.        |
+| `request-timeout-secs`    | integer | no                     | global | LLM HTTP timeout (secs). |
 | `retry-budget-secs`       | integer | no                     | global | LLM retry budget (secs). |
 | `mcp-call-timeout-secs`   | integer | no                     | either | MCP tools/call deadline. |
 | `mcp-connect-budget-secs` | integer | no                     | either | MCP start budget (secs). |
@@ -108,9 +110,10 @@ is `--image`, then `default-image`, then outrig's
 project-scoped. `default-model`, `tool-call-max`, and the subagent limits belong in the global
 config since they're user/machine-level. `tool-result-max` usually belongs there too, although
 repo or agent config can tighten it for a noisy project.
-`retry-budget-secs` is a default for every remote provider; a `[providers.<name>]` row that
-sets its own overrides it, which is usually the better place since rate limits are a property
-of the endpoint.
+`request-timeout-secs` and `retry-budget-secs` are defaults for every remote provider; a
+`[providers.<name>]` row that sets its own value overrides the corresponding default. Both can
+be set in either config file, with the repo value winning. Endpoint-specific timeouts and retry
+budgets are usually better placed on the provider row.
 `mcp-call-timeout-secs` is how long an MCP `tools/call` may run before outrig stops waiting for
 it and hands the model a timeout in place of a result -- 1 to 3600, default 600. It is the
 default for every server in the session, sidecars and image-label servers included; a server's
@@ -2220,7 +2223,8 @@ image-config in the merged config but does not require agent/model/provider wiri
 - `[host] grace-secs`, if set, must be at most `3600`.
 - `retry-budget-secs`, if set at the top level or on a remote provider, must be at most `3600`
   seconds. `0` is legal and disables retries.
-- `request-timeout-secs`, if set on a remote provider, must be between `1` and `3600` seconds.
+- `request-timeout-secs`, if set at the top level or on a remote provider, must be between `1`
+  and `3600` seconds.
   Unlike `retry-budget-secs`, `0` is **not** legal: it is an immediate timeout rather than a
   disabled one, so every request would fail before it could be answered.
 - `mcp-call-timeout-secs` at the top level and `call-timeout-secs` on an MCP entry, if set,
