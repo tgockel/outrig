@@ -167,3 +167,88 @@ Mock-driven unless it says otherwise.
 - `crates/outrig/src/agent/round.rs`, `tool.rs`, `runner.rs`, `children.rs`;
   `crates/outrig/src/python/host.rs`, `hosted.rs`, `outrig/_interpreter.py`;
   `doc/reference/events.md`.
+
+## Decisions
+
+- Keep the provider's tool-call id alone in `call`, handed from the hook to the
+  submitting tool through `Interrupts`. The current rig API is newer than the
+  context's line references; the provider id remains the turn-message join key.
+- Keep `model.retry.attempt` unchanged and document it as a retry ordinal, distinct
+  from provider and answer attempts. Add `message.received.execid` as interpreter-
+  reported context, not host-attested causality.
+- A child's `round.started.requests` is the opening's snapshot, retained across
+  retries. For work, use the submission actually assigned, not a potentially stale
+  pre-assignment summary. Orienting and host-opened advisory child rounds have no
+  request cause (`[]`); primary rounds carry `null`, including advisory rounds.
+- Carry the owner's opaque durable task id only on `session.producer`; limit it to
+  256 UTF-8 bytes and reject, never truncate. A resumed session still has its own
+  session-local `source`.
+- The receive correlation also crosses external plain channels' `channel.consumed`
+  protocol, not only the built-in channel's `took` line. Both carry an optional
+  execution claim, including explicit absence outside an execution's context.
+- Reuse the public `AgentRequestId` type for round request ids. rig-issued local
+  tool ids remain in turn history with `issued: true`; they are not provider ids,
+  so execution `call` is still `null` and renderer matching is labeled heuristic.
+
+## Acceptance coverage
+
+- Tool-call joins: `agent::agent_tests::identical_submissions_name_their_own_tool_calls`
+  compares both submissions with committed tool-call ids; renderer
+  `test_identical_sources_join_by_call_not_submission_order` checks links even when
+  identical sources are recorded in the opposite order.
+- Refusals: `python::host_tests::refused_submissions_keep_their_source_and_provider_call`
+  covers held and closed submissions; renderer
+  `test_refusals_show_source_and_join_even_an_error_result` checks both entries.
+- No provider id: `a_submission_without_a_provider_id_records_null_call` checks
+  `null` plus rig's locally issued turn id; renderer
+  `test_null_call_and_older_logs_label_source_fallback` checks the heuristic label.
+- Round causes: `agent::runner::tests::a_round_names_the_requests_in_its_opening`
+  checks unread 7, taken 9, orienting `[]`, and assigned work 12. Mock-backed
+  `a_new_arrival_opens_a_round_naming_the_old_requests_too`,
+  `a_parent_awaits_its_work_childs_typed_result`, and
+  `a_request_on_a_roots_channel_is_answered_as_json` check emitted request,
+  work, primary, and orienting round records.
+- Receive context: `python::host_tests::a_take_names_its_execution_or_no_execution`
+  checks execution 4 and an empty-context task; external-channel
+  `an_external_receive_names_its_execution_or_no_execution` checks both paths too.
+  Renderer `test_message_execution_join_is_labeled_as_a_claim` checks the label.
+- Durable identity: `every_start_names_its_producer_before_starting`,
+  `task_identity_is_bounded_at_check_and_start`, and
+  `an_owner_task_identity_reaches_the_first_event` cover Rust and Python, omission,
+  empty identity, exact ASCII/Unicode bounds, rejection, first event and accessor.
+  Renderer `test_producer_task_is_an_escaped_fact` checks display and escaping.
+- Catalog and schema: `each_event_has_exactly_its_data_fields` and renderer
+  `test_the_sweep_covers_every_event_there_is` cover the new fields. Read through
+  `events.md`'s identity provenance, three attempt meanings, and new-family rule;
+  defining phase pages link to the rule. No new close-time resource was introduced.
+- Reviewed reuse, quality and efficiency with an independent reviewer because this
+  session does not provide `/simplify`. The review found and fixed external-channel
+  receive context and clarified rig-local ids and interpreter-reported agent routing.
+
+## Verification
+
+- Full workspace tests passed with eight test threads and `CAP_DAC_READ_SEARCH`
+  removed from the test subprocess's inherited/ambient capabilities. This
+  container grants that permission bypass even to uid 1000; the unchanged CLI
+  write-search-only-directory test requires directory reads actually to fail.
+  No tests were excluded. The earlier highly parallel run's owner startup timing
+  failure passed alone and in the final bounded-concurrency run.
+- `cargo clippy --all-targets -- -D warnings`, `cargo fmt -- --check`, and the
+  doc-style audit passed. The public API snapshots were regenerated with the
+  pinned toolchain; the CLI snapshot is unchanged.
+- All 126 renderer tests passed via `uv run --script scripts/render-session-test.py`.
+
+## Review corrections
+
+- Provider tool-call ids can repeat across model responses. The renderer now
+  expires unmatched submissions at both `model.call` and `turn.committed`, checks
+  source agreement even for an id match, and declines duplicate id candidates
+  or ambiguous source-only matches. Regression tests cover a lost commit followed
+  by id reuse (same and differing source), missing boundaries, and unmatched
+  candidates at a surviving commit.
+- Regenerated the Python reference from the existing source docstrings rather
+  than maintaining its API signature and prose by hand. Added
+  `scripts/python-api-reference.py` to the checks for these corrections.
+- Correction verification: all 129 renderer tests, the generated Python reference
+  check, doc-style audit, and `git diff --check` pass. No Rust or runtime source
+  changed in these corrections.

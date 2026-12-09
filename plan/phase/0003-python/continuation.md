@@ -653,6 +653,10 @@ primary, or each root agent of a session with none" is that path for the first a
 
 ## Events and close rows
 
+Its event families follow [What every event carries](
+../../../doc/reference/events.md#what-every-event-carries): host identity, causal ids with
+provenance, bounded previews, audience classification, and close-time accounting.
+
 Each task adds its events to `doc/reference/events.md` and its rows to `lifecycle.md`'s close
 table, as `observability.md`, "What is emitted", and `lifecycle.md`, "The close table", require of
 every task that adds something that can be running at a close. The families this page foresees,

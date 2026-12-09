@@ -134,7 +134,11 @@ fn remote_timeout_cascades_in_library_sessions() {
             for (top, provider, expected) in [
                 ("", "", None),
                 ("request-timeout-secs = 30", "", Some(30)),
-                ("request-timeout-secs = 30", "request-timeout-secs = 45", Some(45)),
+                (
+                    "request-timeout-secs = 30",
+                    "request-timeout-secs = 45",
+                    Some(45),
+                ),
             ] {
                 let cfg = load(&format!(
                     r#"
@@ -4095,6 +4099,84 @@ fn at(kinds: &[String], kind: &str, from: usize) -> usize {
         .unwrap_or_else(|| panic!("no {kind} after event {from}"))
 }
 
+/// Identical source in a single batch is joined by the provider's ids, not text.
+#[tokio::test]
+async fn identical_submissions_name_their_own_tool_calls() {
+    let dir = tempfile::tempdir().expect("a log dir");
+    let (mut agent, _requests) = agent_with(
+        events::opened(dir.path()).await,
+        Style::Messages,
+        "OUTRIG_TEST_EXEC_CALL_CORRELATION",
+        MODEL,
+        "",
+        "",
+        vec![
+            Style::Messages.batch(&[
+                ("toolu_first", "print('same')"),
+                ("toolu_second", "print('same')"),
+            ]),
+            text_reply("done"),
+        ],
+    )
+    .await;
+    assert_eq!(round(&mut agent, "run twice").await, "done");
+    shut_down(agent).await;
+    let records = events::recorded(dir.path());
+    let submitted = events::of_kind(&records, "exec.submitted");
+    assert_eq!(submitted.len(), 2);
+    assert_eq!(submitted[0]["source"], submitted[1]["source"]);
+    assert_ne!(submitted[0]["execid"], submitted[1]["execid"]);
+    assert_eq!(submitted[0]["call"], "toolu_first");
+    assert_eq!(submitted[1]["call"], "toolu_second");
+    let turns = events::of_kind(&records, "turn.committed");
+    let calls: Vec<_> = turns
+        .iter()
+        .flat_map(|turn| turn["messages"].as_array().expect("messages"))
+        .filter(|message| message["role"] == "assistant")
+        .flat_map(|message| message["parts"].as_array().expect("parts"))
+        .filter(|part| part["type"] == "tool_call")
+        .map(|part| part["id"].clone())
+        .collect();
+    assert_eq!(
+        calls,
+        submitted
+            .iter()
+            .map(|event| event["call"].clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn a_submission_without_a_provider_id_records_null_call() {
+    let dir = tempfile::tempdir().expect("a log dir");
+    let (mut agent, _requests) = agent_with(
+        events::opened(dir.path()).await,
+        Style::Messages,
+        "OUTRIG_TEST_EXEC_NO_CALL_ID",
+        MODEL,
+        "",
+        "",
+        vec![submit("", "print('no id')"), text_reply("done")],
+    )
+    .await;
+    assert_eq!(round(&mut agent, "run").await, "done");
+    shut_down(agent).await;
+    let records = events::recorded(dir.path());
+    let submitted = events::of_kind(&records, "exec.submitted");
+    assert_eq!(submitted.len(), 1);
+    assert_eq!(submitted[0].get("call"), Some(&serde_json::Value::Null));
+    let turns = events::of_kind(&records, "turn.committed");
+    let call = turns
+        .iter()
+        .flat_map(|turn| turn["messages"].as_array().expect("messages"))
+        .filter(|message| message["role"] == "assistant")
+        .flat_map(|message| message["parts"].as_array().expect("parts"))
+        .find(|part| part["type"] == "tool_call")
+        .expect("the turn retains the tool call");
+    assert_eq!(call["issued"], true);
+    assert!(!call["id"].as_str().expect("a rig-local id").is_empty());
+}
+
 /// What the agent did, in the order it did it, read back from the file it is
 /// in by the time `shutdown` returns: a parseable stream whose records are
 /// numbered by their place in it, carrying the standard attributes and
@@ -4144,7 +4226,7 @@ async fn a_recorded_session_is_the_agents_timeline() {
         records[0]["data"],
         json!({
             "name": "outrig", "version": env!("CARGO_PKG_VERSION"),
-            "schema": crate::harness::event::SCHEMA,
+            "schema": crate::harness::event::SCHEMA, "task": null,
         })
     );
     assert_eq!(records[1]["data"], json!({"state": "starting"}));
@@ -4201,7 +4283,10 @@ async fn a_recorded_session_is_the_agents_timeline() {
     assert_eq!(instructions[0]["tools"][0]["name"], tool::NAME);
     assert_eq!(
         events::of_kind(&records, "round.started"),
-        [&json!({"round": 1}), &json!({"round": 2})]
+        [
+            &json!({"round": 1, "requests": null}),
+            &json!({"round": 2, "requests": null})
+        ]
     );
 
     // The second round, in order.
@@ -4238,7 +4323,7 @@ async fn a_recorded_session_is_the_agents_timeline() {
     assert_eq!(hello["to"], "agent/primary");
     assert_eq!(
         records[took]["data"],
-        json!({"message": hello["message"], "channel": "user", "from": "user", "to": "agent/primary"})
+        json!({"message": hello["message"], "channel": "user", "from": "user", "to": "agent/primary", "execid": records[submitted]["data"]["execid"]})
     );
     let reply = sent
         .iter()
@@ -4247,6 +4332,7 @@ async fn a_recorded_session_is_the_agents_timeline() {
     assert!(
         received.contains(&&json!({
             "message": reply["message"],
+            "execid": null,
             "channel": "user",
             "from": "agent/primary",
             "to": "user",

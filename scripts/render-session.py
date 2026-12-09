@@ -316,8 +316,9 @@ class Block:
     round: str | None = None
     outcome: str = ""
     items: list[Item] = field(default_factory=list)
-    # Executions submitted in it, by source, not yet claimed by a turn's tool call.
-    sources: list[tuple[str, Exec]] = field(default_factory=list)
+    # Submissions since the latest model.call/turn.committed boundary, not yet claimed:
+    # provider call id, source, execution. Provider ids may repeat in later responses.
+    sources: list[tuple[object, str, Exec]] = field(default_factory=list)
     calls: int = 0
     reported: int = 0
     # `None` when nothing in it reported usage: unknown, which is not zero.
@@ -713,20 +714,37 @@ class Builder:
         d.leave("channel", "from", "to")
         return m
 
-    def claim(self, source: str) -> Exec | None:
-        """The first execution this round submitted with exactly `source`, not yet claimed by
-        a turn's tool call. Matched by content, not position: the record does not say which
-        call produced which execution, and a position would claim it did."""
+    def claim(self, source: str, call: object, allow_source: bool = True) -> Part | None:
+        """Join only an unambiguous candidate in this model response's window. Source must
+        agree even with a known id: lost boundaries can leave a previous response's id here.
+        Only unidentified submissions may fall back to the labeled source-text heuristic."""
         sources = self.here().sources
-        for i, (submitted, x) in enumerate(sources):
-            if submitted == source:
+        if call is not None:
+            matches = [(i, submitted, x) for i, (submitted_call, submitted, x) in enumerate(sources)
+                       if submitted_call == call]
+            if matches:
+                if len(matches) != 1 or matches[0][1] != source:
+                    return None
+                i, _, x = matches[0]
                 del sources[i]
-                return x
+                return Part(f"submitted as exec {x.id}", href=link(x.anchor))
+        if allow_source:
+            matches = [(i, x) for i, (submitted_call, submitted, x) in enumerate(sources)
+                       if submitted_call is None and submitted == source]
+            if len(matches) == 1:
+                i, x = matches[0]
+                del sources[i]
+                return Part(
+                    f"submitted as exec {x.id} (matched by source text, not by id)",
+                    href=link(x.anchor),
+                )
         return None
 
     def note(self, d: dict, summary: str, parts: list[Part] | None = None) -> None:
         """Something that happened to an execution: on its entry, and on the timeline."""
         x = self.exec(d.get("execid"))
+        if self.kind in ("exec.wait.started", "exec.wait.ended"):
+            summary += " (as the agent's code reported)"
         x.notes.append(Item(
             self.time, self.kind, summary,
             record_ids=[self.record_id] if self.record_id else [], parts=parts or [],
@@ -1199,6 +1217,9 @@ class Builder:
             "event schema": text(schema),
             "renderer event schema": str(SCHEMA),
         }
+        task = d.get("task")
+        if task is not None:
+            self.facts["task"] = text(task)
         self.add(f"{text(name)} {text(version)}, event schema {text(schema)}")
         if isinstance(schema, int) and schema > SCHEMA:
             self.health.append(
@@ -1385,7 +1406,7 @@ class Builder:
 
     def on_model_retry(self, d: dict) -> None:
         summary = (
-            f"{text(d.get('model'))}: attempt {text(d.get('attempt'))} again after "
+            f"{text(d.get('model'))}: retry {text(d.get('attempt'))} after "
             f"{seconds(d.get('delay'))}"
         )
         self.add(summary, parts=[Part("error", text(d.get("error")), True)])
@@ -1456,6 +1477,8 @@ class Builder:
 
     def on_model_call(self, d: dict) -> None:
         block = self.within(d.get("round"))
+        # A missing commit must not leave this response's ids available to the next one.
+        block.sources.clear()
         block.calls += 1
         budget = obj(d.get("budget"))
         estimate = num(d.get("estimate"))
@@ -1517,34 +1540,39 @@ class Builder:
         if d.get("incomplete") is True:
             summary += ", ended while its calls ran"
         parts = turn_parts(d.get("messages"), self.claim)
+        # Unmatched submissions belong to this turn, even if the next model.call is lost.
+        self.here().sources.clear()
         self.add(summary, anchor=anchor("turn", d.get("turn")), parts=parts)
 
-    def on_exec_submitted(self, d: dict) -> None:
+    def submission(self, d: dict) -> Exec:
         x = self.exec(d.get("execid"))
-        x.source = text(d.get("source"))
+        source = d.get("source")
+        x.source = text(source)
         x.submitted = self.here().title
-        self.here().sources.append((x.source, x))
-        self.add(f"exec {x.id}: {first_line(x.source)}", href=link(x.anchor))
+        if source is not None:
+            self.here().sources.append((d.get("call"), x.source, x))
+        return x
+
+    def on_exec_submitted(self, d: dict) -> None:
+        x = self.submission(d)
+        self.add(f"exec {x.id}: {first_line(x.source)}", href=link(x.anchor),
+                 parts=[Part("tool call", text(d.get("call")))] if d.get("call") is not None else [])
 
     def on_exec_refused(self, d: dict) -> None:
-        x = self.exec(d.get("execid"))
+        x = self.submission(d)
         x.status = "refused"
-        x.submitted = self.here().title
+        parts = [Part("tool call", text(d.get("call")))] if d.get("call") is not None else []
         if d.get("holder") is None:
-            x.error = (
-                f"Not run: the session was closed to new work ({text(d.get('reason'))}). "
-                "Its source is in the turn that submitted it."
-            )
-            self.add(f"exec {x.id}: the session was closed to new work", href=link(x.anchor))
+            x.error = f"Not run: the session was closed to new work ({text(d.get('reason'))})."
+            self.add(f"exec {x.id}: the session was closed to new work",
+                     href=link(x.anchor), parts=parts)
             return
         holder = self.exec(d.get("holder"))
         # The reason says only that an execution held the interpreter, which this names.
         d.leave("reason")
-        x.error = (
-            f"Not run: exec {holder.id} held the interpreter. "
-            "Its source is in the turn that submitted it."
-        )
-        self.add(f"exec {x.id}: exec {holder.id} held the interpreter", href=link(x.anchor))
+        x.error = f"Not run: exec {holder.id} held the interpreter."
+        self.add(f"exec {x.id}: exec {holder.id} held the interpreter",
+                 href=link(x.anchor), parts=parts)
 
     def retire_waits(self, why: str, of: Exec | None = None) -> None:
         """The waits still open ended, recorded or not: those of execution `of`, or every one."""
@@ -1568,11 +1596,13 @@ class Builder:
             earlier = None if b.get("id") is None else self.exec(b.get("id"))
             label = ("output the agent's construction wrote" if earlier is None
                      else f"output exec {earlier.id} wrote after it ended")
+            label += " (as the agent's code reported)"
             if num(b.get("dropped")):
                 label += f" ({tokens(b.get('dropped'))} bytes past the bound not recorded)"
             x.background.append(Part(label, text(b.get("output")), True))
             if earlier is not None:
-                summary = f"wrote more output, recorded with exec {x.id}"
+                summary = (f"wrote more output, recorded with exec {x.id} "
+                           "(as the agent's code reported)")
                 earlier.notes.append(Item(
                     self.time, "background", summary,
                     record_ids=[self.record_id] if self.record_id else [], href=link(x.anchor),
@@ -1704,6 +1734,12 @@ class Builder:
 
     def on_message_received(self, d: dict) -> None:
         self.settle(d, f"taken by {text(d.get('to'))}")
+        execid = d.get("execid")
+        if execid is not None:
+            x = self.exec(execid)
+            self.last.parts.append(Part(
+                f"exec {x.id} (as the agent's code reported)", href=link(x.anchor),
+            ))
 
     def on_message_refused(self, d: dict) -> None:
         self.settle(d, f"refused: {text(d.get('reason'))}")
@@ -1975,13 +2011,14 @@ def assistant_part(item: dict, claim, result: dict | None = None) -> Part:
         if isinstance(source, str):
             # Code that ran returns a successful tool result, even if Python raised. Older
             # logs have no error flag, and keep the source-only matching they used before.
-            if obj(result).get("error") is True or obj(result).get("is_error") is True:
+            rejected = obj(result).get("error") is True or obj(result).get("is_error") is True
+            matched = claim(source, item.get("id"), allow_source=not rejected)
+            if matched is not None:
+                return matched
+            if rejected:
                 name = text(function.get("name"))
                 body = "\n".join(result_block(c) for c in objs(result.get("content")))
                 return Part(f"{name}, rejected before submission", body, True)
-            x = claim(source)
-            if x is not None:
-                return Part(f"submitted as exec {x.id}", href=link(x.anchor))
             name = text(function.get("name"))
             return Part(f"{name}, with no submission of this source recorded", source, True)
         return Part(f"call to {text(function.get('name'))}", text(arguments), True)

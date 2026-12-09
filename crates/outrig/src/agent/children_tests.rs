@@ -446,6 +446,15 @@ async fn a_parent_awaits_its_work_childs_typed_result() {
     let settled = data(kind(&events, "agent.request.ended", None)[0]);
     assert_eq!(settled["outcome"], "accepted");
     assert_eq!(settled["rounds"], serde_json::json!([1]));
+    let opened = kind(&events, "round.started", Some("agent/c1"));
+    assert_eq!(opened.len(), 1);
+    assert_eq!(
+        data(opened[0])["requests"],
+        serde_json::json!([settled["request"]])
+    );
+    for opened in kind(&events, "round.started", Some("agent/primary")) {
+        assert_eq!(data(opened)["requests"], Value::Null);
+    }
     let released = data(kind(&events, "agent.released", Some("agent/primary"))[0]);
     assert_eq!(released["released"], serde_json::json!(["c1"]));
     assert!(
@@ -1086,7 +1095,7 @@ async fn a_new_arrival_opens_a_round_naming_the_old_requests_too() {
     )
     .await;
     round(&mut tree.session, "go").await;
-    let (_, _, requests) = tree.end().await;
+    let (_, events, requests) = tree.end().await;
     let said = printed(&requests, "p1");
     let answered: Vec<(&str, &str)> = said
         .lines()
@@ -1094,6 +1103,10 @@ async fn a_new_arrival_opens_a_round_naming_the_old_requests_too() {
         .collect();
     assert_eq!(answered.len(), 3);
     assert!(answered.iter().all(|(id, n)| id == n), "{said}");
+    let opened = kind(&events, "round.started", Some("agent/c1"));
+    let mut ids: Vec<u64> = answered.iter().map(|(id, _)| id.parse().unwrap()).collect();
+    ids.sort_unstable();
+    assert_eq!(data(opened[2])["requests"], serde_json::json!(ids));
     let child = of_agent(&requests, "ROLE late");
     assert_eq!(child.len(), 6);
     let named = opening(child[4]);

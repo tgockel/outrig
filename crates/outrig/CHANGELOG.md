@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Correlate submissions with their provider tool-call ids in `exec.submitted.call` and
+  `exec.refused.call`; refusals now record `source` too. Child `round.started.requests` names
+  the requests it opened on, and `message.received.execid` records the interpreter's claimed
+  receiving execution. The session renderer prefers exact call ids, labels source-text and
+  interpreter-claim joins, and shows refused source.
+- Carry an owner's opaque durable task identity with `SessionBuilder::task` and
+  `outrig.Session(task=...)`, bounded to 256 UTF-8 bytes. `session.producer.task` and the
+  producer value expose it (or `null`), and the renderer shows it in session facts. Session-local
+  ids remain separate. The event reference documents each id's provenance, the three meanings
+  of attempt, and the rule for new event families.
+
 - Open every session's stream with `session.producer`, naming OutRig's crate version and the
   payload schema (`harness::event::SCHEMA`). `Session::producer()` and a host program's frozen
   `session.producer` expose the same facts without reading events. The renderer shows these facts,

@@ -58,9 +58,16 @@ The renderer shows the producer facts and its own supported schema version. It b
 omitted. Each timeline row names its contributing records' ids for lookup in
 `events.jsonl`, including grouped output whose ids need not be consecutive.
 
-`Session::producer()` returns the same three facts as a `harness::Producer`. A host program
-reads them at entry as `session.producer`, a frozen `outrig.Producer` dataclass, even if it never
-reads `events()` or its subscription loses the first event to lag.
+An owner may set a durable task identity with `SessionBuilder::task(id)` or
+`outrig.Session(task=...)`. `session.producer.task` is that opaque string, or `null` when none was
+given. OutRig never parses or truncates it; `check` and `start` refuse more than 256 UTF-8 bytes.
+A host program sends it in `session.start` beside `workspace` and `mounts`. Only the producer
+record carries it: a resumed task has a new session `source`, and readers join sessions by `task`,
+not by session-local agent or execution ids. The CLI supplies no task identity.
+
+`Session::producer()` returns the same producer facts, including `task`, as a `harness::Producer`.
+A host program reads them at entry as `session.producer`, a frozen `outrig.Producer` dataclass,
+even if it never reads `events()` or its subscription loses the first event to lag.
 
 ## The envelope
 
@@ -126,13 +133,122 @@ labels a child by name joins that event to the rest by subject, and falls back t
 it was lost. The ids can skip: a launch refused after its id was taken, an unknown `model` say,
 does not give the number back.
 
-Inside `data`, an execution's `execid` and a message's `message` id come from one counter, which
-also numbers OutRig's own questions to the interpreter, so neither runs in sequence and a gap in
-them means nothing. Turns and calls are each counted from 0 on their own, and requests to
-bindings and calls of services from 1, each by the host. A request made of a child agent has a
-`request` id from the interpreter's own counter, which does not run in sequence either: the id its
-handle and the child's delivery of it carry in agent code. A skill invocation's `invocation` id
-comes from the same counter, and is its `Invocation`'s `id` in agent code.
+### Identity and provenance
+
+Qualify every session-local id by envelope `source`, and agent-local round/turn ids by `subject`
+too. The host mints envelope `id` in publication order, `source` once at session creation, and
+agent `subject` in launch order. The owner supplies `task`; it is not a host-minted session id.
+A provider's tool-call id is recorded by the host, not minted by OutRig. An interpreter-reported
+id is diagnostic context, not proof of causality: agent code can change what its kernel reports.
+The renderer labels such joins "as the agent's code reported". For older records or a null
+execution `call`, its source-text fallback says "matched by source text, not by id".
+Execution joins are scoped to one model response: a new `model.call` or a committed turn expires
+unmatched candidates. Reused provider ids are not round-wide identities; ambiguous candidates or
+an id whose source disagrees are left unlinked rather than guessed in an incomplete log.
+
+| Identity                      | Authority / origin                                    |
+|-------------------------------|-------------------------------------------------------|
+| Envelope `id`, `source`       | Host, session-local.                                  |
+| Envelope `subject`            | Host's agent registry.                                |
+| `task`                        | Owner, opaque and durable across sessions.            |
+| Execution and message ids     | Host interpreter controller's counter.                |
+| Model `call_id`, `attempt_id` | Host ledger.                                          |
+| Execution `call`              | Provider, observed by host in the tool-call hook.     |
+| Hosted `request`              | Host relay.                                           |
+| Service `call`                | Host service dispatcher.                              |
+| Child `request`, `instance`   | Kernel/owner protocol, registered by host.            |
+| `invocation`, wait ids        | Interpreter reports.                                  |
+| `round`, `turn`               | Host history, local to each agent.                    |
+| Received `execid` context     | Interpreter claim, not host-observed causality.       |
+
+These rules apply to repeated fields in terminal events, aggregates, and `session.report`, not
+just to a family's first event:
+
+- **Execution and message identity.** `exec.*.execid`, `memory.exhausted.execid`,
+  `inventory.observed.execid`, and `tool.result.truncated.execid` name executions allocated by
+  the host's interpreter controller. `exec.refused.holder` is the host-known holder's execution
+  id. `exec.submitted.call` and `exec.refused.call` are the provider's tool-call id as the host
+  observed it, or `null` when none was given. `message.*.message` is allocated by that same host
+  counter, also used for control requests; gaps mean nothing. `skill.directive.received.message`
+  and `channel.consumed.delivery` repeat that host-known message id.
+- **Interpreter context.** `message.received.execid` is the interpreter's claimed execution,
+  or `null` outside every execution. `hosted.received.execid` and
+  `service.call.received.execid` are interpreter claims. `hosted.received.invocation` and
+  `service.call.received.invocation` are interpreter claims. `service.call.ended.execid` repeats
+  the received claim. `exec.wait.*.execid` is reported by the interpreter, not independently
+  observed by the host. `exec.wait.*.wait` is allocated by the interpreter and reported to the
+  host. Each `on`/`done` entry's `id` and `child` are interpreter-reported context; its task
+  `call` is descriptive text, not an id. `exec.completed.background[].id` is the interpreter's
+  attribution of later output, not proof that execution wrote it.
+- **Model and history.** `call_id` is minted by the host ledger for a logical model call.
+  `attempt_id` is minted by that ledger for each provider request; neither is a tool-call id.
+  `round` and `rounds` refer to the host history's round numbers. Model call `index` is the
+  host's ordinal within the round, not a globally unique call id. `turn`, `turns` when listing
+  ids, `promoted`, and the turn ids in model view manifests refer to the host history's turns;
+  `context.promoted.turns` and `context.demoted.turns` are the ids agent code asked to change.
+  `history.exported.sequence` is the host's event sequence. `history.imported.from.session`
+  and `.agent` are provenance supplied by the imported conversation, not minted this session.
+  A turn's tool-call `id` and tool-result `call` preserve provider ids when supplied; `issued`
+  marks a rig-local id when no provider id exists. Execution `call` stays `null` in that case.
+  Its `origin.call_id` and `origin.session` are host-recorded provenance of the originating
+  call; `origin.response_id` is provider-supplied, not host-minted.
+- **Children and skills.** `agent.request.*.request`, `agent.call.*.request`, and request ids
+  in `round.started.requests`, `agent.released.requests`, `agent.instance.released.requests`,
+  and `model.limit.reached.requests` are kernel-allocated (or owner-protocol-allocated) handles
+  registered by the host. `agent.instance.*.instance` is likewise supplied by the interpreter
+  or owner protocol, not minted by the host registry. `skill.invocation.*.invocation` is
+  interpreter-allocated. `agent.call.*.invocation` is interpreter-claimed enclosing context.
+  `skill.invocation.started.call` is the interpreter-reported parser request id.
+  `skill.imported.agent` is an interpreter claim. Agent `parent`, `child`, `released`, `ended`,
+  and report `agent` fields otherwise name host-registered agents; `owner` names the program.
+  Child launch parentage is checked by the host, not inferred from text.
+- **Hosted and service calls.** `hosted.*.request` is minted by the host relay.
+  `hosted.received.parent` and `hosted.callback.parent` are callback parent ids reported by the
+  host-side binding, not interpreter claims. `service.call.*.call` is minted by the host
+  dispatcher. Their `agent` fields name host-registered kernels selected by interpreter-reported
+  routing context; membership and connection tracking do not attest which kernel sent a line.
+  Hosted argument previews' object reference numbers are assigned by the host-side binding,
+  not supplied as proof of identity by the interpreter.
+  Service `generation` and MCP `listing` are host-assigned description revisions; the caller
+  reports which revision it used. `service`, `binding`, `channel`, and MCP service names are
+  owner declarations, not generated causal ids.
+- **External channels.** `channel.consumed.item` is the owner's item id. Outbound
+  `channel.item.*.item` and `channel.request.sent.item` are host-allocated delivery ids.
+  `channel.request.*.request` and `channel.item.resolved.request` are registered request-handle
+  ids from the interpreter or owner protocol. `reference` is opaque backend-supplied durable
+  context, never a replacement for the local item id. Message `sender` and inbound request
+  `sender` are backend claims; `from` and `to` name the host-known channel ends.
+- **Questions.** `question` and `hop` are assigned by the host question registry, using an
+  optional caller name with collision suffixes. `request` and `hop_request` map to registered
+  transport handles. `target`, `chain`, and answer `by` are routing/answer context reported
+  through the question protocol, not fresh identities.
+- **Plans and continuation.** `plan.changed.list_id` is registered by the host plan store,
+  using the caller's name or a generated one. List item `id`, `revision`, and `plan_revision`
+  are assigned by that store. `continuation.designated.revision` is
+  the host selection revision; its `agent` fields record the designating kernel.
+  `continuation.assessed.sequence` is the host event sequence at the read. Package `identity`
+  and `checkpoint` carry the host's session and cut/event sequences, content digest, and parent
+  checkpoint. A resumed checkpoint's identity comes from the owner-supplied package, not the
+  new session. `continuation.disposition.id` is the host's string rendering of the identified
+  resource, whose original authority is unchanged. Report ids repeat these same identities.
+
+## What every event carries
+
+Every new event family follows this rule, rather than inventing a parallel diagnostic stream:
+
+- A subject naming the agent concerned, or no subject for the session or a shared process.
+- One id of its own, minted on the host, carried on every event of the family for exact joins.
+- The session-local ids of what caused it that the host holds. Each field's reference says
+  whether it is host-known or an interpreter claim; missing evidence is not guessed causality.
+- A durable reference, when needed, as an opaque string beside a session-local id, never in
+  its place. The owner's task identity remains on `session.producer` alone.
+- Bounded previews built from by-value data, never by running agent or host object code.
+- One stated meaning of "attempt", not a provider attempt mixed with an answer attempt or a
+  retry ordinal.
+- Each field's audience classification where the event is made; audience projection is the
+  follow-up in `0003-68`, not something HTML escaping provides.
+- Its rows in this reference, and in the lifecycle close table when the resource can still be
+  running at close. Adding correlation fields alone adds no close-time resource.
 
 ## Three categories
 
@@ -255,7 +371,9 @@ category says what it may hold.
     What was chosen did not fit, so it was chosen again in that, and each later call of the round
     is sent what it kept and every turn committed since, until that does not fit either. `null`
     on any other call.
-- `exec.submitted` -- Python the model submitted, as it goes to run: `execid` and `source`.
+- `exec.submitted` -- Python the model submitted, as it goes to run: `execid`, minted by the
+  host; `source`; and `call`, the provider's tool-call id observed by the host, or `null` when
+  the provider gave none. It joins to the tool-call `id` in `turn.committed`.
 
 What a call sent rebuilds from the file alone: the `messages` of each turn in its `carried`, in
 order, less each part its `left_out` names and any message all of whose parts it names, with each
@@ -281,7 +399,8 @@ three times for one call before the rejection ends it.
 
 ## Execution diagnostics
 
-- `session.producer` -- the first event, with no subject: `name`, `version` and `schema`, as
+- `session.producer` -- the first event, with no subject: `name`, `version`, `schema`, and the
+  owner-supplied opaque `task` (or `null`), as
   [Versions and the producer record](#versions-and-the-producer-record) defines them. It precedes
   `session.state` of `starting`, including in sessions with no primary agent.
 - `session.state` -- what the session is doing, as it changes: `state`, which is `starting` while
@@ -519,9 +638,12 @@ three times for one call before the rejection ends it.
   subject's first model cannot be sent, counted by reason as `{reason, count}`, the reasons
   `model.call`'s `left_out` gives. Its turns are not recorded again as `turn.committed`, since
   this session did not commit them, and no source of them runs.
-- `round.started` -- `round`. A round is numbered as its first turn commits, so a round that
-  fails or is interrupted before committing one leaves its number to the next. Each agent counts
-  its own.
+- `round.started` -- `round`, assigned by the host history; and `requests`, the host's
+  registered request ids the round opened on: a request child's unread and taken ids, or a work
+  child's one submission. An orienting round has `[]`; the primary has `null`, since its
+  announcer counts messages rather than naming them. A round is numbered as its first turn
+  commits, so a round that fails or is interrupted before committing one leaves its number to the
+  next. Each agent counts its own.
 - `agent.round.retry` -- a child's round failed and its runner is waiting before deciding
   again: `round`, the failed round; `delay`, seconds to wait; `error`, the last model
   request's failure without the provider's response body; `attempt_id`, that request or
@@ -542,10 +664,11 @@ three times for one call before the rejection ends it.
   - `error`: the traceback, or `null`.
   - `background`: output earlier executions wrote since, each as `{id, output, dropped}`; `id`
     is `null` for what a root's construction wrote, which ran in its kernel and is no execution.
-- `exec.refused` -- a submission not run: `execid`, `holder`, and `reason`. With `reason`
+- `exec.refused` -- a submission not run: host-minted `execid`, host-known `holder`, `reason`,
+  `source`, and `call`, the provider's tool-call id observed by the host, or `null`. With `reason`
   `held`, the execution `holder` held the interpreter; with `closed`, the session had been closed
   to new work, and `holder` is `null`. It has no `exec.submitted` and no `exec.completed`; its
-  source is only in the turn that asked for it.
+  source is recorded here even if the turn never commits.
 - `memory.exhausted` -- an execution raised `MemoryError`, beside its `exec.completed`: `execid`.
   The traceback is that event's `error`.
 - `exec.cancel.sent` -- `execid`. A cancel sent, which Ctrl-C does: the first on code a call waits
@@ -609,6 +732,14 @@ three times for one call before the rejection ends it.
 
 ## Integration audit
 
+"Attempt" has three distinct meanings here. A **provider attempt** is one request sent to a
+model provider, named by the host ledger's `attempt_id`. An **answer attempt** is one answer to
+a child's request: `agent.request.replied.attempt` and `.invalid.attempt` count it;
+`agent.request.ended.attempts` totals them, and `.sent.attempts_max` bounds invalid answers.
+A **retry ordinal**, `model.retry.attempt`, counts the failed try from 1 within that call's
+retry sequence, not a provider-attempt id or an answer attempt. MCP startup retry ordinals are
+likewise local to that server's startup, not ledger attempts.
+
 - `continuation.storage` -- an owner adapter call ended: package `identity`, `method` (`stage`,
   `read` or `publish`), and `outcome`. A successful stage is not publication.
 - `continuation.resumed` -- `outcome` identifies the checkpoint and lists `restored`, `omitted`,
@@ -641,8 +772,8 @@ the cache's included. Anthropic reports what its cache read and wrote apart from
 of `input_tokens` on both. `total_tokens` is the provider's, or the sum of the input and output it
 reported when it gave none. Where a provider reported nothing, the usage is `null`, never zeros.
 
-- `model.attempt` -- one request a provider was sent, and how it ended. Every attempt is recorded
-  once, failed ones included.
+- `model.attempt` -- one request a provider was sent, and how it ended. Every provider attempt is
+  recorded once, failed ones included.
   - `call_id` and `attempt_id`.
   - `model`: the `[models.<name>]` row it was sent for; `identifier`: the model the request named
     on the wire; `max_tokens`: the reply ceiling it carried, or `null`.
@@ -698,7 +829,7 @@ between a child's failed rounds is in that read and has no event of its own.
 
 - `model.retry` -- a model call that failed and will be made again, after a wait.
   - `model`: the `[models.<name>]` row being retried.
-  - `attempt`: the try that failed, counted from 1 among this call's retries.
+  - `attempt`: the retry ordinal of the try that failed, counted from 1 within this call.
   - `delay`: seconds until the next.
   - `error`: why, without the provider's response body: an HTTP status, a connection error, or
     an unusable response.
@@ -755,17 +886,18 @@ between a child's failed rounds is in that read and has no event of its own.
 - `agent.request.sent` -- a request was made of the subject, a child: `request`; `channel`, or
   `null` for a submission; `sender`, the subject of the agent that made it, or `owner` for the
   program's; `body`, a preview of what was sent, a submission's inputs by name; and
-  `attempts_max`, how many answers that fail their check it takes before it ends rejected. A
-  request the session's owner pushed on an inbound request channel is a request of the channel's
+  `attempts_max`, the answer-attempt bound: how many answers that fail their check it takes before
+  it ends rejected. A request the session's owner pushed on an inbound request channel is a
+  request of the channel's
   holder, the subject, recorded as it becomes the holder's -- as it arrives, or as the holder
   takes a channel it waited on -- with `sender` the identity the owner's backend gave; its
   `agent.request.*` events follow as any request's do, and its backend is told each end.
 - `agent.request.received` -- the child took it: its code received it, or a submission was given
   to it as a round began. `request`, and `round`, the child's round then, or `null`.
-- `agent.request.replied` -- the child answered it: `request`; `attempt`, counted from 1; and
-  `value`, a preview of the answer.
-- `agent.request.invalid` -- that answer failed its check: `request`, `attempt`, and `problems`,
-  each with its path.
+- `agent.request.replied` -- the child answered it: `request`; `attempt`, the answer attempt
+  counted from 1; and `value`, a preview of the answer.
+- `agent.request.invalid` -- that answer failed its check: `request`, answer `attempt`, and
+  `problems`, each with its path.
 - `agent.request.progress` -- a work child reported progress on the submission: `request` and
   `body`, its text, cut to 1,024 characters. Progress settles nothing.
 - `agent.request.failed` -- `request`, and `message`, why, cut to 1,024 characters: the child's
@@ -779,8 +911,8 @@ between a child's failed rounds is in that read and has no event of its own.
   `RequestCancelled` carries.
 - `agent.request.ended` -- how it ended: `request`; `outcome`, which is `accepted`, `rejected`,
   `failed`, `cancelled`, `released`, `budget`, `limit` -- the child's model-request limit was
-  reached first -- `closed`, `suspended` at a sleep cut, or `terminated`; `attempts`, the answers
-  it took; `rounds`, the child's rounds it was open during; and `cause`, `null`, or, for a
+  reached first -- `closed`, `suspended` at a sleep cut, or `terminated`; `attempts`, the answer
+  attempts it took; `rounds`, the child's rounds it was open during; and `cause`, `null`, or, for a
   submission the engine cancelled after a round of the child failed on a model call once its code
   had run, the text of that failure: the sender's `RequestCancelled` carries it as its
   `__cause__`, an `AgentRequestFailed`. A `suspended` end precedes admission closing and remains
@@ -861,7 +993,9 @@ between a child's failed rounds is in that read and has no event of its own.
   and `reason`. On an external channel, an item the window refused: full, outside its contract
   with the problems, or the channel closed.
 - `message.received` -- the other end took a message: `message`, the id its `message.sent` gave,
-  then `channel`, `from`, and `to`. For a message to the agent, that is its code receiving it,
+  then `channel`, `from`, `to`, and `execid`, the interpreter's claimed execution, or `null`
+  when the receive ran outside every execution. This context can be changed by agent code,
+  not verified by the host. For a message to the agent, that is its code receiving it,
   which can be well after it arrived; on an external channel it is the item's consumption, which
   its backend is then told of, and never its queueing.
 - `channel.consumed` -- an external channel's backend acknowledged that the subject's code

@@ -222,6 +222,10 @@ gains this entry with `0003-43`.
 
 ## Events
 
+Its event families follow [What every event carries](
+../../../doc/reference/events.md#what-every-event-carries): host identity, causal ids with
+provenance, bounded previews, audience classification, and close-time accounting.
+
 `0003-43` adds two execution diagnostics: `application.provisioned` -- the path as the owner gave
 it, the digest, the mount, the requirement set and its directory, and the modules to import --
 and `application.imported`, one per module imported at start: `module`, and `code` and `reason`,

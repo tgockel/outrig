@@ -353,6 +353,10 @@ async fn every_start_names_its_producer_before_starting() {
                 .secrets(counting().0)
                 .log_in(logs.path())
                 .record_events();
+            let task = if primary { Some("job-42") } else { None };
+            if let Some(task) = task {
+                builder = builder.task(task);
+            }
             if !primary {
                 builder = builder.no_primary();
             }
@@ -374,7 +378,7 @@ async fn every_start_names_its_producer_before_starting() {
                 producer,
                 serde_json::json!({
                     "name": "outrig", "version": env!("CARGO_PKG_VERSION"),
-                    "schema": super::event::SCHEMA,
+                    "schema": super::event::SCHEMA, "task": task,
                 })
             );
             within(session.shutdown(DEFAULT_DRAIN)).await;
@@ -394,9 +398,39 @@ async fn every_start_names_its_producer_before_starting() {
             let first: serde_json::Value =
                 serde_json::from_str(log.lines().next().unwrap()).unwrap();
             assert_eq!(first["id"], "1");
+            assert_eq!(first["source"], "/outrig/session/test");
             assert_eq!(first["type"], "org.outrig.session.producer");
             assert!(first.get("subject").is_none());
             assert_eq!(first["data"], producer);
         }
+    }
+}
+
+/// Task identities are opaque and bounded in UTF-8 bytes, not characters. Validation happens
+/// before either start can allocate resources, even without a preceding check.
+#[tokio::test]
+async fn task_identity_is_bounded_at_check_and_start() {
+    let builder = |task: &str| {
+        SessionBuilder::new(config(NOWHERE, false), None, None)
+            .no_primary()
+            .task(task)
+    };
+    for task in ["a".repeat(300), "é".repeat(129)] {
+        let checked = builder(&task).check().expect_err("too long");
+        let started = builder(&task).start().await.err().expect("too long");
+        let hosted = builder(&task)
+            .start_on_host()
+            .await
+            .err()
+            .expect("too long");
+        for error in [checked, started, hosted] {
+            assert!(error.to_string().contains("256 UTF-8 bytes"), "{error}");
+        }
+    }
+    for task in [String::new(), "a".repeat(256), "é".repeat(128)] {
+        builder(&task).check().expect("within bound");
+        let session = start(builder(&task)).await;
+        assert_eq!(session.producer().task.as_deref(), Some(task.as_str()));
+        within(session.shutdown(DEFAULT_DRAIN)).await;
     }
 }

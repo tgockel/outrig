@@ -1697,10 +1697,13 @@ pub outrig::harness::event::Payload::ExecInterruptSent::runaway: bool
 pub outrig::harness::event::Payload::ExecProbeFailed::execid: outrig::harness::event::ExecId
 pub outrig::harness::event::Payload::ExecProbeFailed::verdict: outrig::harness::event::ProbeVerdict
 #[non_exhaustive] pub outrig::harness::event::Payload::ExecRefused
+pub outrig::harness::event::Payload::ExecRefused::call: core::option::Option<alloc::string::String>
 pub outrig::harness::event::Payload::ExecRefused::execid: outrig::harness::event::ExecId
 pub outrig::harness::event::Payload::ExecRefused::holder: core::option::Option<outrig::harness::event::ExecId>
 pub outrig::harness::event::Payload::ExecRefused::reason: outrig::harness::event::Refusal
+pub outrig::harness::event::Payload::ExecRefused::source: alloc::string::String
 #[non_exhaustive] pub outrig::harness::event::Payload::ExecSubmitted
+pub outrig::harness::event::Payload::ExecSubmitted::call: core::option::Option<alloc::string::String>
 pub outrig::harness::event::Payload::ExecSubmitted::execid: outrig::harness::event::ExecId
 pub outrig::harness::event::Payload::ExecSubmitted::source: alloc::string::String
 #[non_exhaustive] pub outrig::harness::event::Payload::ExecWaitEnded
@@ -1823,6 +1826,7 @@ pub outrig::harness::event::Payload::McpServiceStopped::service: alloc::string::
 pub outrig::harness::event::Payload::MemoryExhausted::execid: outrig::harness::event::ExecId
 #[non_exhaustive] pub outrig::harness::event::Payload::MessageReceived
 pub outrig::harness::event::Payload::MessageReceived::channel: alloc::string::String
+pub outrig::harness::event::Payload::MessageReceived::execid: core::option::Option<outrig::harness::event::ExecId>
 pub outrig::harness::event::Payload::MessageReceived::from: alloc::string::String
 pub outrig::harness::event::Payload::MessageReceived::message: outrig::harness::event::MessageId
 pub outrig::harness::event::Payload::MessageReceived::to: alloc::string::String
@@ -1969,6 +1973,7 @@ pub outrig::harness::event::Payload::QuestionForwarded::target: alloc::string::S
 pub outrig::harness::event::Payload::QuestionRefused::question: alloc::string::String
 pub outrig::harness::event::Payload::QuestionRefused::reason: alloc::string::String
 #[non_exhaustive] pub outrig::harness::event::Payload::RoundStarted
+pub outrig::harness::event::Payload::RoundStarted::requests: core::option::Option<alloc::vec::Vec<outrig::harness::event::AgentRequestId>>
 pub outrig::harness::event::Payload::RoundStarted::round: u32
 #[non_exhaustive] pub outrig::harness::event::Payload::ServiceBound
 pub outrig::harness::event::Payload::ServiceBound::generation: u64
@@ -2021,6 +2026,7 @@ pub outrig::harness::event::Payload::ServiceDescribed::unchecked: alloc::vec::Ve
 #[non_exhaustive] pub outrig::harness::event::Payload::SessionProducer
 pub outrig::harness::event::Payload::SessionProducer::name: alloc::string::String
 pub outrig::harness::event::Payload::SessionProducer::schema: u32
+pub outrig::harness::event::Payload::SessionProducer::task: core::option::Option<alloc::string::String>
 pub outrig::harness::event::Payload::SessionProducer::version: alloc::string::String
 #[non_exhaustive] pub outrig::harness::event::Payload::SessionReport
 pub outrig::harness::event::Payload::SessionReport::bindings: core::option::Option<outrig::harness::BindingStop>
@@ -3483,6 +3489,7 @@ pub outrig::harness::Problem::path: alloc::string::String
 #[non_exhaustive] pub struct outrig::harness::Producer
 pub outrig::harness::Producer::name: alloc::string::String
 pub outrig::harness::Producer::schema: u32
+pub outrig::harness::Producer::task: core::option::Option<alloc::string::String>
 pub outrig::harness::Producer::version: alloc::string::String
 #[non_exhaustive] pub struct outrig::harness::ProgramExit
 impl outrig::harness::ProgramExit
@@ -3763,6 +3770,7 @@ pub async fn outrig::harness::SessionBuilder::start(self) -> core::result::Resul
 pub fn outrig::harness::SessionBuilder::storage(self, alloc::sync::Arc<dyn outrig::harness::Storage>) -> Self
 pub fn outrig::harness::SessionBuilder::subscribe(&mut self) -> outrig::harness::event::Subscription
 pub fn outrig::harness::SessionBuilder::subscribe_with_capacity(&mut self, usize) -> outrig::harness::event::Subscription
+pub fn outrig::harness::SessionBuilder::task(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub struct outrig::harness::SessionReader
 impl outrig::harness::SessionReader
 pub fn outrig::harness::SessionReader::executions(&self) -> outrig::harness::ExecutionSnapshot

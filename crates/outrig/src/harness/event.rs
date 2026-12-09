@@ -258,6 +258,8 @@ pub enum Payload {
         execid: ExecId,
         /// The Python, as submitted.
         source: String,
+        /// The provider's tool-call id, as the host received it; `None` when absent.
+        call: Option<String>,
     },
 
     // Execution diagnostics: the runtime's own state.
@@ -270,6 +272,8 @@ pub enum Payload {
         version: String,
         /// Its payload schema version; see [`SCHEMA`].
         schema: u32,
+        /// The owner's opaque durable task identity, when given.
+        task: Option<String>,
     },
     /// What the session is doing, as it changes: `starting` first, and
     /// `reported` last.
@@ -343,6 +347,9 @@ pub enum Payload {
         /// The round's number. A round that commits no turn leaves its number
         /// to the next, and each agent counts its own.
         round: u32,
+        /// Host-known requests this child round opened on, including unread and taken
+        /// requests. Empty for an orienting or advisory child round; `None` for the primary.
+        requests: Option<Vec<AgentRequestId>>,
     },
     /// A child's round failed in a way that may clear, and its runner will
     /// wait before trying again or deciding from what the child holds then.
@@ -367,6 +374,10 @@ pub enum Payload {
     /// session was closed to new work.
     #[non_exhaustive]
     ExecRefused {
+        /// The Python that was refused, as submitted.
+        source: String,
+        /// The provider's tool-call id, as the host received it; `None` when absent.
+        call: Option<String>,
         /// The id the submission was given.
         execid: ExecId,
         /// The execution that held the interpreter, or `None` when the session
@@ -1432,6 +1443,9 @@ pub enum Payload {
     /// code receiving it, which can be well after it arrived.
     #[non_exhaustive]
     MessageReceived {
+        /// The execution the interpreter reported as receiving it, or `None` outside
+        /// every execution. Diagnostic context the agent's code can change.
+        execid: Option<ExecId>,
         /// The id its `message.sent` gave it.
         message: MessageId,
         /// The channel it was put on.

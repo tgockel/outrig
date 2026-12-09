@@ -33,7 +33,7 @@ use tokio::sync::{Semaphore, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::event::{
-    AgentRequestId, ItemOutcome, MessageId, Payload, RequestEnd, Resolved, Subject,
+    AgentRequestId, ExecId, ItemOutcome, MessageId, Payload, RequestEnd, Resolved, Subject,
 };
 use super::lifecycle::Lifecycle;
 use super::registry::{
@@ -4080,7 +4080,12 @@ impl Table {
             }
             "channel.detached" => self.detached(&agent, &channel),
             "channel.consumed" => match line["delivery"].as_u64() {
-                Some(delivery) => self.consumed(&agent, &channel, MessageId::new(delivery)),
+                Some(delivery) => self.consumed(
+                    &agent,
+                    &channel,
+                    MessageId::new(delivery),
+                    line["exec"].as_u64().map(ExecId::new),
+                ),
                 None => tracing::warn!("ignored a consumed notice naming no delivery: {line}"),
             },
             "channel.send" => match line["id"].as_u64() {
@@ -4555,7 +4560,13 @@ impl Table {
 
     /// `agent`'s code received the item delivered on `channel` as `delivery`:
     /// recorded, and its backend told, in order.
-    fn consumed(self: &Arc<Self>, agent: &str, channel: &str, delivery: MessageId) {
+    fn consumed(
+        self: &Arc<Self>,
+        agent: &str,
+        channel: &str,
+        delivery: MessageId,
+        execid: Option<ExecId>,
+    ) {
         let _admission = self.lifecycle.cut_admission();
         let start = self.with(|state| {
             let chan = state.find_mut(channel)?;
@@ -4593,6 +4604,7 @@ impl Table {
             return;
         };
         self.events.for_agent(agent).emit(Payload::MessageReceived {
+            execid,
             message: delivery,
             channel: channel.to_string(),
             from: BACKEND_END.to_string(),
@@ -6244,7 +6256,7 @@ mod plain_completion_cut_tests {
             channel.notifying = true;
         });
         assert!(!channels.cut_blockers().is_empty());
-        table.consumed("primary", "inbox", delivery); // receipt may beat the post answer
+        table.consumed("primary", "inbox", delivery, None); // receipt may beat the post answer
         assert_eq!(table.state.borrow().find("inbox").unwrap().pushing, 0);
         table
             .posted(
@@ -6453,7 +6465,7 @@ mod plain_completion_cut_tests {
             let attempts = lifecycle.cut_attempts();
             let receiving = table.clone();
             let worker =
-                std::thread::spawn(move || receiving.consumed("primary", "inbox", delivery));
+                std::thread::spawn(move || receiving.consumed("primary", "inbox", delivery, None));
             let end = std::time::Instant::now() + Duration::from_secs(2);
             while lifecycle.cut_attempts() == attempts {
                 assert!(std::time::Instant::now() < end);
@@ -6707,7 +6719,7 @@ mod restore_tests {
             chan.index_message(delivery, Position::Unread);
         });
         if id.is_multiple_of(2) {
-            table.consumed(PRIMARY, "inbox", delivery);
+            table.consumed(PRIMARY, "inbox", delivery, None);
         }
         assert_eq!(
             table
@@ -6726,7 +6738,7 @@ mod restore_tests {
                 delivery: DeliveryId::Message(delivery)
             },
         );
-        table.consumed(PRIMARY, "inbox", delivery);
+        table.consumed(PRIMARY, "inbox", delivery, None);
         table.with(|state| {
             let chan = state.find_mut("inbox").unwrap();
             assert_eq!(

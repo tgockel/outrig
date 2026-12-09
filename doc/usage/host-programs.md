@@ -116,15 +116,18 @@ async with outrig.Session(mounts=[repo], cwd="./repo") as session:
 print(session.shutdown_report)
 ```
 
-- **Making one starts nothing.** `outrig.Session(mounts=(), cwd=None, grace=None,
-  application=None)` checks its inputs and returns. `mounts` are the directories of this host the
-  container sees, each an `outrig.Mount(host_path, access="read-only")` or a path, which is
-  mounted read-only. Each appears in the container at its own path, so a path names the same file
-  in the program and in agent code; nothing else of the host is there. `cwd`, a directory inside
-  one of them, is where agent code runs and what its imports find; without it, the image's
-  working directory is. Relative paths are taken from the program's working directory when the
-  session is made, and a directory given twice, or a `cwd` outside every mount, raises
-  `ValueError`.
+- **Making one starts nothing.** `outrig.Session(mounts=(), cwd=None, grace=None, application=None,
+  task=None)` checks its inputs and returns. `mounts` are the directories of this host the container
+  sees, each an `outrig.Mount(host_path, access="read-only")` or a path, which is mounted read-only.
+  Each appears in the container at its own path, so a path names the same file in the program and in
+  agent code; nothing else of the host is there. `cwd`, a directory inside one of them, is where
+  agent code runs and what its imports find; without it, the image's working directory is. Relative
+  paths are taken from the program's working directory when the session is made, and a directory
+  given twice, or a `cwd` outside every mount, raises `ValueError`.
+- **Its durable task identity.** `task="job-42"` supplies an opaque string that can join several
+  sessions of the same task. OutRig never parses it. Starting refuses more than 256 UTF-8 bytes;
+  the first event's `session.producer.task` and the entered session's `producer.task` carry it,
+  or `None` when omitted. Each session still has its own event `source` and local ids.
 - **Its application code.** `application=outrig.Application(path, requires=(), imports=())` gives
   the session the package the program's agent classes are in: `path` a directory whose top-level
   entries are packages and modules, or a pure-Python wheel (a file whose name ends `.whl`),

@@ -962,6 +962,67 @@ async fn a_take_is_reported_only_to_a_host_that_observes() {
     }
 }
 
+/// The receive reports its execution context, including a task deliberately
+/// started outside every execution's context.
+#[tokio::test]
+async fn a_take_names_its_execution_or_no_execution() {
+    let (dir, events) = recording().await;
+    let interpreter = start_on_host_with(events.clone()).await;
+    run(&interpreter, "pass").await;
+    run(&interpreter, "pass").await;
+    within(interpreter.post(USER, "inside").expect("queued"))
+        .await
+        .expect("posted");
+    let mut execution = interpreter
+        .submit("await runtime.channels['user'].receive()")
+        .expect("submitted");
+    let id = execution.id();
+    assert_eq!(json!(id), 4);
+    within(execution.outcome()).await;
+    within(interpreter.post(USER, "outside").expect("queued"))
+        .await
+        .expect("posted");
+    run(&interpreter, "import contextvars\nasync def receive_outside():\n    await runtime.channels['user'].receive()\nawait asyncio.create_task(receive_outside(), context=contextvars.Context())").await;
+    round_trip_real(&interpreter).await;
+    events.close().await.expect("nothing lost");
+    let records = recorded(dir.path());
+    let received = of_kind(&records, "message.received");
+    assert_eq!(received.len(), 2);
+    assert_eq!(received[0]["execid"], json!(id));
+    assert_eq!(received[1]["execid"], Value::Null);
+}
+
+#[tokio::test]
+async fn refused_submissions_keep_their_source_and_provider_call() {
+    let (dir, events) = recording().await;
+    let (interpreter, mut fake) = Fake::connected_with(events.clone()).await;
+    let running = interpreter
+        .submit_call("held()", Some("first".into()))
+        .expect("submitted");
+    fake.exec(running.id()).await;
+    let refused = interpreter
+        .submit_call("held_refusal()", Some("second".into()))
+        .expect("refused outcome");
+    assert!(!refused.queued());
+    interpreter.gate().close(ClosedBy::Owner);
+    assert!(matches!(
+        interpreter.submit_call("closed_refusal()", Some("third".into())),
+        Err(InterpreterError::Closed(_))
+    ));
+    events.close().await.expect("nothing lost");
+    let records = recorded(dir.path());
+    let refused = of_kind(&records, "exec.refused");
+    assert_eq!(refused.len(), 2);
+    for (event, source, call, reason) in [
+        (refused[0], "held_refusal()", "second", "held"),
+        (refused[1], "closed_refusal()", "third", "closed"),
+    ] {
+        assert_eq!(event["source"], source);
+        assert_eq!(event["call"], call);
+        assert_eq!(event["reason"], reason);
+    }
+}
+
 /// Wait for the reader to have read every line written before now: an
 /// inventory is answered on the agent's loop, after them.
 async fn round_trip_real(interpreter: &Interpreter) {

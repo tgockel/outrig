@@ -189,6 +189,7 @@ impl Agent {
                     orientation::told(orientation::opening(opening, omitted), notices)
                 },
                 None,
+                if primary { None } else { Some(&[]) },
             )
             .await;
         if let Some(review) = review {
@@ -263,9 +264,11 @@ impl Agent {
     pub(crate) async fn opened(
         &self,
         opening: impl Fn(usize, &[String]) -> String,
+        requests: &[u64],
     ) -> Result<Finished, AgentError> {
         let _guard = self.round_gate.lock().await;
-        self.run_round(opening, self.quiet.as_ref()).await
+        self.run_round(opening, self.quiet.as_ref(), Some(requests))
+            .await
     }
 
     /// Open a round on what `opening` makes of how many earlier turns its
@@ -278,6 +281,7 @@ impl Agent {
         &self,
         opening: impl Fn(usize, &[String]) -> String,
         quiet: Option<&Quiet>,
+        requests: Option<&[u64]>,
     ) -> Result<Finished, AgentError> {
         let limit = self.slot().limit();
         let notices = limit.for_opening();
@@ -308,6 +312,12 @@ impl Agent {
         };
         self.history.events().emit(Payload::RoundStarted {
             round: self.history.round(),
+            requests: requests.map(|ids| {
+                ids.iter()
+                    .copied()
+                    .map(event::AgentRequestId::new)
+                    .collect()
+            }),
         });
         let (mut ended, opening_read) = round::round(
             &self.agent,
@@ -399,6 +409,7 @@ impl Agent {
                         notices,
                     ),
                 },
+                None,
                 None,
             )
             .await?;

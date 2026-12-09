@@ -87,6 +87,7 @@ pub enum Progress {
 /// # }
 /// ```
 pub struct SessionBuilder {
+    task: Option<String>,
     resume: Option<(super::ResumeSource, super::Reconciliation)>,
     resume_options: super::ResumeOptions,
     storage: Option<Arc<dyn super::Storage>>,
@@ -183,6 +184,7 @@ impl SessionBuilder {
     pub fn new(config: Config, agent: Option<&str>, model: Option<&str>) -> Self {
         Self {
             config,
+            task: None,
             storage: None,
             resume: None,
             resume_options: super::ResumeOptions::default(),
@@ -234,6 +236,16 @@ impl SessionBuilder {
             program: false,
             workdir: None,
         }
+    }
+
+    /// Name the owner's durable task, an opaque identity shared across sessions.
+    ///
+    /// The identity is recorded only in `session.producer`; it does not replace
+    /// the session-local source. [`Self::check`] and [`Self::start`] refuse an
+    /// identity longer than 256 UTF-8 bytes, without truncating it.
+    pub fn task(mut self, id: impl Into<String>) -> Self {
+        self.task = Some(id.into());
+        self
     }
 
     /// Continue a checkpoint in a new interpreter, without executing any saved source again.
@@ -631,6 +643,7 @@ impl SessionBuilder {
     /// fails here all the same, as does an agent the configuration does not
     /// define.
     pub fn check(&self) -> Result<(), SessionError> {
+        self.check_task()?;
         if self.primary || self.model.is_some() {
             self.resolved()?;
         } else if let Some(name) = &self.agent {
@@ -789,6 +802,15 @@ impl SessionBuilder {
         ))
     }
 
+    fn check_task(&self) -> Result<(), SessionError> {
+        if self.task.as_ref().is_some_and(|id| id.len() > 256) {
+            return Err(start_error(OutrigError::Configuration(
+                "task identity must be at most 256 UTF-8 bytes".into(),
+            )));
+        }
+        Ok(())
+    }
+
     /// What the session's child agents are made from, `catalog` the skills the root its owner
     /// constructs is told of.
     fn child_setup(
@@ -895,6 +917,7 @@ impl SessionBuilder {
         mut self,
         writes: Arc<std::sync::Mutex<Vec<String>>>,
     ) -> Result<Session, SessionError> {
+        self.check_task()?;
         let mut resume = self.prepare_resume().await?;
         let mut resolved = self.resolution()?;
         let declared = bindings::gather(&self.config, &self.bound).map_err(start_error)?;
@@ -1218,7 +1241,7 @@ impl SessionBuilder {
     ) -> Result<(Events, Arc<Lifecycle>), SessionError> {
         #[cfg(test)]
         if let Some(events) = self.events.take() {
-            let lifecycle = Lifecycle::starting(events.clone());
+            let lifecycle = Lifecycle::starting_with_task(events.clone(), self.task.take());
             return Ok((events, lifecycle));
         }
         let mut stream = std::mem::take(&mut self.stream);
@@ -1229,7 +1252,7 @@ impl SessionBuilder {
                 .map_err(|e| SessionError::Start(Failure(e.into())))?;
         }
         let events = stream.build();
-        let lifecycle = Lifecycle::starting(events.clone());
+        let lifecycle = Lifecycle::starting_with_task(events.clone(), self.task.take());
         Ok((events, lifecycle))
     }
 
@@ -1345,6 +1368,7 @@ impl SessionBuilder {
         mut self,
         writes: Arc<std::sync::Mutex<Vec<String>>>,
     ) -> Result<Session, SessionError> {
+        self.check_task()?;
         let mut resume = self.prepare_resume().await?;
         skills::check_sources(&self.skill_sources)
             .map_err(|e| start_error(OutrigError::Configuration(e)))?;

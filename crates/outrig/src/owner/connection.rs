@@ -135,6 +135,7 @@ impl Out {
 #[derive(Deserialize)]
 struct Start {
     session: u64,
+    task: Option<String>,
     #[serde(default)]
     mounts: Vec<MountRequest>,
     cwd: Option<PathBuf>,
@@ -211,6 +212,7 @@ pub(crate) async fn serve(
                         sessions.insert(start.session, commands);
                         let request = Request {
                             handle: start.session,
+                            task: start.task,
                             reply: id,
                             mounts: start.mounts,
                             cwd: start.cwd,

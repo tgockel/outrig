@@ -58,6 +58,7 @@ async fn every_record_is_a_cloudevent_with_only_standard_attributes_at_the_top()
     let dir = tempfile::tempdir().expect("tempdir");
     let events = opened_as(dir.path()).await;
     events.emit(Payload::ExecSubmitted {
+        call: None,
         execid: execid(7),
         source: "print('hi')".to_string(),
     });
@@ -95,7 +96,10 @@ async fn every_record_is_a_cloudevent_with_only_standard_attributes_at_the_top()
     assert_eq!(agent["type"], "org.outrig.exec.submitted");
     assert_eq!(agent["subject"], "agent/primary");
     assert_eq!(agent["datacontenttype"], "application/json");
-    assert_eq!(agent["data"], json!({"execid": 7, "source": "print('hi')"}));
+    assert_eq!(
+        agent["data"],
+        json!({"execid": 7, "source": "print('hi')", "call": null})
+    );
     let time = agent["time"].as_str().expect("a string");
     assert_eq!(time.len(), "2026-09-21T10:30:07.412Z".len(), "{time}");
     assert!(
@@ -155,12 +159,13 @@ fn each_event_has_exactly_its_data_fields() {
     let cases: Vec<(Payload, &str, &[&str])> = vec![
         (
             Payload::SessionProducer {
+                task: None,
                 name: text("outrig"),
                 version: text(env!("CARGO_PKG_VERSION")),
                 schema: crate::harness::event::SCHEMA,
             },
             "session.producer",
-            &["name", "version", "schema"],
+            &["name", "version", "schema", "task"],
         ),
         (
             Payload::ModelInstructions {
@@ -233,11 +238,12 @@ fn each_event_has_exactly_its_data_fields() {
         ),
         (
             Payload::ExecSubmitted {
+                call: None,
                 execid: id,
                 source: text("x"),
             },
             "exec.submitted",
-            &["execid", "source"],
+            &["execid", "source", "call"],
         ),
         (
             Payload::HistoryExported {
@@ -824,18 +830,23 @@ fn each_event_has_exactly_its_data_fields() {
         ),
         (Payload::AgentStopped {}, "agent.stopped", &[]),
         (
-            Payload::RoundStarted { round: 1 },
+            Payload::RoundStarted {
+                round: 1,
+                requests: None,
+            },
             "round.started",
-            &["round"],
+            &["round", "requests"],
         ),
         (
             Payload::ExecRefused {
+                source: text("x"),
+                call: Some(text("tool-1")),
                 execid: id,
                 holder: Some(execid(2)),
                 reason: Refusal::Held,
             },
             "exec.refused",
-            &["execid", "holder", "reason"],
+            &["execid", "holder", "reason", "source", "call"],
         ),
         (
             Payload::ExecCompleted {
@@ -1557,13 +1568,14 @@ fn each_event_has_exactly_its_data_fields() {
         ),
         (
             Payload::MessageReceived {
+                execid: Some(id),
                 message: MessageId::new(3),
                 channel: text("user"),
                 from: text("user"),
                 to: text("agent/primary"),
             },
             "message.received",
-            &["message", "channel", "from", "to"],
+            &["message", "channel", "from", "to", "execid"],
         ),
     ];
 

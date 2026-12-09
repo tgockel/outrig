@@ -852,6 +852,13 @@ impl AgentHook for RoundHook {
                 self.max
             ));
         }
+        // rig dispatches this batch serially; the tool consumes the slot.
+        self.interrupts.set_call(
+            event
+                .call_id
+                .and_then(|id| id.provider())
+                .map(|id| id.as_str().to_owned()),
+        );
         journal.ran = true;
         tracing::debug!(
             "tool call: {tool_name}({})",

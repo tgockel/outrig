@@ -725,6 +725,10 @@ the definition.
 
 ## Events
 
+Its event families follow [What every event carries](
+../../../doc/reference/events.md#what-every-event-carries): host identity, causal ids with
+provenance, bounded previews, audience classification, and close-time accounting.
+
 An external channel's items cross the host, so they are observed on the wire as the user channel's
 are, not emitted deliberately as messages between co-hosted agents must be (`observability.md`,
 "Most of this is already on a wire"; `agent-placement.md`: "A channel between two co-hosted agents

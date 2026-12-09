@@ -543,6 +543,10 @@ and knows nothing of what the application designated.
 
 ## Events
 
+Its event families follow [What every event carries](
+../../../doc/reference/events.md#what-every-event-carries): host identity, causal ids with
+provenance, bounded previews, audience classification, and close-time accounting.
+
 OR-A3-5 asks that a Rust service and an MCP service share attribution, events and secret rules,
 and leaves whether they share code to OutRig. **Decided here: one call family, two lifecycles.**
 An MCP call's events are `services.md`'s `service.call.received`, `service.call.dispatched`,

@@ -465,14 +465,16 @@ pub(crate) async fn run(
                 }
             },
         };
+        let requests = opening_requests(orienting.is_some(), opened_on, &live);
         drop(children);
         let mut failures = 0;
         let ended = loop {
             agent.announcer().opened_at(&counts);
             let ended = agent
-                .opened(|omitted, notices| {
-                    orientation::child_opening(&lead, &detail, omitted, notices)
-                })
+                .opened(
+                    |omitted, notices| orientation::child_opening(&lead, &detail, omitted, notices),
+                    &requests,
+                )
                 .await;
             let Err(AgentError::Prompt(failed)) = &ended else {
                 break ended;
@@ -640,6 +642,18 @@ impl Drop for Gone<'_> {
     }
 }
 
+/// The opening's snapshot, kept across retries just like its announcement. A work
+/// submission is the one actually assigned, not a stale pre-assignment summary.
+fn opening_requests(orienting: bool, submission: Option<u64>, live: &Summary) -> Vec<u64> {
+    if orienting {
+        Vec::new()
+    } else if let Some(submission) = submission {
+        vec![submission]
+    } else {
+        live.held().into_iter().collect()
+    }
+}
+
 fn cause_of(cut: Option<&(u64, String)>, submission: u64) -> Option<&str> {
     cut.filter(|(of, _)| *of == submission)
         .map(|(_, failure)| failure.as_str())
@@ -724,7 +738,18 @@ async fn back_off(wait: &mut Duration) {
 
 #[cfg(test)]
 mod tests {
-    use super::cause_of;
+    use super::{Summary, cause_of, opening_requests};
+
+    #[test]
+    fn a_round_names_the_requests_in_its_opening() {
+        let live = Summary {
+            unread: [7].into(),
+            taken: [9].into(),
+        };
+        assert_eq!(opening_requests(false, None, &live), vec![7, 9]);
+        assert!(opening_requests(true, None, &live).is_empty());
+        assert_eq!(opening_requests(false, Some(12), &live), vec![12]);
+    }
 
     /// A round's failure is the cause of a cancel of the submission it opened on only: one
     /// left by an earlier submission's round is not carried to the next, however that next one

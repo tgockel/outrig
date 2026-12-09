@@ -57,14 +57,17 @@ pub struct Producer {
     pub version: String,
     /// The payload schema version; see [`super::event::SCHEMA`].
     pub schema: u32,
+    /// The owner's opaque durable task identity, when given.
+    pub task: Option<String>,
 }
 
 impl Producer {
-    pub(crate) fn current() -> Self {
+    pub(crate) fn current(task: Option<String>) -> Self {
         Self {
             name: "outrig".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             schema: super::event::SCHEMA,
+            task,
         }
     }
 }

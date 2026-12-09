@@ -65,6 +65,8 @@ pub(crate) enum SubmitError {
 #[derive(Clone, Default)]
 pub(crate) struct Interrupts {
     presses: Presses,
+    /// Provider id for the next dispatched call; taken before submitting.
+    call: Arc<Mutex<Option<String>>>,
     /// Set once the user has stopped a call. The turn's later calls are then
     /// not run, so nothing the model wrote after the stopped call runs before
     /// it has read how that call ended.
@@ -72,6 +74,14 @@ pub(crate) struct Interrupts {
 }
 
 impl Interrupts {
+    pub(crate) fn set_call(&self, call: Option<String>) {
+        *self.call.lock().unwrap_or_else(|e| e.into_inner()) = call;
+    }
+
+    fn take_call(&self) -> Option<String> {
+        self.call.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
     /// Relay an interrupt to the execution a call is waiting on, returning
     /// what that does as a sentence for the user; `None` if no call is
     /// waiting.
@@ -107,6 +117,7 @@ impl Interrupts {
     /// A new turn starts with nothing stopped.
     pub(crate) fn clear_turn(&self) {
         self.turn_stopped.store(false, Ordering::SeqCst);
+        self.set_call(None);
     }
 }
 
@@ -254,7 +265,10 @@ impl Tool for SubmitPython {
     ) -> Result<ToolOutput, SubmitError> {
         {
             let events = self.interpreter.events();
-            let execution = match self.interpreter.submit(&source) {
+            let execution = match self
+                .interpreter
+                .submit_call(&source, self.interrupts.take_call())
+            {
                 Ok(execution) => execution,
                 // Refused at the close: the model reads why, and that nothing
                 // more will run, and can say so in its reply.

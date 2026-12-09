@@ -183,8 +183,8 @@ programs](../usage/host-programs.md#sessions).
 ```python
 class Session:
     def __init__(self, *, mounts=(), cwd=None, grace=None, application=None, mcp=(),
-                 mcp_policy=None, mcp_identity=None, storage=None, resume=None,
-                 reconciliation=None): ...
+                 mcp_policy=None, mcp_identity=None, storage=None, resume=None, reconciliation=None,
+                 task=None): ...
 ```
 
 A session this program owns, with no primary agent: a container, the interpreter in it,
@@ -230,6 +230,11 @@ closes the iterator. This endpoint is independent of the lossy events subscripti
   `answer`), `message_consumed` (`channel`, `item_id`), `effect` (`ticket`, `outcome`,
   optional `detail`), or `note` (`text`). Requires `resume`. `session.resumed` holds the
   engine's resume outcome after entry, or `None` for an ordinary start.
+
+`task` is an optional opaque string joining sessions of the same durable task. OutRig
+never parses it; entry refuses more than 256 UTF-8 bytes without truncation. It is carried
+on the first `session.producer` event and the `producer.task` accessor; session-local ids
+and the event source still belong to this session alone.
 
 Relative paths are made absolute against the working directory now. A mount that does not
 exist, is not a directory, or is `/`, a `cwd` that is not a directory, and an application
@@ -428,11 +433,13 @@ class Producer:
     name: str
     version: str
     schema: int
+    task: str | None = None
 ```
 
 Who publishes a session's records: the program's `name`, its `version`, and the event
 payload `schema` version (not the CloudEvents envelope version). Available at entry as
-`session.producer`, whether or not the program reads `session.events()`.
+`session.producer`, whether or not the program reads `session.events()`. `task` is the
+owner's opaque durable task identity from `Session(task=...)`, or `None`.
 
 ### `outrig.Mount`
 

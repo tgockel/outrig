@@ -516,6 +516,53 @@ async fn a_pushed_item_becomes_a_pending_delivery() {
     );
 }
 
+/// External plain-channel receives preserve the interpreter's execution context, including
+/// an explicit absence when a task runs outside every execution.
+#[tokio::test]
+async fn an_external_receive_names_its_execution_or_no_execution() {
+    for (key, outside, code) in [
+        (
+            "OUTRIG_TEST_CHANNEL_RECEIVE_EXEC_KEY",
+            false,
+            "await runtime.channels['inbox'].receive()",
+        ),
+        (
+            "OUTRIG_TEST_CHANNEL_RECEIVE_NO_EXEC_KEY",
+            true,
+            "import contextvars\n\
+             async def receive_outside():\n    await runtime.channels['inbox'].receive()\n\
+             await asyncio.create_task(receive_outside(), context=contextvars.Context())",
+        ),
+    ] {
+        let backend = Arc::new(Backend::default());
+        let given: Arc<dyn ChannelBackend> = backend.clone();
+        let (tree, _app) = holding(key, vec![("ROLE inbox", running(&[code]))], |builder| {
+            builder.channel(inbox(), given)
+        })
+        .await;
+        let root = ready(&tree, holder(&["inbox"])).await;
+        let subject = format!("agent/{}", root.agent().expect("launched"));
+        let channel = tree.session.channel("inbox").expect("declared");
+        within(channel.deliver(Inbound::message("m-1", "alice", json!("hello"))))
+            .await
+            .expect("queued");
+        until("the receive", || !backend.notices().is_empty()).await;
+        tree.seen("exec.completed", 1).await;
+        let (report, events, _) = tree.end().await;
+        assert_eq!(report.verdict(), Verdict::Clean, "{report:?}");
+        let submitted = data_of(&events, "exec.submitted", &subject);
+        assert_eq!(submitted.len(), 1);
+        let received = data_of(&events, "message.received", &subject);
+        assert_eq!(received.len(), 1);
+        let expected = if outside {
+            &Value::Null
+        } else {
+            &submitted[0]["execid"]
+        };
+        assert_eq!(received[0].get("execid"), Some(expected));
+    }
+}
+
 /// The holder's code waiting on `runtime.wait` while an item waits gets `MessageAvailable`
 /// naming the channel, and the item is still there: waiting takes nothing, queued is not
 /// consumed, and the backend hears nothing until the code receives it.

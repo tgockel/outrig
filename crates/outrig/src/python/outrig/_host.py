@@ -529,11 +529,13 @@ class Application:
 class Producer:
     """Who publishes a session's records: the program's `name`, its `version`, and the event
     payload `schema` version (not the CloudEvents envelope version). Available at entry as
-    `session.producer`, whether or not the program reads `session.events()`."""
+    `session.producer`, whether or not the program reads `session.events()`. `task` is the
+    owner's opaque durable task identity from `Session(task=...)`, or `None`."""
 
     name: str
     version: str
     schema: int
+    task: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1201,6 +1203,11 @@ class Session:
       optional `detail`), or `note` (`text`). Requires `resume`. `session.resumed` holds the
       engine's resume outcome after entry, or `None` for an ordinary start.
 
+    `task` is an optional opaque string joining sessions of the same durable task. OutRig
+    never parses it; entry refuses more than 256 UTF-8 bytes without truncation. It is carried
+    on the first `session.producer` event and the `producer.task` accessor; session-local ids
+    and the event source still belong to this session alone.
+
     Relative paths are made absolute against the working directory now. A mount that does not
     exist, is not a directory, or is `/`, a `cwd` that is not a directory, and an application
     whose path is not a directory, fail entry.
@@ -1247,12 +1254,16 @@ class Session:
         storage=None,
         resume=None,
         reconciliation=None,
+        task=None,
     ):
         if grace is not None:
             if isinstance(grace, bool) or not isinstance(grace, (int, float)):
                 raise TypeError(f"grace takes None or a number of seconds, not {grace!r}")
             if not 0 <= grace <= GRACE_MAX:
                 raise ValueError(f"grace takes from 0 to {GRACE_MAX} seconds, not {grace!r}")
+        if task is not None and not isinstance(task, str):
+            raise TypeError(f"task takes a string or None, not {task!r}")
+        self._task = task
         self._mounts = [dataclasses.asdict(mount) for mount in _mounts(mounts)]
         hosts = [os.path.normpath(mount["host_path"]) for mount in self._mounts]
         for host in hosts:
@@ -1332,6 +1343,7 @@ class Session:
             start = _connection.post(
                 "session.start",
                 session=self._handle,
+                task=self._task,
                 mounts=self._mounts,
                 cwd=self._cwd,
                 application=self._application,

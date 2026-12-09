@@ -459,6 +459,18 @@ async fn a_request_on_a_roots_channel_is_answered_as_json() {
     assert_eq!(started["self"], true);
     assert_eq!(started["channels"][0]["name"], "review");
     // Its orienting round, then the request's.
+    let opened = kind(&events, "round.started", Some(&format!("agent/{child}")));
+    assert!(opened.len() >= 2);
+    assert_eq!(data(opened[0])["requests"], json!([]));
+    let sent = kind(
+        &events,
+        "agent.request.sent",
+        Some(&format!("agent/{child}")),
+    );
+    assert_eq!(
+        data(opened[1])["requests"],
+        json!([data(sent[0])["request"]])
+    );
     let made = of_agent(&requests, "ROLE reviewer");
     assert!(made.len() >= 2, "{made:?}");
     assert!(launching(made[0]));

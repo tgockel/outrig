@@ -4209,7 +4209,9 @@ class Endpoint:
     def _took(self, message):
         """The line telling the host this endpoint's code took `message`, or `None` when the
         host keeps no record of takes here."""
-        return {"t": "took", "agent": self._agent, "channel": self._name, "message": message}
+        execution = _CURRENT.get()
+        return {"t": "took", "agent": self._agent, "channel": self._name, "message": message,
+                "exec": None if execution is None else execution.id}
 
     def _take(self):
         return self._queue.popleft() if self._queue else None
@@ -4457,8 +4459,9 @@ class _External(Endpoint):
             raise self._closed_error()
         message, arrived = taken
         # Taken already: the host is told, whatever building it comes to.
+        execution = _CURRENT.get()
         _notify({"t": "channel.consumed", "agent": self._claimant, "channel": self._name,
-                 "delivery": message})
+                 "delivery": message, "exec": None if execution is None else execution.id})
         try:
             body = self._receiving.decode(arrived.body)
         except Exception as e:

@@ -244,6 +244,10 @@ as and that nothing serialized is reattached.
 
 ## Events
 
+Its event families follow [What every event carries](
+../../../doc/reference/events.md#what-every-event-carries): host identity, causal ids with
+provenance, bounded previews, audience classification, and close-time accounting.
+
 `0003-42` adds `facilities` to `agent.spawned` and `agent.instance.started`
 (`crates/outrig/src/harness/event.rs:369-376`, `:491-499`): each entry as `{name, kind, target,
 type}`, where `target` is the facility's bound name for a managed kind and `null` for an

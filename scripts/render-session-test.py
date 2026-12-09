@@ -418,7 +418,8 @@ def every_event() -> list[tuple[str, dict, str | None]]:
     c = "agent/c1"
     message = {"role": "user", "parts": [{"type": "text", "text": "opening"}]}
     return [
-        ("session.producer", {"name": "outrig", "version": "0.3.0", "schema": 1}, None),
+        ("session.producer", {"name": "outrig", "version": "0.3.0", "schema": 1,
+                              "task": "job-42"}, None),
         ("session.state", {"state": "starting"}, None),
         (
             "binding.refused",
@@ -548,7 +549,7 @@ def every_event() -> list[tuple[str, dict, str | None]]:
             {"message": 1, "channel": "user", "from": "user", "to": a, "sender": "user", "body": "b"},
             a,
         ),
-        ("round.started", {"round": 1}, a),
+        ("round.started", {"round": 1, "requests": [7, 9]}, a),
         (
             "model.call",
             model_call(
@@ -562,10 +563,11 @@ def every_event() -> list[tuple[str, dict, str | None]]:
             ),
             a,
         ),
-        ("exec.submitted", {"execid": 2, "source": "s"}, a),
-        ("exec.refused", {"execid": 3, "holder": 2, "reason": "held"}, a),
-        ("exec.refused", {"execid": 5, "holder": None, "reason": "closed"}, a),
-        ("message.received", {"message": 1, "channel": "user", "from": "user", "to": a}, a),
+        ("exec.submitted", {"execid": 2, "source": "s", "call": "call-2"}, a),
+        ("exec.refused", {"execid": 3, "holder": 2, "reason": "held", "source": "s3", "call": "call-3"}, a),
+        ("exec.refused", {"execid": 5, "holder": None, "reason": "closed", "source": "s5", "call": "call-5"}, a),
+        ("message.received", {"message": 1, "channel": "user", "from": "user", "to": a,
+                              "execid": 2}, a),
         (
             "message.sent",
             {"message": 4, "channel": "user", "from": a, "to": "user", "sender": None, "body": "b"},
@@ -1922,6 +1924,141 @@ class RenderSession(unittest.TestCase):
         )
         self.assertNotIn('id="msg-31"', html)
 
+    def test_identical_sources_join_by_call_not_submission_order(self) -> None:
+        events = [
+            ("round.started", {"round": 1, "requests": None}),
+            ("exec.submitted", {"execid": 4, "source": "same()", "call": "second"}),
+            ("exec.submitted", {"execid": 5, "source": "same()", "call": "first"}),
+            ("turn.committed", {"turn": 0, "round": 1, "messages": [
+                {"role": "assistant", "parts": [
+                    {"type": "tool_call", "id": call, "name": "submit_python",
+                     "arguments": {"source": "same()"}}
+                    for call in ["first", "second"]
+                ]},
+            ]}),
+        ]
+        page = self.page(events)
+        self.assertIn('submitted as exec 5 -- <a href="#exec-5">', page)
+        self.assertIn('submitted as exec 4 -- <a href="#exec-4">', page)
+        self.assertLess(page.index('submitted as exec 5 -- <a href="#exec-5">'),
+                        page.index('submitted as exec 4 -- <a href="#exec-4">'))
+        self.assertNotIn("matched by source text", page)
+        # An explicit, different id must not silently turn into a content match.
+        events[1][1]["call"] = "different"
+        page = self.page(events)
+        self.assertNotIn('submitted as exec 4 -- <a href="#exec-4">', page)
+        self.assertIn("with no submission of this source recorded", page)
+
+    def test_a_lost_commit_cannot_lend_its_call_id_to_a_later_response(self) -> None:
+        for old_source in ["old()", "new()"]:
+            with self.subTest(old_source=old_source):
+                events = [
+                    ("round.started", {"round": 1}),
+                    ("model.call", model_call(0, 1)),
+                    ("exec.submitted", {"execid": 4, "source": old_source, "call": "c"}),
+                    # The earlier turn.committed was lost. The provider reuses c.
+                    ("model.call", model_call(1, 1)),
+                    ("exec.submitted", {"execid": 5, "source": "new()", "call": "c"}),
+                    ("turn.committed", {"turn": 1, "round": 1, "messages": [
+                        {"role": "assistant", "parts": [
+                            {"type": "tool_call", "id": "c", "name": "submit_python",
+                             "arguments": {"source": "new()"}},
+                        ]},
+                    ]}),
+                ]
+                page = self.page(events)
+                self.assertIn('submitted as exec 5 -- <a href="#exec-5">', page)
+                self.assertNotIn("submitted as exec 4", page)
+
+    def test_ambiguous_or_inconsistent_execution_candidates_are_not_joined(self) -> None:
+        for calls, sources in [
+            (["c", "c"], ["old()", "new()"]),
+            (["c", "c"], ["new()", "new()"]),
+            ([None, None], ["new()", "new()"]),
+            (["c"], ["old()"]),
+        ]:
+            with self.subTest(calls=calls, sources=sources):
+                events = [("round.started", {"round": 1}), ("model.call", model_call(0, 1))]
+                events += [("exec.submitted", {"execid": i + 4, "source": source, "call": call})
+                           for i, (call, source) in enumerate(zip(calls, sources))]
+                # A missing model.call leaves no reliable boundary between candidates.
+                events.append(("turn.committed", {"turn": 1, "round": 1, "messages": [
+                    {"role": "assistant", "parts": [
+                        {"type": "tool_call", "id": "c", "name": "submit_python",
+                         "arguments": {"source": "new()"}},
+                    ]},
+                ]}))
+                page = self.page(events)
+                self.assertNotIn("submitted as exec", page)
+                self.assertIn("with no submission of this source recorded", page)
+
+    def test_a_commit_expires_unmatched_candidates_when_the_next_call_is_lost(self) -> None:
+        events = [
+            ("round.started", {"round": 1}),
+            ("model.call", model_call(0, 1)),
+            ("exec.submitted", {"execid": 4, "source": "new()", "call": "c"}),
+            ("turn.committed", {"turn": 0, "round": 1, "messages": []}),
+            ("exec.submitted", {"execid": 5, "source": "new()", "call": "c"}),
+            ("turn.committed", {"turn": 1, "round": 1, "messages": [
+                {"role": "assistant", "parts": [
+                    {"type": "tool_call", "id": "c", "name": "submit_python",
+                     "arguments": {"source": "new()"}},
+                ]},
+            ]}),
+        ]
+        page = self.page(events)
+        self.assertIn('submitted as exec 5 -- <a href="#exec-5">', page)
+        self.assertNotIn("submitted as exec 4", page)
+
+    def test_null_call_and_older_logs_label_source_fallback(self) -> None:
+        for explicit_null in [False, True]:
+            with self.subTest(explicit_null=explicit_null):
+                events = ordinary()
+                if explicit_null:
+                    next(d for k, d in events if k == "exec.submitted")["call"] = None
+                    turn = next(d for k, d in events if k == "turn.committed")
+                    # rig issues a local id when the provider supplies none; the execution
+                    # event deliberately keeps call=null rather than claiming a provider id.
+                    local_id = "ca03f6a8-801d-4b89-9fea-1c0c8d4a1dab"
+                    turn["messages"][1]["parts"][-1].update(id=local_id, issued=True)
+                    turn["messages"][-1]["parts"][0].update(call=local_id, issued=True)
+                page = self.page(events)
+                self.assertIn("submitted as exec 4 (matched by source text, not by id)", page)
+
+    def test_refusals_show_source_and_join_even_an_error_result(self) -> None:
+        for holder in [None, 9]:
+            with self.subTest(holder=holder):
+                events = ordinary(source="refused_source()")
+                events = [("exec.refused", d | {"holder": holder, "reason": "closed",
+                                               "call": "toolu_1"})
+                          if k == "exec.submitted" else (k, d)
+                          for k, d in events if k != "exec.completed"]
+                turn = next(d for k, d in events if k == "turn.committed")
+                turn["messages"][-1]["parts"][0]["error"] = True
+                page = self.page(events)
+                self.assertIn('submitted as exec 4 -- <a href="#exec-4">', page)
+                entry = page[page.index('<div class="exec" id="exec-4"'):]
+                self.assertIn("refused_source()", entry)
+                self.assertNotIn("Its source is in the turn", page)
+
+    def test_message_execution_join_is_labeled_as_a_claim(self) -> None:
+        for execid in [4, None]:
+            with self.subTest(execid=execid):
+                events = ordinary()
+                next(d for k, d in events if k == "message.received")["execid"] = execid
+                page = self.page(events)
+                if execid is None:
+                    self.assertNotIn("as the agent", page)
+                else:
+                    self.assertIn('exec 4 (as the agent&#39;s code reported) -- <a href="#exec-4">', page)
+
+    def test_producer_task_is_an_escaped_fact(self) -> None:
+        page = self.page([("session.producer", {
+            "name": "outrig", "version": "0.3.0", "schema": 1, "task": "job-42<owner>",
+        }, None)])
+        self.assertIn("job-42&lt;owner&gt;", page)
+        self.assertIn("task", page)
+
     def test_a_session_with_no_primary_titles_its_shared_section_session(self) -> None:
         """`no_primary()` means `agent/primary` never names a real agent, so the section a
         shared, subjectless event joins must not claim to be one -- and, since neither that
@@ -2646,7 +2783,7 @@ class RenderSession(unittest.TestCase):
                     self.assertIn("submit_python, rejected before submission", rejected_html)
                     self.assertIn(escaped("REJECTION"), rejected_html)
                     self.assertNotIn("submitted as exec 4", rejected_html)
-                    self.assertIn('submitted as exec 4 -- <a href="#exec-4">', valid_html)
+                    self.assertIn('submitted as exec 4 (matched by source text, not by id) -- <a href="#exec-4">', valid_html)
                     self.assertNotIn("no submission of this source recorded", html)
                     self.assert_no_markup(html)
 
@@ -2666,7 +2803,7 @@ class RenderSession(unittest.TestCase):
         )
         html = self.page(events)
         first, second = html.split("Second call follows.", 1)
-        self.assertIn('submitted as exec 4 -- <a href="#exec-4">', first)
+        self.assertIn('submitted as exec 4 (matched by source text, not by id) -- <a href="#exec-4">', first)
         self.assertIn("submit_python, with no submission of this source recorded", second)
 
     def test_a_call_with_no_recorded_submission_is_not_said_not_to_have_run(self) -> None:
@@ -2779,7 +2916,7 @@ class RenderSession(unittest.TestCase):
         round_1 = html[html.index("Round 1 -- completed") : html.index('id="executions"')]
         self.assertIn('<a href="#exec-4">exec 4: ok', round_1)
         self.assertIn('<a href="#msg-2">message 2: taken by agent/primary', round_1)
-        self.assertIn('submitted as exec 4 -- <a href="#exec-4">', round_1)
+        self.assertIn('submitted as exec 4 (matched by source text, not by id) -- <a href="#exec-4">', round_1)
         self.assertIn('id="exec-4"', html)
         self.assertIn('id="msg-2"', html)
 
@@ -2867,14 +3004,17 @@ class RenderSession(unittest.TestCase):
         # Ended with its execution: not still waiting.
         events[at:at] = [started]
         html = self.page(events)
-        self.assertIn("awaiting ci_run (no end recorded before the execution ended)", html)
+        self.assertIn("awaiting ci_run (as the agent&#39;s code reported) (no end recorded before the execution ended)", html)
         self.assertNotIn("Waiting now", html)
         # The record ends inside the execution: still waiting, and listed under its agent.
         events = ordinary()[:at] + [started]
         html = self.page(events)
         self.assertIn("Waiting now", html)
         self.assertIn('<a href="#waiting">Waiting</a>', html)
-        self.assertIn("exec 4: awaiting ci_run (still waiting at the end of the record)", html)
+        self.assertIn(
+            "exec 4: awaiting ci_run (as the agent&#39;s code reported) "
+            "(still waiting at the end of the record)", html,
+        )
 
     def test_a_wait_open_when_the_interpreter_exited_is_not_still_waiting(self) -> None:
         """A task of a finished execution can start a wait after it; the interpreter's exit,
@@ -2896,7 +3036,7 @@ class RenderSession(unittest.TestCase):
         for expected in (True, False):
             exited = ("interpreter.exited", {"cause": "end of output", "expected": expected})
             html = self.page(events[:at] + [started, exited])
-            self.assertIn("awaiting poll (no end recorded before the interpreter exited)", html)
+            self.assertIn("awaiting poll (as the agent&#39;s code reported) (no end recorded before the interpreter exited)", html)
             self.assertNotIn("Waiting now", html)
             self.assertNotIn("still waiting", html)
 

@@ -776,7 +776,7 @@ async fn a_reader_that_falls_behind_resumes_to_what_it_missed() {
         lines[0][0][1],
         serde_json::json!({
             "name": "outrig", "version": env!("CARGO_PKG_VERSION"),
-            "schema": crate::harness::event::SCHEMA,
+            "schema": crate::harness::event::SCHEMA, "task": null,
         })
     );
     assert_eq!(lines[0][1][1], serde_json::json!({"state": "starting"}));
@@ -4319,4 +4319,48 @@ async fn python_resume_refuses_unknown_versions_and_missing_history() {
     let ran = bed.finish(program).await;
     assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
     assert_eq!(ran.json(), [serde_json::json!("refused")]);
+}
+
+/// The owner protocol preserves the task as given, including null and an empty identity;
+/// the first Event and the entry accessor agree. Overlong identities fail at entry.
+#[tokio::test]
+async fn an_owner_task_identity_reaches_the_first_event() {
+    let bed = Bed::new();
+    bed.write(
+        "task.py",
+        r#"
+        import asyncio, outrig
+
+        async def main():
+            for task in [None, "job-42", "", "é" * 128]:
+                session = outrig.Session(task=task)
+                records = session.events()
+                async with session:
+                    first = await anext(records)
+                    assert first.type == "session.producer" and first.id == 1
+                    assert first.data["task"] == task
+                    assert session.producer.task == task
+                    assert first.data == vars(session.producer)
+            for task in ["x" * 300, "é" * 129]:
+                try:
+                    async with outrig.Session(task=task):
+                        raise AssertionError("overlong task started")
+                except RuntimeError as error:
+                    assert "256 UTF-8 bytes" in str(error), str(error)
+            for task in [42, True, ["job-42"]]:
+                try:
+                    outrig.Session(task=task)
+                except TypeError as error:
+                    assert "task takes a string or None" in str(error)
+                else:
+                    raise AssertionError("non-string task accepted")
+
+        asyncio.run(main())
+        "#,
+    );
+    let program = bed
+        .start("task.py", bed.config("", false), bed.sessions(), |p| p)
+        .await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
 }

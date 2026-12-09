@@ -45,12 +45,18 @@ pub(crate) type OnClose = Arc<dyn Fn(&ClosedBy) + Send + Sync>;
 
 impl Lifecycle {
     /// A session starting: publish its producer first, then its starting state.
+    #[cfg(test)]
     pub(crate) fn starting(events: Events) -> Arc<Self> {
-        let producer = super::Producer::current();
+        Self::starting_with_task(events, None)
+    }
+
+    pub(crate) fn starting_with_task(events: Events, task: Option<String>) -> Arc<Self> {
+        let producer = super::Producer::current(task);
         events.emit(Payload::SessionProducer {
             name: producer.name.clone(),
             version: producer.version.clone(),
             schema: producer.schema,
+            task: producer.task.clone(),
         });
         events.emit(Payload::SessionState {
             state: SessionState::Starting,

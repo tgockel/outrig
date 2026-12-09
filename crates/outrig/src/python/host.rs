@@ -753,6 +753,7 @@ enum Reply {
     /// -- from a channel. Sent only once the host has asked to observe, and
     /// only to say so.
     Took {
+        exec: Option<ExecId>,
         channel: String,
         message: ExecId,
     },
@@ -1429,7 +1430,17 @@ impl Interpreter {
     ///
     /// Taking the slot starts its watch (see [`recovery::watch`]), which runs
     /// until the slot is free again. Must be called within a runtime.
+    #[cfg(test)]
     pub(crate) fn submit(&self, source: &str) -> Result<Execution, InterpreterError> {
+        self.submit_call(source, None)
+    }
+
+    /// Submit with the provider tool-call id, when this came from a model.
+    pub(crate) fn submit_call(
+        &self,
+        source: &str,
+        call: Option<String>,
+    ) -> Result<Execution, InterpreterError> {
         let (waiter, receiver) = oneshot::channel();
         let (told, watched) = watch::channel(Watched::default());
         let mut table = lock(&self.table);
@@ -1440,6 +1451,8 @@ impl Interpreter {
         if let Some(closing) = &table.closing {
             let by = closing.by.clone();
             self.events.emit(Payload::ExecRefused {
+                source: source.to_string(),
+                call,
                 execid: id.public(),
                 holder: None,
                 reason: Refusal::Closed,
@@ -1459,6 +1472,8 @@ impl Interpreter {
                     .then(|| slot.watched.borrow().verdict)
                     .flatten();
                 self.events.emit(Payload::ExecRefused {
+                    source: source.to_string(),
+                    call,
                     execid: id.public(),
                     holder: Some(holder.public()),
                     reason: Refusal::Held,
@@ -1470,6 +1485,7 @@ impl Interpreter {
                 // Recorded before it is sent, so nothing the execution does
                 // can be recorded ahead of it.
                 self.events.emit_with(|| Payload::ExecSubmitted {
+                    call,
                     execid: id.public(),
                     source: source.to_string(),
                 });
@@ -1879,6 +1895,7 @@ impl Interpreter {
     fn received(&self, channel: &str, message: ExecId) {
         let mut table = lock(&self.table);
         self.events.emit(Payload::MessageReceived {
+            execid: None,
             message: message.message(),
             channel: channel.to_string(),
             from: self.events.end(),
@@ -3187,11 +3204,16 @@ fn dispatch(table: &Mutex<Table>, lines: &Lines, line: &[u8]) {
         }
         Reply::Promote { turns } => context_changed(table, &agent, ContextChange::Promote(turns)),
         Reply::Demote { turns } => context_changed(table, &agent, ContextChange::Demote(turns)),
-        Reply::Took { channel, message } => {
+        Reply::Took {
+            exec,
+            channel,
+            message,
+        } => {
             lock(table)
                 .events
                 .for_agent(&agent)
                 .emit(Payload::MessageReceived {
+                    execid: exec.map(ExecId::public),
                     message: message.message(),
                     channel,
                     from: USER_END.to_string(),

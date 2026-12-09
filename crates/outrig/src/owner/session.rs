@@ -75,6 +75,7 @@ pub(crate) struct Context {
 pub(crate) struct Request {
     /// The program's number for the session.
     pub(crate) handle: u64,
+    pub(crate) task: Option<String>,
     /// The request's id, which its answer carries.
     pub(crate) reply: Value,
     pub(crate) mounts: Vec<MountRequest>,
@@ -490,6 +491,7 @@ pub(crate) async fn run(
 ) -> Option<LeftOpen> {
     let Request {
         handle,
+        task,
         reply,
         mounts,
         cwd,
@@ -538,6 +540,9 @@ pub(crate) async fn run(
         .no_primary()
         .repo_root(&context.repo_root)
         .program(cwd);
+    if let Some(task) = task {
+        builder = builder.task(task);
+    }
     for (name, source) in &context.skill_sources {
         builder = builder.shared_skill_source(name.clone(), Arc::clone(source));
     }

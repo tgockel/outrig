@@ -204,7 +204,9 @@ causality". The ids exist; four joins are not carried.
    `0003-56`), and its events carry the same three under the same labels; this page does not define
    them.
 
-**The rule for every new event family.** The pages that define new families cite it: `mcp.*`
+**The rule for every new event family.** The reference rule is
+[What every event carries](../../../doc/reference/events.md#what-every-event-carries). The pages
+that define new families cite it: `mcp.*`
 from `mcp-presenter.md`; the external-channel events from `external-channels.md`; the facility and
 instance events from `facilities.md` and `task-agents.md`; the provisioning records from
 `application-code.md`; and the assessment, designation, cut, publication, cleanup and
