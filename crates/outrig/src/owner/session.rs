@@ -682,10 +682,11 @@ pub(crate) async fn run(
     let session_line = json!({
         "id": id, "requests_max": requests_max, "bindings": configured, "rpyc": rpyc, "mcp": mcp,
         "resumed": session.resumed(),
+        "producer": session.producer(),
     });
     out.send(json!({"t": "session.start", "id": reply, "session": session_line}))
         .await;
-    // Its events, from `starting` on, once the program knows the session.
+    // Its events, from `session.producer` on, once the program knows the session.
     let source = format!("/outrig/session/{id}");
     let pump = tokio::spawn(pump(handle, events, out.clone(), source));
     let children = session.children();

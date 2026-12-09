@@ -140,3 +140,66 @@ Mock-driven unless it says otherwise.
 - `doc/reference/events.md`; `scripts/render-session.py`; `scripts/render-session-test.py`.
 - `/home/travis/Downloads/outrig-cococlaw-planning/0008/agent-debugging-ui-needs.md` -- "Safe raw
   inspection and evolving compatibility".
+
+## Decisions
+
+- Use `session.producer`, emitted by `Lifecycle::starting` before `session.state`, on every
+  start path. The lifecycle retains the same `Producer` value exposed by `Session::producer()`;
+  the owner protocol supplies it at entry without depending on event consumption.
+- Keep schema 1 for additive changes; increment for removed/renamed fields or changed meaning.
+- Bound unknown event data to 4,096 UTF-8 bytes of pretty-printed JSON, before HTML escaping.
+  Cut on a character boundary and count the actual omitted bytes; preserve scalar and array
+  payloads as well as objects. The notice is outside that bound.
+- Missing producer metadata identifies an older recording format, not proof of which binary ran
+  or whether any agent started. Read the recording with a note instead of rejecting it.
+- Keep the handwritten renderer fixture; generating it from the writer remains separate work.
+
+## Acceptance evidence
+
+- `harness::session_tests::every_start_names_its_producer_before_starting` checks id 1,
+  no subject, the three exact fields, id 2 starting, the accessor and line 1 of the log,
+  with/without a primary and with a builder-created/supplied stream.
+- `agent::agent_tests::a_recorded_session_is_the_agents_timeline` checks the producer
+  before starting in an agent-driven recorded session, including gap-free envelope ids.
+- `owner::tests::a_reader_that_falls_behind_resumes_to_what_it_missed` checks the first
+  host `Event`, ids 1 and 2, and equality with `session.producer` after entry.
+  `a_program_enters_a_session_with_no_primary_and_leaves_it_clean` checks the frozen
+  `outrig.Producer` on a session that never calls `events()`.
+- `events_tests::each_event_has_exactly_its_data_fields` covers the new payload. Renderer
+  sweep tests cover the new kind and escaping; producer/schema, missing-record, empty-log,
+  bounded unknown-data and timeline-id tests exercise each reader rule. The bounded-data
+  case includes 1 MiB of text, multibyte text, arrays and lone JSON surrogates.
+  `test_host_serves_the_page_and_writes_nothing` compares the served and written pages
+  with producer metadata, a newer schema and an unknown type.
+- Read the versions/reader rule in `events.md` and the updated lifecycle, builder and host
+  docstrings. Regenerated the Python reference so its startup-order statement also agrees.
+
+## Review and verification
+
+- `/simplify` was not available in the session; reviewed reuse, quality and efficiency directly.
+  Kept one lifecycle-owned producer value, the existing renderer dispatch/escaping pipeline and
+  the shared served/written rendering path. Unknown-data tests compare decoded text rather than
+  depending on a particular HTML entity spelling.
+- The renderer's 120 tests pass. The Python API reference check, doc-style audit, public-API
+  regeneration, `cargo fmt -- --check` and `cargo clippy --all-targets -- -D warnings` pass.
+- Initial concurrent Rust runs exposed timing-sensitive failures in continuation sleep,
+  failed-start cleanup and hosted cancellation; each passed alone, and all passed with four
+  test threads. No code outside this task was changed to accommodate them.
+- The CLI write/search-only-directory test also failed on untouched HEAD in a detached worktree:
+  this container grants `CAP_DAC_READ_SEARCH`, defeating its read-denial precondition. Dropping
+  that inherited/ambient capability for the test subprocess makes the test pass. The temporary
+  baseline worktree was removed after comparison.
+- Final clean-build workspace verification passes with four test threads and the read-bypass
+  capability removed for that process only:
+  `setpriv --inh-caps=-dac_read_search --ambient-caps=-dac_read_search cargo test --workspace
+  --no-fail-fast -- --test-threads=4`. No tests were filtered out; feature-gated container e2e
+  tests were not run. Baseline artifacts were cleared before this final run.
+
+## Review follow-up
+
+- Grouped `output.unattributed` rows retain and display every contributing record id, not just
+  the first. List the actual ids rather than a range: child-agent events between output lines
+  belong to other rows. `test_grouped_unattributed_output_names_only_its_contributing_records`
+  checks consecutive and nonconsecutive contributors, the child's separate id and unchanged
+  output grouping.
+- Verification: all 121 renderer tests and the doc-style audit pass after the fix.

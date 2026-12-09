@@ -46,6 +46,29 @@ const TERMINATE_GRACE: Duration = Duration::from_secs(1);
 /// an exiting interpreter, and a second.
 const EXIT_WAIT: Duration = Duration::from_secs(6);
 
+/// Who publishes a session's records, and which payload schema they use.
+/// These are also the fields of its first event, `session.producer`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
+pub struct Producer {
+    /// The publishing program: `outrig`.
+    pub name: String,
+    /// The publishing crate's version.
+    pub version: String,
+    /// The payload schema version; see [`super::event::SCHEMA`].
+    pub schema: u32,
+}
+
+impl Producer {
+    pub(crate) fn current() -> Self {
+        Self {
+            name: "outrig".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            schema: super::event::SCHEMA,
+        }
+    }
+}
+
 /// A running session: a container, the Python interpreter in it, and --
 /// unless it was started with [`SessionBuilder::no_primary`] -- the primary
 /// agent that acts by writing Python there, driven one round at a time.
@@ -660,6 +683,12 @@ impl Session {
     /// events' `source`.
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// The producer facts published first in this session's stream, available even
+    /// when no subscription was made or the first event has been lost to lag.
+    pub fn producer(&self) -> &Producer {
+        &self.lifecycle.producer
     }
 
     /// The `[models.<name>]` row the primary agent's next model call is tried

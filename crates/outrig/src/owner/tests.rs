@@ -510,6 +510,14 @@ async fn a_program_enters_a_session_with_no_primary_and_leaves_it_clean() {
             raising = outrig.Session()
             try:
                 async with raising:
+                    assert isinstance(raising.producer, outrig.Producer)
+                    assert raising.producer == session.producer
+                    try:
+                        raising.producer.schema = 99
+                    except AttributeError:
+                        pass
+                    else:
+                        raise AssertionError("producer is mutable")
                     raise ValueError("the body")
             except ValueError as e:
                 print(json.dumps({"raised": str(e), "verdict": raising.shutdown_report.verdict}))
@@ -703,8 +711,9 @@ async fn the_current_session_is_the_innermost_entered_here() {
     );
 }
 
-/// A session's events start with `starting`, then `idle`. A reader that stops while more events
-/// arrive than it holds -- here eight -- resumes to a `Missed` counting what it lost, the records
+/// A session's events start with its producer, then `starting` and `idle`. A reader that stops
+/// while more events arrive than it holds -- here eight -- resumes to a `Missed` counting what it
+/// lost, the records
 /// after it numbered on from there; after the session's exit it reads what was held and the
 /// iterator ends, at `reported`. One iterator a session: a second `events()` raises.
 #[tokio::test]
@@ -721,7 +730,10 @@ async fn a_reader_that_falls_behind_resumes_to_what_it_missed() {
             session = outrig.Session()
             records = session.events()
             async with session:
-                first = [await anext(records), await anext(records)]
+                first = [await anext(records), await anext(records), await anext(records)]
+                assert first[0].id == 1 and first[0].subject is None
+                assert first[1].id == 2
+                assert first[0].data == vars(session.producer)
                 print(json.dumps([[r.type, r.data, r.id] for r in first]), flush=True)
                 wait.raise_flag("reading-stopped")
                 await wait.flag("calls-made")
@@ -759,10 +771,17 @@ async fn a_reader_that_falls_behind_resumes_to_what_it_missed() {
     let ran = bed.finish(program).await;
     assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
     let lines = ran.json();
-    assert_eq!(lines[0][0][0], "session.state", "{}", ran.stdout);
-    assert_eq!(lines[0][0][1], serde_json::json!({"state": "starting"}));
-    assert_eq!(lines[0][1][1], serde_json::json!({"state": "idle"}));
-    let last_read = lines[0][1][2].as_u64().unwrap();
+    assert_eq!(lines[0][0][0], "session.producer", "{}", ran.stdout);
+    assert_eq!(
+        lines[0][0][1],
+        serde_json::json!({
+            "name": "outrig", "version": env!("CARGO_PKG_VERSION"),
+            "schema": crate::harness::event::SCHEMA,
+        })
+    );
+    assert_eq!(lines[0][1][1], serde_json::json!({"state": "starting"}));
+    assert_eq!(lines[0][2][1], serde_json::json!({"state": "idle"}));
+    let last_read = lines[0][2][2].as_u64().unwrap();
     let missed = lines[1]["missed"].as_u64().expect("a Missed first");
     assert!(missed > 0, "{}", ran.stdout);
     assert_eq!(lines[1]["next"].as_u64().unwrap(), last_read + missed + 1);
@@ -1052,7 +1071,7 @@ async fn a_session_records_its_events_only_when_the_configuration_asks() {
         let logs = bed.sessions.join(line["id"].as_str().unwrap()).join("logs");
         let log = logs.join("events.jsonl");
         let seen = line["seen"].as_array().unwrap();
-        assert_eq!(seen.first().unwrap()[1], "session.state");
+        assert_eq!(seen.first().unwrap()[1], "session.producer");
         if mode == "off" {
             assert!(!log.exists(), "off wrote {}", log.display());
             assert!(logs.is_dir(), "the session's directory is there");

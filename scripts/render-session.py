@@ -66,6 +66,10 @@ from pathlib import Path
 from jinja2 import Environment, StrictUndefined
 
 PREFIX = "org.outrig."
+# Payload schema understood here, not the CloudEvents envelope version.
+SCHEMA = 1
+# UTF-8 bytes of JSON shown for an uninterpreted event, before HTML escaping.
+UNKNOWN_DATA_MAX = 4096
 # The subjects whose `agent.started` and `model.instructions` the facts table shows: the main
 # agent's, and none at all. Any other is a child's.
 MAIN = ("agent/primary", "")
@@ -298,6 +302,7 @@ class Item:
     anchor: str = ""
     parts: list[Part] = field(default_factory=list)
     subject: str = ""
+    record_ids: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -567,6 +572,7 @@ class Builder:
         self.open_waits: dict[tuple[str, int | str], tuple[Exec, list[Item]]] = {}
         # What each agent's code was still waiting on when the record ended, by the agent's label.
         self.waiting: dict[str, list[Item]] = {}
+        self.record_id = ""
         self.kind = ""
         self.time = ""
         self.instant = ""
@@ -657,7 +663,10 @@ class Builder:
         return f"{name} ({subject.removeprefix('agent/')})" if name else subject
 
     def add(self, summary: str, **kw: object) -> Item:
-        item = Item(self.time, self.kind, summary, subject=self.label(self.subject), **kw)  # type: ignore[arg-type]
+        item = Item(
+            self.time, self.kind, summary, record_ids=[self.record_id] if self.record_id else [],
+            subject=self.label(self.subject), **kw,  # type: ignore[arg-type]
+        )
         self.here().items.append(item)
         self.last = item
         return item
@@ -666,7 +675,10 @@ class Builder:
         """A row for something that happened to `subject`, from the point of view of the event
         being handled -- a cross-link into another subject's section, beside the row `add` put
         in this event's own."""
-        item = Item(self.time, self.kind, summary, subject=self.label(subject), **kw)  # type: ignore[arg-type]
+        item = Item(
+            self.time, self.kind, summary, record_ids=[self.record_id] if self.record_id else [],
+            subject=self.label(subject), **kw,  # type: ignore[arg-type]
+        )
         self.here(subject).items.append(item)
         return item
 
@@ -715,12 +727,16 @@ class Builder:
     def note(self, d: dict, summary: str, parts: list[Part] | None = None) -> None:
         """Something that happened to an execution: on its entry, and on the timeline."""
         x = self.exec(d.get("execid"))
-        x.notes.append(Item(self.time, self.kind, summary, parts=parts or []))
+        x.notes.append(Item(
+            self.time, self.kind, summary,
+            record_ids=[self.record_id] if self.record_id else [], parts=parts or [],
+        ))
         self.add(f"exec {x.id}: {summary}", href=link(x.anchor), parts=parts or [])
 
     # -- the record ---------------------------------------------------------
 
     def feed(self, record: dict) -> None:
+        self.record_id = text(record.get("id"))
         kind = text(record.get("type"))
         name = kind.removeprefix(PREFIX) if kind.startswith(PREFIX) else ""
         handler = getattr(self, "on_" + name.replace(".", "_"), None) if name else None
@@ -730,10 +746,20 @@ class Builder:
         self.subject = text(record.get("subject"))
         if self.subject:
             self.agents.add(self.subject)
-        data = obj(record.get("data"))
         if handler is None:
-            self.add("", parts=[Part("data", text(data))])
+            # Preserve even scalar/array data, and cut only at a UTF-8 boundary. The notice
+            # lives outside the bounded block; HTML escaping happens later in the template.
+            raw = json.dumps(record.get("data"), ensure_ascii=False, indent=2).encode(
+                "utf-8", errors="backslashreplace"
+            )
+            shown = raw[:UNKNOWN_DATA_MAX].decode("utf-8", errors="ignore")
+            omitted = len(raw) - len(shown.encode("utf-8"))
+            notice = "this renderer does not interpret this event type"
+            if omitted:
+                notice += f"; {omitted} bytes omitted"
+            self.add(notice, parts=[Part("data", shown)])
             return
+        data = obj(record.get("data"))
         # What the handler did not read is shown on its row, so no field is left out unseen.
         self.last = None
         data = Read(data)
@@ -1165,6 +1191,21 @@ class Builder:
         self.section().lifecycle = "stopped"
         self.add(self.subject)
 
+    def on_session_producer(self, d: dict) -> None:
+        name, version, schema = d.get("name"), d.get("version"), d.get("schema")
+        self.facts |= {
+            "producer": text(name),
+            "producer version": text(version),
+            "event schema": text(schema),
+            "renderer event schema": str(SCHEMA),
+        }
+        self.add(f"{text(name)} {text(version)}, event schema {text(schema)}")
+        if isinstance(schema, int) and schema > SCHEMA:
+            self.health.append(
+                f"Event schema {schema} is newer than this renderer's schema {SCHEMA}: "
+                "fields it knows may have changed meaning."
+            )
+
     def on_session_state(self, d: dict) -> None:
         self.add(text(d.get("state")))
 
@@ -1532,7 +1573,10 @@ class Builder:
             x.background.append(Part(label, text(b.get("output")), True))
             if earlier is not None:
                 summary = f"wrote more output, recorded with exec {x.id}"
-                earlier.notes.append(Item(self.time, "background", summary, href=link(x.anchor)))
+                earlier.notes.append(Item(
+                    self.time, "background", summary,
+                    record_ids=[self.record_id] if self.record_id else [], href=link(x.anchor),
+                ))
         summary = f"exec {x.id}: {x.status} in {x.duration}"
         if x.submitted and x.submitted != x.ended:
             summary += f", submitted in {x.submitted}"
@@ -1618,6 +1662,8 @@ class Builder:
         items = self.here().items
         if items and items[-1].kind == self.kind:
             row = items[-1]
+            if self.record_id:
+                row.record_ids.append(self.record_id)
             row.parts.append(Part("text", text(d.get("text")), True))
             row.summary = f"{len(row.parts)} lines no execution can be billed for"
             return
@@ -1780,11 +1826,22 @@ class Builder:
                 item.summary += " (still waiting at the end of the record)"
             item = items[0]
             self.waiting.setdefault(x.subject, []).append(
-                Item(item.time, item.kind, f"exec {x.id}: {item.summary}", href=link(x.anchor))
+                Item(
+                    item.time, item.kind, f"exec {x.id}: {item.summary}",
+                    record_ids=item.record_ids.copy(), href=link(x.anchor),
+                )
             )
         self.open_waits.clear()
+        if not any(r.get("type") == PREFIX + "session.producer" for r in records):
+            self.health.append(
+                "No producer record: older OutRig recordings did not name their producer. "
+                "The producer and payload schema versions are not known."
+            )
         if not records:
-            self.health.append("The event log is empty: the agent never started.")
+            self.health.append(
+                "The event log is empty: nothing was recorded. "
+                "This does not show whether an agent started."
+            )
             return
         ids = [decimal(r.get("id")) for r in records]
         if None in ids:
@@ -2451,6 +2508,8 @@ nav a { margin-right: 1rem; }
 {% macro row(i) %}
 <div class="row"{% if i.anchor %} id="{{ i.anchor }}"{% endif %}>
 <span class="time">{{ i.time }}</span>
+{% if i.record_ids %}<span class="label">
+{{- "records" if i.record_ids|length > 1 else "record" }} {{ i.record_ids|join(", ") }}</span>{% endif %}
 {% if many_agents and i.subject %}<span class="label">{{ i.subject }}</span>{% endif %}
 <span class="kind">{{ i.kind }}</span>
 {% if i.href %}<a href="{{ i.href }}">{{ i.summary }}</a>{% else %}{{ i.summary }}{% endif %}

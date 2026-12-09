@@ -68,6 +68,7 @@ SECTIONS = [
         "_host.py",
         [
             "outrig.Session",
+            "outrig.Producer",
             "outrig.Mount",
             "outrig.Application",
             "outrig.current_session",

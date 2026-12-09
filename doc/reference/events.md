@@ -38,6 +38,30 @@ events would share their `source` and `id`s with the new recording's, and a read
 as an event's identity, as CloudEvents says to, would drop one recording's as repeats of the
 other's. Each recording gets a log of its own, so start a fresh session to record again.
 
+## Versions and the producer record
+
+CloudEvents' `specversion` versions the envelope, not OutRig's payloads. Every session opens
+with `session.producer`: `name` is `"outrig"`, `version` is the publishing crate's version, and
+`schema` is the payload schema version, currently **1** (`harness::event::SCHEMA`). Additive
+changes -- a kind, a field, or a variant of an enum a field holds -- keep that number. Removing
+or renaming a field, or changing its meaning, increments it.
+
+A reader keeps every record, even one whose type it does not know. It shows the kind as recorded
+and the `data` as data, bounded with the omitted size stated, and a notice that it does not
+interpret that event type. A schema greater than the reader knows gets a notice too: even known
+fields may have changed meaning. A file without a producer record is read with a note: older
+OutRig versions wrote no producer record, so its producer and payload versions are unknown.
+Missing evidence alone cannot establish whether an agent started.
+
+The renderer shows the producer facts and its own supported schema version. It bounds unknown
+`data` to 4 KiB of its JSON text in UTF-8, before HTML escaping, and says how many bytes were
+omitted. Each timeline row names its contributing records' ids for lookup in
+`events.jsonl`, including grouped output whose ids need not be consecutive.
+
+`Session::producer()` returns the same three facts as a `harness::Producer`. A host program
+reads them at entry as `session.producer`, a frozen `outrig.Producer` dataclass, even if it never
+reads `events()` or its subscription loses the first event to lag.
+
 ## The envelope
 
 Each line is a [CloudEvents](https://cloudevents.io/) 1.0 event in its JSON form. Wrapped here
@@ -55,6 +79,7 @@ for reading; in the file it is one line:
           "dropped": 0, "error": "Traceback (most recent call last):\n...", "background": []}}
 ```
 
+The first record is `session.producer`, with id `"1"` and no subject.
 The top level carries the standard context attributes and nothing else. CloudEvents attribute
 names are lower-case letters and digits only, so everything OutRig-specific is inside `data`.
 
@@ -77,7 +102,8 @@ session's own: the one `session.json` and `outrig ls` show, which its containers
 
 The interpreter belongs to the session rather than to one agent, so events about it --
 `output.unattributed`, `interpreter.diagnostic`, and `interpreter.exited` -- carry no `subject`,
-and neither do the session's own, `session.state` and `session.report`, those of its bindings,
+and neither do the session's own, `session.producer`, `session.state` and `session.report`,
+those of its bindings,
 `binding.refused`, `binding.injected` and `binding.exited`, those of its application code,
 `application.provisioned` and `application.imported`, what its skill sources hold,
 `skill.discovered`, its services, `service.bound` and `service.described`, or the placement of
@@ -255,12 +281,16 @@ three times for one call before the rejection ends it.
 
 ## Execution diagnostics
 
+- `session.producer` -- the first event, with no subject: `name`, `version` and `schema`, as
+  [Versions and the producer record](#versions-and-the-producer-record) defines them. It precedes
+  `session.state` of `starting`, including in sessions with no primary agent.
 - `session.state` -- what the session is doing, as it changes: `state`, which is `starting` while
   the container and the interpreter come up, `idle` between rounds, `round_running` while a round
   calls its model, `executing` while a submission it made runs, `pausing` while a reversible cut
   drains rounds and operations, `paused` while the cut is held, and `closing` from when the session
   is closed to new work until its shutdown report exists, and `reported` once it does. The first
-  event of a session is `starting`, and the last is `reported`. Once `closing`, no state follows
+  state is `starting`, after the producer record, and the last event is `reported`. Once `closing`,
+  no state follows
   but `reported`, even while a round that was running at the close runs on. The interpreter
   exiting is `interpreter.exited` rather than a state; the session is then `closing`. A session
   with no primary agent runs no round; outside a save it is `idle` until `closing`, and never

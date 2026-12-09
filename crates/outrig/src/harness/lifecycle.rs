@@ -22,6 +22,7 @@ use crate::python::host::{Admission, Gate};
 /// The one place a session's state changes. Its lock is taken before the
 /// interpreter's, never after.
 pub(crate) struct Lifecycle {
+    pub(crate) producer: super::Producer,
     state: Mutex<SessionState>,
     rounds: Mutex<BTreeMap<String, usize>>,
     cut_admission: Mutex<()>,
@@ -43,12 +44,19 @@ pub(crate) struct Lifecycle {
 pub(crate) type OnClose = Arc<dyn Fn(&ClosedBy) + Send + Sync>;
 
 impl Lifecycle {
-    /// A session starting: the first event it publishes says so.
+    /// A session starting: publish its producer first, then its starting state.
     pub(crate) fn starting(events: Events) -> Arc<Self> {
+        let producer = super::Producer::current();
+        events.emit(Payload::SessionProducer {
+            name: producer.name.clone(),
+            version: producer.version.clone(),
+            schema: producer.schema,
+        });
         events.emit(Payload::SessionState {
             state: SessionState::Starting,
         });
         Arc::new(Self {
+            producer,
             state: Mutex::new(SessionState::Starting),
             rounds: Mutex::default(),
             cut_admission: Mutex::new(()),

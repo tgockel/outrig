@@ -111,7 +111,6 @@ phase.
 
 | Task      | What it settles                                     |
 | --------- | ----------------------------------------------------|
-| `0003-66` | Records name their producer                         |
 | `0003-67` | Events correlate where they can                     |
 | `0003-68` | Events are projected by audience                    |
 

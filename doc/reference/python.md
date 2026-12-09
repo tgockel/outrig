@@ -413,11 +413,26 @@ and this program holds at most 4096 for a reader that falls behind, dropping the
 as more arrive; either way, the records lost are counted, in one `Missed(count)` placed
 where they would have come, so the next record's `id` is the last one's plus `count` plus
 one. The engine subscribes as the session is built, so records arrive from entry on, the
-first a `session.state` of `starting`, whether or not anything reads them.
+first a `session.producer`, then `session.state` of `starting`, whether or not anything
+reads them.
 
 Iteration ends once the session has stopped, or its entry failed, and every record held
 has been read; after the exit, it yields what is held and ends. `shutdown_report` never
 depends on it, and its `events.missed[0]` counts what this stream lost.
+
+### `outrig.Producer`
+
+```python
+@dataclasses.dataclass(frozen=True)
+class Producer:
+    name: str
+    version: str
+    schema: int
+```
+
+Who publishes a session's records: the program's `name`, its `version`, and the event
+payload `schema` version (not the CloudEvents envelope version). Available at entry as
+`session.producer`, whether or not the program reads `session.events()`.
 
 ### `outrig.Mount`
 

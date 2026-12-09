@@ -4096,11 +4096,18 @@ async fn a_recorded_session_is_the_agents_timeline() {
     // Read at once: what shutdown returned after is in the file.
     let records = events::recorded(dir.path());
     let kinds = events::kinds(&records);
-    // The session's own states bracket the agent's: starting first, and the
+    // The producer precedes the session's own states: starting, and the
     // report's last; built-in channel attachment precedes the agent's start, which stops before
     // the report.
-    assert_eq!(kinds.first().map(String::as_str), Some("session.state"));
-    assert_eq!(records[0]["data"], json!({"state": "starting"}));
+    assert_eq!(kinds.first().map(String::as_str), Some("session.producer"));
+    assert_eq!(
+        records[0]["data"],
+        json!({
+            "name": "outrig", "version": env!("CARGO_PKG_VERSION"),
+            "schema": crate::harness::event::SCHEMA,
+        })
+    );
+    assert_eq!(records[1]["data"], json!({"state": "starting"}));
     assert_eq!(
         kinds
             .iter()

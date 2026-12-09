@@ -341,3 +341,62 @@ async fn assessment_reads_primary_channel_without_a_model_round() {
     assert!(mock_http::drain(&mut requests).is_empty());
     within(session.shutdown(DEFAULT_DRAIN)).await;
 }
+
+/// The stream, the file and the out-of-band accessor all name the same producer,
+/// whether the builder opens the stream itself or a test supplies one.
+#[tokio::test]
+async fn every_start_names_its_producer_before_starting() {
+    for primary in [false, true] {
+        for supplied in [false, true] {
+            let logs = tempfile::tempdir().unwrap();
+            let mut builder = SessionBuilder::new(config(NOWHERE, true), None, None)
+                .secrets(counting().0)
+                .log_in(logs.path())
+                .record_events();
+            if !primary {
+                builder = builder.no_primary();
+            }
+            let mut events = if supplied {
+                let mut stream = crate::events::StreamBuilder::default();
+                let events = stream.subscribe(4096);
+                stream
+                    .record(logs.path(), "/outrig/session/test".into())
+                    .await
+                    .unwrap();
+                builder = builder.events(stream.build());
+                events
+            } else {
+                builder.subscribe()
+            };
+            let session = start(builder).await;
+            let producer = serde_json::to_value(session.producer()).unwrap();
+            assert_eq!(
+                producer,
+                serde_json::json!({
+                    "name": "outrig", "version": env!("CARGO_PKG_VERSION"),
+                    "schema": super::event::SCHEMA,
+                })
+            );
+            within(session.shutdown(DEFAULT_DRAIN)).await;
+            let seen = received(&mut events);
+            assert_eq!(seen[0].id, 1);
+            assert_eq!(seen[0].kind(), "session.producer");
+            assert!(seen[0].subject.is_none());
+            assert_eq!(serde_json::to_value(&seen[0].payload).unwrap(), producer);
+            assert_eq!(seen[1].id, 2);
+            assert!(matches!(
+                seen[1].payload,
+                Payload::SessionState {
+                    state: SessionState::Starting
+                }
+            ));
+            let log = std::fs::read_to_string(logs.path().join("events.jsonl")).unwrap();
+            let first: serde_json::Value =
+                serde_json::from_str(log.lines().next().unwrap()).unwrap();
+            assert_eq!(first["id"], "1");
+            assert_eq!(first["type"], "org.outrig.session.producer");
+            assert!(first.get("subject").is_none());
+            assert_eq!(first["data"], producer);
+        }
+    }
+}

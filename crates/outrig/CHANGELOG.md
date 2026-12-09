@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Open every session's stream with `session.producer`, naming OutRig's crate version and the
+  payload schema (`harness::event::SCHEMA`). `Session::producer()` and a host program's frozen
+  `session.producer` expose the same facts without reading events. The renderer shows these facts,
+  record ids and compatibility notices, with unknown event detail bounded to 4 KiB.
+
 - Give open work explicit continuation-cut dispositions. Sleep suspends durable external requests
   before closing, preserves unread user deliveries and uncollected accepted replies, and releases
   idle or limit-reached children while retaining their histories as records. Resume reattaches

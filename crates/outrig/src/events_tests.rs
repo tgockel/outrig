@@ -154,6 +154,15 @@ fn each_event_has_exactly_its_data_fields() {
     let text = |s: &str| s.to_string();
     let cases: Vec<(Payload, &str, &[&str])> = vec![
         (
+            Payload::SessionProducer {
+                name: text("outrig"),
+                version: text(env!("CARGO_PKG_VERSION")),
+                schema: crate::harness::event::SCHEMA,
+            },
+            "session.producer",
+            &["name", "version", "schema"],
+        ),
+        (
             Payload::ModelInstructions {
                 model: text("sonnet"),
                 preamble: text("p"),

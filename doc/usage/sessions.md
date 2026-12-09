@@ -341,6 +341,9 @@ event the file never got is counted in a warning at exit.
 
 ### Reading it in a browser
 
+The page names the producer and event schema; an unknown event type is kept with bounded,
+escaped JSON detail, the omitted byte count, and a notice that the renderer does not interpret it.
+
 `scripts/render-session.py` turns a session into one HTML page. It takes a session id, or enough
 of one to name a single session, as `outrig logs` does, and finds it under the
 [session root](#where-sessions-live) the way `outrig` does; `--session-root <path>` looks under

@@ -526,6 +526,17 @@ class Application:
 
 
 @dataclasses.dataclass(frozen=True)
+class Producer:
+    """Who publishes a session's records: the program's `name`, its `version`, and the event
+    payload `schema` version (not the CloudEvents envelope version). Available at entry as
+    `session.producer`, whether or not the program reads `session.events()`."""
+
+    name: str
+    version: str
+    schema: int
+
+
+@dataclasses.dataclass(frozen=True)
 class Event:
     """One record of a session's events, as `events.jsonl` records it.
 
@@ -1297,6 +1308,7 @@ class Session:
         # How many requests an agent class instance may hold unsettled, which entry says.
         self._requests_max = float("inf")
         self.id = None
+        self.producer = None
         self.shutdown_report = None
         self.resumed = None
 
@@ -1357,6 +1369,7 @@ class Session:
                 for name, (obj, serialize) in self._live.items():
                     self._server.hosted[name] = _serve.Hosted(obj, serialize)
             self.id = answer["session"]["id"]
+            self.producer = Producer(**answer["session"]["producer"])
             self.resumed = answer["session"].get("resumed")
             self.mcp = types.MappingProxyType({row["service"]: _mcp_outcome(row) for row in mcp})
         self._token = _current.set(self)
@@ -1594,7 +1607,8 @@ class Session:
         as more arrive; either way, the records lost are counted, in one `Missed(count)` placed
         where they would have come, so the next record's `id` is the last one's plus `count` plus
         one. The engine subscribes as the session is built, so records arrive from entry on, the
-        first a `session.state` of `starting`, whether or not anything reads them.
+        first a `session.producer`, then `session.state` of `starting`, whether or not anything
+        reads them.
 
         Iteration ends once the session has stopped, or its entry failed, and every record held
         has been read; after the exit, it yields what is held and ends. `shutdown_report` never

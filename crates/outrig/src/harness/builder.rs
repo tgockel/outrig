@@ -1209,7 +1209,7 @@ impl SessionBuilder {
     }
 
     /// The session's stream, opened before anything starts so its first
-    /// event says it is starting: its subscriptions, and its log when it
+    /// event names its producer: its subscriptions, and its log when it
     /// records one, in `log_dir` for the session `id`.
     async fn open_stream(
         &mut self,

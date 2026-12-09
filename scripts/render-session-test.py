@@ -418,6 +418,7 @@ def every_event() -> list[tuple[str, dict, str | None]]:
     c = "agent/c1"
     message = {"role": "user", "parts": [{"type": "text", "text": "opening"}]}
     return [
+        ("session.producer", {"name": "outrig", "version": "0.3.0", "schema": 1}, None),
         ("session.state", {"state": "starting"}, None),
         (
             "binding.refused",
@@ -2145,7 +2146,10 @@ class RenderSession(unittest.TestCase):
         self.assertIn(f"events.jsonl line {len(ordinary()) + 1} skipped: cut off", html)
 
     def test_an_empty_log_renders(self) -> None:
-        self.assertIn("the agent never started", self.page([]))
+        page = self.page([])
+        self.assertIn("nothing was recorded", page)
+        self.assertIn("does not show whether an agent started", page)
+        self.assertNotIn("the agent never started", page)
 
     def test_an_unreadable_session_record_renders(self) -> None:
         html = self.page(ordinary(), session="{not json")
@@ -2343,6 +2347,68 @@ class RenderSession(unittest.TestCase):
         html = self.page(ordinary() + [("something.new", {"what": "it says"})])
         self.assertIn("org.outrig.something.new", html)
         self.assertIn("it says", html)
+
+    def test_an_unknown_type_has_bounded_json_detail(self) -> None:
+        # Scalars, objects and arrays all survive; UTF-8 truncation counts bytes, not chars.
+        for data in ["x" * (1024 * 1024), {"what": "é" * 6000}, ["🙂" * 6000], "\ud800" * 10000]:
+            with self.subTest(type=type(data).__name__):
+                page = self.page(ordinary() + [(payload("UNKNOWN"), data)])
+                self.assert_escaped(page, "UNKNOWN")
+                self.assertIn("this renderer does not interpret this event type", page)
+                raw = json.dumps(data, ensure_ascii=False, indent=2).encode(
+                    "utf-8", errors="backslashreplace"
+                )
+                shown = raw[:4096].decode("utf-8", errors="ignore")
+                omitted = len(raw) - len(shown.encode("utf-8"))
+                self.assertIn(f"{omitted} bytes omitted", page)
+                blocks = [html.unescape(block) for block in re.findall(r"<pre>(.*?)</pre>", page, re.S)]
+                self.assertIn(shown, blocks)
+                self.assertLessEqual(len(shown.encode("utf-8")), 4096)
+                self.assertLess(len(page.encode("utf-8")), 50000)
+
+    def test_producer_facts_and_schema_compatibility(self) -> None:
+        for schema in [1, 99]:
+            page = self.page([
+                ("session.producer", {"name": "outrig", "version": "0.3.0", "schema": schema}, None),
+                *ordinary(),
+            ])
+            for key, value in [("producer", "outrig"), ("producer version", "0.3.0"),
+                               ("event schema", str(schema))]:
+                self.assertIn(f"<th>{key}</th><td>{value}</td>", page)
+            self.assertEqual("newer than this renderer" in page, schema == 99)
+            self.assertNotIn("No producer record", page)
+            self.assertIn("Round 1", page)
+            self.assertIn("Done.", page)
+
+    def test_a_log_without_a_producer_still_renders(self) -> None:
+        page = self.page(ordinary())
+        self.assertIn("No producer record", page)
+        self.assertIn("Done.", page)
+
+    def test_timeline_rows_name_their_records(self) -> None:
+        page = self.page(ordinary())
+        timeline = page[page.index('<h2 id="timeline"'):page.index('<h2 id="executions"')]
+        rows = re.findall(r'<div class="row"[^>]*>(.*?)(?=<div class="row"|$)', timeline, re.S)
+        self.assertTrue(rows)
+        for row in rows:
+            self.assertRegex(row, r'<span class="label">record [0-9]+</span>')
+        for record_id in range(1, len(ordinary()) + 1):
+            self.assertIn(f"record {record_id}</span>", timeline)
+
+    def test_grouped_unattributed_output_names_only_its_contributing_records(self) -> None:
+        page = self.page([
+            ("output.unattributed", {"text": "first line"}, None),
+            ("output.unattributed", {"text": "second line"}, None),
+            ("exec.submitted", {"execid": 1, "source": "print(1)"}, "agent/c1"),
+            ("output.unattributed", {"text": "third line"}, None),
+        ])
+        timeline = page[page.index('<h2 id="timeline"'):page.index('<h2 id="executions"')]
+        self.assertEqual(timeline.count('<span class="kind">output.unattributed</span>'), 1)
+        self.assertIn('<span class="label">records 1, 2, 4</span>', timeline)
+        self.assertIn('<span class="label">record 3</span>', timeline)
+        self.assertIn("3 lines no execution can be billed for", timeline)
+        self.assertIn("<pre>first line\nsecond line\nthird line</pre>", timeline)
+        self.assertNotIn("records 1, 2, 3", timeline)
 
     def test_a_record_that_stops_short_says_so(self) -> None:
         html = self.page(ordinary()[:5])
@@ -2947,13 +3013,22 @@ class RenderSession(unittest.TestCase):
     # -- serving it instead of writing it ----------------------------------------------------
 
     def test_host_serves_the_page_and_writes_nothing(self) -> None:
-        self.write(ordinary())
+        self.write([
+            ("session.producer", {"name": "outrig", "version": "0.3.0", "schema": 99}, None),
+            *ordinary(),
+            ("new.type", {"detail": "x" * 10000}),
+        ])
+        written = self.run_renderer(self.dir)
+        self.assertEqual(written.returncode, 0, written.stderr)
+        expected = (self.dir / REPORT).read_text()
+        (self.dir / REPORT).unlink()
         with self.serving("--host") as url:
             self.assertTrue(url.startswith("http://127.0.0.1:"), url)
             status, headers, body = fetch(url)
             self.assertEqual(status, 200)
             self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
             self.assertIn("Done.", body)
+            self.assertEqual(body, expected)
         self.assertFalse((self.dir / REPORT).exists(), "serving left a page behind")
 
     def test_a_served_page_escapes_what_a_written_one_does(self) -> None:

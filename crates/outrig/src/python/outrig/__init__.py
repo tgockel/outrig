@@ -171,6 +171,7 @@ _HOST_ONLY = frozenset(
         "McpUrl",
         "McpPolicy",
         "Event",
+        "Producer",
         "Missed",
         "ShutdownReport",
         "ShutdownException",

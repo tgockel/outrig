@@ -2017,6 +2017,10 @@ pub outrig::harness::event::Payload::ServiceDescribed::changes: outrig::harness:
 pub outrig::harness::event::Payload::ServiceDescribed::generation: u64
 pub outrig::harness::event::Payload::ServiceDescribed::service: alloc::string::String
 pub outrig::harness::event::Payload::ServiceDescribed::unchecked: alloc::vec::Vec<alloc::string::String>
+#[non_exhaustive] pub outrig::harness::event::Payload::SessionProducer
+pub outrig::harness::event::Payload::SessionProducer::name: alloc::string::String
+pub outrig::harness::event::Payload::SessionProducer::schema: u32
+pub outrig::harness::event::Payload::SessionProducer::version: alloc::string::String
 #[non_exhaustive] pub outrig::harness::event::Payload::SessionReport
 pub outrig::harness::event::Payload::SessionReport::bindings: core::option::Option<outrig::harness::BindingStop>
 pub outrig::harness::event::Payload::SessionReport::channels: alloc::vec::Vec<outrig::harness::ChannelClose>
@@ -2365,6 +2369,7 @@ pub outrig::harness::event::Usage::total_tokens: u64
 impl core::iter::traits::accum::Sum for outrig::harness::event::Usage
 pub fn outrig::harness::event::Usage::sum<I: core::iter::traits::iterator::Iterator<Item = outrig::harness::event::Usage>>(I) -> outrig::harness::event::Usage
 pub const outrig::harness::event::DEFAULT_CAPACITY: usize
+pub const outrig::harness::event::SCHEMA: u32
 pub mod outrig::harness::history
 #[non_exhaustive] pub enum outrig::harness::history::ImportError
 pub outrig::harness::history::ImportError::Field
@@ -3474,6 +3479,10 @@ pub fn outrig::harness::PrepareOptions::default() -> Self
 #[non_exhaustive] pub struct outrig::harness::Problem
 pub outrig::harness::Problem::message: alloc::string::String
 pub outrig::harness::Problem::path: alloc::string::String
+#[non_exhaustive] pub struct outrig::harness::Producer
+pub outrig::harness::Producer::name: alloc::string::String
+pub outrig::harness::Producer::schema: u32
+pub outrig::harness::Producer::version: alloc::string::String
 #[non_exhaustive] pub struct outrig::harness::ProgramExit
 impl outrig::harness::ProgramExit
 pub fn outrig::harness::ProgramExit::code(&self) -> i32
@@ -3708,6 +3717,7 @@ pub fn outrig::harness::Session::model_requests(&self, &str) -> core::option::Op
 pub fn outrig::harness::Session::plan(&self, &str) -> core::option::Option<outrig::harness::PlanSnapshot>
 pub fn outrig::harness::Session::plans(&self) -> alloc::vec::Vec<outrig::harness::PlanSnapshot>
 pub async fn outrig::harness::Session::prepare(&self, outrig::harness::PrepareOptions) -> outrig::harness::Fact<outrig::harness::Preparation>
+pub fn outrig::harness::Session::producer(&self) -> &outrig::harness::Producer
 pub fn outrig::harness::Session::python_version(&self) -> &str
 pub fn outrig::harness::Session::raise_model_request_limit(&self, &str, core::num::nonzero::NonZeroU32) -> core::result::Result<outrig::harness::ModelRequests, outrig::harness::SessionError>
 pub fn outrig::harness::Session::reader(&self) -> outrig::harness::SessionReader

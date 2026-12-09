@@ -185,6 +185,12 @@ fn seconds_opt<S: Serializer>(
     }
 }
 
+/// The event payload schema version, independent of the CloudEvents envelope version.
+///
+/// Additive changes -- kinds, fields, or enum variants -- keep this number.
+/// Removing or renaming a field, or changing its meaning, increments it.
+pub const SCHEMA: u32 = 1;
+
 /// What an event says. Each serializes to the `data` the event log records
 /// for its kind.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -255,6 +261,16 @@ pub enum Payload {
     },
 
     // Execution diagnostics: the runtime's own state.
+    /// The producer and payload schema of this stream, published before any other event.
+    #[non_exhaustive]
+    SessionProducer {
+        /// The program that publishes these records: `outrig`.
+        name: String,
+        /// Its crate version.
+        version: String,
+        /// Its payload schema version; see [`SCHEMA`].
+        schema: u32,
+    },
     /// What the session is doing, as it changes: `starting` first, and
     /// `reported` last.
     #[non_exhaustive]
@@ -1995,6 +2011,7 @@ impl Payload {
             Payload::ModelText { .. } => "model.text",
             Payload::ModelCall(_) => "model.call",
             Payload::ExecSubmitted { .. } => "exec.submitted",
+            Payload::SessionProducer { .. } => "session.producer",
             Payload::SessionState { .. } => "session.state",
             Payload::SessionReport { .. } => "session.report",
             Payload::AgentStarted { .. } => "agent.started",
@@ -2122,7 +2139,8 @@ impl Payload {
     /// handle speaks for one.
     pub(crate) fn subject(&self, emitter: Option<&Subject>) -> Option<Subject> {
         match self {
-            Self::SessionState { .. }
+            Self::SessionProducer { .. }
+            | Self::SessionState { .. }
             | Self::SessionReport { .. }
             | Self::OutputUnattributed { .. }
             | Self::InterpreterDiagnostic { .. }

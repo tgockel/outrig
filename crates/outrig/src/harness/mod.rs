@@ -156,8 +156,8 @@ pub use self::services::{
     ServiceErrorCategory, ServiceFuture, ServicePolicy,
 };
 pub use self::session::{
-    Closer, ExecutionSnapshot, PausedSession, RoundEnd, RoundOutcome, Session, SessionReader,
-    SleepOutcome, SleepPreparation, StillRunning, Tasks,
+    Closer, ExecutionSnapshot, PausedSession, Producer, RoundEnd, RoundOutcome, Session,
+    SessionReader, SleepOutcome, SleepPreparation, StillRunning, Tasks,
 };
 pub use self::skills::{DirectorySource, SkillFile, SkillSource};
 pub use self::stop::{
