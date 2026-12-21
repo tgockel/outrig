@@ -10,7 +10,7 @@ use super::application::{self, ApplicationSpec, Prepared};
 use super::approval::{self, Approver};
 use super::bindings::{self, BindingSpec, Bindings, Declared, Places, Setup};
 use super::channels::{self, ChannelBackend, ChannelDefinition, Channels};
-use super::event::{DEFAULT_CAPACITY, Subscription};
+use super::event::{Audience, DEFAULT_CAPACITY, Subscription, SubscriptionOptions};
 use super::history::{Conversation, ImportError};
 use super::lifecycle::Lifecycle;
 use super::mcp::{
@@ -617,20 +617,41 @@ impl SessionBuilder {
         self
     }
 
-    /// A subscription to the session's events, from its first, holding up to
+    /// An embedder subscription to the session's events, from its first, holding up to
     /// [`DEFAULT_CAPACITY`] of them for its reader.
     pub fn subscribe(&mut self) -> Subscription {
         self.subscribe_with_capacity(DEFAULT_CAPACITY)
     }
 
-    /// A subscription holding up to `capacity` events for its reader. A reader
+    /// An embedder subscription holding up to `capacity` events for its reader. A reader
     /// that falls further behind loses the oldest, and is told how many.
     ///
     /// # Panics
     ///
     /// If `capacity` is zero.
     pub fn subscribe_with_capacity(&mut self, capacity: usize) -> Subscription {
-        self.stream.subscribe(capacity)
+        self.subscribe_with(SubscriptionOptions {
+            capacity,
+            ..Default::default()
+        })
+    }
+
+    /// A subscription to all kinds for `audience`, with the default capacity.
+    pub fn subscribe_as(&mut self, audience: Audience) -> Subscription {
+        self.subscribe_with(SubscriptionOptions {
+            audience,
+            ..Default::default()
+        })
+    }
+
+    /// A subscription with its own capacity, audience and optional kind filter.
+    /// Excluded kinds are never queued and never count as missed.
+    ///
+    /// # Panics
+    ///
+    /// If the capacity is zero.
+    pub fn subscribe_with(&mut self, options: SubscriptionOptions) -> Subscription {
+        self.stream.subscribe_with(options)
     }
 
     /// Whether [`SessionBuilder::start`] would resolve the model and every key

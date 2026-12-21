@@ -111,7 +111,6 @@ phase.
 
 | Task      | What it settles                                     |
 | --------- | ----------------------------------------------------|
-| `0003-68` | Events are projected by audience                    |
 
 **Last**
 
@@ -206,8 +205,8 @@ Cross-cutting notes the individual tasks carry rather than this file:
   restart with a reset notice and history export and import into `continuation.md` and
   `0003-58`; the MCP startup failure's erased cause and the rmcp upgrade review into `0003-54`;
   the bad tool schema into `0003-55`; the tool-call id on exec events into `0003-67`; and
-  event audience projections into `0003-68`. `a-subscription-names-the-kinds-it-reads.md` stays
-  until `0003-68` takes its fork.
+  event audience projections into `0003-68`. That task also took the kinds-filter fork and
+  absorbed `a-subscription-names-the-kinds-it-reads.md`.
 
 ## Not queued, deliberately
 

@@ -625,6 +625,9 @@ class Root(Records):
     def raise_fixture(self):
         raise FixtureError("fixture failed", 3)
 
+    def raise_audience(self, value, *, label):
+        raise FixtureError(value + label, 3)
+
     def raise_command(self):
         raise CommandError(["git", "push"], 128)
 

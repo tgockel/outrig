@@ -134,6 +134,16 @@ Issues that bear on **host integrity** are in scope, for example:
   record only where something keeps them -- `outrig run-new` writes them to `events.jsonl` only
   under `[events] mode = "record"`. Binding a library is a deliberate grant by whoever wrote the
   config, not a vulnerability.
+- **Event redaction is by field, never by content.** Subscriptions default to an embedder
+  projection that withholds host tracebacks, boundary argument previews and other operator
+  fields; the operator's file and CLI terminal keep them. A hosted library that echoes its
+  environment into exception arguments puts that text in operator fields, in `events.jsonl`,
+  and in the one-line rendering the agent reads. The embedder never receives the withheld field,
+  but model text, execution output and channel bodies may repeat it. Nothing scrubs strings or
+  promises secret-free content. MCP presenter events are Rust-built from known fields, so secrets
+  OutRig injects are never placed in one; content a server returns is not promised secret-free.
+  An audience choice is not a sandbox for the trusted host program, which can request the
+  operator projection. See [Event audiences](doc/reference/events.md#audiences).
 - A **host program** (`outrig run-new <script.py>`, 0.3) is trusted code you run on the host, with
   your authority and your environment. It is not a sandbox, and OutRig neither confines nor
   audits it. A live object it injects into its sessions (`session.inject`) acts with the

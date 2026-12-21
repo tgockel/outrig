@@ -246,7 +246,7 @@ pub async fn execute(
     if matches!(cfg.events.mode(), EventsMode::Record) {
         builder = builder.record_events();
     }
-    let mut shown = builder.subscribe();
+    let mut shown = builder.subscribe_as(outrig::harness::event::Audience::Operator);
     // Before anything is pulled or started, so a config that names no usable
     // model costs nothing.
     builder.check()?;

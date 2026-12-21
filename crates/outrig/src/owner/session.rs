@@ -76,6 +76,7 @@ pub(crate) struct Request {
     /// The program's number for the session.
     pub(crate) handle: u64,
     pub(crate) task: Option<String>,
+    pub(crate) audience: crate::harness::event::Audience,
     /// The request's id, which its answer carries.
     pub(crate) reply: Value,
     pub(crate) mounts: Vec<MountRequest>,
@@ -492,6 +493,7 @@ pub(crate) async fn run(
     let Request {
         handle,
         task,
+        audience,
         reply,
         mounts,
         cwd,
@@ -566,7 +568,7 @@ pub(crate) async fn run(
     if let Some(resume) = resume {
         builder = builder.resume(resume.source, resume.reconciliation);
     }
-    let events = builder.subscribe();
+    let events = builder.subscribe_as(audience);
     #[cfg(test)]
     let builder = context.testing.adjust(builder, handle, &id, &logs);
 

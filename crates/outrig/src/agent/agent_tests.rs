@@ -271,7 +271,11 @@ pub(super) fn host_session(
 /// A stream recording into `dir` when one is given, and a subscription to it.
 pub(super) async fn watched(dir: Option<&std::path::Path>) -> (Events, Subscription) {
     let mut stream = StreamBuilder::default();
-    let subscription = stream.subscribe(DEFAULT_CAPACITY);
+    let subscription = stream.subscribe_with(crate::harness::event::SubscriptionOptions {
+        capacity: DEFAULT_CAPACITY,
+        audience: crate::harness::event::Audience::Operator,
+        ..Default::default()
+    });
     if let Some(dir) = dir {
         stream
             .record(dir, events::TEST_SOURCE.to_string())

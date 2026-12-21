@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Classify every event payload field and project subscriptions by audience. `subscribe()` and
+  host `Session.events()` default to embedder; `subscribe_as(Audience::Operator)` and
+  `outrig.Session(audience="operator")` opt into host evidence. `subscribe_with` takes capacity,
+  audience and an optional kinds filter; excluded kinds never count as missed. Withheld fields
+  keep their absent shape and are named by `Event::redacted` / `data.redacted`. The operator's
+  file keeps its unredacted payloads. Projection never scrubs content or changes the owner's
+  shutdown report.
+
 - Correlate submissions with their provider tool-call ids in `exec.submitted.call` and
   `exec.refused.call`; refusals now record `source` too. Child `round.started.requests` names
   the requests it opened on, and `message.received.execid` records the interpreter's claimed

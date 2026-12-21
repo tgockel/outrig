@@ -182,6 +182,12 @@ async def main():
     await watcher               # ends once the session has stopped and its records are read
 ```
 
+`Session(audience="embedder")` is the default: operator fields are withheld and named in
+`event.data["redacted"]`. Choose `Session(audience="operator")` to include host tracebacks and
+boundary argument previews. This is your trusted host program's choice, not an authorization
+boundary. Redaction withholds whole fields, never secrets within text; see
+[Audiences](../reference/events.md#audiences). The operator's `events.jsonl` remains unredacted.
+
 `session.events()` can be called once per session. [The event log](../reference/events.md)
 says what each `type` means and what its `data` holds.
 

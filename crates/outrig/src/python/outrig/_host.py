@@ -1208,6 +1208,11 @@ class Session:
     on the first `session.producer` event and the `producer.task` accessor; session-local ids
     and the event source still belong to this session alone.
 
+    `audience="embedder"` (the default) makes `events()` withhold operator fields,
+    naming them in `event.data["redacted"]`. `audience="operator"` includes host tracebacks
+    and boundary argument previews. `outrig run-new` runs a trusted host program: the
+    operator projection is its own to ask for. This is field redaction, never content scrubbing.
+
     Relative paths are made absolute against the working directory now. A mount that does not
     exist, is not a directory, or is `/`, a `cwd` that is not a directory, and an application
     whose path is not a directory, fail entry.
@@ -1255,6 +1260,7 @@ class Session:
         resume=None,
         reconciliation=None,
         task=None,
+        audience="embedder",
     ):
         if grace is not None:
             if isinstance(grace, bool) or not isinstance(grace, (int, float)):
@@ -1263,6 +1269,9 @@ class Session:
                 raise ValueError(f"grace takes from 0 to {GRACE_MAX} seconds, not {grace!r}")
         if task is not None and not isinstance(task, str):
             raise TypeError(f"task takes a string or None, not {task!r}")
+        if audience not in ("embedder", "operator"):
+            raise ValueError("audience must be 'embedder' or 'operator'")
+        self._audience = audience
         self._task = task
         self._mounts = [dataclasses.asdict(mount) for mount in _mounts(mounts)]
         hosts = [os.path.normpath(mount["host_path"]) for mount in self._mounts]
@@ -1344,6 +1353,7 @@ class Session:
                 "session.start",
                 session=self._handle,
                 task=self._task,
+                audience=self._audience,
                 mounts=self._mounts,
                 cwd=self._cwd,
                 application=self._application,
@@ -1611,7 +1621,9 @@ class Session:
 
     def events(self):
         """The session's events, as an async iterator, in the order the session published them.
-        Once per session: a second call raises `RuntimeError`.
+        Once per session: a second call raises `RuntimeError`. Uses the `audience` given to
+        `Session`: embedder by default, with withheld fields named in `data["redacted"]`;
+        operator keeps host evidence. Neither projection scrubs content within a field.
 
         Each item is an `Event`, or a `Missed` where records were lost. The stream is lossy and
         never slows the session. The engine drops records this program does not take in time,

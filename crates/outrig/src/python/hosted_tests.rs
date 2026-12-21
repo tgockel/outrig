@@ -2322,3 +2322,34 @@ async fn cut_drain_includes_unsent_pre_pause_admissions_but_not_new_deferred_cal
     );
     bare.relay.close("test complete");
 }
+
+#[test]
+fn a_host_traceback_never_becomes_the_agents_execution_error() {
+    let mut relay = Relay::start();
+    relay.bind("fx", FACTORY);
+    let result = relay.exec(
+        1,
+        &with_stub("stub.raise_audience('https://user:TOKEN@host/repo', label='!')"),
+    );
+    assert_eq!(result["status"], "error");
+    let error = result["error"].as_str().expect("an execution error");
+    assert!(error.contains("FixtureError"), "{result}");
+    assert!(
+        !error.contains("in raise_audience"),
+        "no host frames: {result}"
+    );
+    let events = relay.hosted_events();
+    let trace = events
+        .iter()
+        .find_map(|event| match &event.payload {
+            Payload::HostedEnded {
+                outcome: HostedOutcome::Raised,
+                traceback,
+                ..
+            } => traceback.as_ref(),
+            _ => None,
+        })
+        .expect("operator traceback");
+    assert!(trace.contains("https://user:TOKEN@host/repo"));
+    assert!(trace.contains("in raise_audience"), "{trace}");
+}

@@ -2155,6 +2155,14 @@ def build(directory: Path) -> dict:
         "image tag": text(session.get("image_tag")),
         "working dir": text(session.get("working_dir")),
     } | builder.facts
+    redacted_record = next(
+        (r for r in records if obj(r.get("data")).get("redacted")), None
+    )
+    facts["event projection"] = (
+        f"embedder (redacted fields recorded at id {text(redacted_record.get('id'))})"
+        if redacted_record is not None
+        else "operator / unspecified (no redacted fields recorded)"
+    )
 
     rounds = builder.rounds
     session_row = Block(

@@ -1577,10 +1577,283 @@ fn each_event_has_exactly_its_data_fields() {
             "message.received",
             &["message", "channel", "from", "to", "execid"],
         ),
+        (
+            Payload::ModelText {
+                text: text("example"),
+            },
+            "model.text",
+            &["text"],
+        ),
+        (
+            Payload::AgentRoundRetry {
+                round: 1,
+                delay: Duration::ZERO,
+                error: text("example"),
+                attempt_id: None,
+                after_work: true,
+            },
+            "agent.round.retry",
+            &["round", "delay", "error", "attempt_id", "after_work"],
+        ),
+        (
+            Payload::AgentConstructFailed {
+                class: text("example"),
+                module: text("example"),
+                qualname: text("example"),
+                code: text("example"),
+                reason: text("example"),
+            },
+            "agent.construct.failed",
+            &["class", "module", "qualname", "code", "reason"],
+        ),
+        (
+            Payload::ModelLimitWarned {
+                threshold: 1,
+                remaining: 1,
+                spent: 1,
+                limit: 1,
+            },
+            "model.limit.warned",
+            &["threshold", "remaining", "spent", "limit"],
+        ),
+        (
+            Payload::ModelLimitReached {
+                spent: 1,
+                limit: 1,
+                round: None,
+                requests: Vec::new(),
+            },
+            "model.limit.reached",
+            &["spent", "limit", "round", "requests"],
+        ),
+        (
+            Payload::ModelLimitReset {
+                spent_before: 1,
+                limit_before: None,
+                spent_after: 1,
+                limit_after: None,
+            },
+            "model.limit.reset",
+            &["spent_before", "limit_before", "spent_after", "limit_after"],
+        ),
+        (
+            Payload::ContinuationAssessed {
+                sequence: 1,
+                consulted: true,
+                hook: true,
+            },
+            "continuation.assessed",
+            &["sequence", "consulted", "hook"],
+        ),
+        (
+            Payload::ContinuationDisposition {
+                kind: text("example"),
+                id: text("example"),
+                disposition: text("example"),
+            },
+            "continuation.disposition",
+            &["kind", "id", "disposition"],
+        ),
+        (
+            Payload::ContinuationCutStaged {
+                identity: text("example"),
+                paths: vec![crate::harness::DesignatedPath {
+                    path: "/workspace/file".into(),
+                    host_path: "/home/operator/file".into(),
+                    agent: text("primary"),
+                }],
+                data: Vec::new(),
+                writers: Vec::new(),
+            },
+            "continuation.cut.staged",
+            &["identity", "paths", "data", "writers"],
+        ),
+        (
+            Payload::ContinuationCutRefused {
+                blockers: Vec::new(),
+            },
+            "continuation.cut.refused",
+            &["blockers"],
+        ),
+        (
+            Payload::ContinuationCutDegraded {
+                writers: Vec::new(),
+            },
+            "continuation.cut.degraded",
+            &["writers"],
+        ),
+        (
+            Payload::ContinuationStorage {
+                identity: text("example"),
+                method: text("example"),
+                outcome: text("example"),
+            },
+            "continuation.storage",
+            &["identity", "method", "outcome"],
+        ),
+        (
+            Payload::ContinuationResumed {
+                outcome: crate::harness::ResumeOutcome {
+                    identity: text("cut"),
+                    checkpoint: None,
+                    restored: Vec::new(),
+                    omitted: Vec::new(),
+                    kept: Vec::new(),
+                    lost: Vec::new(),
+                    changed: Vec::new(),
+                    alias_fallback: None,
+                    notice: text("restored"),
+                    notice_omitted: 0,
+                },
+            },
+            "continuation.resumed",
+            &["outcome"],
+        ),
+        (
+            Payload::ContinuationPublished {
+                checkpoint: crate::harness::Checkpoint {
+                    session: text("s"),
+                    sequence: 1,
+                    since: 2,
+                    digest: text("digest"),
+                    resumed_from: None,
+                },
+                acknowledged: true,
+            },
+            "continuation.published",
+            &["checkpoint", "acknowledged"],
+        ),
+        (
+            Payload::ContinuationDesignated {
+                operation: crate::harness::PreparationKind::Save,
+                paths: vec![crate::harness::DesignatedPath {
+                    path: "/workspace/file".into(),
+                    host_path: "/home/operator/file".into(),
+                    agent: text("primary"),
+                }],
+                data: Vec::new(),
+                revision: 1,
+                at: None,
+                reviewed_at: None,
+                refusals: Vec::new(),
+                refusals_omitted: 1,
+                refreshed: true,
+            },
+            "continuation.designated",
+            &[
+                "operation",
+                "paths",
+                "data",
+                "revision",
+                "at",
+                "reviewed_at",
+                "refusals",
+                "refusals_omitted",
+                "refreshed",
+            ],
+        ),
+        (
+            Payload::QuestionAsked {
+                request: AgentRequestId::new(1),
+                question: text("example"),
+                body: text("example"),
+                chain: Vec::new(),
+            },
+            "agent.question.asked",
+            &["request", "question", "body", "chain"],
+        ),
+        (
+            Payload::QuestionEscalated {
+                question: text("example"),
+                hop: text("example"),
+                hop_request: AgentRequestId::new(1),
+                target: text("example"),
+                chain: Vec::new(),
+            },
+            "agent.question.escalated",
+            &["question", "hop", "hop_request", "target", "chain"],
+        ),
+        (
+            Payload::QuestionForwarded {
+                question: text("example"),
+                hop: text("example"),
+                hop_request: AgentRequestId::new(1),
+                target: text("example"),
+                chain: Vec::new(),
+            },
+            "agent.question.forwarded",
+            &["question", "hop", "hop_request", "target", "chain"],
+        ),
+        (
+            Payload::QuestionAnswered {
+                question: text("example"),
+                answer: None,
+            },
+            "agent.question.answered",
+            &["question", "answer"],
+        ),
+        (
+            Payload::QuestionDeclined {
+                question: text("example"),
+                reason: text("example"),
+            },
+            "agent.question.declined",
+            &["question", "reason"],
+        ),
+        (
+            Payload::QuestionCancelled {
+                question: text("example"),
+                reason: text("example"),
+            },
+            "agent.question.cancelled",
+            &["question", "reason"],
+        ),
+        (
+            Payload::QuestionRefused {
+                question: text("example"),
+                reason: text("example"),
+            },
+            "agent.question.refused",
+            &["question", "reason"],
+        ),
     ];
 
     let mut seen = BTreeSet::new();
     for (payload, kind, fields) in &cases {
+        let classes = payload.classifications();
+        let names: BTreeSet<_> = classes.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names.len(),
+            classes.len(),
+            "{kind}: duplicate classifications"
+        );
+        assert!(
+            fields.iter().all(|field| names.contains(field)),
+            "{kind}: unclassified field"
+        );
+        // Negative case: a newly serialized field without a policy is rejected.
+        let mut added = fields.to_vec();
+        added.push("unclassified_new_field");
+        assert!(!added.iter().all(|field| names.contains(field)));
+        let mut projected = payload.clone();
+        let redacted = projected.redact();
+        let projected = serde_json::to_value(&projected).expect("projected data");
+        let mut expected = serde_json::to_value(payload).expect("original data");
+        for field in &redacted {
+            let pointer = format!("/{}", field.replace('.', "/"));
+            // A nested field whose parent is absent remains absent.
+            if let Some(value) = expected.pointer_mut(&pointer) {
+                *value = match value {
+                    Value::Array(_) => json!([]),
+                    Value::Object(_) => json!({}),
+                    _ => Value::Null,
+                };
+            }
+        }
+        assert_eq!(
+            projected, expected,
+            "{kind}: projection follows classification"
+        );
         assert_eq!(payload.kind(), *kind);
         assert!(seen.insert(*kind), "{kind} twice");
         let data = serde_json::to_value(payload).expect("encodes");
@@ -1590,6 +1863,12 @@ fn each_event_has_exactly_its_data_fields() {
             "{kind}"
         );
     }
+
+    assert_eq!(
+        seen.len(),
+        Payload::CLASSIFIED_VARIANTS,
+        "every variant has a fixture"
+    );
 
     // An MCP service's call is a call of the same kinds, with fields of its own beside theirs.
     let mcp: [(Payload, &str, &[&str]); 2] = [
@@ -2204,4 +2483,116 @@ fn awaited_tasks_from_older_logs_have_no_call() {
         serde_json::to_value(task).unwrap()["call"],
         serde_json::Value::Null
     );
+}
+
+/// Same-audience readers share a projection, but never their queues or loss counts.
+#[tokio::test]
+async fn projections_are_shared_by_audience_and_losses_belong_to_each_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut stream = StreamBuilder::default();
+    let mut first = stream.subscribe(8);
+    let mut second = stream.subscribe(2);
+    let mut operator = stream.subscribe_with(SubscriptionOptions {
+        audience: Audience::Operator,
+        capacity: 8,
+        ..Default::default()
+    });
+    stream.record(dir.path(), SOURCE.into()).await.unwrap();
+    let events = stream.build();
+    let trace = "https://user:TOKEN@host/repo";
+    let raised = || Payload::HostedEnded {
+        request: RequestId::new(1),
+        agent: "primary".into(),
+        binding: "fx".into(),
+        outcome: HostedOutcome::Raised,
+        reason: None,
+        detail: None,
+        exception: Some("FixtureError".into()),
+        traceback: Some(trace.into()),
+        interrupted: false,
+        duration: Duration::ZERO,
+    };
+    events.emit(raised());
+    fn take(subscription: &mut Subscription) -> Arc<Event> {
+        match subscription.try_recv().unwrap() {
+            Received::Event(event) => event,
+            other => panic!("expected an event, got {other:?}"),
+        }
+    }
+    let a = take(&mut first);
+    let b = take(&mut second);
+    let op = take(&mut operator);
+    assert!(Arc::ptr_eq(&a, &b));
+    assert!(!Arc::ptr_eq(&a, &op));
+    assert_eq!((a.id, a.time, &a.subject), (op.id, op.time, &op.subject));
+    assert_eq!(a.redacted, ["traceback"]);
+    assert!(op.redacted.is_empty());
+    let record = serde_json::to_value(Record::of(&a, SOURCE)).unwrap();
+    assert_eq!(record["data"]["traceback"], Value::Null);
+    assert_eq!(record["data"]["redacted"], json!(["traceback"]));
+    assert!(record.get("redacted").is_none());
+    for _ in 0..4 {
+        events.emit(raised());
+    }
+    assert!(matches!(second.try_recv(), Ok(Received::Missed(2))));
+    assert_eq!(events.tally().missed, [0, 2, 0]);
+    assert!(matches!(first.try_recv(), Ok(Received::Event(_))));
+    assert!(matches!(operator.try_recv(), Ok(Received::Event(_))));
+    events.close().await.unwrap();
+    for record in recorded(dir.path()) {
+        assert_eq!(record["data"]["traceback"], trace);
+        assert!(record["data"].get("redacted").is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_kind_filter_counts_only_events_the_reader_asked_for() {
+    let mut stream = StreamBuilder::default();
+    let mut submissions = stream.subscribe_with(SubscriptionOptions {
+        capacity: 1,
+        kinds: Some(vec!["exec.submitted".into()]),
+        ..Default::default()
+    });
+    let mut none = stream.subscribe_with(SubscriptionOptions {
+        capacity: 1,
+        kinds: Some(Vec::new()),
+        ..Default::default()
+    });
+    let events = stream.build();
+    for n in 1..=5 {
+        events.emit(Payload::ExecSubmitted {
+            execid: execid(n),
+            source: "pass".into(),
+            call: None,
+        });
+        for _ in 0..100 {
+            events.emit(diagnostic("not requested"));
+        }
+        let Some(Received::Event(event)) = submissions.recv().await else {
+            panic!("no miss")
+        };
+        assert_eq!(event.kind(), "exec.submitted");
+        assert_eq!(event.id, (n - 1) * 101 + 1);
+    }
+    assert_eq!(events.tally().missed, [0, 0]);
+    events.close().await.unwrap();
+    assert!(submissions.recv().await.is_none());
+    assert!(none.recv().await.is_none());
+}
+
+#[test]
+fn subscription_options_default_to_all_embedder_events() {
+    let options = SubscriptionOptions::default();
+    assert_eq!(options.capacity, DEFAULT_CAPACITY);
+    assert_eq!(options.audience, Audience::Embedder);
+    assert!(options.kinds.is_none());
+}
+
+#[test]
+#[should_panic(expected = "a subscription holds at least one event")]
+fn subscription_options_refuse_zero_capacity() {
+    StreamBuilder::default().subscribe_with(SubscriptionOptions {
+        capacity: 0,
+        ..Default::default()
+    });
 }

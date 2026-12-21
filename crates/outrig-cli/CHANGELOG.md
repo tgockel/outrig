@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Keep `run-new`'s terminal event subscription explicitly operator-audience. The session renderer
+  shows redaction metadata in embedder-written recordings and identifies the projection evidence
+  in its facts, without treating absence of redaction as proof of an operator recording.
+
 ### Added
 
 - `config init` and `init` ask for a model's `max-tokens` for every provider style.

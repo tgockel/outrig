@@ -35,7 +35,9 @@ use tokio::task::JoinHandle;
 
 use crate::error::{IoPathExt, OutrigError, Result};
 use crate::harness::LogLoss;
-use crate::harness::event::{Event, Payload, Received, Subject, Subscription, TryRecvError};
+use crate::harness::event::{
+    Audience, Event, Payload, Received, Subject, Subscription, SubscriptionOptions, TryRecvError,
+};
 use crate::line_sink::{self, Labels, LineSink, Loss};
 
 /// The log's name under the session's log directory.
@@ -219,12 +221,13 @@ impl Stream {
         // Built before the lock every emitter shares, and given its place
         // under it.
         let subject = payload.subject(emitter);
-        let mut event = Arc::new(Event {
+        let mut event = Event {
             id: 0,
             time: UNIX_EPOCH,
             subject,
             payload,
-        });
+            redacted: Vec::new(),
+        };
         let mut evicted = Vec::new();
         {
             let mut published = lock(&self.published);
@@ -237,11 +240,42 @@ impl Stream {
                 return;
             }
             published.last += 1;
-            let fresh = Arc::get_mut(&mut event).expect("nothing else holds it yet");
-            fresh.id = published.last;
-            fresh.time = SystemTime::now();
+            event.id = published.last;
+            event.time = SystemTime::now();
+            let interested = |queue: &&Arc<Queue>| queue.accepts(event.kind());
+            let operator = self
+                .queues
+                .iter()
+                .filter(interested)
+                .any(|q| q.options.audience == Audience::Operator);
+            let embedder = self
+                .queues
+                .iter()
+                .filter(interested)
+                .any(|q| q.options.audience == Audience::Embedder);
+            let (operator, embedder) = match (operator, embedder) {
+                (true, true) => {
+                    let mut projected = event.clone();
+                    projected.redacted = projected.payload.redact();
+                    (Some(Arc::new(event)), Some(Arc::new(projected)))
+                }
+                (true, false) => (Some(Arc::new(event)), None),
+                (false, true) => {
+                    event.redacted = event.payload.redact();
+                    (None, Some(Arc::new(event)))
+                }
+                (false, false) => (None, None),
+            };
             for queue in &self.queues {
-                evicted.extend(queue.push(&event));
+                let projection = match queue.options.audience {
+                    Audience::Embedder => &embedder,
+                    Audience::Operator => &operator,
+                };
+                if let Some(event) = projection
+                    && queue.accepts(event.kind())
+                {
+                    evicted.extend(queue.push(event));
+                }
             }
             if last {
                 self.end_locked(&mut published);
@@ -283,7 +317,7 @@ impl Drop for Stream {
 /// One subscriber's queue: the events it has not taken, oldest first, and
 /// what it lost.
 pub(crate) struct Queue {
-    capacity: usize,
+    options: SubscriptionOptions,
     buffer: Mutex<Buffer>,
     /// Woken by each event pushed, and by the close.
     ready: Notify,
@@ -300,13 +334,23 @@ struct Buffer {
 }
 
 impl Queue {
-    fn new(capacity: usize) -> Arc<Self> {
-        assert!(capacity > 0, "a subscription holds at least one event");
+    fn new(options: SubscriptionOptions) -> Arc<Self> {
+        assert!(
+            options.capacity > 0,
+            "a subscription holds at least one event"
+        );
         Arc::new(Self {
-            capacity,
+            options,
             buffer: Mutex::new(Buffer::default()),
             ready: Notify::new(),
         })
+    }
+
+    fn accepts(&self, kind: &str) -> bool {
+        self.options
+            .kinds
+            .as_ref()
+            .is_none_or(|kinds| kinds.iter().any(|k| k == kind))
     }
 
     /// Hold `event` for the reader, dropping the oldest held if there is no
@@ -316,7 +360,7 @@ impl Queue {
         if buffer.closed {
             return None;
         }
-        let evicted = if buffer.events.len() == self.capacity {
+        let evicted = if buffer.events.len() == self.options.capacity {
             buffer.unreported += 1;
             buffer.missed += 1;
             buffer.events.pop_front()
@@ -366,7 +410,7 @@ impl Queue {
     }
 
     pub(crate) fn capacity(&self) -> usize {
-        self.capacity
+        self.options.capacity
     }
 
     /// Give up on what is held: how many were dropped and not yet told, and
@@ -390,8 +434,16 @@ pub(crate) struct StreamBuilder {
 
 impl StreamBuilder {
     /// A subscription holding at most `capacity` events for its reader.
+    #[cfg(test)]
     pub(crate) fn subscribe(&mut self, capacity: usize) -> Subscription {
-        let queue = Queue::new(capacity);
+        self.subscribe_with(SubscriptionOptions {
+            capacity,
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn subscribe_with(&mut self, options: SubscriptionOptions) -> Subscription {
+        let queue = Queue::new(options);
         self.queues.push(Arc::clone(&queue));
         Subscription::new(queue)
     }
@@ -485,7 +537,10 @@ impl FileWriter {
     /// Write what a fresh subscription receives into `sink`, which writes
     /// `path`.
     fn over(sink: LineSink<()>, path: PathBuf, source: String) -> Self {
-        let queue = Queue::new(crate::harness::event::DEFAULT_CAPACITY);
+        let queue = Queue::new(SubscriptionOptions {
+            audience: Audience::Operator,
+            ..Default::default()
+        });
         let task = tokio::spawn(write_events(
             Subscription::new(Arc::clone(&queue)),
             sink.clone(),
@@ -594,7 +649,16 @@ pub(crate) struct Record<'a> {
     subject: Option<&'a str>,
     time: String,
     datacontenttype: &'static str,
-    data: &'a Payload,
+    data: Data<'a>,
+}
+
+/// Keep OutRig's metadata inside `data`, leaving the CloudEvents envelope unchanged.
+#[derive(Serialize)]
+struct Data<'a> {
+    #[serde(flatten)]
+    payload: &'a Payload,
+    #[serde(skip_serializing_if = "<[&str]>::is_empty")]
+    redacted: &'a [&'static str],
 }
 
 impl<'a> Record<'a> {
@@ -609,7 +673,10 @@ impl<'a> Record<'a> {
             subject: event.subject.as_ref().map(Subject::as_str),
             time: time.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
             datacontenttype: "application/json",
-            data: &event.payload,
+            data: Data {
+                payload: &event.payload,
+                redacted: &event.redacted,
+            },
         }
     }
 }

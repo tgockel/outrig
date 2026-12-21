@@ -461,7 +461,7 @@ factory     = "outrig_fixture:make"
 async fn with_fixture(bed: &Bed) -> (Session, Subscription, Pid) {
     bed.write(FIXTURE, "");
     let mut builder = bed.builder(bed.load());
-    let events = builder.subscribe();
+    let events = builder.subscribe_as(crate::harness::event::Audience::Operator);
     let session = start(builder).await;
     let pid = session.bindings().pid().expect("the bindings process");
     (session, events, pid)
@@ -1558,7 +1558,7 @@ async fn host_exec_plugin_runs_on_host_and_uses_ordinary_approval() {
     let cfg = bed.load();
     let (approve, asked) = counting(Approval::Approve);
     let mut builder = bed.builder(cfg);
-    let mut events = builder.subscribe();
+    let mut events = builder.subscribe_as(crate::harness::event::Audience::Operator);
     let session = start(builder.approver(move |request: &ApprovalRequest| {
         assert!(request.declaration.contains("[bindings.host_exec]"));
         assert!(request.declaration.contains("git"));

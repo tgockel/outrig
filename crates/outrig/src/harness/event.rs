@@ -11,11 +11,12 @@
 //! A subscription is code its owner runs in its own process; nothing listens
 //! for connections. It never slows the session: a subscription that falls
 //! behind loses its oldest events, and is told how many before the next one it
-//! receives ([`Received::Missed`]). Since the numbering has no gaps, every id a
-//! subscription did not see is counted that way.
+//! receives ([`Received::Missed`]). A kind filter excludes events before queueing;
+//! excluded events do not count as missed, though they leave gaps in the ids.
 //!
 //! The payloads are the ones `events.jsonl` records under `data`, field for
-//! field: an event's [`Payload`] serializes to exactly that object, and
+//! field, with `redacted` metadata added when fields were withheld. [`Payload`]
+//! serializes the payload fields alone, and
 //! [`Event::kind`] is its `type` after `org.outrig.`. The [event log
 //! reference](https://tgockel.github.io/outrig/reference/events.html) says what
 //! each one means. Every type here is `#[non_exhaustive]`: a later release adds
@@ -38,6 +39,55 @@ use crate::harness::stop::{FailureClass, RoundStop};
 /// losing the oldest, unless its owner chose otherwise.
 pub const DEFAULT_CAPACITY: usize = 4096;
 
+/// Who may receive a field. This classifies data, not whether its contents are secret-free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Classification {
+    /// Text the kernel may be told, including OutRig's refusals and exception type names.
+    Agent,
+    /// Session data an owning program may receive, including model text and channel bodies.
+    Embedder,
+    /// Host-side evidence withheld from an embedder's event subscription.
+    Operator,
+}
+
+/// The projection a subscription receives. This is not an authorization boundary within a host.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum Audience {
+    /// Withhold operator fields, naming them in [`Event::redacted`].
+    #[default]
+    Embedder,
+    /// Keep the event as published, including host tracebacks and boundary argument previews.
+    Operator,
+}
+
+/// A subscription's bounded queue, projection and optional kind filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SubscriptionOptions {
+    /// Events held before the oldest is dropped. Must be greater than zero.
+    pub capacity: usize,
+    /// Whose projection to deliver.
+    pub audience: Audience,
+    /// Kinds without `org.outrig.`, such as `exec.submitted`. `None` takes every kind;
+    /// an empty list takes none. Unknown kinds match nothing, allowing newer producers.
+    pub kinds: Option<Vec<String>>,
+}
+
+impl Default for SubscriptionOptions {
+    fn default() -> Self {
+        Self {
+            capacity: DEFAULT_CAPACITY,
+            audience: Audience::Embedder,
+            kinds: None,
+        }
+    }
+}
+
+mod classification;
+
 /// One thing the session did, or that was done to it, as it was published.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -51,6 +101,8 @@ pub struct Event {
     pub subject: Option<Subject>,
     /// What it says: the fields `events.jsonl` records as its `data`.
     pub payload: Payload,
+    /// Fields withheld from this projection, using dotted names for nested fields.
+    pub redacted: Vec<&'static str>,
 }
 
 impl Event {
@@ -3323,7 +3375,7 @@ pub enum TryRecvError {
 
 /// One reader's view of a session's events, made by
 /// [`SessionBuilder::subscribe`](super::SessionBuilder::subscribe) before the
-/// session starts, so it sees every event from the first.
+/// session starts, so it sees requested kinds from the first, in its chosen audience.
 pub struct Subscription {
     queue: Arc<crate::events::Queue>,
 }
@@ -3345,7 +3397,7 @@ impl Subscription {
         self.queue.next()
     }
 
-    /// How many events this subscription has lost in all, whether or not its
+    /// How many requested events this subscription has lost in all, whether or not its
     /// reader has been told yet.
     pub fn missed(&self) -> u64 {
         self.queue.missed()

@@ -417,7 +417,7 @@ def every_event() -> list[tuple[str, dict, str | None]]:
     a = "agent/primary"
     c = "agent/c1"
     message = {"role": "user", "parts": [{"type": "text", "text": "opening"}]}
-    return [
+    events = [
         ("session.producer", {"name": "outrig", "version": "0.3.0", "schema": 1,
                               "task": "job-42"}, None),
         ("session.state", {"state": "starting"}, None),
@@ -1466,6 +1466,7 @@ def every_event() -> list[tuple[str, dict, str | None]]:
         ),
         ("session.state", {"state": "reported"}, None),
     ]
+    return [(kind, data | {"redacted": ["traceback"]}, subject) for kind, data, subject in events]
 
 
 # The tags rig's JSON tells a turn's items apart by. The string sweep leaves them as they are, so
@@ -1532,6 +1533,17 @@ class Planter:
 
 
 class RenderSession(unittest.TestCase):
+    def test_projection_evidence_and_redacted_fields_are_shown(self) -> None:
+        self.write([("hosted.ended", {"request": 1, "outcome": "raised", "traceback": None,
+                                      "redacted": ["traceback", "<host-field>"]})])
+        page = self.page()
+        self.assertIn("embedder (redacted fields recorded at id 1)", page)
+        self.assertIn("redacted", page)
+        self.assertIn("&lt;host-field&gt;", page)
+        self.write([("hosted.ended", {"request": 1, "outcome": "raised", "traceback": "host"})])
+        page = self.page()
+        self.assertIn("operator / unspecified (no redacted fields recorded)", page)
+
     def setUp(self) -> None:
         self.assertIsNotNone(UV, "uv is not on PATH; these tests run the renderer through it")
         self.dir = Path(self.enterContext(tempfile.TemporaryDirectory())) / "session"

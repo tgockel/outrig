@@ -299,7 +299,7 @@ async fn served(fixture: &Arc<Fixture>, policy: ServicePolicy) -> (Session, Subs
 
 async fn served_with(builder: SessionBuilder, policy: ServicePolicy) -> (Session, Subscription) {
     let mut builder = builder.service_policy(policy);
-    let events = builder.subscribe();
+    let events = builder.subscribe_as(crate::harness::event::Audience::Operator);
     let session = start(builder).await;
     output(&session, ERR).await;
     (session, events)

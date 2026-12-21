@@ -4364,3 +4364,104 @@ async fn an_owner_task_identity_reaches_the_first_event() {
     let ran = bed.finish(program).await;
     assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
 }
+
+#[tokio::test]
+async fn host_program_events_default_to_embedder_and_can_request_operator() {
+    for audience in [None, Some("operator")] {
+        let bed = Bed::new();
+        let options = audience.map_or(String::new(), |a| format!("audience={a:?}"));
+        bed.write(
+            "audience.py",
+            &format!(
+                r#"
+            import asyncio, json, outrig, wait
+            async def main():
+                session = outrig.Session({options})
+                records = session.events()
+                async with session:
+                    wait.raise_flag("started")
+                    await wait.flag("called")
+                print(json.dumps([{{"kind": r.type, "data": r.data}} async for r in records
+                                  if isinstance(r, outrig.Event) and r.type.startswith("hosted.")]))
+            asyncio.run(main())
+        "#
+            ),
+        );
+        let program = bed
+            .start(
+                "audience.py",
+                bed.config("[events]\nmode = 'record'", true),
+                bed.sessions(),
+                |p| p,
+            )
+            .await;
+        bed.raised("started").await;
+        run_in(
+            &bed,
+            &interpreter(&program, 1),
+            "a",
+            r#"
+            try:
+                fx.raise_audience('https://user:TOKEN@host/repo', label='!')
+            except Exception:
+                pass
+        "#,
+            "executed",
+        )
+        .await;
+        bed.raise("called");
+        let ran = bed.finish(program).await;
+        assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+        let rows = ran.json();
+        let rows = rows[0].as_array().unwrap();
+        let raised = &rows
+            .iter()
+            .find(|r| r["data"]["outcome"] == "raised")
+            .unwrap()["data"];
+        if audience.is_some() {
+            assert!(
+                raised["traceback"]
+                    .as_str()
+                    .unwrap()
+                    .contains("https://user:TOKEN@host/repo")
+            );
+            assert!(raised.get("redacted").is_none());
+        } else {
+            assert_eq!(raised["traceback"], serde_json::Value::Null);
+            assert_eq!(raised["redacted"], serde_json::json!(["traceback"]));
+            for receipt in rows.iter().filter(|r| r["kind"] == "hosted.received") {
+                assert_eq!(receipt["data"]["arguments"], serde_json::json!([]));
+                assert_eq!(receipt["data"]["keywords"], serde_json::json!({}));
+                assert_eq!(
+                    receipt["data"]["redacted"],
+                    serde_json::json!(["arguments", "keywords"])
+                );
+            }
+        }
+        let session_dir = std::fs::read_dir(&bed.sessions)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let records = crate::events::recorded(&session_dir.join("logs"));
+        let raised = crate::events::of_kind(&records, "hosted.ended");
+        assert!(raised.iter().any(|r| {
+            r["traceback"]
+                .as_str()
+                .is_some_and(|s| s.contains("https://user:TOKEN@host/repo"))
+        }));
+        let received = crate::events::of_kind(&records, "hosted.received");
+        assert!(received.iter().any(|r| {
+            r["arguments"]
+                .to_string()
+                .contains("https://user:TOKEN@host/repo")
+        }));
+        assert!(
+            received
+                .iter()
+                .any(|r| r["keywords"].to_string().contains("label"))
+        );
+        assert!(records.iter().all(|r| r["data"].get("redacted").is_none()));
+    }
+}

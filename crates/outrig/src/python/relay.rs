@@ -444,7 +444,11 @@ impl Relay {
             .build()
             .expect("a runtime for the bindings");
         let mut stream = StreamBuilder::default();
-        let subscription = stream.subscribe(capacity);
+        let subscription = stream.subscribe_with(crate::harness::event::SubscriptionOptions {
+            capacity,
+            audience: crate::harness::event::Audience::Operator,
+            ..Default::default()
+        });
         let mut relay = Self {
             interpreter: child,
             stdin,

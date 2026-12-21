@@ -17,13 +17,15 @@ startup. To read a recording as a page rather than as JSON, see
 [Reading it in a browser](../usage/sessions.md#reading-it-in-a-browser).
 
 The file is one reader of the session's events. A program that runs a session itself, through the
-`outrig` library's `harness` module, receives the same events as values, in the same order, through
+`outrig` library's `harness` module, receives audience-projected events as values, in the same
+order, through
 subscriptions of its own, and a [host program](../usage/host-programs.md) reads them from
 `session.events()`; the key decides only whether `outrig run-new` writes the file. Each event's
-`data` below is the payload such a subscriber reads, field for field. A subscription never slows
+`data` below is the operator payload; an embedder receives the projection described below. A
+subscription never slows
 the session: one that falls behind loses the oldest events it holds, past 4,096 by default, and is
 told how many -- a `Received::Missed(n)` in Rust, an `outrig.Missed` in a host program -- where
-they would have come, so the next event's `id` is that many past the last one received.
+they would have come. A kind filter can also leave gaps in ids, but excluded kinds are not missed.
 
 The events use `outrig run-new`'s words: a **round** is the agent's work on what was waiting when
 it began, and a **turn** is one model call and the Python it submitted; see
@@ -37,6 +39,61 @@ A file that already holds a recording is refused, and left as it is: the session
 events would share their `source` and `id`s with the new recording's, and a reader that takes those
 as an event's identity, as CloudEvents says to, would drop one recording's as repeats of the
 other's. Each recording gets a log of its own, so start a fresh session to record again.
+
+## Audiences
+
+Every payload field has a `harness::event::Classification` in the catalog, readable through
+`Payload::classifications()`. An exhaustive match requires a decision when a field or kind is
+added. The classes are:
+
+- **Agent**: text the kernel may be told, including refusal reasons, exception type names and
+  OutRig's diagnostics. This is a classification, not a subscription audience.
+- **Embedder**: session data an owning program may receive: ids, outcomes, counts, model text and
+  source, the bodies on channels it supplied, and previews of messages between agents.
+- **Operator**: host-side evidence. This includes `hosted.received.arguments` and `keywords`,
+  `hosted.ended.traceback`, `binding.refused.declared_in`, `application.provisioned.path`,
+  `service.call.received.arguments`, `service.call.ended.body`, `skill.discovered.diagnostics`,
+  `continuation.designated.paths`, `continuation.cut.staged.paths`, and
+  `session.report.bindings.survivors`. The path lists include host paths; skill-source failures
+  can include host-library diagnostics. Nested classifications refine their containing field.
+
+A subscription declares `Audience::Embedder` or `Audience::Operator` before the session starts.
+`SessionBuilder::subscribe()` and `subscribe_with_capacity(capacity)` take the embedder view.
+`subscribe_as(audience)` chooses a view at the default capacity. `subscribe_with(options)` takes
+`SubscriptionOptions`: `capacity`, `audience` and `kinds`. Start with
+`SubscriptionOptions::default()`
+and set the fields to change. `kinds: None` takes all kinds; `Some(vec!["exec.submitted".into()])`
+takes only that kind, with no `org.outrig.` prefix. An empty list takes none, and unknown names
+match nothing. Filtering happens before queueing: `Missed(n)` counts only requested kinds that
+were dropped. The file continues to take every kind.
+
+A host program chooses `outrig.Session(audience="embedder")` (the default) or
+`audience="operator"`; its `Session.events()` yields that projection. The owner protocol carries
+this choice in `session.start`. `outrig run-new` runs a trusted host program: the operator view is
+its own to ask for. The CLI's terminal and `events.jsonl` always take the operator view.
+
+Projection happens before delivery, under the stream's publication lock. Same-audience queues
+share one `Arc<Event>`; different audiences receive distinct events with the same id, timestamp
+and subject. In the embedder view, operator fields take their absent form (`None`, an empty list
+or an empty map). `Event::redacted` names them, including when the original was already absent;
+`bindings.survivors` uses a dotted name. Other fields and the payload's typed shape stay intact.
+An operator event has an empty `redacted`. JSON records put nonempty `redacted` inside `data`,
+never on the CloudEvents envelope, and omit it when empty. Projection reads only owned values;
+it invokes no hosted object, `repr` or property. A shutdown report returned directly to the owner
+is not an event subscription and is unchanged.
+
+**The limit:** redaction is by field, never by content. A hosted library that echoes its environment
+into an exception's arguments puts that text in operator fields, in the operator's file, and in
+the one-line exception rendering the agent reads. An embedder never receives the withheld field,
+but model text, execution output or channel bodies can repeat the same text. No view is promised
+secret-free. MCP presenter events are Rust-built from fields OutRig knows: a secret OutRig injects
+is never placed in one; content a server returns is not promised secret-free. Escaping is not
+redaction, and selecting an audience is not isolation from trusted code on the host.
+
+The renderer shows `redacted` on a record that carries it, including a file an embedder wrote.
+Its facts identify embedder evidence from the first record with nonempty `redacted`. Without such
+a record it says operator / unspecified: an operator file, an older file, and an embedder file
+with no withheld fields cannot be distinguished by that absence alone.
 
 ## Versions and the producer record
 
@@ -245,8 +302,8 @@ Every new event family follows this rule, rather than inventing a parallel diagn
 - Bounded previews built from by-value data, never by running agent or host object code.
 - One stated meaning of "attempt", not a provider attempt mixed with an answer attempt or a
   retry ordinal.
-- Each field's audience classification where the event is made; audience projection is the
-  follow-up in `0003-68`, not something HTML escaping provides.
+- Each field's audience classification in the catalog and its [projection](#audiences) before
+  delivery; HTML escaping is not redaction.
 - Its rows in this reference, and in the lifecycle close table when the resource can still be
   running at close. Adding correlation fields alone adds no close-time resource.
 

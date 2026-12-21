@@ -104,7 +104,11 @@ fn named(sources: Vec<(&str, Arc<dyn SkillSource>)>) -> Vec<(String, Arc<dyn Ski
 /// A stream of events, and a subscription to it.
 fn stream() -> (Events, Subscription) {
     let mut stream = StreamBuilder::default();
-    let subscription = stream.subscribe(DEFAULT_CAPACITY);
+    let subscription = stream.subscribe_with(crate::harness::event::SubscriptionOptions {
+        capacity: DEFAULT_CAPACITY,
+        audience: crate::harness::event::Audience::Operator,
+        ..Default::default()
+    });
     (stream.build(), subscription)
 }
 

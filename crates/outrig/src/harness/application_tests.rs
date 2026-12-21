@@ -121,7 +121,7 @@ identifier = "{MODEL}"
 
 /// `builder` started, and the events it published meanwhile.
 async fn start(mut builder: SessionBuilder) -> (Session, Vec<Arc<Event>>) {
-    let mut events = builder.subscribe();
+    let mut events = builder.subscribe_as(crate::harness::event::Audience::Operator);
     let session = within(builder.start_on_host())
         .await
         .unwrap_or_else(|e| panic!("the session did not start: {e}"));
@@ -130,7 +130,7 @@ async fn start(mut builder: SessionBuilder) -> (Session, Vec<Arc<Event>>) {
 
 /// Why `builder` did not start, and the events it published meanwhile.
 async fn failed(mut builder: SessionBuilder) -> (String, Vec<Arc<Event>>) {
-    let mut events = builder.subscribe();
+    let mut events = builder.subscribe_as(crate::harness::event::Audience::Operator);
     match within(builder.start_on_host()).await {
         Ok(_) => panic!("the session started"),
         Err(e) => (e.to_string(), taken(&mut events)),

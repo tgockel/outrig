@@ -137,6 +137,8 @@ struct Start {
     session: u64,
     task: Option<String>,
     #[serde(default)]
+    audience: crate::harness::event::Audience,
+    #[serde(default)]
     mounts: Vec<MountRequest>,
     cwd: Option<PathBuf>,
     application: Option<ApplicationRequest>,
@@ -213,6 +215,7 @@ pub(crate) async fn serve(
                         let request = Request {
                             handle: start.session,
                             task: start.task,
+                            audience: start.audience,
                             reply: id,
                             mounts: start.mounts,
                             cwd: start.cwd,
@@ -468,4 +471,26 @@ fn grace(request: &Map<String, Value>) -> Result<Duration, String> {
                 DRAIN_MAX.as_secs()
             )
         })
+}
+
+#[cfg(test)]
+mod audience_tests {
+    use super::Start;
+    use crate::harness::event::Audience;
+    use serde_json::json;
+
+    #[test]
+    fn start_defaults_to_embedder_and_refuses_unknown_audiences() {
+        let start: Start = serde_json::from_value(json!({"session": 1})).unwrap();
+        assert_eq!(start.audience, Audience::Embedder);
+        let start: Start =
+            serde_json::from_value(json!({"session": 1, "audience": "operator"})).unwrap();
+        assert_eq!(start.audience, Audience::Operator);
+        for audience in [json!("agent"), json!("typo"), json!(null), json!(3)] {
+            assert!(
+                serde_json::from_value::<Start>(json!({"session": 1, "audience": audience}))
+                    .is_err()
+            );
+        }
+    }
 }

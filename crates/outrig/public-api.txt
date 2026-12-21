@@ -1362,6 +1362,9 @@ pub mod outrig::harness::event
 #[non_exhaustive] pub enum outrig::harness::event::Abandoned
 pub outrig::harness::event::Abandoned::Runaway
 pub outrig::harness::event::Abandoned::User
+#[non_exhaustive] pub enum outrig::harness::event::Audience
+pub outrig::harness::event::Audience::Embedder
+pub outrig::harness::event::Audience::Operator
 #[non_exhaustive] pub enum outrig::harness::event::Awaited
 #[non_exhaustive] pub outrig::harness::event::Awaited::Call
 pub outrig::harness::event::Awaited::Call::child: core::option::Option<alloc::string::String>
@@ -1389,6 +1392,10 @@ pub outrig::harness::event::Awaited::Task::name: alloc::string::String
 #[non_exhaustive] pub enum outrig::harness::event::ChildKind
 pub outrig::harness::event::ChildKind::Request
 pub outrig::harness::event::ChildKind::Work
+#[non_exhaustive] pub enum outrig::harness::event::Classification
+pub outrig::harness::event::Classification::Agent
+pub outrig::harness::event::Classification::Embedder
+pub outrig::harness::event::Classification::Operator
 #[non_exhaustive] pub enum outrig::harness::event::ExecStatus
 pub outrig::harness::event::ExecStatus::Error
 pub outrig::harness::event::ExecStatus::Lost
@@ -2098,6 +2105,8 @@ pub outrig::harness::event::Payload::TurnCommitted::messages: alloc::vec::Vec<ou
 pub outrig::harness::event::Payload::TurnCommitted::round: u32
 pub outrig::harness::event::Payload::TurnCommitted::turn: u64
 impl outrig::harness::event::Payload
+pub fn outrig::harness::event::Payload::classifications(&self) -> &'static [(&'static str, outrig::harness::event::Classification)]
+impl outrig::harness::event::Payload
 pub fn outrig::harness::event::Payload::kind(&self) -> &'static str
 #[non_exhaustive] pub enum outrig::harness::event::ProbeVerdict
 pub outrig::harness::event::ProbeVerdict::Blocked
@@ -2248,6 +2257,7 @@ pub outrig::harness::event::DiscoveredSkill::source: alloc::string::String
 #[non_exhaustive] pub struct outrig::harness::event::Event
 pub outrig::harness::event::Event::id: u64
 pub outrig::harness::event::Event::payload: outrig::harness::event::Payload
+pub outrig::harness::event::Event::redacted: alloc::vec::Vec<&'static str>
 pub outrig::harness::event::Event::subject: core::option::Option<outrig::harness::event::Subject>
 pub outrig::harness::event::Event::time: std::time::SystemTime
 impl outrig::harness::event::Event
@@ -2372,6 +2382,12 @@ pub async fn outrig::harness::event::Subscription::recv(&mut self) -> core::opti
 pub fn outrig::harness::event::Subscription::try_recv(&mut self) -> core::result::Result<outrig::harness::event::Received, outrig::harness::event::TryRecvError>
 impl core::fmt::Debug for outrig::harness::event::Subscription
 pub fn outrig::harness::event::Subscription::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub struct outrig::harness::event::SubscriptionOptions
+pub outrig::harness::event::SubscriptionOptions::audience: outrig::harness::event::Audience
+pub outrig::harness::event::SubscriptionOptions::capacity: usize
+pub outrig::harness::event::SubscriptionOptions::kinds: core::option::Option<alloc::vec::Vec<alloc::string::String>>
+impl core::default::Default for outrig::harness::event::SubscriptionOptions
+pub fn outrig::harness::event::SubscriptionOptions::default() -> Self
 #[non_exhaustive] pub struct outrig::harness::event::ToolDefinition
 pub outrig::harness::event::ToolDefinition::description: alloc::string::String
 pub outrig::harness::event::ToolDefinition::name: alloc::string::String
@@ -3779,6 +3795,8 @@ pub fn outrig::harness::SessionBuilder::skill_source(self, impl core::convert::I
 pub async fn outrig::harness::SessionBuilder::start(self) -> core::result::Result<outrig::harness::Session, outrig::harness::SessionError>
 pub fn outrig::harness::SessionBuilder::storage(self, alloc::sync::Arc<dyn outrig::harness::Storage>) -> Self
 pub fn outrig::harness::SessionBuilder::subscribe(&mut self) -> outrig::harness::event::Subscription
+pub fn outrig::harness::SessionBuilder::subscribe_as(&mut self, outrig::harness::event::Audience) -> outrig::harness::event::Subscription
+pub fn outrig::harness::SessionBuilder::subscribe_with(&mut self, outrig::harness::event::SubscriptionOptions) -> outrig::harness::event::Subscription
 pub fn outrig::harness::SessionBuilder::subscribe_with_capacity(&mut self, usize) -> outrig::harness::event::Subscription
 pub fn outrig::harness::SessionBuilder::task(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub struct outrig::harness::SessionReader
