@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `config init` and `init` ask for a model's `max-tokens` for every provider style.
+  Non-Anthropic styles default to blank (omit the key); Anthropic keeps its `128000`
+  default. An agent's own override still wins (#282).
+
 - `run-new --resume <checkpoint-directory>` validates a published checkpoint before starting
   resources, restores into a fresh interpreter, and opens on the reset/reconciliation notice.
   New saves use the new session's directory; existing differing workspace files are kept.

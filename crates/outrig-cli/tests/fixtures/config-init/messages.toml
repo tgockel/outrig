@@ -1,0 +1,11 @@
+default-model = "fast"
+
+[providers.messages]
+style = "messages"
+base-url = "https://api.anthropic.com"
+api-key = "${ANTHROPIC_API_KEY}"
+
+[models.fast]
+provider = "messages"
+identifier = "claude-sonnet-4-6"
+max-tokens = 128000

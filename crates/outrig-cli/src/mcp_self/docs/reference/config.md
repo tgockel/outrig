@@ -1116,8 +1116,10 @@ though it is current -- and, for the same reason, is not capped.
 -- the 3.x families cap at 8192 or 4096 -- rejects the request outright, naming its own
 limit, and one config line fixes it. A ceiling set too low instead cuts replies off
 mid-sentence with nothing logged, which is much harder to recognize as a config problem.
-`outrig config init` prompts for `max-tokens` when it writes an Anthropic model, so a
-generated config carries an explicit one either way.
+`outrig config init` and `outrig init` prompt for `max-tokens` after each model's identifier,
+for every provider style. Messages (Anthropic) models default to `128000`; other styles default
+to blank, leaving the key unset so the provider chooses its ceiling. Enter `-` to omit the key
+for any style. The walks do not ask for an agent-level override.
 
 ## `[agents.<name>]`
 

@@ -40,9 +40,9 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(60);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(600);
 const RUN_TIMEOUT: Duration = Duration::from_secs(180);
 
-// 26 newlines: every prompt of the all-defaults init walk takes its default.
-// See tests/init_scripted.rs:41 for the breakdown.
-const INIT_DEFAULTS: &[u8] = b"\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
+// 28 newlines: 12 global-config answers, 12 repo-config answers, and 4 image answers.
+// Both model walks include max-tokens; see ALL_DEFAULTS in tests/init_scripted.rs.
+const INIT_DEFAULTS: &[u8] = &[b'\n'; 28];
 
 // Pre-seeded into the workspace so we can assert it round-trips through the
 // MCP filesystem listing into the assistant's stdout reply.

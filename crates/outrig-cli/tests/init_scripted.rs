@@ -23,14 +23,14 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Scripted stdin for an "all defaults" walk through every prompt.
 ///
-/// Phase 1 -- global config (`config::init::run_with`, 11 prompts):
+/// Phase 1 -- global config (`config::init::run_with`, 12 prompts):
 ///   provider style/name/url/env-var, no extra provider,
-///   define-a-model + model name/provider/identifier, no extra model,
+///   define-a-model + model name/provider/identifier/max-tokens, no extra model,
 ///   use-as-default-model.
 ///
-/// Phase 2 -- repo config (`init::repo::ensure`, 11 prompts when global
+/// Phase 2 -- repo config (`init::repo::ensure`, 12 prompts when global
 /// has providers + models):
-///   configure-repo-models (Y) -> model name/provider/identifier,
+///   configure-repo-models (Y) -> model name/provider/identifier/max-tokens,
 ///   add-another-model (N), use-as-default-model (Y),
 ///   agent name, preamble,
 ///   container name, workspace host-path, container-path.
@@ -40,8 +40,8 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// bootstrap and threaded into `container::add::run_with`; the
 /// "add-first" gate is skipped when phase 2 bootstrapped a container.
 ///
-/// Total: 11 + 11 + 4 = 26 newlines.
-const ALL_DEFAULTS: &[u8] = b"\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
+/// Total: 12 + 12 + 4 = 28 newlines.
+const ALL_DEFAULTS: &[u8] = &[b'\n'; 28];
 
 #[tokio::test]
 async fn fresh_state_writes_global_repo_and_container() {
@@ -100,8 +100,8 @@ async fn interrupted_before_the_first_image_leaves_no_default_image() {
     std::fs::create_dir_all(&cwd).unwrap();
     let global = tmp.path().join("global.toml");
 
-    // Phases 1 and 2 (22 prompts), then EOF at the first image's "Base image".
-    let (mut prompt, _stderr_r) = scripted_prompt(&ALL_DEFAULTS[..22]).await;
+    // Phases 1 and 2 (24 prompts), then EOF at the first image's "Base image".
+    let (mut prompt, _stderr_r) = scripted_prompt(&ALL_DEFAULTS[..24]).await;
     timeout(
         TEST_TIMEOUT,
         run_with(false, Some(&global), &cwd, &mut prompt),
@@ -125,7 +125,7 @@ async fn interrupted_init_selects_first_image_on_rerun() {
     std::fs::create_dir_all(&cwd).unwrap();
     let global = tmp.path().join("global.toml");
 
-    let (mut prompt, _stderr) = scripted_prompt(&ALL_DEFAULTS[..22]).await;
+    let (mut prompt, _stderr) = scripted_prompt(&ALL_DEFAULTS[..24]).await;
     run_with(false, Some(&global), &cwd, &mut prompt)
         .await
         .expect_err("EOF at the base-image prompt");
@@ -266,13 +266,13 @@ async fn skips_global_phase_when_global_exists() {
                       identifier = \"gpt-4o-mini\"\n";
     std::fs::write(&global, pre_global).unwrap();
 
-    // Script: phase 1 is skipped entirely. Phase 2 takes 11 defaults
-    // (configure-repo-models=Y + model name/provider/identifier +
+    // Script: phase 1 is skipped entirely. Phase 2 takes 12 defaults
+    // (configure-repo-models=Y + model name/provider/identifier/max-tokens +
     // add-another=N + use-as-default=Y, agent x2, container name,
     // workspace x2); phase 3 takes 4 (base image, toolchains, mcp,
     // add-another -- the add-first gate is skipped after bootstrap).
-    // Total 15.
-    let script = b"\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
+    // Total 16.
+    let script = b"\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
     let (mut prompt, _stderr_r) = scripted_prompt(script).await;
 
     timeout(
@@ -326,10 +326,10 @@ async fn the_repo_phase_refuses_a_provider_the_global_config_lacks() {
     // Phase 1 is skipped. Phase 2: configure-repo-models (Y), model name
     // (default), provider `nowhere` -- unknown, so the prompt comes straight
     // back without offering to define it -- then `openai`, identifier
-    // (default), add-another (N), use-as-default (Y), agent x2, container
-    // name, workspace x2; phase 3 takes 4. One line more than the all-defaults
-    // walk, for the re-asked provider: 16.
-    let script = b"\n\nnowhere\nopenai\n\n\n\n\n\n\n\n\n\n\n\n\n";
+    // and max-tokens (defaults), add-another (N), use-as-default (Y), agent x2,
+    // container name, workspace x2; phase 3 takes 4. One line more than the all-defaults
+    // walk, for the re-asked provider: 17.
+    let script = b"\n\nnowhere\nopenai\n\n\n\n\n\n\n\n\n\n\n\n\n\n";
     let (mut prompt, _stderr_r) = scripted_prompt(script).await;
 
     timeout(
@@ -378,12 +378,12 @@ async fn the_repo_phase_asks_again_for_a_workspace_path_the_load_would_refuse() 
     .unwrap();
 
     // Phase 1 is skipped. Phase 2 walks the defaults up to the workspace --
-    // configure-repo-models (Y), model name/provider/identifier, add-another
+    // configure-repo-models (Y), model name/provider/identifier/max-tokens, add-another
     // (N), use-as-default (Y), agent name, preamble, image name -- then
     // host-path `src`, refused, and the default; container-path `workspace`
     // and `/`, both refused, and the default. Phase 3 takes 4. Three lines
-    // more than the all-defaults walk, one per refusal: 18.
-    let script = b"\n\n\n\n\n\n\n\n\nsrc\n\nworkspace\n/\n\n\n\n\n\n";
+    // more than the all-defaults walk, one per refusal: 19.
+    let script = b"\n\n\n\n\n\n\n\n\n\nsrc\n\nworkspace\n/\n\n\n\n\n\n";
     let (mut prompt, _stderr_r) = scripted_prompt(script).await;
 
     timeout(
@@ -622,7 +622,7 @@ async fn repo_config_created_during_prompts_is_kept_even_with_force() {
 
         let competing_writer = async {
             // Complete the global phase, but withhold all repo answers.
-            stdin_w.write_all(&ALL_DEFAULTS[..11]).await.unwrap();
+            stdin_w.write_all(&ALL_DEFAULTS[..12]).await.unwrap();
             let mut output = Vec::new();
             while !output
                 .ends_with(b"Would you like to configure LLM models specific to this repo?")
@@ -635,7 +635,7 @@ async fn repo_config_created_during_prompts_is_kept_even_with_force() {
             } else {
                 std::fs::write(&target, "# created during repo prompts\n").unwrap();
             }
-            stdin_w.write_all(&ALL_DEFAULTS[11..]).await.unwrap();
+            stdin_w.write_all(&ALL_DEFAULTS[12..]).await.unwrap();
         };
         let (result, ()) = timeout(TEST_TIMEOUT, async {
             tokio::join!(
@@ -818,4 +818,32 @@ async fn read_only_correct_ignore_allows_init_and_image_add() {
         0o444
     );
     Config::load(&repo, Some(&global)).unwrap();
+}
+
+/// #282: the repo walk uses the same ceiling prompt, writes it on the model
+/// rather than the agent, and leaves the global config's defaults alone.
+#[tokio::test]
+async fn repo_model_can_set_max_tokens() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("repo");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let global = tmp.path().join("global.toml");
+
+    // Global defaults (12), then repo configure-models/name/provider/identifier,
+    // max-tokens, and the rest of the repo + image defaults (11).
+    let script = format!("{}8192{}", "\n".repeat(16), "\n".repeat(12));
+    let (mut prompt, _stderr) = scripted_prompt(script.as_bytes()).await;
+    timeout(
+        TEST_TIMEOUT,
+        run_with(false, Some(&global), &cwd, &mut prompt),
+    )
+    .await
+    .expect("init must not hang")
+    .expect("init must succeed");
+
+    let global_cfg = Config::load_from_str(&std::fs::read_to_string(&global).unwrap()).unwrap();
+    assert_eq!(global_cfg.models["fast"].max_tokens, None);
+    let merged = Config::load(&cwd, Some(&global)).expect("merged config must load");
+    assert_eq!(merged.models["fast"].max_tokens, Some(8192));
+    assert_eq!(merged.agents["coder"].max_tokens, None);
 }

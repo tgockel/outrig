@@ -152,6 +152,14 @@ const MODEL_IDENTIFIER_FIELD: Field = Field {
 
 const MODEL_MAX_TOKENS_FIELD: Field = Field {
     name: "max-tokens for this model",
+    description: "Output-token ceiling per turn. Leave blank or enter `-` to use \
+                  the provider's default. An agent's own max-tokens still wins.",
+    options: &[],
+    doc_link: "doc/reference/config.md",
+};
+
+const ANTHROPIC_MODEL_MAX_TOKENS_FIELD: Field = Field {
+    name: "max-tokens for this model",
     description: "Output-token ceiling per turn. Anthropic requires one on \
                   every request, and outrig knows the published ceiling only \
                   for current Claude identifiers -- any other one falls back \
@@ -217,6 +225,7 @@ pub const DOC_SYNC_FIELDS: &[&Field] = &[
     &MODEL_NAME_FIELD,
     &MODEL_IDENTIFIER_FIELD,
     &MODEL_MAX_TOKENS_FIELD,
+    &ANTHROPIC_MODEL_MAX_TOKENS_FIELD,
     &MODEL_PROVIDER_FIELD,
     &ADD_NEW_PROVIDER_FIELD,
     &ADD_MODEL_FIELD,
@@ -441,50 +450,32 @@ pub(crate) async fn prompt_models_loop(
             .get(&provider_name)
             .or_else(|| new_providers.get(&provider_name))
             .expect("validated above");
-        // Every style names its model with an identifier, so that arm is the
-        // fallback -- `LlmProvider` is `#[non_exhaustive]`, and a provider
-        // added to the enum later gets a usable prompt instead of an error.
-        // Anthropic gets its own arm on top of that, for the ceiling its API
-        // insists on.
-        let model = match provider {
-            LlmProvider::Messages { .. } => prompt_anthropic_model(prompt, provider_name).await?,
-            _ => {
-                let identifier = prompt
-                    .ask_string(&MODEL_IDENTIFIER_FIELD, "gpt-4o-mini")
-                    .await?;
-                let mut model = Model::new(provider_name);
-                model.identifier = Some(identifier);
-                model
-            }
+        // Every style names its model with an identifier and can set a ceiling.
+        // `LlmProvider` is non-exhaustive, so future styles get the generic defaults.
+        let (identifier_default, max_tokens_field, max_tokens_default) = match provider {
+            // Keep an explicit ceiling for the Messages API, matching the published
+            // ceiling for the default identifier rather than the unknown-model fallback.
+            LlmProvider::Messages { .. } => (
+                "claude-sonnet-4-6",
+                &ANTHROPIC_MODEL_MAX_TOKENS_FIELD,
+                "128000",
+            ),
+            _ => ("gpt-4o-mini", &MODEL_MAX_TOKENS_FIELD, ""),
         };
+        let identifier = prompt
+            .ask_string(&MODEL_IDENTIFIER_FIELD, identifier_default)
+            .await?;
+        let max_tokens =
+            ask_optional_u32(prompt, max_tokens_field, max_tokens_default, "max-tokens", 1).await?;
+        let mut model = Model::new(provider_name);
+        model.identifier = Some(identifier);
+        model.max_tokens = max_tokens;
         out.insert(name, model);
         if !prompt.ask_bool(&ADD_MODEL_FIELD, false).await? {
             break;
         }
     }
     Ok((out, new_providers))
-}
-
-/// An Anthropic model: the identifier, plus the output-token ceiling its API
-/// requires on every request. The default matches the published ceiling for
-/// the default identifier and the current Claude families, so accepting it
-/// never lowers one outrig would have sent anyway (an older family's lower
-/// ceiling caps it) -- and an identifier outrig has no published ceiling for
-/// gets a number chosen for it here rather than the conservative fallback
-/// `build_agent` would otherwise apply.
-async fn prompt_anthropic_model(
-    prompt: &mut impl PromptSource,
-    provider_name: String,
-) -> Result<Model> {
-    let identifier = prompt
-        .ask_string(&MODEL_IDENTIFIER_FIELD, "claude-sonnet-4-6")
-        .await?;
-    let max_tokens =
-        ask_optional_u32(prompt, &MODEL_MAX_TOKENS_FIELD, "128000", "max-tokens", 1).await?;
-    let mut model = Model::new(provider_name);
-    model.identifier = Some(identifier);
-    model.max_tokens = max_tokens;
-    Ok(model)
 }
 
 /// Ask for an optional non-negative integer: blank leaves the key unset, and

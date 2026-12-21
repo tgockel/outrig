@@ -24,10 +24,10 @@ async fn writes_minimal_openai_config() {
     let tmp = tempfile::tempdir().unwrap();
     let target = tmp.path().join("config.toml");
 
-    // 11 prompts, all defaults: style=chat-completions, name=openai, base-url, env-var,
-    // no extra provider, define a model, model name + identifier + provider,
-    // no extra models, use as default-model.
-    let script = b"\n\n\n\n\n\n\n\n\n\n\n";
+    // 12 prompts, all defaults: style=chat-completions, name=openai, base-url, env-var,
+    // no extra provider, define a model, model name + provider + identifier,
+    // max-tokens (blank), no extra models, use as default-model.
+    let script = b"\n\n\n\n\n\n\n\n\n\n\n\n";
     let (mut prompt, _stderr_r) = scripted_prompt(script).await;
 
     timeout(TEST_TIMEOUT, run_with(false, &target, &mut prompt))
@@ -145,7 +145,10 @@ async fn config_created_during_prompts(force: bool) {
     let competing_writer = async {
         stderr_r.read_exact(&mut [0u8; 1]).await.unwrap();
         std::fs::write(&target, "# created during prompts\n").unwrap();
-        stdin_w.write_all(b"\n\n\n\n\n\n\n\n\n\n\n").await.unwrap();
+        stdin_w
+            .write_all(b"\n\n\n\n\n\n\n\n\n\n\n\n")
+            .await
+            .unwrap();
     };
     let (result, ()) = timeout(TEST_TIMEOUT, async {
         tokio::join!(run_with(force, &target, &mut prompt), competing_writer)
@@ -202,7 +205,7 @@ async fn force_overwrites_existing_file() {
     let target = tmp.path().join("config.toml");
     std::fs::write(&target, "# stale\n").unwrap();
 
-    let script = b"\n\n\n\n\n\n\n\n\n\n\n";
+    let script = b"\n\n\n\n\n\n\n\n\n\n\n\n";
     let (mut prompt, _stderr_r) = scripted_prompt(script).await;
 
     timeout(TEST_TIMEOUT, run_with(true, &target, &mut prompt))
@@ -291,10 +294,11 @@ async fn a_repeated_model_name_is_asked_again() {
     let target = tmp.path().join("config.toml");
 
     // Provider defaults (4), no extra provider, define a model; name (fast),
-    // provider, identifier gpt-a, add another (y); name `fast` -- taken, so
-    // asked again -- then the default (fast-2), provider, identifier gpt-b,
-    // no extra model, default-model name (fast).
-    let script = b"\n\n\n\n\n\n\n\ngpt-a\ny\nfast\n\n\ngpt-b\nn\n\n";
+    // provider, identifier gpt-a, max-tokens (blank), add another (y);
+    // name `fast` -- taken, so asked again -- then the default (fast-2),
+    // provider, identifier gpt-b, max-tokens (blank), no extra model,
+    // default-model name (fast).
+    let script = b"\n\n\n\n\n\n\n\ngpt-a\n\ny\nfast\n\n\ngpt-b\n\nn\n\n";
     let (text, shown) = write_config(&target, script).await;
     Config::load_from_str(&text)
         .unwrap()
@@ -483,10 +487,10 @@ async fn a_dash_at_default_model_name_leaves_it_unset() {
     let target = tmp.path().join("config.toml");
 
     // Provider defaults (4), no extra provider, define a model; name (fast),
-    // provider, identifier gpt-a, add another (y); name fast-2 (default),
-    // provider, identifier gpt-b, no extra model, then `-` at
-    // `Default model name`.
-    let script = b"\n\n\n\n\n\n\n\ngpt-a\ny\n\n\ngpt-b\nn\n-\n";
+    // provider, identifier gpt-a, max-tokens (blank), add another (y);
+    // name fast-2 (default), provider, identifier gpt-b, max-tokens (blank),
+    // no extra model, then `-` at `Default model name`.
+    let script = b"\n\n\n\n\n\n\n\ngpt-a\n\ny\n\n\ngpt-b\n\nn\n-\n";
     let (text, _shown) = write_config(&target, script).await;
     let cfg = Config::load_from_str(&text).unwrap();
     cfg.validate(None).unwrap();
@@ -507,13 +511,13 @@ async fn a_model_literally_named_dash_can_still_be_the_default() {
     let target = tmp.path().join("config.toml");
 
     // Provider defaults (4), no extra provider, define a model; name `-`,
-    // provider, identifier gpt-dash, add another (y); name (default
-    // `fast`, since `-` is taken by the first model but `fast` is not),
-    // provider, identifier gpt-b, no extra model, then `-` at
+    // provider, identifier gpt-dash, max-tokens (blank), add another (y);
+    // name (default `fast`, since `-` is taken but `fast` is not), provider,
+    // identifier gpt-b, max-tokens (blank), no extra model, then `-` at
     // `Default model name` -- `-` sorts first among ASCII punctuation and
     // letters, so it is the suggested default and must be accepted as the
     // real model name rather than treated as "no default".
-    let script = b"\n\n\n\n\n\n-\n\ngpt-dash\ny\n\n\ngpt-b\nn\n-\n";
+    let script = b"\n\n\n\n\n\n-\n\ngpt-dash\n\ny\n\n\ngpt-b\n\nn\n-\n";
     let (text, _shown) = write_config(&target, script).await;
     let cfg = Config::load_from_str(&text).unwrap();
     cfg.validate(None).unwrap();
@@ -552,7 +556,7 @@ async fn bare_filename_global_override_works_in_subprocess() {
             .stdin
             .take()
             .unwrap()
-            .write_all(&[b'\n'; 26])
+            .write_all(&[b'\n'; 28])
             .await
             .unwrap();
         let output = timeout(TEST_TIMEOUT, child.wait_with_output())
@@ -605,7 +609,7 @@ async fn contended_config_lock_fails_promptly_without_publication() {
         .stdin
         .take()
         .unwrap()
-        .write_all(&[b'\n'; 11])
+        .write_all(&[b'\n'; 12])
         .await
         .unwrap();
     let output = timeout(TEST_TIMEOUT, child.wait_with_output())
@@ -676,7 +680,7 @@ async fn equivalent_config_spellings_work_in_a_real_casefold_directory() {
     }
     let upper = tmp.path().join("Global.toml");
     let lower = tmp.path().join("global.toml");
-    let script = b"\n\n\n\n\n\n\n\n\n\n\n";
+    let script = b"\n\n\n\n\n\n\n\n\n\n\n\n";
     let (mut prompt, _stderr) = scripted_prompt(script).await;
     timeout(TEST_TIMEOUT, run_with(false, &upper, &mut prompt))
         .await
@@ -712,4 +716,81 @@ async fn equivalent_config_spellings_work_in_a_real_casefold_directory() {
         .expect_err("case-equivalent spellings must not bypass multi-link validation");
     assert!(lock_path.exists() && unrelated.exists());
     assert_eq!(std::fs::metadata(&lock_path).unwrap().ino(), original_ino);
+}
+
+/// #282: accepting defaults must keep the pre-prompt output byte-for-byte for
+/// every style. Fixtures were captured before adding the generic ceiling prompt.
+#[tokio::test]
+async fn model_defaults_preserve_config_for_every_style() {
+    for (style, expected) in [
+        (
+            "chat-completions",
+            include_str!("fixtures/config-init/chat-completions.toml"),
+        ),
+        (
+            "responses",
+            include_str!("fixtures/config-init/responses.toml"),
+        ),
+        (
+            "messages",
+            include_str!("fixtures/config-init/messages.toml"),
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = format!("{style}{}", "\n".repeat(12));
+        let (text, shown) = write_config(&tmp.path().join("config.toml"), script.as_bytes()).await;
+        assert_eq!(text, expected, "defaults changed for {style}");
+        Config::load_from_str(&text)
+            .unwrap()
+            .validate(None)
+            .unwrap();
+        assert_eq!(shown.matches("? max-tokens for this model").count(), 1);
+    }
+}
+
+/// #282: both OpenAI wire formats can set a ceiling, and share the same
+/// omission and positive-integer validation as Messages models.
+#[tokio::test]
+async fn openai_styles_prompt_for_max_tokens() {
+    for style in ["chat-completions", "responses"] {
+        for (answer, expected, prompts) in [
+            ("8192", Some(8192), 1),
+            ("-", None, 1),
+            ("0\n64k\n4294967296\n1", Some(1), 4),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            // Provider + model defaults through the identifier, then the ceiling,
+            // no extra model and use-as-default-model.
+            let script = format!("{style}{}{answer}\n\n\n", "\n".repeat(9));
+            let (text, shown) =
+                write_config(&tmp.path().join("config.toml"), script.as_bytes()).await;
+            let cfg = Config::load_from_str(&text).unwrap();
+            cfg.validate(None).unwrap();
+            assert_eq!(cfg.models["fast"].max_tokens, expected, "{style}: {text}");
+            assert_eq!(
+                shown.matches("? max-tokens for this model").count(),
+                prompts
+            );
+        }
+    }
+}
+
+/// The generic help must not tell users their endpoint requires a ceiling.
+#[tokio::test]
+async fn max_tokens_help_matches_the_provider_style() {
+    for style in ["chat-completions", "messages"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = format!("{style}{}?\n\n\n\n", "\n".repeat(9));
+        let (_, shown) = write_config(&tmp.path().join("config.toml"), script.as_bytes()).await;
+        assert!(
+            shown.contains("An agent's own max-tokens still wins"),
+            "{shown}"
+        );
+        if style == "messages" {
+            assert!(shown.contains("Anthropic requires one"), "{shown}");
+        } else {
+            assert!(shown.contains("Leave blank or enter `-`"), "{shown}");
+            assert!(!shown.contains("Anthropic"), "{shown}");
+        }
+    }
 }

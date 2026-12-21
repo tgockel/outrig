@@ -1131,9 +1131,9 @@ async fn bootstrap_keeps_a_repo_config_created_during_prompts() {
     let competing_writer = async {
         stderr_r.read_u8().await.unwrap();
         seed_repo(&cwd, "# created during bootstrap prompts\n");
-        // Configure now, then the repo phase's default answers.
+        // Configure now, then the repo phase's 12 default answers (including max-tokens).
         stdin_w
-            .write_all(b"y\n\n\n\n\n\n\n\n\n\n\n\n")
+            .write_all(b"y\n\n\n\n\n\n\n\n\n\n\n\n\n")
             .await
             .unwrap();
     };

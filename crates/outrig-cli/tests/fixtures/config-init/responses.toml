@@ -1,0 +1,10 @@
+default-model = "fast"
+
+[providers.responses]
+style = "responses"
+base-url = "https://api.openai.com/v1"
+api-key = "${OPENAI_API_KEY}"
+
+[models.fast]
+provider = "responses"
+identifier = "gpt-4o-mini"
