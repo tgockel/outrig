@@ -77,7 +77,7 @@ jiff               = { version = "1.1.1",   default-features = false }
 # Checks a service call's arguments against its JSON Schema, comparing numbers exactly. Its
 # default features fetch files and URLs; the check is built offline whatever features an
 # embedder unifies in, so a schema's `$ref` resolves only within the schema.
-jsonschema         = { version = "0.61.2",  default-features = false }
+jsonschema         = { version = "0.67.0",  default-features = false }
 miniz_oxide        = { version = "0.9.1",   default-features = false }
 nix                = { version = "0.32.0",  default-features = false }
 pulldown-cmark     = { version = "0.13.6",  default-features = false }
