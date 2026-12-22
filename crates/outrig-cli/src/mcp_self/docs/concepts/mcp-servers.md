@@ -292,6 +292,13 @@ to the page on building without the musl target. The helper is always a Linux bi
 it runs inside the container, not in the host process. macOS and native Windows are
 unsupported; WSL2 is Linux and uses the normal path.
 
+**A foreign architecture is a warning, not a refusal.** OutRig checks the sidecar image's
+architecture before creating it. The launcher also checks the actual payload's ELF header and
+prints both architectures before resolving its loader or libraries. An emulated glibc payload
+may fail because the launcher's library search uses its own architecture's multiarch paths.
+Static and musl payloads that work under emulation are still allowed; OutRig does not force
+`--platform`. A matching image and payload produce no architecture warning.
+
 **The capabilities belong to the launcher, not to the server.** `outrig-enter` needs them for
 the namespace join and the graft, and gives them up the moment that work is done: it becomes the
 session's uid/gid immediately before exec'ing the payload, which clears its capability sets with

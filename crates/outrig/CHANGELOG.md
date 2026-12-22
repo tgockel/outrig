@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Warn when a primary-view sidecar image or its actual ELF payload differs from the embedded
+  launcher's architecture, naming both before loader or library errors. Also diagnose a primary
+  image that differs from embedded Python. Matching architectures stay quiet, and emulated
+  payloads are not refused or forced to a different platform (#285). Restrict the logged image
+  inspection to architecture and config so history containing resolved build arguments does not
+  reach verbose stderr or the session transcript.
+
 - Classify every event payload field and project subscriptions by audience. `subscribe()` and
   host `Session.events()` default to embedder; `subscribe_as(Audience::Operator)` and
   `outrig.Session(audience="operator")` opt into host evidence. `subscribe_with` takes capacity,

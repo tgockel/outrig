@@ -134,9 +134,9 @@ pub(super) const RPYC: &str = env!("OUTRIG_RPYC_DIR");
 /// The payload's directory on the host, ready to bind at [`PAYLOAD_MOUNT`],
 /// unpacked from the embedded archive the first time it is asked for.
 ///
-/// Built for the *target* architecture. podman will run a foreign-arch image
-/// under emulation without saying so, and this does not detect that; see
-/// #285, which covers the launcher's half and, in its comments, this one.
+/// Built for the *target* architecture. Session launch warns when the primary
+/// image's architecture differs, without refusing an emulated image: this
+/// static interpreter can run natively beside emulated image binaries.
 pub(crate) async fn host_dir() -> Result<PathBuf> {
     if ARCHIVE.is_empty() {
         return Err(not_embedded());

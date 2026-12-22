@@ -1888,35 +1888,86 @@ async fn read_labels_of(
 /// `Config.Cmd`) via `podman image inspect`. Either is empty when the image
 /// leaves it unset (podman renders the field as `null`). Used to reconstruct
 /// the payload command for a `view = "primary"` sidecar, whose real ENTRYPOINT
-/// is replaced by the `outrig-enter` launcher.
+/// is replaced by the `outrig-enter` launcher. Warns if the same inspection's
+/// `Architecture` differs from the embedded launcher; it does not reject an
+/// image that the engine may run under emulation.
 pub async fn read_image_entrypoint_cmd(
     tag: &ImageTag,
     transcript: Option<&Transcript>,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    #[derive(serde::Deserialize)]
-    struct Config {
-        #[serde(rename = "Entrypoint", default)]
-        entrypoint: Option<Vec<String>>,
-        #[serde(rename = "Cmd", default)]
-        cmd: Option<Vec<String>>,
-    }
+    let metadata = read_launch_metadata(tag.as_str(), transcript).await?;
+    warn_image_architecture(tag.as_str(), &metadata, "outrig-enter");
+    Ok((
+        metadata.config.entrypoint.unwrap_or_default(),
+        metadata.config.cmd.unwrap_or_default(),
+    ))
+}
+
+/// Only the fields needed to launch a primary-view payload or diagnose the
+/// embedded Python's architecture. Keep architecture beside Config so the
+/// sidecar's existing inspect is also its pre-create architecture check.
+#[derive(serde::Deserialize)]
+struct LaunchMetadata {
+    #[serde(rename = "Architecture", default)]
+    architecture: Option<String>,
+    #[serde(rename = "Config")]
+    config: LaunchConfig,
+}
+
+#[derive(serde::Deserialize)]
+struct LaunchConfig {
+    #[serde(rename = "Entrypoint", default)]
+    entrypoint: Option<Vec<String>>,
+    #[serde(rename = "Cmd", default)]
+    cmd: Option<Vec<String>>,
+}
+
+async fn read_launch_metadata(
+    image: &str,
+    transcript: Option<&Transcript>,
+) -> Result<LaunchMetadata> {
+    // Project in podman, before run_capture_logged sees the output. A full
+    // inspect includes History.created_by, which can hold resolved build
+    // arguments that were never printed or persisted in Config.Env. Ignoring
+    // those fields during deserialization is too late for the transcript.
     let cmd = Cmd::new("podman")
         .arg("image")
         .arg("inspect")
-        .arg(tag.as_str())
+        .arg(image)
         .arg("--format")
-        .arg("{{json .Config}}");
+        .arg(r#"{"Architecture":{{json .Architecture}},"Config":{{json .Config}}}"#);
     let output = process::run_capture_logged(cmd, "podman", transcript).await?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let config: Config = serde_json::from_str(text.trim()).map_err(|source| {
+    parse_launch_metadata(image, &String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_launch_metadata(image: &str, text: &str) -> Result<LaunchMetadata> {
+    serde_json::from_str(text.trim()).map_err(|source| {
         OutrigError::Configuration(format!(
-            "podman image inspect {tag}: invalid config JSON: {source}"
+            "podman image inspect {image}: invalid launch metadata JSON: {source}"
         ))
-    })?;
-    Ok((
-        config.entrypoint.unwrap_or_default(),
-        config.cmd.unwrap_or_default(),
-    ))
+    })
+}
+
+fn warn_image_architecture(image: &str, metadata: &LaunchMetadata, payload: &str) {
+    use crate::container::enter::arch;
+
+    if let Some(architecture) = metadata.architecture.as_deref()
+        && arch::mismatches_target(architecture)
+    {
+        tracing::warn!(target: "outrig::image",
+            "image {image} architecture {architecture} differs from embedded {payload} \
+             architecture {}; continuing without changing the image platform",
+            arch::TARGET_ARCH,
+        );
+    }
+}
+
+/// The primary may have been pulled by `podman run`, and its tag may move.
+/// Inspect the image it actually started from, before any embedded Python runs.
+pub(crate) async fn warn_python_image_architecture(id: &ImageId) -> Result<()> {
+    let metadata = read_launch_metadata(id.as_str(), None).await?;
+    warn_image_architecture(id.as_str(), &metadata, "Python");
+    Ok(())
 }
 
 /// Read a local image's declared environment (OCI `Config.Env`) via `podman
@@ -4201,6 +4252,70 @@ mod tests {
 
     use super::*;
     use crate::config::EnvValue;
+
+    #[test]
+    fn launch_metadata_keeps_command_and_architecture_together() {
+        let metadata = parse_launch_metadata(
+            "server:latest",
+            r#"{"Architecture":"arm64","Config":{"Entrypoint":["node"],"Cmd":["/app/server.js"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(metadata.architecture.as_deref(), Some("arm64"));
+        assert_eq!(metadata.config.entrypoint.unwrap(), ["node"]);
+        assert_eq!(metadata.config.cmd.unwrap(), ["/app/server.js"]);
+        for text in [
+            r#"{"Config":{}}"#,
+            r#"{"Architecture":null,"Config":{"Entrypoint":null,"Cmd":null}}"#,
+        ] {
+            let metadata = parse_launch_metadata("empty", text).unwrap();
+            assert!(metadata.architecture.is_none());
+            assert!(metadata.config.entrypoint.unwrap_or_default().is_empty());
+            assert!(metadata.config.cmd.unwrap_or_default().is_empty());
+        }
+        let err = parse_launch_metadata("bad-image", "not JSON")
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("podman image inspect bad-image"));
+    }
+
+    #[test]
+    fn image_architecture_diagnostics_name_both_architectures_and_payload() {
+        use crate::container::enter::arch;
+        use crate::process::process_tests::with_captured_tracing_at;
+
+        for architecture in ["amd64", "arm64", "riscv64", "", arch::TARGET_ARCH] {
+            for payload in ["outrig-enter", "Python"] {
+                let metadata = LaunchMetadata {
+                    architecture: Some(architecture.into()),
+                    config: LaunchConfig {
+                        entrypoint: None,
+                        cmd: None,
+                    },
+                };
+                let ((), captured) = with_captured_tracing_at(tracing::Level::WARN, async {
+                    warn_image_architecture("server:latest", &metadata, payload);
+                });
+                if arch::mismatches_target(architecture) {
+                    assert!(
+                        captured
+                            .contains(&format!("image server:latest architecture {architecture}"))
+                    );
+                    assert!(captured.contains(&format!(
+                        "embedded {payload} architecture {}",
+                        arch::TARGET_ARCH
+                    )));
+                    assert!(captured.contains("continuing without changing the image platform"));
+                } else {
+                    assert!(captured.is_empty(), "{captured}");
+                }
+            }
+        }
+        let metadata = parse_launch_metadata("old-image", r#"{"Config":{}}"#).unwrap();
+        let ((), captured) = with_captured_tracing_at(tracing::Level::WARN, async {
+            warn_image_architecture("old-image", &metadata, "Python");
+        });
+        assert!(captured.is_empty(), "{captured}");
+    }
 
     /// An image id is taken only from output that is one. Anything else --
     /// a tag, a short id, an error podman printed -- is `None`, because the

@@ -119,6 +119,8 @@
 use std::ffi::{CString, OsString, c_char, c_int, c_long, c_ulong, c_void};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
+mod arch;
+
 include!("canon.rs");
 include!("elf.rs");
 include!("libs.rs");
@@ -521,7 +523,21 @@ fn main() {
         buf
     };
 
-    let kind = match elf_interp(&read_at(0, 65536), read_at) {
+    let head = read_at(0, 65536);
+    // Diagnose before resolving the loader or its libraries. Do not refuse:
+    // binfmt emulation can already run foreign static and musl payloads.
+    if let Some(machine) = elf64_machine(&head) {
+        let payload_arch = arch::elf_machine_name(machine);
+        if arch::mismatches_target(&payload_arch) {
+            eprintln!(
+                "outrig-enter: warning: {}: payload architecture {payload_arch} differs from \
+                 outrig-enter architecture {}; continuing, but loader or library lookup may fail",
+                resolved.display(),
+                arch::TARGET_ARCH,
+            );
+        }
+    }
+    let kind = match elf_interp(&head, read_at) {
         Ok(k) => k,
         Err(e) => {
             eprintln!("outrig-enter: {}: {e}", resolved.display());

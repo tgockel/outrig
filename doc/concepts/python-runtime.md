@@ -14,6 +14,11 @@ CPython, mounted read-only at `/outrig/python`, so the image needs no Python of 
 [Reference -> CLI](../reference/cli.md#outrig-run-new) describes the interactive session -- what
 you type, what is printed, how it ends; this page describes what the agent's Python is.
 
+The embedded interpreter is built for OutRig's target architecture. Before starting Python,
+session launch inspects the image the primary actually started from and warns if its architecture
+differs. This does not refuse an emulated image: native static Python can run beside emulated
+image programs, but they may report different machines. OutRig does not change the image's platform.
+
 ```mermaid
 flowchart LR
     api(["model provider"])

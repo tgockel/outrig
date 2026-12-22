@@ -472,6 +472,36 @@ mod tests {
     }
 
     #[test]
+    fn foreign_machine_is_data_not_a_refusal() {
+        // Exercise both directions on every host, for static, musl and glibc.
+        for machine in [62u16, 183, 65535] {
+            for interps in [
+                vec![],
+                vec!["/lib/ld-musl-aarch64.so.1"],
+                vec!["/lib64/ld-linux-x86-64.so.2"],
+            ] {
+                let mut bytes = elf64(&interps);
+                let kind = whole(&bytes).unwrap();
+                bytes[18..20].copy_from_slice(&machine.to_le_bytes());
+                assert_eq!(elf64_machine(&bytes), Some(machine));
+                assert_eq!(whole(&bytes), Ok(kind));
+            }
+        }
+    }
+
+    #[test]
+    fn machine_requires_an_elf64_header() {
+        let mut bytes = elf64(&[]);
+        bytes[18..20].copy_from_slice(&183u16.to_le_bytes());
+        for len in 0..EHDR_LEN {
+            assert_eq!(elf64_machine(&bytes[..len]), None);
+        }
+        bytes[4] = 1; // ELFCLASS32
+        assert_eq!(elf64_machine(&bytes), None);
+        assert_eq!(elf64_machine(b"#!/bin/sh\n"), None);
+    }
+
+    #[test]
     fn truncated_program_header_table() {
         let mut bytes = elf64(&["/lib/ld.so"]);
         bytes.truncate(EHDR_LEN + 8); // header claims a PH entry the bytes don't contain

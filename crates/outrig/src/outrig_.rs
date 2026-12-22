@@ -1366,6 +1366,16 @@ impl Outrig {
         if intercepting {
             container.release().await?;
         }
+        // A diagnostic must not turn an emulated image that works into a
+        // refused launch. Use the actual image id, including an implicit pull.
+        let architecture_check = async {
+            let id = container.image_id().await?;
+            image::warn_python_image_architecture(&id).await
+        }
+        .await;
+        if let Err(e) = architecture_check {
+            tracing::warn!(target: "outrig::image", "could not check the primary image's architecture: {e}");
+        }
         container.bootstrap_user().await?;
 
         let mcp = match spec.embedded_mcp_policy {
