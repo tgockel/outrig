@@ -102,4 +102,4 @@ nix = { workspace = true, features = ["fs", "process", "signal", "term"] }
 
 # `run_new_e2e.rs` reads what `run-new`'s screen drew on a pty the way a terminal would, and
 # answers its cursor-position queries from the emulated cursor.
-vt100 = { workspace = true }
+vt100 = { workspace = true, features = ["std"] }

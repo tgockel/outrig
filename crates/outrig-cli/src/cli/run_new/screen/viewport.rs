@@ -435,7 +435,8 @@ mod tests {
     /// the test backend would scroll a region of one row.
     #[test]
     fn a_viewport_one_row_from_the_top_stays_whole_as_lines_go_in() {
-        let mut terminal = vt100::Parser::new(3, 10, 10);
+        let side = |cells| std::num::NonZeroU16::new(cells).expect("not zero");
+        let mut terminal = vt100::Parser::new(side(3), side(10), 10);
         terminal.process(b"conv");
         let mut out = CrosstermBackend::new(&mut terminal);
         let mut viewport = Viewport {

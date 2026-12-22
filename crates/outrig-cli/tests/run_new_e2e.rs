@@ -2780,8 +2780,12 @@ impl OnTerminal {
         let child = command.spawn().expect("outrig starts");
         let master = std::fs::File::from(pty.master);
         let answer = Answer(master.try_clone().expect("dup the master"));
+        let side = |cells| std::num::NonZeroU16::new(cells).expect("not zero");
         let emulator = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
-            ROWS, COLUMNS, 0, answer,
+            side(ROWS),
+            side(COLUMNS),
+            0,
+            answer,
         )));
         let mut from = master.try_clone().expect("dup the master");
         let screen = Arc::clone(&emulator);
