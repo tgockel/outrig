@@ -251,8 +251,8 @@ fn unavailable(dest: &Path, msg: &str) {
 /// `+static` build, pinned by release and version. The `+static` variant is the
 /// point -- the plain musl builds load a musl runtime the *image* would have to
 /// supply, and the image is allowed to have none.
-const PY_RELEASE: &str = "20260901";
-const PY_VERSION: &str = "3.13.15";
+const PY_RELEASE: &str = "20261215";
+const PY_VERSION: &str = "3.13.18";
 /// Per target architecture: the release's triple, the archive's SHA-256 from
 /// the release's own `SHA256SUMS`, and the interpreter's ELF `e_machine`.
 /// After digest verification, unpacking changes only PT_GNU_STACK.p_memsz
@@ -262,13 +262,13 @@ const PY_PINS: &[(&str, &str, &str, u16)] = &[
     (
         "x86_64",
         "x86_64-unknown-linux-musl",
-        "68606ae38cb3f4db0d0fdb75b16dde78888428161e8f82430915d405b5ea96de",
+        "de3338b7a99a10877f6c7c79a28530081b1ebc69c9df89e425443b588ed2ccab",
         62,
     ),
     (
         "aarch64",
         "aarch64-unknown-linux-musl",
-        "d6d5838cbda9365dc793b3174264715e601562282609501e591382c2db5ed7b9",
+        "4401898ec30cf82544bc3459d155149170a5e58b47f023cd39db59ab85b24d64",
         183,
     ),
 ];
