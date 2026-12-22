@@ -1223,7 +1223,7 @@ pub outrig::error::OutrigError::ApiKey(outrig::config::ApiKeyError)
 pub outrig::error::OutrigError::BootstrapExhausted::kind: &'static str
 #[non_exhaustive] pub outrig::error::OutrigError::BootstrapNamespace
 pub outrig::error::OutrigError::BootstrapNamespace::container: alloc::string::String
-pub outrig::error::OutrigError::BootstrapNamespace::source: std::io::error::Error
+pub outrig::error::OutrigError::BootstrapNamespace::source: core::io::error::Error
 pub outrig::error::OutrigError::BootstrapNamespace::step: alloc::string::String
 #[non_exhaustive] pub outrig::error::OutrigError::BuildArgResolveFailed
 pub outrig::error::OutrigError::BuildArgResolveFailed::image: alloc::string::String
@@ -1255,7 +1255,7 @@ pub outrig::error::OutrigError::EmbeddedMcpEnvRef::key: alloc::string::String
 pub outrig::error::OutrigError::EmbeddedMcpEnvRef::server: alloc::string::String
 pub outrig::error::OutrigError::EmbeddedMcpEnvRef::var: alloc::string::String
 pub outrig::error::OutrigError::FilesystemHelperUnavailable
-pub outrig::error::OutrigError::Io(std::io::error::Error)
+pub outrig::error::OutrigError::Io(core::io::error::Error)
 #[non_exhaustive] pub outrig::error::OutrigError::McpArgsNotObject
 pub outrig::error::OutrigError::McpArgsNotObject::kind: &'static str
 #[non_exhaustive] pub outrig::error::OutrigError::McpCallToolFailed
@@ -1281,7 +1281,7 @@ pub outrig::error::OutrigError::NetworkAuditUnwritten::source: alloc::boxed::Box
 pub outrig::error::OutrigError::NetworkConnectionsUnfinished::grace: core::time::Duration
 #[non_exhaustive] pub outrig::error::OutrigError::NetworkListenerFailed
 pub outrig::error::OutrigError::NetworkListenerFailed::listener: &'static str
-pub outrig::error::OutrigError::NetworkListenerFailed::source: std::io::error::Error
+pub outrig::error::OutrigError::NetworkListenerFailed::source: core::io::error::Error
 #[non_exhaustive] pub outrig::error::OutrigError::NetworkTaskPanicked
 pub outrig::error::OutrigError::NetworkTaskPanicked::source: tokio::runtime::task::error::JoinError
 #[non_exhaustive] pub outrig::error::OutrigError::NetworkTasksAborted
@@ -1291,7 +1291,7 @@ pub outrig::error::OutrigError::NoRepoConfig
 #[non_exhaustive] pub outrig::error::OutrigError::Path
 pub outrig::error::OutrigError::Path::op: &'static str
 pub outrig::error::OutrigError::Path::path: std::path::PathBuf
-pub outrig::error::OutrigError::Path::source: std::io::error::Error
+pub outrig::error::OutrigError::Path::source: core::io::error::Error
 #[non_exhaustive] pub outrig::error::OutrigError::Process
 pub outrig::error::OutrigError::Process::argv: alloc::vec::Vec<std::ffi::os_str::OsString>
 pub outrig::error::OutrigError::Process::exit_code: core::option::Option<i32>
@@ -1319,7 +1319,7 @@ pub outrig::error::OutrigError::SidecarNotUnwound(alloc::boxed::Box<outrig::erro
 #[non_exhaustive] pub outrig::error::OutrigError::Spawn
 pub outrig::error::OutrigError::Spawn::command: alloc::string::String
 pub outrig::error::OutrigError::Spawn::program: &'static str
-pub outrig::error::OutrigError::Spawn::source: std::io::error::Error
+pub outrig::error::OutrigError::Spawn::source: core::io::error::Error
 impl core::convert::From<tempfile::file::PersistError> for outrig::error::OutrigError
 pub fn outrig::error::OutrigError::from(tempfile::file::PersistError) -> Self
 #[non_exhaustive] pub struct outrig::error::McpSessionError
@@ -1353,8 +1353,8 @@ impl outrig::error::SidecarUnwindFailure
 pub fn outrig::error::SidecarUnwindFailure::new(impl core::convert::Into<alloc::string::String>, outrig::error::OutrigError, alloc::vec::Vec<outrig::error::OutrigError>) -> Self
 pub trait outrig::error::IoPathExt<T>: outrig::error::sealed::Sealed<T>
 pub fn outrig::error::IoPathExt::path_ctx(self, &'static str, impl core::convert::Into<std::path::PathBuf>) -> outrig::error::Result<T>
-impl<T> outrig::error::IoPathExt<T> for core::result::Result<T, std::io::error::Error>
-pub fn core::result::Result<T, std::io::error::Error>::path_ctx(self, &'static str, impl core::convert::Into<std::path::PathBuf>) -> outrig::error::Result<T>
+impl<T> outrig::error::IoPathExt<T> for core::result::Result<T, core::io::error::Error>
+pub fn core::result::Result<T, core::io::error::Error>::path_ctx(self, &'static str, impl core::convert::Into<std::path::PathBuf>) -> outrig::error::Result<T>
 pub fn outrig::error::superseded_by_a_confirmed_stop(outrig::error::OutrigError, &str) -> outrig::error::OutrigError
 pub type outrig::error::Result<T> = core::result::Result<T, outrig::error::OutrigError>
 pub mod outrig::harness
@@ -2113,7 +2113,7 @@ pub outrig::harness::event::ProbeVerdict::Blocked
 pub outrig::harness::event::ProbeVerdict::Spinning
 pub outrig::harness::event::ProbeVerdict::Starved
 #[non_exhaustive] pub enum outrig::harness::event::Received
-pub outrig::harness::event::Received::Event(alloc::sync::Arc<outrig::harness::event::Event>)
+pub outrig::harness::event::Received::Event(alloc::rcs::arc::Arc<outrig::harness::event::Event>)
 pub outrig::harness::event::Received::Missed(u64)
 #[non_exhaustive] pub enum outrig::harness::event::ReceivedBy
 pub outrig::harness::event::ReceivedBy::Binding
@@ -3227,9 +3227,9 @@ impl outrig::harness::DirectorySource
 pub fn outrig::harness::DirectorySource::new(impl core::convert::Into<std::path::PathBuf>) -> Self
 pub fn outrig::harness::DirectorySource::within(impl core::convert::Into<std::path::PathBuf>, impl core::convert::AsRef<std::path::Path>) -> Self
 impl outrig::harness::SkillSource for outrig::harness::DirectorySource
-pub fn outrig::harness::DirectorySource::files(&self, &str) -> std::io::error::Result<alloc::vec::Vec<outrig::harness::SkillFile>>
-pub fn outrig::harness::DirectorySource::read(&self, &str, &str) -> std::io::error::Result<alloc::vec::Vec<u8>>
-pub fn outrig::harness::DirectorySource::skills(&self) -> std::io::error::Result<alloc::vec::Vec<alloc::string::String>>
+pub fn outrig::harness::DirectorySource::files(&self, &str) -> core::io::error::Result<alloc::vec::Vec<outrig::harness::SkillFile>>
+pub fn outrig::harness::DirectorySource::read(&self, &str, &str) -> core::io::error::Result<alloc::vec::Vec<u8>>
+pub fn outrig::harness::DirectorySource::skills(&self) -> core::io::error::Result<alloc::vec::Vec<alloc::string::String>>
 pub struct outrig::harness::EnvSecrets
 impl outrig::config::Secrets for outrig::config::EnvSecrets
 pub fn outrig::config::EnvSecrets::resolve(&self, &str) -> core::result::Result<alloc::string::String, outrig::config::ApiKeyError>
@@ -3541,15 +3541,15 @@ pub outrig::harness::Question::other: bool
 pub outrig::harness::Question::text: alloc::string::String
 pub struct outrig::harness::QuestionBackend
 impl outrig::harness::QuestionBackend
-pub fn outrig::harness::QuestionBackend::new() -> (alloc::sync::Arc<Self>, tokio::sync::mpsc::unbounded::UnboundedReceiver<outrig::harness::QuestionNotice>)
+pub fn outrig::harness::QuestionBackend::new() -> (alloc::rcs::arc::Arc<Self>, tokio::sync::mpsc::unbounded::UnboundedReceiver<outrig::harness::QuestionNotice>)
 impl outrig::harness::ChannelBackend for outrig::harness::QuestionBackend
-pub fn outrig::harness::QuestionBackend::consumed(&self, outrig::harness::Consumed) -> outrig::harness::BackendFuture<'_, std::io::error::Result<()>>
-pub fn outrig::harness::QuestionBackend::positions(&self, outrig::harness::Positions) -> outrig::harness::BackendFuture<'_, std::io::error::Result<()>>
+pub fn outrig::harness::QuestionBackend::consumed(&self, outrig::harness::Consumed) -> outrig::harness::BackendFuture<'_, core::io::error::Result<()>>
+pub fn outrig::harness::QuestionBackend::positions(&self, outrig::harness::Positions) -> outrig::harness::BackendFuture<'_, core::io::error::Result<()>>
 pub fn outrig::harness::QuestionBackend::resolve_send(&self, outrig::harness::Query) -> outrig::harness::BackendFuture<'_, outrig::harness::SendAnswer>
-pub fn outrig::harness::QuestionBackend::resolve_withdrawal(&self, outrig::harness::Query) -> outrig::harness::BackendFuture<'_, std::io::error::Result<outrig::harness::WithdrawAnswer>>
+pub fn outrig::harness::QuestionBackend::resolve_withdrawal(&self, outrig::harness::Query) -> outrig::harness::BackendFuture<'_, core::io::error::Result<outrig::harness::WithdrawAnswer>>
 pub fn outrig::harness::QuestionBackend::send(&self, outrig::harness::Outbound) -> outrig::harness::BackendFuture<'_, outrig::harness::SendAnswer>
-pub fn outrig::harness::QuestionBackend::settled(&self, outrig::harness::Settled) -> outrig::harness::BackendFuture<'_, std::io::error::Result<()>>
-pub fn outrig::harness::QuestionBackend::withdrawn(&self, outrig::harness::Withdrawal) -> outrig::harness::BackendFuture<'_, std::io::error::Result<outrig::harness::WithdrawAnswer>>
+pub fn outrig::harness::QuestionBackend::settled(&self, outrig::harness::Settled) -> outrig::harness::BackendFuture<'_, core::io::error::Result<()>>
+pub fn outrig::harness::QuestionBackend::withdrawn(&self, outrig::harness::Withdrawal) -> outrig::harness::BackendFuture<'_, core::io::error::Result<outrig::harness::WithdrawAnswer>>
 pub struct outrig::harness::QuestionContext
 pub outrig::harness::QuestionContext::description: alloc::string::String
 pub outrig::harness::QuestionContext::references: alloc::vec::Vec<outrig::harness::QuestionReference>
@@ -3773,7 +3773,7 @@ pub fn outrig::harness::SessionBuilder::application(self, outrig::harness::Appli
 pub fn outrig::harness::SessionBuilder::approver(self, impl outrig::harness::Approver + 'static) -> Self
 pub fn outrig::harness::SessionBuilder::bind(self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<outrig::harness::BindingSpec>) -> Self
 pub fn outrig::harness::SessionBuilder::bindings_env<K, V>(self, impl core::iter::traits::collect::IntoIterator<Item = (K, V)>) -> Self where K: core::convert::Into<std::ffi::os_str::OsString>, V: core::convert::Into<std::ffi::os_str::OsString>
-pub fn outrig::harness::SessionBuilder::channel(self, outrig::harness::ChannelDefinition, alloc::sync::Arc<dyn outrig::harness::ChannelBackend>) -> Self
+pub fn outrig::harness::SessionBuilder::channel(self, outrig::harness::ChannelDefinition, alloc::rcs::arc::Arc<dyn outrig::harness::ChannelBackend>) -> Self
 pub fn outrig::harness::SessionBuilder::check(&self) -> core::result::Result<(), outrig::harness::SessionError>
 pub fn outrig::harness::SessionBuilder::construct(self, outrig::harness::ConstructSpec) -> Self
 pub fn outrig::harness::SessionBuilder::container(self, outrig::LaunchSpec) -> Self
@@ -3784,18 +3784,18 @@ pub fn outrig::harness::SessionBuilder::mcp_policy(self, outrig::harness::McpPol
 pub fn outrig::harness::SessionBuilder::new(outrig::config::Config, core::option::Option<&str>, core::option::Option<&str>) -> Self
 pub fn outrig::harness::SessionBuilder::no_primary(self) -> Self
 pub fn outrig::harness::SessionBuilder::progress(self, impl core::ops::function::FnMut(outrig::harness::Progress) + core::marker::Send + 'static) -> Self
-pub fn outrig::harness::SessionBuilder::question_backend(self, alloc::sync::Arc<dyn outrig::harness::ChannelBackend>) -> Self
+pub fn outrig::harness::SessionBuilder::question_backend(self, alloc::rcs::arc::Arc<dyn outrig::harness::ChannelBackend>) -> Self
 pub fn outrig::harness::SessionBuilder::record_events(self) -> Self
 pub fn outrig::harness::SessionBuilder::repo_root(self, impl core::convert::Into<std::path::PathBuf>) -> Self
 pub fn outrig::harness::SessionBuilder::resume(self, impl core::convert::Into<outrig::harness::ResumeSource>, outrig::harness::Reconciliation) -> Self
 pub fn outrig::harness::SessionBuilder::resume_options(self, outrig::harness::ResumeOptions) -> Self
 pub fn outrig::harness::SessionBuilder::save_cadence(self, outrig::harness::SaveCadence) -> Self
 pub fn outrig::harness::SessionBuilder::secrets(self, impl outrig::config::Secrets + 'static) -> Self
-pub fn outrig::harness::SessionBuilder::serve(self, impl core::convert::Into<alloc::string::String>, alloc::sync::Arc<dyn outrig::harness::Service>) -> Self
+pub fn outrig::harness::SessionBuilder::serve(self, impl core::convert::Into<alloc::string::String>, alloc::rcs::arc::Arc<dyn outrig::harness::Service>) -> Self
 pub fn outrig::harness::SessionBuilder::service_policy(self, outrig::harness::ServicePolicy) -> Self
 pub fn outrig::harness::SessionBuilder::skill_source(self, impl core::convert::Into<alloc::string::String>, impl outrig::harness::SkillSource + 'static) -> Self
 pub async fn outrig::harness::SessionBuilder::start(self) -> core::result::Result<outrig::harness::Session, outrig::harness::SessionError>
-pub fn outrig::harness::SessionBuilder::storage(self, alloc::sync::Arc<dyn outrig::harness::Storage>) -> Self
+pub fn outrig::harness::SessionBuilder::storage(self, alloc::rcs::arc::Arc<dyn outrig::harness::Storage>) -> Self
 pub fn outrig::harness::SessionBuilder::subscribe(&mut self) -> outrig::harness::event::Subscription
 pub fn outrig::harness::SessionBuilder::subscribe_as(&mut self, outrig::harness::event::Audience) -> outrig::harness::event::Subscription
 pub fn outrig::harness::SessionBuilder::subscribe_with(&mut self, outrig::harness::event::SubscriptionOptions) -> outrig::harness::event::Subscription
@@ -3883,21 +3883,21 @@ pub fn outrig::harness::Approver::approve(&self, &outrig::harness::ApprovalReque
 impl<F> outrig::harness::Approver for F where F: core::ops::function::Fn(&outrig::harness::ApprovalRequest) -> outrig::harness::Approval + core::marker::Send + core::marker::Sync
 pub fn F::approve(&self, &outrig::harness::ApprovalRequest) -> outrig::harness::Approval
 pub trait outrig::harness::ChannelBackend: core::marker::Send + core::marker::Sync + 'static
-pub fn outrig::harness::ChannelBackend::consumed(&self, outrig::harness::Consumed) -> outrig::harness::BackendFuture<'_, std::io::error::Result<()>>
-pub fn outrig::harness::ChannelBackend::positions(&self, outrig::harness::Positions) -> outrig::harness::BackendFuture<'_, std::io::error::Result<()>>
+pub fn outrig::harness::ChannelBackend::consumed(&self, outrig::harness::Consumed) -> outrig::harness::BackendFuture<'_, core::io::error::Result<()>>
+pub fn outrig::harness::ChannelBackend::positions(&self, outrig::harness::Positions) -> outrig::harness::BackendFuture<'_, core::io::error::Result<()>>
 pub fn outrig::harness::ChannelBackend::resolve_send(&self, outrig::harness::Query) -> outrig::harness::BackendFuture<'_, outrig::harness::SendAnswer>
-pub fn outrig::harness::ChannelBackend::resolve_withdrawal(&self, outrig::harness::Query) -> outrig::harness::BackendFuture<'_, std::io::error::Result<outrig::harness::WithdrawAnswer>>
+pub fn outrig::harness::ChannelBackend::resolve_withdrawal(&self, outrig::harness::Query) -> outrig::harness::BackendFuture<'_, core::io::error::Result<outrig::harness::WithdrawAnswer>>
 pub fn outrig::harness::ChannelBackend::send(&self, outrig::harness::Outbound) -> outrig::harness::BackendFuture<'_, outrig::harness::SendAnswer>
-pub fn outrig::harness::ChannelBackend::settled(&self, outrig::harness::Settled) -> outrig::harness::BackendFuture<'_, std::io::error::Result<()>>
-pub fn outrig::harness::ChannelBackend::withdrawn(&self, outrig::harness::Withdrawal) -> outrig::harness::BackendFuture<'_, std::io::error::Result<outrig::harness::WithdrawAnswer>>
+pub fn outrig::harness::ChannelBackend::settled(&self, outrig::harness::Settled) -> outrig::harness::BackendFuture<'_, core::io::error::Result<()>>
+pub fn outrig::harness::ChannelBackend::withdrawn(&self, outrig::harness::Withdrawal) -> outrig::harness::BackendFuture<'_, core::io::error::Result<outrig::harness::WithdrawAnswer>>
 impl outrig::harness::ChannelBackend for outrig::harness::QuestionBackend
-pub fn outrig::harness::QuestionBackend::consumed(&self, outrig::harness::Consumed) -> outrig::harness::BackendFuture<'_, std::io::error::Result<()>>
-pub fn outrig::harness::QuestionBackend::positions(&self, outrig::harness::Positions) -> outrig::harness::BackendFuture<'_, std::io::error::Result<()>>
+pub fn outrig::harness::QuestionBackend::consumed(&self, outrig::harness::Consumed) -> outrig::harness::BackendFuture<'_, core::io::error::Result<()>>
+pub fn outrig::harness::QuestionBackend::positions(&self, outrig::harness::Positions) -> outrig::harness::BackendFuture<'_, core::io::error::Result<()>>
 pub fn outrig::harness::QuestionBackend::resolve_send(&self, outrig::harness::Query) -> outrig::harness::BackendFuture<'_, outrig::harness::SendAnswer>
-pub fn outrig::harness::QuestionBackend::resolve_withdrawal(&self, outrig::harness::Query) -> outrig::harness::BackendFuture<'_, std::io::error::Result<outrig::harness::WithdrawAnswer>>
+pub fn outrig::harness::QuestionBackend::resolve_withdrawal(&self, outrig::harness::Query) -> outrig::harness::BackendFuture<'_, core::io::error::Result<outrig::harness::WithdrawAnswer>>
 pub fn outrig::harness::QuestionBackend::send(&self, outrig::harness::Outbound) -> outrig::harness::BackendFuture<'_, outrig::harness::SendAnswer>
-pub fn outrig::harness::QuestionBackend::settled(&self, outrig::harness::Settled) -> outrig::harness::BackendFuture<'_, std::io::error::Result<()>>
-pub fn outrig::harness::QuestionBackend::withdrawn(&self, outrig::harness::Withdrawal) -> outrig::harness::BackendFuture<'_, std::io::error::Result<outrig::harness::WithdrawAnswer>>
+pub fn outrig::harness::QuestionBackend::settled(&self, outrig::harness::Settled) -> outrig::harness::BackendFuture<'_, core::io::error::Result<()>>
+pub fn outrig::harness::QuestionBackend::withdrawn(&self, outrig::harness::Withdrawal) -> outrig::harness::BackendFuture<'_, core::io::error::Result<outrig::harness::WithdrawAnswer>>
 pub trait outrig::harness::Secrets: core::marker::Send + core::marker::Sync
 pub fn outrig::harness::Secrets::resolve(&self, &str) -> core::result::Result<alloc::string::String, outrig::config::ApiKeyError>
 impl outrig::config::Secrets for outrig::config::EnvSecrets
@@ -3908,13 +3908,13 @@ pub trait outrig::harness::Service: core::marker::Send + core::marker::Sync + 's
 pub fn outrig::harness::Service::call(&self, &str, serde_json::value::Value, outrig::harness::CallContext) -> outrig::harness::ServiceFuture<'_>
 pub fn outrig::harness::Service::describe(&self) -> outrig::harness::ServiceDescription
 pub trait outrig::harness::SkillSource: core::marker::Send + core::marker::Sync
-pub fn outrig::harness::SkillSource::files(&self, &str) -> std::io::error::Result<alloc::vec::Vec<outrig::harness::SkillFile>>
-pub fn outrig::harness::SkillSource::read(&self, &str, &str) -> std::io::error::Result<alloc::vec::Vec<u8>>
-pub fn outrig::harness::SkillSource::skills(&self) -> std::io::error::Result<alloc::vec::Vec<alloc::string::String>>
+pub fn outrig::harness::SkillSource::files(&self, &str) -> core::io::error::Result<alloc::vec::Vec<outrig::harness::SkillFile>>
+pub fn outrig::harness::SkillSource::read(&self, &str, &str) -> core::io::error::Result<alloc::vec::Vec<u8>>
+pub fn outrig::harness::SkillSource::skills(&self) -> core::io::error::Result<alloc::vec::Vec<alloc::string::String>>
 impl outrig::harness::SkillSource for outrig::harness::DirectorySource
-pub fn outrig::harness::DirectorySource::files(&self, &str) -> std::io::error::Result<alloc::vec::Vec<outrig::harness::SkillFile>>
-pub fn outrig::harness::DirectorySource::read(&self, &str, &str) -> std::io::error::Result<alloc::vec::Vec<u8>>
-pub fn outrig::harness::DirectorySource::skills(&self) -> std::io::error::Result<alloc::vec::Vec<alloc::string::String>>
+pub fn outrig::harness::DirectorySource::files(&self, &str) -> core::io::error::Result<alloc::vec::Vec<outrig::harness::SkillFile>>
+pub fn outrig::harness::DirectorySource::read(&self, &str, &str) -> core::io::error::Result<alloc::vec::Vec<u8>>
+pub fn outrig::harness::DirectorySource::skills(&self) -> core::io::error::Result<alloc::vec::Vec<alloc::string::String>>
 pub trait outrig::harness::Storage: core::marker::Send + core::marker::Sync
 pub fn outrig::harness::Storage::acknowledged<'a>(&'a self, &'a outrig::harness::Checkpoint) -> outrig::harness::StorageFuture<'a, bool>
 pub fn outrig::harness::Storage::publish<'a>(&'a self, &'a outrig::harness::Checkpoint, outrig::harness::Package) -> outrig::harness::StorageFuture<'a, outrig::harness::PublishAnswer>
@@ -3983,11 +3983,11 @@ impl outrig::mcp_proxy::BackingClient for outrig::McpClient
 pub fn outrig::McpClient::call_tool(&self, &str, serde_json::value::Value) -> impl core::future::future::Future<Output = outrig::error::Result<outrig::McpToolResult>> + core::marker::Send
 pub fn outrig::McpClient::list_tools(&self) -> impl core::future::future::Future<Output = outrig::error::Result<alloc::vec::Vec<outrig::McpTool>>> + core::marker::Send
 pub fn outrig::McpClient::name(&self) -> &str
-impl<T> outrig::mcp_proxy::BackingClient for alloc::sync::Arc<T> where T: outrig::mcp_proxy::BackingClient + ?core::marker::Sized
-pub fn alloc::sync::Arc<T>::call_tool(&self, &str, serde_json::value::Value) -> impl core::future::future::Future<Output = outrig::error::Result<outrig::McpToolResult>> + core::marker::Send
-pub fn alloc::sync::Arc<T>::list_tools(&self) -> impl core::future::future::Future<Output = outrig::error::Result<alloc::vec::Vec<outrig::McpTool>>> + core::marker::Send
-pub fn alloc::sync::Arc<T>::name(&self) -> &str
-pub async fn outrig::mcp_proxy::connect_url_client(&outrig::config::ImageConfig, &str, &str, &std::path::Path, alloc::sync::Arc<dyn outrig::harness::Approver>) -> outrig::error::Result<outrig::McpClient>
+impl<T> outrig::mcp_proxy::BackingClient for alloc::rcs::arc::Arc<T> where T: outrig::mcp_proxy::BackingClient + ?core::marker::Sized
+pub fn alloc::rcs::arc::Arc<T>::call_tool(&self, &str, serde_json::value::Value) -> impl core::future::future::Future<Output = outrig::error::Result<outrig::McpToolResult>> + core::marker::Send
+pub fn alloc::rcs::arc::Arc<T>::list_tools(&self) -> impl core::future::future::Future<Output = outrig::error::Result<alloc::vec::Vec<outrig::McpTool>>> + core::marker::Send
+pub fn alloc::rcs::arc::Arc<T>::name(&self) -> &str
+pub async fn outrig::mcp_proxy::connect_url_client(&outrig::config::ImageConfig, &str, &str, &std::path::Path, alloc::rcs::arc::Arc<dyn outrig::harness::Approver>) -> outrig::error::Result<outrig::McpClient>
 pub mod outrig::network
 pub struct outrig::network::NetworkInterceptor
 impl outrig::network::NetworkInterceptor
@@ -4325,7 +4325,7 @@ pub outrig::ToolHandle::title: core::option::Option<alloc::string::String>
 pub struct outrig::Transcript
 impl outrig::Transcript
 pub async fn outrig::Transcript::create(&std::path::Path, bool) -> outrig::error::Result<Self>
-pub async fn outrig::Transcript::line(&self, &'static str, &str) -> std::io::error::Result<()>
+pub async fn outrig::Transcript::line(&self, &'static str, &str) -> core::io::error::Result<()>
 #[non_exhaustive] pub struct outrig::WorkspaceSpec
 pub outrig::WorkspaceSpec::container: std::path::PathBuf
 pub outrig::WorkspaceSpec::host: std::path::PathBuf

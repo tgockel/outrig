@@ -23,11 +23,10 @@ categories    = ["command-line-utilities", "development-tools"]
 # JSON's `format_version`, and 57 and 59 are disjoint -- so locked and unlocked installs of one
 # `cargo-public-api` version accept non-overlapping sets of nightlies while reporting the same
 # `--version`. Hence `locked`; and hence `toolchain` and `tool-version` are one decision rather
-# than two. Locked 0.52.0 speaks format 57, which nightly emitted from 2025-11-22
-# (`rustdoc-types` 0.57.0) until 2026-06-24 (0.58.0). Moving either pin usually moves both.
-# Within that window the nightly must also satisfy every dependency's `rust-version`, which
-# cargo enforces for dependencies as for the workspace: rig 0.47 wants 1.97.1, which rules out
-# the 1.97.0 nightlies before 2026-05-28.
+# than two. Locked 0.53.0 speaks format 61, which nightly emits from 2026-07-29 (`rustdoc-types`
+# 0.61.0) and still did on 2026-12-15. Moving either pin usually moves both. The nightly must also
+# satisfy every dependency's `rust-version`, which cargo enforces for dependencies as for the
+# workspace: rig 0.47 wants 1.97.1, which every nightly of this format is past.
 #
 # `toolchain-rustc` is the identity check, and it is load-bearing: `cargo-public-api` selects
 # rustdoc through `RUSTUP_TOOLCHAIN` and otherwise falls back to whatever the `nightly` alias
@@ -46,10 +45,10 @@ categories    = ["command-line-utilities", "development-tools"]
 # exactly one reader, and building a second mechanism for it would be the speculative kind.
 [workspace.metadata.public-api]
 tool                = "cargo-public-api"
-tool-version        = "0.52.0"
+tool-version        = "0.53.0"
 locked              = true
-toolchain           = "nightly-2026-06-10"
-toolchain-rustc     = "rustc 1.98.0-nightly (beae78130 2026-06-09)"
+toolchain           = "nightly-2026-12-15"
+toolchain-rustc     = "rustc 1.102.0-nightly (995a63205 2026-12-14)"
 host-os             = "linux"
 omit                = ["blanket-impls", "auto-trait-impls", "auto-derived-impls"]
 features            = []
