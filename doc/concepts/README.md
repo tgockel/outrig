@@ -16,6 +16,8 @@ Python there. The pages say which they describe.
   be configured liberally inside it, and why the agent cannot grow its own environment.
 - **[Workspace](workspace.md)** -- what the agent can reach on your filesystem, the direct
   bind-mount model, why outrig doesn't stage changes, how to review with git.
+- **[Dynamic Resources](resources.md)** -- the planned host-only, read-only filesystems whose
+  sources can change during a session; design and implementation boundaries for issue #293.
 - **[Providers, Models, and Agents](llm-providers.md)** -- the three-layer LLM config:
   providers (where), models (what), agents (which preamble + image). Most users keep
   providers and models in the global config; agents are typically per-repo.

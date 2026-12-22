@@ -10,6 +10,7 @@
   - [MCP Servers](concepts/mcp-servers.md)
   - [Trust Model](concepts/mcp-trust-model.md)
   - [Workspace](concepts/workspace.md)
+  - [Dynamic Resources (design)](concepts/resources.md)
   - [Providers, Models, and Agents](concepts/llm-providers.md)
   - [Subagents](concepts/subagents.md)
   - [Python Runtime](concepts/python-runtime.md)
