@@ -2775,6 +2775,8 @@ pub outrig::harness::Position::Unread
 pub outrig::harness::PreparationKind::Save
 pub outrig::harness::PreparationKind::Sleep
 #[non_exhaustive] pub enum outrig::harness::Progress
+pub outrig::harness::Progress::ContainerStartEnded
+pub outrig::harness::Progress::ContainerStarting
 pub outrig::harness::Progress::Finished(outrig::harness::Step)
 pub outrig::harness::Progress::Started(outrig::harness::Step)
 #[non_exhaustive] pub enum outrig::harness::PublicationOutcome

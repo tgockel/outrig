@@ -3439,9 +3439,19 @@ async fn recv_dns_answer(
     }
 }
 
+/// Unit-test children can supply both resolver files without changing the
+/// host's files or the parent test process's environment. No production override.
+#[cfg(test)]
+pub(crate) const HOST_RESOLVERS_TEST_DIR: &str = "OUTRIG_TEST_HOST_RESOLVERS_DIR";
+
 /// The resolvers the host itself uses, which is who the interceptor forwards
 /// the container's lookups to. See [`host_resolvers_in`] for which file wins.
 fn host_resolvers() -> Result<Vec<SocketAddr>> {
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os(HOST_RESOLVERS_TEST_DIR) {
+        let dir = Path::new(&dir);
+        return host_resolvers_in(&dir.join("resolv.conf"), &dir.join("systemd-resolv.conf"));
+    }
     host_resolvers_in(
         Path::new("/etc/resolv.conf"),
         Path::new("/run/systemd/resolve/resolv.conf"),

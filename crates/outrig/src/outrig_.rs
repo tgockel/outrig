@@ -35,6 +35,13 @@ use crate::python::payload;
 
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
+/// The primary's engine call, not payload preparation or post-start setup.
+/// Ended includes a failed call; dropping the launch during it emits no end.
+pub(crate) enum ContainerStartProgress {
+    Starting,
+    Ended,
+}
+
 /// Where the container's image comes from. Either a Dockerfile + context
 /// (built via buildah, with the project's content-addressed cache) or an
 /// already-built image tag (used verbatim).
@@ -1284,6 +1291,14 @@ impl Outrig {
     /// fails the launch with [`OutrigError::EmbeddedMcpEnvRef`], and nothing is
     /// read from this process's environment on its account.
     pub async fn launch(spec: &LaunchSpec) -> Result<Self> {
+        Self::launch_with_container_progress(spec, |_| {}).await
+    }
+
+    /// The harness uses this narrower boundary for slow-start diagnostics.
+    pub(crate) async fn launch_with_container_progress(
+        spec: &LaunchSpec,
+        mut progress: impl FnMut(ContainerStartProgress),
+    ) -> Result<Self> {
         let workspace = spec.workspace.iter().map(|workspace| &workspace.container);
         let mounts = spec.mounts.iter().map(|mount| &mount.container);
         for destination in workspace.chain(mounts) {
@@ -1329,11 +1344,14 @@ impl Outrig {
         // Under interception the primary's process is held until the
         // interceptor is in its network namespace; see `start_named_held`.
         let intercepting = spec.network.mode != NetworkMode::Default;
-        let mut container = if intercepting {
-            Container::start_named_held(&image_tag, launch, name, None).await?
+        progress(ContainerStartProgress::Starting);
+        let started = if intercepting {
+            Container::start_named_held(&image_tag, launch, name, None).await
         } else {
-            Container::start_named(&image_tag, launch, name, None).await?
+            Container::start_named(&image_tag, launch, name, None).await
         };
+        progress(ContainerStartProgress::Ended);
+        let mut container = started?;
 
         let network = match spec.network.mode {
             NetworkMode::Default => None,
@@ -2659,6 +2677,132 @@ held  = { command = ["held-server"], sidecar = "later" }
 
         let err = Outrig::launch(&spec).await.err().expect("refused");
         assert!(matches!(err, OutrigError::Configuration(_)), "{err}");
+    }
+
+    /// The same boundary surrounds run and create/init, and ends even on an
+    /// engine failure. Inspection/interception/bootstrap must see it ended.
+    #[tokio::test]
+    async fn container_start_progress_brackets_only_engine_start() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const ROOT: &str = "OUTRIG_TEST_START_PROGRESS_ROOT";
+        const MODE: &str = "OUTRIG_TEST_START_PROGRESS_MODE";
+        const TEST: &str = "outrig_::tests::container_start_progress_brackets_only_engine_start";
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = PathBuf::from(root);
+            let mode = std::env::var(MODE).unwrap();
+            let mut spec =
+                LaunchSpec::from_image("test:latest", BTreeMap::new(), root.join("logs"));
+            if mode.starts_with("held") {
+                spec.network.mode = NetworkMode::Audit;
+            }
+            let mut events = Vec::new();
+            let result = Outrig::launch_with_container_progress(&spec, |progress| {
+                let phase = match progress {
+                    ContainerStartProgress::Starting => "starting",
+                    ContainerStartProgress::Ended => "ended",
+                };
+                events.push(phase);
+                std::fs::write(root.join("phase"), phase).unwrap();
+            })
+            .await;
+            let error = result
+                .err()
+                .expect("the fake refuses post-start work or the start itself");
+            assert_eq!(events, ["starting", "ended"]);
+            assert!(
+                !root.join("violation").exists(),
+                "an engine call ran outside its boundary"
+            );
+            let calls = std::fs::read_to_string(root.join("calls")).unwrap();
+            if mode == "failure" {
+                assert_eq!(calls, "run\n");
+            } else if mode == "held-empty-resolvers" {
+                // Both files are ours: an empty fixture cannot fall back to
+                // whatever resolvers the host happens to have.
+                assert_eq!(calls, "create\ninit\n");
+                let message = error.to_string();
+                assert!(message.contains("no DNS resolver"), "{message}");
+                for file in ["resolv.conf", "systemd-resolv.conf"] {
+                    assert!(
+                        message.contains(root.join(file).to_str().unwrap()),
+                        "{message}"
+                    );
+                }
+            } else {
+                assert!(calls.contains("inspect\n"), "{calls}");
+                assert!(
+                    calls.starts_with(if mode.starts_with("held") {
+                        "create\ninit\n"
+                    } else {
+                        "run\n"
+                    }),
+                    "{calls}"
+                );
+            }
+            return;
+        }
+
+        const PODMAN: &str = r#"#!/bin/sh
+set -eu
+root="$OUTRIG_TEST_START_PROGRESS_ROOT"
+case "$1" in
+  run|create|init) expected=starting ;;
+  inspect) expected=ended ;;
+  rm|stop|ps) exit 0 ;;
+  *) echo "$1" > "$root/violation"; exit 42 ;;
+esac
+printf '%s\n' "$1" >> "$root/calls"
+if [ "$(/bin/cat "$root/phase")" != "$expected" ]; then
+  echo "$1" > "$root/violation"
+  exit 42
+fi
+case "$1" in
+  run|create)
+    [ "$OUTRIG_TEST_START_PROGRESS_MODE" != failure ] || exit 42
+    printf '%064d\n' 0 ;;
+  init) exit 0 ;;
+  inspect) exit 42 ;;
+esac
+"#;
+        for mode in ["running", "held", "held-empty-resolvers", "failure"] {
+            let root = tempfile::tempdir().unwrap();
+            let podman = root.path().join("podman");
+            std::fs::write(&podman, PODMAN).unwrap();
+            std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Interception checks that these exist before inspecting the PID.
+            // The fake inspect fails before either tool can enter a namespace.
+            for tool in ["nft", "nsenter"] {
+                let path = root.path().join(tool);
+                std::fs::write(&path, "#!/bin/sh\nexit 42\n").unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            // Use a documentation-only address. No DNS traffic is sent: the
+            // fake inspect fails before sockets are opened. Supply the fallback
+            // too so neither a DNS-free nor a configured host affects the test.
+            let resolvers = if mode == "held-empty-resolvers" {
+                "# no nameserver\n"
+            } else {
+                "nameserver 192.0.2.53\n"
+            };
+            std::fs::write(root.path().join("resolv.conf"), resolvers).unwrap();
+            std::fs::write(root.path().join("systemd-resolv.conf"), "# no fallback\n").unwrap();
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(ROOT, root.path())
+                .env(MODE, mode)
+                .env(crate::network::HOST_RESOLVERS_TEST_DIR, root.path())
+                .env("PATH", root.path())
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     /// A spec nobody listed anything on allows a label no reference, as the

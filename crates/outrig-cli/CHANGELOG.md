@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Slow container starts explain the possible first-run `--userns=keep-id` or inherited-mapping
+  layer copy after 30 seconds and report elapsed time every 30 seconds, without adding a timeout.
+  Covers primary containers and legacy sidecar startup, including primary-view sidecars; fast
+  starts keep their existing output. `run-new` reports only during the primary's creation/start
+  call, not payload preparation or post-start setup. Its MCP sidecars start outside that heartbeat
+  and retain the existing `mcp-connect-budget-secs` limit (#284).
+
 - `config init` and `init` ask for a model's `max-tokens` for every provider style.
   Non-Anthropic styles default to blank (omit the key); Anthropic keeps its `128000`
   default. An agent's own override still wins (#282).

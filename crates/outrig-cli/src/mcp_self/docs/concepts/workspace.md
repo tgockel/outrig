@@ -54,6 +54,31 @@ outrig sidesteps this in two parts:
    tools that call `getpwuid()` (some shells, npm postinstall scripts, etc.) don't fail on a
    missing `/etc/passwd` entry.
 
+On a rootless host whose storage driver cannot use native idmapped mounts, `--userns=keep-id`
+can make the **first start of an image take minutes**: podman copies the image's layers with the
+requested ID mapping before starting the container. It caches the copy per layer and mapping,
+so later starts reuse it; a new or rebuilt image can incur the cost again for new layers. The
+copies use podman's local container storage, not the session's `logs/` directory; inspect that
+usage with `podman system df`.
+
+Let the first start finish. **Interrupting discards the partial copy**, so retrying starts the
+copy over rather than resuming it. The same cost applies to sidecar images, including
+`view = "primary"` sidecars: they inherit the primary's UID/GID mapping through its user
+namespace, but their own images may still need mapped-layer copies. Dropping `keep-id` is not a
+workaround: the UID mapping, not the image's `/etc/passwd`, determines who owns files written to
+the workspace.
+
+For primary containers and `outrig run` / `outrig mcp` sidecars, the CLI explains this possible
+cause after 30 seconds and prints elapsed time every 30 seconds while the creation/start call
+is pending. This reporting adds no startup timeout, and stops before post-start setup.
+
+**`outrig run-new` MCP sidecars are different:** they start during MCP connection, outside the
+primary's heartbeat. Their preparation, including mapped-layer copying, consumes the existing
+MCP connect budget (120 seconds by default). If the budget expires, startup is canceled and the
+service becomes `unavailable`. For cold sidecar images, increase
+[`mcp-connect-budget-secs`](../reference/config.md#top-level) enough to cover the copy and
+connection; waiting alone does not override that budget.
+
 After `podman run -d` brings the container up, but before any MCP server starts, outrig writes
 those entries itself -- from the host, without running anything inside the container. A forked
 child joins the container's user namespace (which makes it the container's root), then its mount

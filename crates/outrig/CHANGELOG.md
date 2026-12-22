@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Session progress distinguishes the primary's container creation/start call from the broader
+  container setup step. `ContainerStarting` and `ContainerStartEnded` bracket that call, including
+  failure, so slow-start diagnostics exclude preparation, interception, inspection, and bootstrap
+  (#284).
+
 - Warn when a primary-view sidecar image or its actual ELF payload differs from the embedded
   launcher's architecture, naming both before loader or library errors. Also diagnose a primary
   image that differs from embedded Python. Matching architectures stay quiet, and emulated

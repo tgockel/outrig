@@ -628,19 +628,31 @@ fn exit_status(summary: &Summary) -> i32 {
     }
 }
 
-/// The two lines the start prints for each of its steps, as each begins and
-/// ends.
+/// Start/finish lines for each step, with delayed progress while the container
+/// starts. Dropping the callback on a failed start also stops its heartbeat.
 fn progress_lines(say: Say) -> impl FnMut(Progress) + Send + 'static {
     let mut span = None;
     move |progress| match progress {
         Progress::Started(step) => {
-            span = Some(ProgressSpan::start_saying(&say, match step {
-                Step::Packages => "installing binding packages",
-                Step::Bindings => "starting bindings",
-                Step::Container => "starting container",
-                Step::Python => "starting python",
-                _ => "starting",
-            }));
+            let started = ProgressSpan::start_saying(
+                &say,
+                match step {
+                    Step::Packages => "installing binding packages",
+                    Step::Bindings => "starting bindings",
+                    Step::Container => "starting container",
+                    Step::Python => "starting python",
+                    _ => "starting",
+                },
+            );
+            span = Some(started);
+        }
+        Progress::ContainerStarting => {
+            span = span.take().map(ProgressSpan::with_container_heartbeat);
+        }
+        Progress::ContainerStartEnded => {
+            if let Some(span) = &mut span {
+                span.stop_heartbeat();
+            }
         }
         Progress::Finished(step) => {
             if let Some(span) = span.take() {
@@ -996,6 +1008,97 @@ fn render_banner(banner: &Banner<'_>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn progress_callback_excludes_slow_preparation_and_post_start_setup() {
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = lines.clone();
+        let mut report = progress_lines(Arc::new(move |line| {
+            sink.lock().unwrap().push(line.to_owned());
+        }));
+        report(Progress::Started(Step::Container));
+        // Payload preparation and image acquisition can be slow without a copy.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        report(Progress::ContainerStarting);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        report(Progress::ContainerStartEnded);
+        // Interception, inspection and bootstrap are outside the copy boundary.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        report(Progress::Finished(Step::Container));
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                "[outrig] starting container",
+                "[outrig] container ready (2m01s)",
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_callback_stops_copy_notices_before_failed_start_cleanup() {
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = lines.clone();
+        let mut report = progress_lines(Arc::new(move |line| {
+            sink.lock().unwrap().push(line.to_owned());
+        }));
+        report(Progress::Started(Step::Container));
+        report(Progress::ContainerStarting);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(lines.lock().unwrap().len(), 3);
+        report(Progress::ContainerStartEnded);
+        let before = lines.lock().unwrap().clone();
+        // No Finished(Container) on failure; cleanup may retain the callback.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(*lines.lock().unwrap(), before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_callback_reports_only_slow_container_starts_and_stops_on_drop() {
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = lines.clone();
+        let mut report = progress_lines(Arc::new(move |line| {
+            sink.lock().unwrap().push(line.to_owned());
+        }));
+        report(Progress::Started(Step::Bindings));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        report(Progress::Finished(Step::Bindings));
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                "[outrig] starting bindings",
+                "[outrig] bindings started (1m00s)",
+            ]
+        );
+
+        report(Progress::Started(Step::Container));
+        report(Progress::ContainerStarting);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(lines.lock().unwrap().len(), 5);
+        assert!(lines.lock().unwrap()[3].contains("--userns=keep-id"));
+        report(Progress::ContainerStartEnded);
+        report(Progress::Finished(Step::Container));
+        let before = lines.lock().unwrap().clone();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(*lines.lock().unwrap(), before);
+
+        // A failing start never reports Finished. Its callback gets dropped.
+        report(Progress::Started(Step::Container));
+        report(Progress::ContainerStarting);
+        drop(report);
+        let before = lines.lock().unwrap().clone();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(*lines.lock().unwrap(), before);
+    }
+
     use clap::CommandFactory;
     use outrig::EmbeddedMcpPolicy;
 

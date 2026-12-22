@@ -27,7 +27,7 @@ use crate::container::ContainerMount;
 use crate::error::{IoPathExt, OutrigError};
 use crate::events::{Events, StreamBuilder};
 use crate::image::ImageTag;
-use crate::outrig_::resolve_session_id;
+use crate::outrig_::{ContainerStartProgress, resolve_session_id};
 use crate::python::host::{Interpreter, READY_TIMEOUT};
 use crate::python::payload::RPYC_MOUNT;
 use crate::{EmbeddedMcpPolicy, LaunchSpec, Outrig};
@@ -43,7 +43,9 @@ pub enum Step {
     /// Starting the bindings' process on the host and running each factory.
     /// Reported only when the session has a binding.
     Bindings,
-    /// Launching the container.
+    /// Preparing and launching the primary, including its post-start setup.
+    /// The engine call has narrower [`Progress::ContainerStarting`] and
+    /// [`Progress::ContainerStartEnded`] notifications within this step.
     Container,
     /// Starting the Python interpreter in it.
     Python,
@@ -58,6 +60,12 @@ pub enum Progress {
     /// The step completed. A step that fails is not reported finished: the
     /// start returns its error instead.
     Finished(Step),
+    /// The primary's container creation/start call is beginning, within
+    /// [`Step::Container`] but after payload preparation and image acquisition.
+    ContainerStarting,
+    /// That call returned, successfully or not, before interception, inspection,
+    /// or user bootstrap. Cancellation during the call emits no end notification.
+    ContainerStartEnded,
 }
 
 /// What a session needs from outside, given before it starts: the
@@ -362,7 +370,8 @@ impl SessionBuilder {
         self
     }
 
-    /// Call `progress` as each step of the start begins and ends.
+    /// Call `progress` at each startup step boundary and at the narrower
+    /// primary-container creation/start boundaries within [`Step::Container`].
     pub fn progress(mut self, progress: impl FnMut(Progress) + Send + 'static) -> Self {
         self.progress = Some(Box::new(progress));
         self
@@ -1053,7 +1062,14 @@ impl SessionBuilder {
         spec.packages = package_mounts(&bindings, application.as_ref());
 
         self.report(Progress::Started(Step::Container));
-        let outrig = match Outrig::launch(&spec).await {
+        let launched = Outrig::launch_with_container_progress(&spec, |progress| {
+            self.report(match progress {
+                ContainerStartProgress::Starting => Progress::ContainerStarting,
+                ContainerStartProgress::Ended => Progress::ContainerStartEnded,
+            });
+        })
+        .await;
+        let outrig = match launched {
             Ok(outrig) => outrig,
             Err(e) => {
                 bindings.stop_after_failed_start().await;

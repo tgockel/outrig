@@ -634,6 +634,23 @@ primary's procfs would name nothing. The launcher's argv carries
 in place, then becomes that user for the exec and sets `no_new_privs`, so the *server* runs
 unprivileged, and a setuid binary it starts cannot change that, even though the container was
 created privileged.
+
+On rootless storage without native idmapped mounts, the first start with `--userns=keep-id` may
+spend minutes copying the image's layers for that ID mapping. Podman caches the copies in its
+local container storage (see `podman system df`); subsequent starts reuse them. Interrupting
+throws away the partial copy, so a retry starts it over. This applies to sidecars' own images
+too, including `view = "primary"`: sharing the primary's user namespace inherits its mapping,
+not its image's cached copies.
+
+For the primary and `outrig run` / `outrig mcp` sidecars, the CLI explains this possible delay
+after 30 seconds and reports elapsed time every 30 seconds during creation/start, without
+adding a timeout. `outrig run-new` MCP sidecars start outside that heartbeat and consume the
+existing MCP connect budget, including time spent copying layers. Its default is 120 seconds;
+on expiry the service becomes `unavailable`. Increase
+[`mcp-connect-budget-secs`](../reference/config.md#top-level) for a cold copy that needs
+longer. See [UID/GID: runtime user mapping](workspace.md#uidgid-runtime-user-mapping) for why the
+mapping must be kept even when an image already has a user with your UID.
+
 `--security-opt=no-new-privileges` goes on too unless the selected image-config sets
 `no-new-privileges = false`. Capability flags are emitted only when that image-config opts
 into a capability profile or explicit `cap-drop` / `cap-add` entries, `--device=<entry>` flags

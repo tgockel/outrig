@@ -28,7 +28,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
+
+use tokio::time::Instant;
 
 use crate::cli::eprint_best_effort;
 use crate::builtin_image;
@@ -69,6 +71,8 @@ pub(crate) type Say = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 pub(crate) struct ProgressSpan {
     started: Instant,
     say: Option<Say>,
+    label: String,
+    heartbeat: Option<ContainerHeartbeat>,
 }
 
 impl ProgressSpan {
@@ -86,12 +90,33 @@ impl ProgressSpan {
         let span = Self {
             started: Instant::now(),
             say,
+            label,
+            heartbeat: None,
         };
-        span.line(format_args!("[outrig] {label}"));
+        span.line(format_args!("[outrig] {}", span.label));
         span
     }
 
-    pub(crate) fn done(self, message: impl AsRef<str>) {
+    /// Opt in only around container creation/start, not image builds or other
+    /// setup steps. Start the clock here: the outer span may include preparation.
+    /// Inherited keep-id mappings can require layer copies too.
+    pub(crate) fn with_container_heartbeat(mut self) -> Self {
+        self.heartbeat = Some(ContainerHeartbeat::start(
+            Instant::now(),
+            self.say.clone(),
+            self.label.clone(),
+        ));
+        self
+    }
+
+    /// Stop before bootstrap or network setup, even if the ready line comes
+    /// later. Dropping the span on failure/cancellation also stops reporting.
+    pub(crate) fn stop_heartbeat(&mut self) {
+        self.heartbeat.take();
+    }
+
+    pub(crate) fn done(mut self, message: impl AsRef<str>) {
+        self.stop_heartbeat();
         self.line(format_args!(
             "[outrig] {} ({})",
             message.as_ref(),
@@ -104,6 +129,63 @@ impl ProgressSpan {
             Some(say) => say(&line.to_string()),
             None => eprint_best_effort(format_args!("{line}\n")),
         }
+    }
+}
+
+// This is a notification interval, never a deadline for the podman operation.
+const CONTAINER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
+struct ContainerHeartbeat {
+    task: tokio::task::JoinHandle<()>,
+    active: Arc<std::sync::Mutex<bool>>,
+}
+
+impl ContainerHeartbeat {
+    fn start(started: Instant, say: Option<Say>, label: String) -> Self {
+        let active = Arc::new(std::sync::Mutex::new(true));
+        let reporting = active.clone();
+        let task = tokio::spawn(async move {
+            let mut ticks = tokio::time::interval_at(
+                started + CONTAINER_HEARTBEAT_INTERVAL,
+                CONTAINER_HEARTBEAT_INTERVAL,
+            );
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut explain = true;
+            loop {
+                ticks.tick().await;
+                // Serialize emission with Drop: abort alone could leave a tick
+                // already running on another worker writing after the ready line.
+                let active = reporting.lock().unwrap_or_else(|e| e.into_inner());
+                if !*active {
+                    return;
+                }
+                let line = |text: String| match &say {
+                    Some(say) => say(&text),
+                    None => eprint_best_effort(format_args!("{text}\n")),
+                };
+                if explain {
+                    line(format!(
+                        "[outrig] {label}: on a rootless host, the first run of an image may be \
+                         copying its layers for --userns=keep-id or an inherited mapping. \
+                         This can take minutes; interrupting starts the copy over. \
+                         The copy is cached for later runs."
+                    ));
+                    explain = false;
+                }
+                line(format!(
+                    "[outrig] still {label} ({} elapsed)",
+                    format_elapsed(started.elapsed())
+                ));
+            }
+        });
+        Self { task, active }
+    }
+}
+
+impl Drop for ContainerHeartbeat {
+    fn drop(&mut self) {
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.task.abort();
     }
 }
 
@@ -877,7 +959,8 @@ pub async fn setup(args: SessionSetupArgs<'_>) -> Result<SessionSetup> {
         // The image work above can take minutes, and the repo is writable by
         // a concurrent session: look again at what the guard validated (#604).
         recheck_pinned_mounts(&pinned_mounts).map_err(|e| fail(e.into()))?;
-        let span = ProgressSpan::start(format!("starting container {container_name}"));
+        let mut span = ProgressSpan::start(format!("starting container {container_name}"))
+            .with_container_heartbeat();
         let start = async {
             if interception.is_some() {
                 Container::start_named_held(&image_tag, launch, container_name, transcript.clone())
@@ -888,6 +971,7 @@ pub async fn setup(args: SessionSetupArgs<'_>) -> Result<SessionSetup> {
             }
         };
         let container = signals.race(start).await.map_err(fail)?;
+        span.stop_heartbeat();
         // Done once it is running, which for a held one is after the release.
         (container, Some(span))
     };
@@ -1712,9 +1796,11 @@ async fn start_one_sidecar(
     let launch = sidecar_launch_base(ctx, sc);
     let container_name = sidecar_container_name(ctx, sc);
     recheck_sidecar_mounts(ctx, sc)?;
-    let span = ProgressSpan::start(format!("starting sidecar {}", sc.name));
+    let mut span = ProgressSpan::start(format!("starting sidecar {}", sc.name))
+        .with_container_heartbeat();
     let mut container =
         Container::start_named(tag, launch, container_name, ctx.transcript.cloned()).await?;
+    span.stop_heartbeat();
     if needs_bootstrap && let Err(e) = container.bootstrap_user().await {
         // Stopped in place so the handle survives a stop that fails. One that
         // would not stop is still running, and `stop`'s consuming form leaves
@@ -1801,7 +1887,8 @@ async fn create_one_entrypoint_sidecar(
 
     let container_name = sidecar_container_name(&ctx, sc);
     recheck_sidecar_mounts(&ctx, sc)?;
-    let span = ProgressSpan::start(format!("creating sidecar {} (entrypoint held)", sc.name));
+    let span = ProgressSpan::start(format!("creating sidecar {} (entrypoint held)", sc.name))
+        .with_container_heartbeat();
     let options = ContainerCreateOptions::new(tag.clone(), launch, container_name)
         .with_transcript(args.transcript.cloned())
         .with_resolved_env(env)
@@ -2140,6 +2227,177 @@ async fn stop_session(runtime: SessionRuntime) {
 
 #[cfg(test)]
 mod tests {
+    fn progress_capture() -> (Say, Arc<std::sync::Mutex<Vec<String>>>) {
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let say: Say = Arc::new(move |line| sink.lock().unwrap().push(line.to_owned()));
+        (say, lines)
+    }
+
+    async fn tick(seconds: u64) {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_container_progress_is_unchanged() {
+        let (say, lines) = progress_capture();
+        let span =
+            ProgressSpan::start_saying(&say, "starting container test").with_container_heartbeat();
+        tick(1).await;
+        span.done("container ready: test");
+        tick(120).await;
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                "[outrig] starting container test",
+                "[outrig] container ready: test (1.0s)",
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_container_progress_explains_once_and_keeps_reporting() {
+        let (say, lines) = progress_capture();
+        let span =
+            ProgressSpan::start_saying(&say, "starting sidecar tools").with_container_heartbeat();
+        tick(29).await;
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        tick(1).await;
+        {
+            let lines = lines.lock().unwrap();
+            assert_eq!(lines.len(), 3);
+            assert!(lines[1].contains("starting sidecar tools:"));
+            assert!(
+                lines[1].contains(
+                    "first run of an image may be copying its layers for --userns=keep-id"
+                )
+            );
+            assert!(lines[1].contains("take minutes"));
+            assert!(lines[1].contains("interrupting starts the copy over"));
+            assert_eq!(
+                lines[2],
+                "[outrig] still starting sidecar tools (30.0s elapsed)"
+            );
+        }
+        // No timeout: the operation can still finish after several minutes.
+        for _ in 0..5 {
+            tick(30).await;
+        }
+        span.done("sidecar tools ready: test");
+        tick(120).await;
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 9);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("--userns=keep-id"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            lines[3],
+            "[outrig] still starting sidecar tools (1m00s elapsed)"
+        );
+        assert_eq!(
+            lines[7],
+            "[outrig] still starting sidecar tools (3m00s elapsed)"
+        );
+        assert_eq!(lines[8], "[outrig] sidecar tools ready: test (3m00s)");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_container_progress_stops_without_a_ready_line() {
+        let (say, lines) = progress_capture();
+        let start = async {
+            let span = ProgressSpan::start_saying(&say, "starting container test")
+                .with_container_heartbeat();
+            tick(30).await;
+            Err::<(), _>("start failed")?;
+            span.done("container ready: test");
+            Ok::<(), &str>(())
+        };
+        assert_eq!(start.await, Err("start failed"));
+        let before = lines.lock().unwrap().clone();
+        assert_eq!(before.len(), 3);
+        tick(120).await;
+        assert_eq!(*lines.lock().unwrap(), before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_container_progress_stops_without_a_ready_line() {
+        let (say, lines) = progress_capture();
+        let task = tokio::spawn(async move {
+            let span = ProgressSpan::start_saying(&say, "starting container test")
+                .with_container_heartbeat();
+            std::future::pending::<()>().await;
+            span.done("container ready: test");
+        });
+        tokio::task::yield_now().await;
+        tick(30).await;
+        assert_eq!(lines.lock().unwrap().len(), 3);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let before = lines.lock().unwrap().clone();
+        tick(120).await;
+        assert_eq!(*lines.lock().unwrap(), before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn container_progress_stops_before_bootstrap_or_interception() {
+        let (say, lines) = progress_capture();
+        let mut span =
+            ProgressSpan::start_saying(&say, "starting container test").with_container_heartbeat();
+        tick(1).await;
+        span.stop_heartbeat();
+        tick(120).await;
+        span.done("container ready: test");
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                "[outrig] starting container test",
+                "[outrig] container ready: test (2m01s)",
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn primary_view_container_progress_explains_inherited_mapping_copies() {
+        let (say, lines) = progress_capture();
+        let span = ProgressSpan::start_saying(&say, "creating sidecar tools (entrypoint held)")
+            .with_container_heartbeat();
+        tick(30).await;
+        span.done("sidecar tools created: test");
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            lines[0],
+            "[outrig] creating sidecar tools (entrypoint held)"
+        );
+        assert!(lines[1].contains("--userns=keep-id or an inherited mapping"));
+        assert!(lines[1].contains("interrupting starts the copy over"));
+        assert_eq!(
+            lines[2],
+            "[outrig] still creating sidecar tools (entrypoint held) (30.0s elapsed)"
+        );
+        assert_eq!(lines[3], "[outrig] sidecar tools created: test (30.0s)");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_progress_spans_stay_quiet() {
+        let (say, lines) = progress_capture();
+        let span = ProgressSpan::start_saying(&say, "ensuring image test");
+        tick(120).await;
+        span.done("image ready: test");
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                "[outrig] ensuring image test",
+                "[outrig] image ready: test (2m00s)",
+            ]
+        );
+    }
+
     /// The salt is what makes the reap selector unreachable by anything else.
     /// `LABEL_SESSION` could not do this job: a session id is a timestamp plus
     /// sixteen bits of randomness, so two sessions starting in the same second
