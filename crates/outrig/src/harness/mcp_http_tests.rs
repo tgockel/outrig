@@ -332,7 +332,10 @@ impl Authority {
             .signed_by(&key, &self.0)
             .expect("signed");
         let key = rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).expect("a key");
-        let config = rustls::ServerConfig::builder()
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("the provider's own versions")
             .with_no_client_auth()
             .with_single_cert(vec![cert.der().clone()], key)
             .expect("a server's TLS");

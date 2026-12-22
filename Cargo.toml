@@ -60,67 +60,70 @@ crates = [
 ]
 
 [workspace.dependencies]
-anyhow             = { version = "1.0.104", default-features = false }
+anyhow             = { version = "1.0.105", default-features = false }
 async-stream       = { version = "0.3.6",   default-features = false }
 axum               = { version = "0.8.9",   default-features = false }
 base64             = { version = "0.23.1",  default-features = false }
-blake3            = { version = "1.8.5",   default-features = false }
-bytes              = { version = "1.12.1",  default-features = false }
-clap               = { version = "4.6.4",   default-features = false }
-dialoguer          = { version = "0.12.0",  default-features = false }
+blake3            = { version = "1.8.9",   default-features = false }
+bytes              = { version = "1.12.2",  default-features = false }
+clap               = { version = "4.6.10",  default-features = false }
+dialoguer          = { version = "0.12.1",  default-features = false }
 directories        = { version = "6.0.0",   default-features = false }
-futures-util       = { version = "0.3.33",  default-features = false }
+futures-util       = { version = "0.3.34",  default-features = false }
 heck               = { version = "0.5.0",   default-features = false }
-http               = { version = "1.5.0",   default-features = false }
-ignore             = { version = "0.4.31",  default-features = false }
-jiff               = { version = "0.2.35",  default-features = false }
+http               = { version = "1.6.0",   default-features = false }
+ignore             = { version = "0.4.35",  default-features = false }
+jiff               = { version = "0.2.46",  default-features = false }
 # Checks a service call's arguments against its JSON Schema, comparing numbers exactly. Its
 # default features fetch files and URLs; the check is built offline whatever features an
 # embedder unifies in, so a schema's `$ref` resolves only within the schema.
-jsonschema         = { version = "0.61.0",  default-features = false }
+jsonschema         = { version = "0.61.2",  default-features = false }
 miniz_oxide        = { version = "0.9.1",   default-features = false }
-nix                = { version = "0.31.3",  default-features = false }
+nix                = { version = "0.31.4",  default-features = false }
 pulldown-cmark     = { version = "0.13.6",  default-features = false }
-rand               = { version = "0.10.2",  default-features = false }
+rand               = { version = "0.10.5",  default-features = false }
 ratatui            = { version = "0.30.2",  default-features = false }
 # Mints the certificate authorities the MCP URL placement's TLS tests trust and refuse.
-rcgen              = { version = "0.14.10", default-features = false }
-regex              = { version = "1.12.4",  default-features = false }
-reqwest            = { version = "0.13.4",  default-features = false }
+rcgen              = { version = "0.14.12", default-features = false }
+regex              = { version = "1.13.2",  default-features = false }
+reqwest            = { version = "0.13.5",  default-features = false }
 # The `rig` facade over rig-core, rig-agent and rig-reqwest: `agent` is the runner and its
 # hooks, `reqwest` the HTTP transport. Neither crate uses `derive`.
-rig                = { version = "0.47.0",  default-features = false, features = ["agent", "reqwest", "rustls"] }
+rig                = { version = "0.47.2",  default-features = false, features = ["agent", "reqwest", "rustls"] }
 rmcp               = { version = "3.4.1",   default-features = false }
 # Read, not configured: a URL MCP service's failed TLS handshake is told apart by rustls's own
 # certificate error, found among reqwest's sources. reqwest builds the TLS stack.
-rustls             = { version = "0.23.43", default-features = false }
+rustls             = { version = "0.23.49", default-features = false }
 rustyline          = { version = "18.0.1",  default-features = false }
-ruzstd             = { version = "0.9.0",   default-features = false }
+ruzstd             = { version = "0.9.1",   default-features = false }
 saphyr-parser      = { version = "0.2.2",   default-features = false }
-schemars           = { version = "1.2.2",   default-features = false }
-serde              = { version = "1.0.229", default-features = false }
-serde_json         = { version = "1.0.151", default-features = false }
-sha2               = { version = "0.11.0",  default-features = false }
+schemars           = { version = "1.2.3",   default-features = false }
+serde              = { version = "1.0.230", default-features = false }
+serde_json         = { version = "1.0.157", default-features = false }
+sha2               = { version = "0.11.3",  default-features = false }
 # Reads the answer to a URL MCP service's `initialize` as rmcp reads one, the POST being
 # OutRig's own so its status is kept. rmcp depends on it already.
-sse-stream         = { version = "0.2.5",   default-features = false }
-tar                = { version = "0.4.46",  default-features = false }
+sse-stream         = { version = "0.2.6",   default-features = false }
+tar                = { version = "0.4.47",  default-features = false }
 tempfile           = { version = "3.27.0",  default-features = false }
-thiserror          = { version = "2.0.19",  default-features = false }
-tokio              = { version = "1.53.1",  default-features = false }
+thiserror          = { version = "2.0.21",  default-features = false }
+tokio              = { version = "1.55.0",  default-features = false }
 # The MCP URL placement's TLS tests serve over it.
-tokio-rustls       = { version = "0.26.4",  default-features = false }
-toml               = { version = "1.1.4",   default-features = false }
-toml_edit          = { version = "0.25.13", default-features = false }
-tracing            = { version = "0.1.44",  default-features = false }
-tracing-subscriber = { version = "0.3.23",  default-features = false }
-trybuild           = { version = "1.0.121", default-features = false }
-unicode-segmentation = { version = "1.13.3", default-features = false }
-tokio-util         = { version = "0.7.19",  default-features = false }
-unicode-width      = { version = "0.2.2",   default-features = false }
-ureq               = { version = "3.4.2",   default-features = false }
+tokio-rustls       = { version = "0.26.6",  default-features = false }
+toml               = { version = "1.2.3",   default-features = false }
+toml_edit          = { version = "0.25.22", default-features = false }
+tracing            = { version = "0.1.45",  default-features = false }
+tracing-subscriber = { version = "0.3.24",  default-features = false }
+trybuild           = { version = "1.0.128", default-features = false }
+unicode-segmentation = { version = "1.14.0", default-features = false }
+tokio-util         = { version = "0.7.20",  default-features = false }
+# Held below 0.2.3, which counts a halfwidth sound mark (U+FF9E, U+FF9F) as a cell of its own.
+# ratatui-core 0.1.2 adds a cell for each as well, so together they lay one out a cell too wide. Lift
+# it along with ratatui-core 0.1.3, which stops adding its own (ratatui issue 2886).
+unicode-width      = { version = ">=0.2.2, <0.2.3", default-features = false }
+ureq               = { version = "3.6.0",   default-features = false }
 vt100              = { version = "0.16.2",  default-features = false }
-walkdir            = { version = "2.5.0",   default-features = false }
+walkdir            = { version = "2.5.1",   default-features = false }
 
 # The embedded Python payload is a 36 MB zstd archive that `build.rs` hashes
 # and `outrig` unpacks on a session's first start. Unoptimized, both take long
