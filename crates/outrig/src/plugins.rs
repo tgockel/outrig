@@ -36,15 +36,15 @@ pub fn binding(name: &str) -> Option<Binding> {
             );
             binding.args = vec![FactoryValue::Path(".".into())];
             binding.requires = [
-                "ghapi==2.1.5",
-                "fastcore==2.3.12",
-                "fastspec==0.2.12",
-                "fasttransport==0.0.4",
-                "httpx2==2.17.0",
-                "httpcore2==2.17.0",
+                "ghapi==2.1.11",
+                "fastcore==2.3.32",
+                "fastspec==0.2.17",
+                "fasttransport==0.0.8",
+                "httpx2==2.18.1",
+                "httpcore2==2.18.1",
                 "anyio==4.16.0",
                 "h11==0.16.0",
-                "idna==3.20",
+                "idna==3.22",
                 "truststore==0.10.5",
                 "typing_extensions==4.16.0",
             ]

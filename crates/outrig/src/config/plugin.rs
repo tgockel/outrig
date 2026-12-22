@@ -157,7 +157,7 @@ mod tests {
         let bindings = lower(&cfg).unwrap();
         let github = &bindings["github"];
         assert_eq!(github.factory, "outrig.plugins.github:make");
-        assert!(github.requires.iter().any(|r| r == "ghapi==2.1.5"));
+        assert!(github.requires.iter().any(|r| r == "ghapi==2.1.11"));
         assert!(github.requires.iter().all(|r| r.contains("==")));
         assert!(github.kwargs.is_empty());
         assert_eq!(
