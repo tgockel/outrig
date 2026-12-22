@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Add a Rust embedding guide covering root construction, facilities, channels, stop/roster reads
+  and continuation. Share its root example with the compiled README, separate continuation and
+  service concepts from the runtime page, and document owner API declarations versus config keys.
+  Clarify checkpoint protection, preparation bypass, event evidence and the CLI resume path.
+
 - Session progress distinguishes the primary's container creation/start call from the broader
   container setup step. `ContainerStarting` and `ContainerStartEnded` bracket that call, including
   failure, so slow-start diagnostics exclude preparation, interception, inspection, and bootstrap

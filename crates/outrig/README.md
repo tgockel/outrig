@@ -102,6 +102,10 @@ let spec = LaunchSpec::from_image("my-image:latest", BTreeMap::new(), "/tmp/outr
 
 ## Running an agent
 
+[Embedding OutRig](https://tgockel.github.io/outrig/usage/embedding.html) walks the Rust owner's
+lifecycle from construction through stopping or resuming; the constructed-root example below is
+also compiled here as a doctest.
+
 ```rust,no_run
 # async fn example(config: outrig::config::Config) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 use outrig::harness::{DEFAULT_DRAIN, RoundOutcome, SessionBuilder, SessionError, Verdict};
@@ -132,8 +136,8 @@ assert_eq!(report.verdict(), Verdict::Clean);
 
 A session started with `no_primary` has no agent of its own: it is what each `outrig.Session` a
 Python program run by `outrig run-new <script.py>` enters, the program driving the agents in it.
-It resolves no model and asks its `Secrets` for nothing as it starts, and has no rounds and no
-`user` channel; its container, interpreter and bindings, its admission, its events and its
+Without a constructed root it resolves no agent model at startup, and has no rounds and no
+`user` channel; facilities can still require secrets. its container, interpreter and bindings, its admission, its events and its
 shutdown report are the same as a session's with a primary agent:
 
 ```rust,no_run
@@ -192,35 +196,36 @@ the owner to deserialize into a type of its own. The root's rounds open through 
 its orienting round and on each request, and never through `Session::round`:
 
 ```rust,no_run
-# async fn example(config: outrig::config::Config, spec: outrig::harness::ApplicationSpec,
+# async fn example(config: outrig::config::Config, application: outrig::harness::ApplicationSpec,
 #     task: std::sync::Arc<dyn outrig::harness::Service>)
 #     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-use outrig::harness::{Argument, ConstructSpec, Facility, SessionBuilder};
+use outrig::harness::{
+    Argument, ConstructSpec, DEFAULT_DRAIN, Facility, SessionBuilder,
+};
 use serde_json::json;
 
-let session = SessionBuilder::new(config, None, None)
+let mut builder = SessionBuilder::new(config, None, None)
     .no_primary()
-    .application(spec)
+    .application(application)
     .serve("task", task)
-    .start()
-    .await?;
-let root = session
     .construct(
         ConstructSpec::new("review.agents:Reviewer", "fast")
             .arg("task", Argument::Facility(Facility::service("task")))
             .alias("task"),
-    )
-    .await?;
+    );
+builder.check()?;
+let mut events = builder.subscribe();
+let session = builder.start().await?;
+let root = session.constructed().expect("builder constructed the root");
 root.ready().await?;
-#[derive(serde::Deserialize)]
-struct Verdict {
-    path: String,
-    ok: bool,
-}
 let reply = root.request("review", json!("src/main.py"))?.outcome().await?;
-let verdict: Verdict = serde_json::from_str(&reply)?;
-println!("{}: {}", verdict.path, verdict.ok);
+println!("{reply}"); // Checked against the Python method's return type, encoded as JSON.
+
 root.release().await;
+session.close_admission();
+let report = session.shutdown(DEFAULT_DRAIN).await;
+println!("{:?}", report.verdict()); // Cleanup proof is separate from the request's result.
+let _ = events.try_recv(); // In a UI, drain this independently; do not drive state from it.
 # Ok(())
 # }
 ```
@@ -389,7 +394,10 @@ asks the primary, or every root without a primary, to review it in recorded, req
 rounds. `PreparationKind::Save` says this interpreter continues; `Sleep` announces its replacement
 in a later session. Both tell the agent to finish its own writers to selected state. Saves
 refresh by default; `refresh = false` reuses only an unchanged, successfully reviewed selection,
-including reviewed none. Proactive designation is not a completed review. Sleep always prepares. Data is copied at designation time, so reuse can retain old values.
+including reviewed none. Proactive designation is not a completed review. Sleep preparation always
+refreshes. An owner can separately bypass preparation entirely with
+`SaveOptions::preparation = None`, as the CLI does. Data is copied at designation time, so reuse
+can retain old values.
 
 The result is `Fact<Preparation>`: a missing result on deadline/close is not completed
 preparation. Each returned `rounds` entry also reports any failure to obtain the agent's reply.
@@ -397,8 +405,9 @@ A queued/running round runs on and records its result when it ends; a later cut 
 check that no round or writer remains. A stopped round is unavailable, not a completed review.
 Integers outside `-2**63` through `2**64 - 1`, JSON nesting beyond 64 levels, and surrogate code
 points are refused without rounding or replacement. Refusal diagnostics retain at most 64
-1 KiB reasons per window and report additional calls as `refusals_omitted`. Preparation does not pause, capture, store or stop the
-session; those operations are not implemented yet. Completed-review eligibility is separate from
+1 KiB reasons per window and report additional calls as `refusals_omitted`. Preparation does not
+pause, capture, store or stop the session; `save`, `sleep` and `resume` perform those separate
+operations. Completed-review eligibility is separate from
 selection mutation time and is revoked by selection changes or a failed refresh. Openings use
 bounded summaries and point to `.designated()` for the complete list. Source descriptors pinned
 before launch and container-observed identities prevent replacement paths from being mistaken

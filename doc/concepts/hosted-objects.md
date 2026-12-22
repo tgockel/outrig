@@ -28,7 +28,7 @@ A binding's object comes from one of two places:
 
 Nothing is bound by default. A Rust program that embeds OutRig can also serve objects written in
 Rust, with `SessionBuilder::serve`; those are not bindings, and have no process and no proxy:
-see [Python Runtime -> Services](python-runtime.md#services).
+see [Services](#services).
 
 ## Plugins are bindings
 
@@ -332,6 +332,66 @@ says how it ended, and a later call raises an error that says so.
 A live object's call still running when its session ends runs on in the program, since nothing can
 end a thread: its record ends `unknown`, `still_running`, and the session is not proven stopped. A
 program that dies takes its calls with it, and agent code waiting on one is told at once.
+
+## Services
+
+A Rust program that embeds OutRig can serve the agents objects of its own, written in Rust, with
+`SessionBuilder::serve(name, service)`. A **service** describes its methods -- each by an exact
+name, with a JSON Schema for its arguments -- and answers a call of one by value: JSON in, JSON
+out. Nothing of it is in the container, and no process runs for it. Each kernel gets an object of
+a class made from the description, a subclass of `outrig.Service`, one method per described one,
+its signature and docstring rendered from the schema:
+
+```python
+issue = tracker.file_issue("Flaky test", labels=["ci"])   # {"id": 42, "url": "..."}
+help(tracker)                                              # its methods, from the schema
+```
+
+The object is the global of the service's name where that name is free, and
+`outrig.bindings[name]` always; `runtime.facilities` lists it with `kind` `service`, and the agent's
+instructions name it beside the bindings.
+
+- **Names.** `tracker.call("file-issue", {"title": "..."})` calls a method by its exact name,
+  `tracker.method(name)` gives one, and `tracker.methods` lists them. A method's attribute is its
+  name with `-` as `_`, and a trailing `_` for a keyword or a name the class already uses; two
+  names that would meet one attribute leave it to neither, and reading it says so. A schema that
+  sets `additionalProperties` takes any other argument by name too, as `**arguments`.
+- **Checked on the host.** The host checks a call's arguments against the method's schema before
+  the service sees them, and refuses those that do not match, naming the first failing JSON path.
+  A schema the checker cannot compile leaves its method unchecked, and `service.bound` says so.
+- **A call blocks its caller**, as a binding's does: the kernel's event loop waits with it, and
+  `await asyncio.to_thread(tracker.file_issue, "...")` keeps it turning.
+- **A deadline.** A call has ten minutes, unless the owner's `ServicePolicy` or the service sets
+  another; `timeout=` on `call` shortens it, and one past it raises `ValueError`. At the deadline,
+  on Ctrl-C, or when the session's drain ends, the service is told to stop. One still running a
+  grace later -- five seconds -- is abandoned, and its outcome is unknown: what it did may stand,
+  and nothing calls it again.
+- **What a call raises.** A call that returns no result raises `outrig.ServiceError`: `outcome`
+  is `refused` (never made), `returned` with the category `result_too_large` (made, and its
+  result larger than the policy lets one be -- 64 MiB by default, or the configuration's
+  `service-result-max-bytes`), `raised` (the service said it failed, with its `category`),
+  `cancelled` or `unknown`, and `category`, `reason`, `path` and `message` say the rest. A call
+  whose line would be longer than the host reads, 16 MiB, raises `ValueError` and sends nothing.
+
+A method that starts long work should return at once, with a ticket: the call returns a value,
+the owner delivers the completion on a channel -- the user channel, say -- and the agent waits
+for it with `runtime.wait`, holding no call meanwhile. A call that waits inside the service holds
+its caller's thread, and at the close the session's drain.
+
+An MCP server the session places is a service of its own kind: an `outrig.McpService`, a method
+per tool by the tool's exact name, whose calls return an `outrig.McpResult` -- the server's
+content blocks in order, its structured content, its `_meta` -- rather than JSON data, and raise
+`outrig.ToolError` for a result the server marks as an error. `tool(name)`, `tools`, `relist()`
+and `stale` are what an MCP server has and a Rust service does not; see
+[MCP Servers](mcp-servers.md#in-a-session-mcp-services).
+
+Like a hosted call, each service call is admitted, attributed and recorded on the host. Its
+family is `service.call.*`, rather than a binding's `hosted.*`, with the agent that made it, and one
+that ended
+after the close is in `session.report`'s `services`. Its arguments and result are not recorded
+unless the owner's policy says to. Binding a service is a grant, as binding a library is: every
+method it describes is callable by every agent of the session, and a service that should do less
+describes less.
 
 ## See also
 

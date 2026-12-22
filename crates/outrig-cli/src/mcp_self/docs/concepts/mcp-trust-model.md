@@ -29,7 +29,8 @@ because the agent can edit that configuration.
 Agents the agent launches do not bend this. A `run` [subagent](subagents.md), launched with
 `outrig__subagent`, runs in the container that is already there, over the MCP connections that
 are already open. A `run-new` child agent is a kernel of its own in the same interpreter, given the
-same bindings. Neither starts a container, connects a server, or creates a binding, and neither
+session grant, though its facilities view may list only a subset. Neither starts a container,
+connects a server, or creates a binding, and neither
 can reach anything the operator did not already grant the session: each is a second consumer of a
 fixed environment, not a way to widen one.
 
@@ -170,6 +171,21 @@ author chose. A server that can enforce a fence does so with the token the owner
 that cannot is promised no stop, and a call in flight when the session closes may finish after
 it, reported `unknown`. The server sees no file of the session's, and a pause of it freezes
 nothing: it holds its calls.
+
+## Facilities and saved state
+
+A facility dict is a view, not a new boundary: bindings, Rust services and MCP services remain
+session-wide grants. A binding reaches a live host object; a service exchanges JSON by value;
+an MCP service uses exact tool names and structured results. All can cause host or remote effects.
+MCP's `not_dispatched`, `may_have_dispatched` and `response_received` distinguish transport
+knowledge, not whether a tool's application-level work succeeded. Reconnect replays nothing.
+
+Application code is provisioned read-only but runs with the agent's authority in the same
+interpreter. Keep credentials on the host, behind a deliberately granted operation, not in that
+package. A checkpoint holds conversations, designated files and copied data, not a live process.
+It can hold sensitive message bodies and files; the owner's storage must protect it. Resume uses
+current mounts and facilities, never a saved host path as authority. See
+[Continuation](https://tgockel.github.io/outrig/concepts/continuation.html).
 
 ## Practical posture
 

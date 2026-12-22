@@ -22,6 +22,8 @@ Python there. The pages say which they describe.
 - **[Subagents](subagents.md)** -- `outrig run`'s extra agent loops the agent launches itself,
   sharing the session's container and tools: the `outrig__` built-in tools, the explicit result
   inbox they report through, and the depth limit on subagents launching their own.
+- **[Continuation](continuation.md)** -- what a save holds, how a sleep stops, and what a resume
+  restores without replay.
 - **[Python Runtime](python-runtime.md)** -- `outrig run-new`'s agent: executions, rounds and
   turns, names that persist, channels and `runtime.wait`, child agents, `@outrig.agent`,
   `outrig.Agent`, and skills.

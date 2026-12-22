@@ -16,6 +16,7 @@ like in practice, what comes back when something goes wrong.
 - **[outrig run-new](../reference/cli.md#outrig-run-new)** -- preview a session whose agent
   acts by writing Python rather than by calling MCP tools; see
   [Python Runtime](../concepts/python-runtime.md).
+- **[Embedding OutRig](embedding.md)** -- owning sessions from Rust, from construction to resume.
 - **[Host programs](host-programs.md)** -- `outrig run-new <script.py>`, a preview: a Python
   program of yours on the host that owns sessions and drives their agents.
 - **[outrig mcp](mcp.md)** -- expose an image-config's MCP tools to an external client.

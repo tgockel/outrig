@@ -359,6 +359,49 @@ pub(super) async fn owned_watched(
     (tree, dir)
 }
 
+/// A named no-primary builder retains session policy even though the root's model is agentless.
+#[tokio::test]
+async fn owner_root_limits_keep_the_builder_profile_and_spec_overrides() {
+    let var = "OUTRIG_TEST_ROOT_PROFILE_LIMITS_KEY";
+    let (dir, application) = application();
+    let mock = mock_http::routed(vec![("ROLE reviewer", reviewing(REVIEWS))], None).await;
+    let mut config = super::children_tests::config(
+        mock.0,
+        var,
+        "model-request-limit = 40\nmodel-request-warnings = [3]\ntoken-budget = 1000",
+    );
+    let profile = config.agents.get_mut("coding").unwrap();
+    profile.model_request_limit = Some(400);
+    profile.model_request_warnings = Some(vec![20]);
+    profile.token_budget = Some(10000);
+    let tree = super::children_tests::tree_of(config, var, mock, Watch::Gathered, |builder| {
+        builder.no_primary().application(application)
+    })
+    .await;
+    assert!(tree.session.user_channel().is_none());
+    assert_eq!(tree.session.ledger().budget(), Some(10000));
+    for (spec, limit, warnings) in [
+        (reviewer(), 400, vec![20]),
+        (
+            reviewer()
+                .model_request_limit(std::num::NonZeroU32::new(7).unwrap())
+                .model_request_warnings([std::num::NonZeroU32::new(1).unwrap()]),
+            7,
+            vec![1],
+        ),
+    ] {
+        let root = within(tree.session.construct(spec)).await.unwrap();
+        within(root.ready()).await.unwrap();
+        let count = root.model_requests().unwrap();
+        assert_eq!(count.limit, Some(limit));
+        assert_eq!(count.warnings, warnings);
+        within(root.release()).await;
+    }
+    let (report, _, _) = tree.end().await;
+    assert_eq!(report.verdict(), Verdict::Clean);
+    drop(dir);
+}
+
 /// A reply the tests decode with serde, as an embedder would.
 #[derive(Debug, Deserialize, PartialEq)]
 struct Reviewed {

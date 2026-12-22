@@ -177,6 +177,12 @@ Issues that bear on **host integrity** are in scope, for example:
   the owner's identity, and a repository's starts only once the operator approves it, since the
   host's network reaches what the container's cannot. See
   [Trust Model](doc/concepts/mcp-trust-model.md).
+- A **continuation checkpoint** holds conversation and message bodies, designated file bytes,
+  copied data and recovery obligations. It can contain material the model never printed. The
+  owner protects its storage, access and retention; event audience projection does not redact a
+  checkpoint. Resume uses the current owner's mounts and grants, not recorded host paths as
+  authority, and never replays an uncertain external action. See
+  [Continuation](doc/concepts/continuation.md).
 - **Application code** (`SessionBuilder::application`, `outrig.Session(application=...)`, 0.3)
   runs in the container with the agent's authority, which is arbitrary execution there: it is the
   owner's code, trusted as the owner is. Its snapshot is mounted read-only so that the code the

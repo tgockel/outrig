@@ -380,6 +380,7 @@ outrig run-new [--agent <name>]
                [--config <path>]
                [--global-config <path>]
                [--model <name>]
+               [--resume <checkpoint-directory>]
                [--session-dir <path>]
                [--session-root <path>]
                [--verbose]
@@ -395,6 +396,15 @@ outrig run-new [--agent <name>]
   their failover included.
 - `--session-dir <path>` (default: `<session-root>/<sid>`): as for `run`. While another
   `run-new` holds the directory, this one is refused before it pulls or starts anything.
+
+`--resume <checkpoint-directory>` reads a published checkpoint's `checkpoint.json` and
+`package.json`, verifies identity, digest and supported formats before startup, and starts a new
+session and interpreter. Point it at `<old session dir>/continuation/<sequence>/`, not the old
+session directory or `latest.json`. Current workspace files that differ are kept and reported in
+the reset notice; undesignated files are not rolled back. The first round receives that notice
+with restored history, data and obligations. Old variables and tasks are gone, and no old source
+or external action is replayed. The CLI supplies empty owner reconciliation; an embedding owner
+can provide newer backend facts. See [Continuation](../concepts/continuation.md).
 
 The model has one tool, `submit_python`, which runs source in a persistent CPython inside the
 session's primary container, with the workspace as its working directory. Names the agent binds
@@ -844,8 +854,8 @@ site. This flag is refused without a script and changes neither agent Python nor
 bindings. See [Choosing Python](../usage/host-programs.md#choosing-python).
 
 - The global flags apply before the script, wherever they are written there. The session flags
-  above -- `--agent`, `--model`, `--image` and `--session-dir` -- are refused before it, naming
-  the flag, because the program chooses its own session's inputs.
+  above -- `--agent`, `--model`, `--image`, `--session-dir` and `--resume` -- are refused before it,
+  naming the flag, because the program chooses its own session's inputs.
 - Everything after the script is the program's `sys.argv`, unchanged: `--help`, `--`, and any
   spelling of an OutRig flag included. A script whose name starts with `-` follows `--`.
 - The configuration is loaded and validated once, from the invocation's directory as for every

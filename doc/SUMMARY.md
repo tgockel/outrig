@@ -14,6 +14,7 @@
   - [Subagents](concepts/subagents.md)
   - [Python Runtime](concepts/python-runtime.md)
   - [Hosted Objects](concepts/hosted-objects.md)
+  - [Continuation](concepts/continuation.md)
 
 # Usage
 
@@ -24,6 +25,7 @@
   - [AI-assisted design](usage/ai-assisted-design.md)
   - [outrig run](usage/run.md)
   - [Host programs](usage/host-programs.md)
+  - [Embedding OutRig](usage/embedding.md)
   - [outrig mcp](usage/mcp.md)
   - [outrig build](usage/build.md)
   - [Sessions](usage/sessions.md)

@@ -1575,6 +1575,42 @@ async fn the_close_reports_what_a_channel_left() {
     assert_eq!(inbox.sends[0].agent, agent);
 }
 
+/// A channel is reachable by its facility mapping key, but is absent from facility descriptions.
+#[tokio::test]
+async fn owner_root_channel_lookup_includes_bindings_but_not_facility_briefs() {
+    let (tree, _app) = holding(
+        "OUTRIG_TEST_CHANNEL_BINDINGS_LOOKUP_KEY",
+        vec![(
+            "ROLE inbox",
+            from_launch(&["import outrig\n\
+                 assert outrig.bindings['messages'] is runtime.channels['inbox']\n\
+                 assert 'messages' not in runtime.facilities\n\
+                 print('channel lookup agrees')"]),
+        )],
+        |builder| builder.channel(inbox(), Arc::new(Backend::default())),
+    )
+    .await;
+    let root = ready(
+        &tree,
+        ConstructSpec::new("app.agents:Inbox", "fast").arg(
+            "facilities",
+            Argument::Facilities(BTreeMap::from([(
+                "messages".into(),
+                Facility::channel("inbox"),
+            )])),
+        ),
+    )
+    .await;
+    let agent = agent_of(&root);
+    let (_, events, _) = tree.end().await;
+    assert_eq!(
+        exec_outputs(&events, &format!("agent/{agent}")),
+        ["channel lookup agrees\n"],
+        "{:?}",
+        kind(&events, "exec.completed", Some(&format!("agent/{agent}")))
+    );
+}
+
 /// The holder's instructions name each channel it holds with its description and what an arrival
 /// does, say a message owes no reply where a request does, and hold no item's body.
 #[tokio::test]

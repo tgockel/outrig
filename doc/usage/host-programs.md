@@ -418,6 +418,9 @@ outside paths an agent can write.
 
 ## See also
 
+- [Embedding OutRig](embedding.md) -- the Rust owner API.
+- [Continuation](../concepts/continuation.md) -- checkpoint storage, sleep and resume.
+
 - [Python API](../reference/python.md) -- every name the `outrig` package gives a program.
 - [Python Runtime](../concepts/python-runtime.md) -- what an agent's Python is, and how agents,
   their requests and their limits work.

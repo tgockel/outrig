@@ -613,6 +613,72 @@ These do not:
 - `[agents.<name>]`, `default-agent` and an agent's `preamble` select nothing for an agent class:
   its docstring is its instructions, and its model is `model=` or `default-model`.
 
+### Owner-constructed roots
+
+A Rust owner uses `SessionBuilder::new(config, None, None).no_primary()` and constructs a class
+with `ConstructSpec`. A root's model is the explicit model or alias passed to that spec, resolved
+through `[models.<name>]` and `[providers.<name>]`. Alias `selection = "head"` or `"sticky"`
+applies to it. Its instructions come from the class and its contributions, not an agent's
+preamble. The builder does not implicitly select `default-agent`; a profile explicitly passed
+to the builder still supplies session limits, even with `no_primary()`.
+
+Unlike a Python host program's `mounts=`, an ordinary Rust builder uses the configuration's
+workspace and mounts, unless the owner supplies a `LaunchSpec` with `container`. Passing an agent
+name to the builder can still select the container image and the session-limit overrides even
+with `no_primary`; it does not select the constructed root's class or model. See
+[Embedding OutRig](https://tgockel.github.io/outrig/usage/embedding.html).
+
+For a root created this way:
+
+- **Session resources apply:** `default-image`, `[images.<name>]`, `[workspace]`, `[network]`,
+  `[bindings.<name>]`, `[host] python` for factory bindings, global `[mcp.<name>]`, image MCP
+  entries and their sidecars. Builder values
+  can replace the container or add declarations. Repository approval and `[repo] env-allow`
+  rules remain in force; the program is responsible for supplying an approver when needed.
+- **Session limits are agent-first:** for `children-max`, `model-concurrency-max`, `requests-max`,
+  `subagent-depth-max`, `token-budget`, `model-request-limit` and `model-request-warnings`, a
+  profile explicitly named on the builder overrides the top level, then defaults apply. With
+  `None` as the builder's agent, only the top level and defaults apply. `ConstructSpec` can
+  override the model-request limit and warning thresholds again for its root. For example, a
+  top-level limit of `40` and a named agent's limit of `400` give the root `400` unless its spec
+  overrides it. That agent's `token-budget` also governs the session's shared ledger.
+- **Root model resolution is separate:** it uses `ConstructSpec`'s model, without the builder's
+  agent profile. Top-level `tool-call-max` and `tool-result-max` apply to that resolution, as do
+  model/provider settings and the service/MCP bounds below.
+- **Owner policy is explicit:** `[events]` configures CLI recording; a Rust owner subscribes and
+  calls `record_events()` when it wants a file. `[continuation]` supplies the CLI's cadence; a
+  Rust owner explicitly calls `save_cadence` and supplies storage. Cadence is checked on
+  completed primary rounds, not a timer that drives an otherwise idle root.
+- **Not root instructions or model settings:** an agent's `preamble`, `model`, `temperature` and
+  `max-tokens` do not configure the constructed root's model request. This does not exclude the
+  session-limit overrides above. `default-model` remains a fallback for host-program classes,
+  not a replacement for `ConstructSpec`'s explicit model.
+
+### Owner API declarations, not TOML keys
+
+There are no `[application]`, `[facilities]`, `[services]` or `[channels]` tables in `Config`.
+These are values the trusted owner supplies before construction, not repository-selected host
+implementations:
+
+- **Application code:** Rust `SessionBuilder::application(ApplicationSpec)`; Python
+  `outrig.Session(application=outrig.Application(...))`.
+- **Facilities:** a constructor's `facilities=` dict, or Rust `Argument::Facilities` naming
+  `Facility::binding`, `service` and `channel`. It controls the agent's view, not its grant.
+  Python host-program instances still refuse `facilities=`.
+- **Services:** Rust `SessionBuilder::serve` and `service_policy`; the shared config bound is
+  `service-result-max-bytes`. Bindings use `[bindings.<name>]` or the owner's `bind`/`inject`.
+- **External channels:** Rust `SessionBuilder::channel(ChannelDefinition, backend)` supplies
+  contracts, kind, bound, wake policy and backend call timeout. No config table or Python-host
+  backend registration is implemented.
+- **MCP:** config uses global `[mcp.<name>]` or `[images.<name>.mcp]`, with sidecars and per-server
+  transport options. Rust also has `mcp`, `mcp_policy` and `mcp_identity`; Python has `mcp=` and
+  `mcp_identity=`. `mcp-call-timeout-secs`, `mcp-connect-budget-secs` and
+  `service-result-max-bytes` are config bounds, not arbitrary service declarations.
+- **Continuation:** `[continuation] rounds` and `minutes` are the only cadence keys. Storage,
+  designation, save/sleep options and resume reconciliation are owner/runtime APIs; the CLI
+  supplies its directory adapter and `--resume`. There is no config key granting a saved host
+  path or capturing every workspace file.
+
 ## `[repo]`
 
 Global config only. `[repo]` says what a repo may take from your machine, through its config or

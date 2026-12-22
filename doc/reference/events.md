@@ -40,6 +40,37 @@ events would share their `source` and `id`s with the new recording's, and a read
 as an event's identity, as CloudEvents says to, would drop one recording's as repeats of the
 other's. Each recording gets a log of its own, so start a fresh session to record again.
 
+## Versions and the producer record
+
+CloudEvents' `specversion` versions the envelope, not OutRig's payloads. Every session opens
+with `session.producer`: `name` is `"outrig"`, `version` is the publishing crate's version, and
+`schema` is the payload schema version, currently **1** (`harness::event::SCHEMA`). Additive
+changes -- a kind, a field, or a variant of an enum a field holds -- keep that number. Removing
+or renaming a field, or changing its meaning, increments it.
+
+A reader keeps every record, even one whose type it does not know. It shows the kind as recorded
+and the `data` as data, bounded with the omitted size stated, and a notice that it does not
+interpret that event type. A schema greater than the reader knows gets a notice too: even known
+fields may have changed meaning. A file without a producer record is read with a note: older
+OutRig versions wrote no producer record, so its producer and payload versions are unknown.
+Missing evidence alone cannot establish whether an agent started.
+
+The renderer shows the producer facts and its own supported schema version. It bounds unknown
+`data` to 4 KiB of its JSON text in UTF-8, before HTML escaping, and says how many bytes were
+omitted. Each timeline row names its contributing records' ids for lookup in
+`events.jsonl`, including grouped output whose ids need not be consecutive.
+
+An owner may set a durable task identity with `SessionBuilder::task(id)` or
+`outrig.Session(task=...)`. `session.producer.task` is that opaque string, or `null` when none was
+given. OutRig never parses or truncates it; `check` and `start` refuse more than 256 UTF-8 bytes.
+A host program sends it in `session.start` beside `workspace` and `mounts`. Only the producer
+record carries it: a resumed task has a new session `source`, and readers join sessions by `task`,
+not by session-local agent or execution ids. The CLI supplies no task identity.
+
+`Session::producer()` returns the same producer facts, including `task`, as a `harness::Producer`.
+A host program reads them at entry as `session.producer`, a frozen `outrig.Producer` dataclass,
+even if it never reads `events()` or its subscription loses the first event to lag.
+
 ## Audiences
 
 Every payload field has a `harness::event::Classification` in the catalog, readable through
@@ -94,37 +125,6 @@ The renderer shows `redacted` on a record that carries it, including a file an e
 Its facts identify embedder evidence from the first record with nonempty `redacted`. Without such
 a record it says operator / unspecified: an operator file, an older file, and an embedder file
 with no withheld fields cannot be distinguished by that absence alone.
-
-## Versions and the producer record
-
-CloudEvents' `specversion` versions the envelope, not OutRig's payloads. Every session opens
-with `session.producer`: `name` is `"outrig"`, `version` is the publishing crate's version, and
-`schema` is the payload schema version, currently **1** (`harness::event::SCHEMA`). Additive
-changes -- a kind, a field, or a variant of an enum a field holds -- keep that number. Removing
-or renaming a field, or changing its meaning, increments it.
-
-A reader keeps every record, even one whose type it does not know. It shows the kind as recorded
-and the `data` as data, bounded with the omitted size stated, and a notice that it does not
-interpret that event type. A schema greater than the reader knows gets a notice too: even known
-fields may have changed meaning. A file without a producer record is read with a note: older
-OutRig versions wrote no producer record, so its producer and payload versions are unknown.
-Missing evidence alone cannot establish whether an agent started.
-
-The renderer shows the producer facts and its own supported schema version. It bounds unknown
-`data` to 4 KiB of its JSON text in UTF-8, before HTML escaping, and says how many bytes were
-omitted. Each timeline row names its contributing records' ids for lookup in
-`events.jsonl`, including grouped output whose ids need not be consecutive.
-
-An owner may set a durable task identity with `SessionBuilder::task(id)` or
-`outrig.Session(task=...)`. `session.producer.task` is that opaque string, or `null` when none was
-given. OutRig never parses or truncates it; `check` and `start` refuse more than 256 UTF-8 bytes.
-A host program sends it in `session.start` beside `workspace` and `mounts`. Only the producer
-record carries it: a resumed task has a new session `source`, and readers join sessions by `task`,
-not by session-local agent or execution ids. The CLI supplies no task identity.
-
-`Session::producer()` returns the same producer facts, including `task`, as a `harness::Producer`.
-A host program reads them at entry as `session.producer`, a frozen `outrig.Producer` dataclass,
-even if it never reads `events()` or its subscription loses the first event to lag.
 
 ## The envelope
 
@@ -288,6 +288,11 @@ just to a family's first event:
   checkpoint. A resumed checkpoint's identity comes from the owner-supplied package, not the
   new session. `continuation.disposition.id` is the host's string rendering of the identified
   resource, whose original authority is unchanged. Report ids repeat these same identities.
+
+The stream is diagnostic, not the control plane. Read request handles, the owner's stop and
+roster snapshots, storage acknowledgements and the direct shutdown report for decisions; see
+[Embedding OutRig](../usage/embedding.md#what-the-event-stream-cannot-establish). In particular,
+a filtered, redacted or lost event is not evidence that an effect never happened.
 
 ## What every event carries
 

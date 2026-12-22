@@ -842,6 +842,52 @@ mod tests {
             Default::default(),
         )
     }
+    #[tokio::test]
+    async fn owner_root_history_selection_allows_retained_released_roots() {
+        let base = package();
+        let histories = ["released", "replacement"].map(|id| {
+            let mut history = base.histories()["primary"].clone();
+            history.agent = Some(
+                serde_json::from_value(json!({
+                    "id": id, "parent": "owner", "depth": 1, "model": "fast"
+                }))
+                .unwrap(),
+            );
+            (id.to_string(), history)
+        });
+        for selected in [None, Some("replacement"), Some("missing")] {
+            let mut manifest = base.manifest().clone();
+            manifest.obligations["root_id"] = json!(selected);
+            let package = Package::new(manifest, histories.clone().into(), Default::default());
+            let restored = load(
+                package.into(),
+                None,
+                Reconciliation::default(),
+                &ResumeOptions::default(),
+                false,
+            )
+            .await;
+            match selected {
+                Some("replacement") => {
+                    let restored = restored.unwrap();
+                    assert_eq!(restored.root_id, "replacement");
+                    assert_eq!(restored.history.agent.as_ref().unwrap().id, "replacement");
+                    assert!(restored.package.histories().contains_key("released"));
+                }
+                expected => {
+                    let Err(error) = restored else {
+                        panic!("unexpected success for {expected:?}");
+                    };
+                    assert!(error.contains(if expected.is_none() {
+                        "multiple owner roots"
+                    } else {
+                        "missing required root history"
+                    }));
+                }
+            }
+        }
+    }
+
     #[test]
     fn validates_preserved_user_deliveries_before_starting_an_interpreter() {
         let package = package();

@@ -102,21 +102,9 @@ was built from the phase's exit criteria instead and silently omitted discovery,
 observability -- the exit criteria describe the first milestone, the deliverables describe the
 phase.
 
-**Continuation**
-
-| Task      | What it settles                                     |
-| --------- | ----------------------------------------------------|
-
-**Diagnostics**
-
-| Task      | What it settles                                     |
-| --------- | ----------------------------------------------------|
-
-**Last**
-
-| Task      | What it settles                                     |
-| --------- | ----------------------------------------------------|
-| `0003-70` | The docs describe what the phase added              |
+**The numbered queue is empty.** Completed tasks are in
+[`plan/done/phase/0003-python/tasks/`](../done/phase/0003-python/tasks/). The phase remains open
+pending its exit-criteria review; follow-ups stay in `plan/next/` until `/groom-plan` queues them.
 
 Cross-cutting notes the individual tasks carry rather than this file:
 

@@ -82,6 +82,11 @@ flowchart LR
   host with your authority, and every call to one is recorded. See
   [Hosted Objects](concepts/hosted-objects.md).
 
+A Rust application can own the same engine directly, supplying application code, services and
+channels and reading agent state without reconstructing it from events. See
+[Embedding OutRig](usage/embedding.md) and [Continuation](concepts/continuation.md) for saves,
+sleep and resume.
+
 ## What outrig is not
 
 - Not a hosted service. It's a CLI you run locally.

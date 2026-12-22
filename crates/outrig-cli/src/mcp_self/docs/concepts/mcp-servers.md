@@ -474,8 +474,9 @@ as a **service**: an object agent code reaches as `outrig.bindings[name]`, and a
 name where it is free, with a method per tool by the tool's exact name. Every call is checked
 against the tool's schema, held to a deadline, recorded as `service.call.*` events with
 `kind: "mcp"`, and listed in the shutdown report when the close ends it, as any service's call is.
-A call past its deadline, interrupted, or cut off by the close or a stop sends its server
-`notifications/cancelled` and ends at once, `unknown`: the server may have done the work.
+A dispatched call past its deadline, interrupted, or cut off by the close or a stop sends its
+server `notifications/cancelled` and ends at once, `unknown`: the server may have done the work.
+A refusal before dispatch instead proves that this call was not sent.
 
 A server comes from the global
 [`[mcp.<name>]`](../reference/config.md#mcpname-global-only) table (every configured session);
@@ -852,8 +853,8 @@ In a session (`run-new`, a host program, `SessionBuilder`), the call the crash e
 `outrig.MayHaveDispatched`, its failure the transport, and the next call connects the server
 again, as [In a session](#in-a-session-mcp-services) says; nothing is sent again.
 
-A sidecar container that dies mid-session behaves the same way, uniformly and regardless of its
-`on-failure` setting: outrig logs the death to stderr, every tool the sidecar hosted returns
+Under `outrig run`, a sidecar container that dies mid-session behaves the same way, regardless
+of its `on-failure` setting: outrig logs the death to stderr, every tool the sidecar hosted returns
 errors, and nothing restarts. If the *primary* container dies out from under outrig (a manual
 `podman kill`, the OOM killer), outrig reaps every sidecar and ends the session with an error.
 

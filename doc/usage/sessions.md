@@ -47,6 +47,11 @@ random hex digits -- sortable, unambiguous across concurrent runs):
     ├── session.json              # id, timestamps, containers, image, exit status
     ├── outrig-enter              # launcher for view = "primary" sidecars, if any start
     ├── report.html               # the event log as a page, once you have rendered it
+    ├── continuation/             # run-new checkpoints, after /save or /sleep
+    │   ├── latest.json           # adapter-acknowledged checkpoint pointer
+    │   └── 1/                    # one published sequence (older sequences remain)
+    │       ├── checkpoint.json   # identity and digest
+    │       └── package.json      # history, designated bytes/data and obligations
     └── logs/
         ├── container.log         # buildah/podman transcripts when --verbose is set
         ├── network.jsonl         # network audit/filter records when enabled
@@ -62,6 +67,13 @@ outrig makes an auto-allocated session's directory itself and fails if the name 
 launches never share one: a launch whose id the root already holds draws another. Sessions
 recorded by outrig 0.2.2 and earlier have four hex digits where these have eight, and read the
 same.
+
+`run-new` also keeps in-progress packages under `continuation/staging/`. Staging is not
+publication; use a published sequence directory with `run-new --resume`. New saves after resume
+belong to the new session directory. Discarding a session removes its checkpoints too, so retain
+or copy any checkpoint you intend to resume before cleaning the session. These packages can hold
+sensitive files and unread message bodies; protect them as well as the event log. See
+[Continuation](../concepts/continuation.md).
 
 `session.json` names every container the session owns: `container_name` for the primary,
 plus `sidecar_container_names` when the config declares
@@ -554,7 +566,9 @@ The cutoff is what keeps this away from a build that is running right now, so do
   need a transcript, redirect stdin/stdout (`outrig run < prompts.txt > replies.txt`).
   `--verbose` captures buildah/podman traces in `container.log`; it is not a conversation
   transcript. `outrig run-new` records its conversation in [the event log](#the-event-log) when
-  asked.
+  asked. Separately, `run-new` can save explicit continuation checkpoints and resume one in a
+  fresh session; the event log alone is not a checkpoint. See
+  [Continuation](../concepts/continuation.md).
 - **API keys.** The bearer token used for the LLM call is never written to disk and never appears
   in tracing output.
 - **Referenced env values.** A `${VAR}` build-arg or MCP `env` value appears in `container.log`,

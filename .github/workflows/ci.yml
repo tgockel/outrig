@@ -386,6 +386,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python3 scripts/audit-doc-style.py
+      - run: python3 scripts/documentation-test.py
       # `doc/reference/python.md` copies the `outrig` package's docstrings; this fails when a
       # docstring changed and the page was not rendered again with `--write`.
       - run: python3 scripts/python-api-reference.py
