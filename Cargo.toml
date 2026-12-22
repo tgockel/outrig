@@ -79,7 +79,7 @@ jiff               = { version = "1.1.1",   default-features = false }
 # embedder unifies in, so a schema's `$ref` resolves only within the schema.
 jsonschema         = { version = "0.61.2",  default-features = false }
 miniz_oxide        = { version = "0.9.1",   default-features = false }
-nix                = { version = "0.31.4",  default-features = false }
+nix                = { version = "0.32.0",  default-features = false }
 pulldown-cmark     = { version = "0.13.6",  default-features = false }
 rand               = { version = "0.10.5",  default-features = false }
 ratatui            = { version = "0.30.2",  default-features = false }

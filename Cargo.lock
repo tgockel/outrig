@@ -4902,7 +4902,6 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
- "memoffset",
 ]
 
 [[package]]
@@ -5239,7 +5238,7 @@ dependencies = [
  "jiff 1.1.1",
  "jsonschema",
  "miniz_oxide 0.9.1",
- "nix 0.31.4",
+ "nix 0.32.0",
  "rand 0.10.5",
  "rcgen",
  "regex",
@@ -5282,7 +5281,7 @@ dependencies = [
  "futures-util",
  "heck",
  "jiff 1.1.1",
- "nix 0.31.4",
+ "nix 0.32.0",
  "outrig",
  "outrig-cli",
  "pulldown-cmark",
