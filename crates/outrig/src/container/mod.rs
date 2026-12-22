@@ -2908,10 +2908,10 @@ fn discharge(attempt: &str) {
 /// sessions under different roots share podman's container names, so the
 /// width is what keeps two launches in the same second from colliding.
 pub(crate) fn mint_session_id() -> String {
-    use jiff::Zoned;
+    use jiff::ZonedDateTime;
     use rand::Rng;
 
-    let ts = Zoned::now()
+    let ts = ZonedDateTime::now()
         .with_time_zone(jiff::tz::TimeZone::UTC)
         .strftime("%Y%m%dT%H%M%S");
     format!("{ts}-{:08x}", rand::rng().next_u32())

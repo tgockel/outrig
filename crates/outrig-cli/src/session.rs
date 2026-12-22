@@ -61,10 +61,10 @@ pub struct SessionId(pub String);
 
 impl SessionId {
     pub fn new() -> Self {
-        use jiff::Zoned;
+        use jiff::ZonedDateTime;
         use rand::Rng;
 
-        let ts = Zoned::now()
+        let ts = ZonedDateTime::now()
             .with_time_zone(jiff::tz::TimeZone::UTC)
             .strftime("%Y%m%dT%H%M%S");
         Self(format!("{ts}-{:08x}", rand::rng().next_u32()))
@@ -89,8 +89,8 @@ impl SessionId {
         if civil.strftime("%Y%m%dT%H%M%S").to_string() != ts {
             return None;
         }
-        let zoned = civil.to_zoned(jiff::tz::TimeZone::UTC).ok()?;
-        Some(SystemTime::from(zoned.timestamp()))
+        let zoned = civil.to_zoned_datetime(jiff::tz::TimeZone::UTC).ok()?;
+        SystemTime::try_from(zoned.timestamp()).ok()
     }
 }
 
@@ -1194,7 +1194,7 @@ pub(crate) mod iso_systime {
     }
 
     pub fn from_iso(s: &str) -> Result<SystemTime, jiff::Error> {
-        Ok(SystemTime::from(s.parse::<jiff::Timestamp>()?))
+        SystemTime::try_from(s.parse::<jiff::Timestamp>()?)
     }
 
     pub fn serialize<S: Serializer>(t: &SystemTime, s: S) -> Result<S::Ok, S::Error> {
