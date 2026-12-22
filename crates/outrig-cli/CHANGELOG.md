@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `outrig mcp` and `outrig mcp self` move to rmcp 3.17, and their clients may notice it:
+  - A session over `--listen` is no longer closed five minutes into a call that has said nothing
+    meanwhile, or while its client only listens for events.
+  - The cache fields of `tools/list` go only to a client speaking protocol revision `2026-07-28` or
+    later, the first to have them. `outrig mcp` sends an older client a tool's structured content
+    as text when it is not an object, which older revisions require.
+  - A `tools/call` whose `arguments` is `null` is refused. Left out, it still means none.
+  - A request of more than 16 MiB over stdio is refused with an error. Over `--listen` the bound is
+    4 MiB, as before.
+  - A server behind `outrig mcp` or `outrig run` that writes `"error": null` beside each result,
+    which JSON-RPC forbids, no longer starts: rmcp drops such an answer.
+
 - Keep `run-new`'s terminal event subscription explicitly operator-audience. The session renderer
   shows redaction metadata in embedder-written recordings and identifies the projection evidence
   in its facts, without treating absence of redaction as proof of an operator recording.

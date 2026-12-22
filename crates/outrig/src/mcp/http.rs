@@ -3,12 +3,12 @@
 //! the declaration's resolved headers, and what a failed connect means for
 //! trying again.
 //!
-//! The client is rmcp 3.4.1's, which sends a plain `initialize` -- offering
-//! [`ProtocolVersion::LATEST`](rmcp::model::ProtocolVersion::LATEST) -- and
-//! takes the revision the server answers, as the stdio client does. Its own
-//! session recovery is off: a session the server no longer has is a transport
-//! failure, and the session's reconnect -- relisted, evented, checked against
-//! the new listing -- is what makes a new one.
+//! The client is rmcp 3.17.0's, which sends a plain `initialize` -- offering
+//! the revision [`Notices`] names -- and takes the one the server answers, if
+//! rmcp knows it, as the stdio client does. Its own session recovery is off: a
+//! session the server no longer has is a transport failure, and the session's
+//! reconnect -- relisted, evented, checked against the new listing -- is what
+//! makes a new one.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,22 +29,23 @@ use rmcp::transport::common::http_header::{
 use rmcp::transport::streamable_http_client::{
     AuthRequiredError, InsufficientScopeError, StreamableHttpClient,
     StreamableHttpClientTransportConfig, StreamableHttpError, StreamableHttpPostResponse,
+    StreamableHttpResponseLimits,
 };
 use sse_stream::{Error as SseError, Sse};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{Handshake, McpClient, Notices, StartupClass, init_error_class};
+use super::{Handshake, McpClient, Notices, StartupClass, init_error_class, max_message_bytes};
 use crate::config::effective_mcp_call_timeout;
 use crate::error::{McpFailureKind, McpSessionError};
 
 /// How a response stream, or the standing stream, that broke is resumed:
-/// three times -- at once, then after half a second, then after a second, or
-/// after the server's own `retry:` hint where that is longer -- and then given
-/// up, the call it carried ending as the transport failure it is. rmcp's
-/// default resumes forever, which would hold a call whose server is gone until
-/// its deadline. rmcp waits `RESUME_BASE` times 2 to the number of resumes
-/// that failed.
+/// three times -- after a quarter of a second, then half a second, then a
+/// second -- and then given up, the call it carried ending as the transport
+/// failure it is. The server's own `retry:` hint takes the place of the first
+/// wait, and of a later one where it is longer. rmcp's default resumes
+/// forever, which would hold a call whose server is gone until its deadline.
+/// rmcp waits `RESUME_BASE` times 2 to the number of resumes that failed.
 const RESUMES: usize = 3;
 const RESUME_BASE: Duration = Duration::from_millis(250);
 
@@ -52,12 +53,6 @@ const RESUME_BASE: Duration = Duration::from_millis(250);
 /// own bound -- an attempt's, a call's deadline -- is usually shorter, and
 /// this one bounds the resumes nothing else waits on.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The largest server-sent event the client reads, in bytes: the ceiling of
-/// `service-result-max-bytes`. rmcp's 16 MiB would end a call whose result the
-/// session's own bound takes as a transport failure -- may have dispatched,
-/// the service disconnected -- so the bound that applies is the session's.
-const MAX_EVENT_BYTES: u64 = crate::config::SERVICE_RESULT_MAX_CEILING_BYTES;
 
 /// How long the body of an answer to `initialize` that is not 2xx is waited
 /// for, at most half what is left of the attempt: what the answer means is its
@@ -224,16 +219,12 @@ fn config(
     let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_string())
         .custom_headers(headers)
         .control_request_timeout(CONTROL_TIMEOUT)
-        .max_sse_event_size(max_event_bytes())
+        .max_sse_event_size(max_message_bytes())
+        .max_json_response_size(max_message_bytes())
         .reinit_on_expired_session(false);
     config.retry_config = Arc::new(resumes);
     config.allow_stateless = allow_stateless;
     config
-}
-
-/// [`MAX_EVENT_BYTES`], as rmcp takes it.
-fn max_event_bytes() -> usize {
-    usize::try_from(MAX_EVENT_BYTES).unwrap_or(usize::MAX)
 }
 
 /// How a broken stream is resumed -- [`RESUMES`] times, from [`RESUME_BASE`]
@@ -272,20 +263,28 @@ impl SseRetryPolicy for Resumes {
 }
 
 /// The client rmcp's transport sends through: reqwest's, as rmcp drives it,
-/// but for two requests.
+/// but for three requests.
 ///
 /// - The `initialize` POST is sent here. rmcp reads an answer that is not 2xx
 ///   and whose body is a JSON-RPC error as that error, its status dropped,
-///   which at `initialize` would make a gateway's 503 or 429 a refusal, never
-///   tried again; here every answer to `initialize` that is not 2xx is its
-///   status, as [`status_class`] reads it. Every other request keeps rmcp's
-///   reading, under which a call's JSON-RPC error is its server's answer.
+///   which at `initialize` would make a gateway's 503 a refusal, never tried
+///   again; here every answer to `initialize` that is not 2xx is its status, as
+///   [`status_class`] reads it. Every other request keeps rmcp's reading, under
+///   which a call's JSON-RPC error is its server's answer -- but for a 401, 403
+///   or 429, of which rmcp keeps the status instead, as [`refused`] reads it.
 /// - The standing stream's opening: rmcp asks for it once, and one that fails
 ///   it only logs, the session left up and deaf. Here an opening that fails is
 ///   a stream that opened and ended at once, which rmcp resumes as it resumes
 ///   one that ended -- by [`Resumes`], whose giving up disconnects the
 ///   service. A server that says it has no stream to give, with 405, is taken
 ///   at its word, as rmcp takes it.
+/// - The resume of a stream that broke. rmcp gives up at once, [`Resumes`] not
+///   asked, on a 404 -- a session the server no longer has -- a 405 and a
+///   challenge: a standing stream so lost would leave the session up and deaf,
+///   and a call whose stream a 404 ends is answered in its server's name with
+///   an error, its effects then taken as known when they are open. Here every
+///   resume that fails says so in one way, which rmcp asks [`Resumes`] about,
+///   and a call whose stream is given up ends as the transport failure it is.
 #[derive(Clone)]
 struct Dialer {
     client: reqwest::Client,
@@ -332,11 +331,11 @@ impl Dialer {
             .get(CONTENT_TYPE)
             .map(|ct| String::from_utf8_lossy(ct.as_bytes()).into_owned());
         match content_type.as_deref() {
-            Some(ct) if ct.starts_with(EVENT_STREAM_MIME_TYPE) => {
+            Some(ct) if is_media_type(ct, EVENT_STREAM_MIME_TYPE) => {
                 let events = sse_stream::SseStream::from_bytes_stream(response.bytes_stream());
                 Ok(StreamableHttpPostResponse::Sse(events.boxed(), session))
             }
-            Some(ct) if ct.starts_with(JSON_MIME_TYPE) => {
+            Some(ct) if is_media_type(ct, JSON_MIME_TYPE) => {
                 let body = response.bytes().await?;
                 let answer =
                     serde_json::from_slice(&body).map_err(StreamableHttpError::Deserialize)?;
@@ -377,6 +376,15 @@ impl Dialer {
     }
 }
 
+/// Whether the `Content-Type` `said` is `expected`, its parameters aside and
+/// its letters in either case, as rmcp compares them.
+fn is_media_type(said: &str, expected: &str) -> bool {
+    let essence = said.split(';').next().unwrap_or_default();
+    essence
+        .trim_matches([' ', '\t'])
+        .eq_ignore_ascii_case(expected)
+}
+
 /// Whether `message` is the `initialize` request.
 fn initializes(message: &ClientJsonRpcMessage) -> bool {
     matches!(
@@ -397,25 +405,27 @@ impl StreamableHttpClient for Dialer {
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        self.post_message_with_max_sse_event_size(
+        self.post_message_with_response_limits(
             uri,
             message,
             session_id,
             auth_header,
             custom_headers,
-            max_event_bytes(),
+            StreamableHttpResponseLimits::default(),
         )
         .await
     }
 
-    async fn post_message_with_max_sse_event_size(
+    /// The one rmcp's transport posts through, with [`config`]'s limits: were
+    /// it left to the trait, the limit on a JSON body would be rmcp's own.
+    async fn post_message_with_response_limits(
         &self,
         uri: Arc<str>,
         message: ClientJsonRpcMessage,
         session_id: Option<Arc<str>>,
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
-        max_sse_event_size: usize,
+        limits: StreamableHttpResponseLimits,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
         // No `auth_header` is ever set; a session id means a session that
         // has already been initialized.
@@ -423,13 +433,13 @@ impl StreamableHttpClient for Dialer {
             return self.initialize(&uri, &message, custom_headers).await;
         }
         self.client
-            .post_message_with_max_sse_event_size(
+            .post_message_with_response_limits(
                 uri,
                 message,
                 session_id,
                 auth_header,
                 custom_headers,
-                max_sse_event_size,
+                limits,
             )
             .await
     }
@@ -460,7 +470,7 @@ impl StreamableHttpClient for Dialer {
             last_event_id,
             auth_header,
             custom_headers,
-            max_event_bytes(),
+            max_message_bytes(),
         )
         .await
     }
@@ -487,9 +497,10 @@ impl StreamableHttpClient for Dialer {
             )
             .await;
         match stream {
-            Err(error)
-                if opening && !matches!(error, StreamableHttpError::ServerDoesNotSupportSse) =>
-            {
+            Err(error) if !opening => Err(StreamableHttpError::UnexpectedServerResponse(
+                error.to_string().into(),
+            )),
+            Err(error) if !matches!(error, StreamableHttpError::ServerDoesNotSupportSse) => {
                 tracing::debug!("the standing stream did not open, so it is resumed: {error}");
                 Ok(futures_util::stream::empty().boxed())
             }
@@ -541,6 +552,24 @@ pub(super) fn request_class(source: &ServiceError) -> Option<(McpFailureKind, St
     error.error.downcast_ref().map(http_class)
 }
 
+/// Whether the server answered `source`'s request by refusing it, with a 401, a
+/// 403 or a 429. rmcp files each as a request it could not send, any JSON-RPC
+/// error beside the status dropped, though the connection is as good as it was
+/// and the refusal is all that came of the request.
+pub(super) fn refused(source: &ServiceError) -> bool {
+    let ServiceError::TransportSend(error) = source else {
+        return false;
+    };
+    match error
+        .error
+        .downcast_ref::<StreamableHttpError<reqwest::Error>>()
+    {
+        Some(StreamableHttpError::HttpStatus(said)) => said.status == 429,
+        Some(failure) => http_class(failure).1 == StartupClass::Refused,
+        None => false,
+    }
+}
+
 /// What an HTTP transport failure at `initialize` means for trying again:
 /// `mcp-presenter.md`'s "Startup" table. A refusal by status or challenge is
 /// refused; a certificate the client would not trust, a URL that serves no
@@ -556,11 +585,15 @@ fn http_class(failure: &StreamableHttpError<reqwest::Error>) -> (McpFailureKind,
     // mandatory; `REVIEWED_RMCP`, in `tests/reviewed_rmcp.rs`, is what keeps
     // it from going unreviewed.
     match failure {
-        E::AuthRequired(_) | E::InsufficientScope(_) => (K::Protocol, C::Refused),
+        // The last is of rmcp's own session recovery, which is off.
+        E::AuthRequired(_) | E::InsufficientScope(_) | E::ReinitializationFailed(_) => {
+            (K::Protocol, C::Refused)
+        }
         E::UnexpectedServerResponse(said) => match status_said(said) {
-            Some(status) => status_class(status),
+            Some(status) => status_class(status.as_u16()),
             None => (K::Protocol, C::Unclassified),
         },
+        E::HttpStatus(said) => status_class(said.status),
         E::Client(e) => client_class(e),
         E::ReservedHeaderConflict(_) => (K::Other, C::Misconfigured),
         // A server that issues no session, to a declaration that needs one.
@@ -572,6 +605,7 @@ fn http_class(failure: &StreamableHttpError<reqwest::Error>) -> (McpFailureKind,
         | E::SessionExpired => (K::Transport, C::Transient),
         E::ControlRequestTimeout | E::SessionRecoveryTimeout => (K::Timeout, C::Transient),
         E::UnexpectedContentType(_)
+        | E::ResponseBodyTooLarge { .. }
         | E::Deserialize(_)
         | E::ServerDoesNotSupportSse
         | E::ServerDoesNotSupportDeleteSession => (K::Protocol, C::Unclassified),
@@ -580,19 +614,21 @@ fn http_class(failure: &StreamableHttpError<reqwest::Error>) -> (McpFailureKind,
     }
 }
 
-/// The status rmcp read from a POST it could not use: it says it only in its
-/// text, `HTTP 503 Service Unavailable: <body>`.
+/// The status rmcp read from a POST it could not use, where it says it only in
+/// its text, `HTTP 404 Not Found: <body>`: any but a challenge, a 429 or a 5xx,
+/// which it has variants for. Of an answer to `initialize`, [`Dialer`] says any
+/// but a challenge so.
 fn status_said(said: &str) -> Option<StatusCode> {
     let code = said.strip_prefix("HTTP ")?.get(..3)?;
     StatusCode::from_bytes(code.as_bytes()).ok()
 }
 
 /// What a status the server answered `initialize` with means.
-fn status_class(status: StatusCode) -> (McpFailureKind, StartupClass) {
+fn status_class(status: u16) -> (McpFailureKind, StartupClass) {
     use McpFailureKind as K;
     use StartupClass as C;
 
-    match status.as_u16() {
+    match status {
         401 | 403 => (K::Protocol, C::Refused),
         // Asked of a URL that serves no MCP endpoint: rmcp reads a 404 to a
         // request that carried a session as `SessionExpired`, so this one
@@ -612,7 +648,7 @@ fn client_class(e: &reqwest::Error) -> (McpFailureKind, StartupClass) {
         return (K::Transport, C::Misconfigured);
     }
     if let Some(status) = e.status() {
-        return status_class(status);
+        return status_class(status.as_u16());
     }
     if e.is_timeout() {
         return (K::Timeout, C::Transient);
@@ -670,7 +706,7 @@ fn causes<'a>(
 mod tests {
     use super::*;
 
-    /// Every `StreamableHttpError` variant rmcp 3.4.1 declares without its
+    /// Every `StreamableHttpError` variant rmcp 3.17.0 declares without its
     /// `auth` feature, named one by one, because the classifier's wildcard
     /// means the list is the only record of what was classified on purpose.
     /// `Client` holds a reqwest error a test cannot build by hand, and is
@@ -678,7 +714,7 @@ mod tests {
     #[rustfmt::skip]
     #[test]
     fn every_rmcp_http_error_is_classified() {
-        use rmcp::transport::streamable_http_client::{AuthRequiredError, InsufficientScopeError};
+        use rmcp::transport::streamable_http_client::{AuthRequiredError, HttpStatusError, InsufficientScopeError};
         use StreamableHttpError as E;
         use McpFailureKind as K;
         use StartupClass as C;
@@ -702,6 +738,10 @@ mod tests {
             (said("HTTP 503 Service Unavailable: "), (K::Transport, C::Transient)),
             (said("HTTP 418 I'm a teapot: "), (K::Protocol, C::Unclassified)),
             (said("could not parse JSON response"), (K::Protocol, C::Unclassified)),
+            (E::HttpStatus(HttpStatusError::new(429, Some("30".into()))), (K::Transport, C::Transient)),
+            (E::HttpStatus(HttpStatusError::new(503, None)), (K::Transport, C::Transient)),
+            (E::ResponseBodyTooLarge { max_size: 8 }, (K::Protocol, C::Unclassified)),
+            (E::ReinitializationFailed(rmcp::ErrorData::invalid_request("no", None)), (K::Protocol, C::Refused)),
             (E::UnexpectedContentType(Some("text/html".into())), (K::Protocol, C::Unclassified)),
             (E::ServerDoesNotSupportSse, (K::Protocol, C::Unclassified)),
             (E::ServerDoesNotSupportDeleteSession, (K::Protocol, C::Unclassified)),
@@ -718,6 +758,26 @@ mod tests {
         ] {
             let rendered = failure.to_string();
             assert_eq!(http_class(&failure), expected, "classifying {rendered:?}");
+        }
+    }
+
+    /// An answer to `initialize` is typed as rmcp types every other answer.
+    #[test]
+    fn a_media_type_is_compared_as_rmcp_compares_one() {
+        for said in [
+            "application/json",
+            "Application/JSON",
+            " application/json ; charset=utf-8",
+        ] {
+            assert!(is_media_type(said, JSON_MIME_TYPE), "{said:?}");
+        }
+        for said in [
+            "",
+            "application/jsonx",
+            "application/json-seq",
+            "text/event-stream",
+        ] {
+            assert!(!is_media_type(said, JSON_MIME_TYPE), "{said:?}");
         }
     }
 

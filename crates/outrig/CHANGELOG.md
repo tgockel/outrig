@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **rmcp 3.17.0 or newer is required**, up from 3.4.1. rmcp is public here through
+  `mcp_proxy::ProxyServer`. It holds servers and clients closer to the protocol:
+  - A server that answers `initialize` with a protocol revision rmcp does not know fails to start,
+    where the client used to go on with it.
+  - A message with both a `result` and an `error` is dropped, an `error` of `null` included, which
+    JSON-RPC forbids beside a result. A server that writes one in every answer fails to start, as
+    one that does not answer `initialize`.
+  - A `tools/call` result of `_meta` and nothing else is an unexpected response, and no longer an
+    empty result.
+  - `ProxyServer` sends `ttlMs` and `cacheScope` only to a client speaking `2026-07-28` or later. A
+    client on an older revision, whose structured content must be an object, is sent any other as
+    text, and no `outputSchema` for it.
+  - `ProxyServer` refuses a `tools/call` whose `arguments` is `null`. Left out, it still means none.
+
 - Add a Rust embedding guide covering root construction, facilities, channels, stop/roster reads
   and continuation. Share its root example with the compiled README, separate continuation and
   service concepts from the runtime page, and document owner API declarations versus config keys.

@@ -90,7 +90,7 @@ reqwest            = { version = "0.13.5",  default-features = false }
 # The `rig` facade over rig-core, rig-agent and rig-reqwest: `agent` is the runner and its
 # hooks, `reqwest` the HTTP transport. Neither crate uses `derive`.
 rig                = { version = "0.47.2",  default-features = false, features = ["agent", "reqwest", "rustls"] }
-rmcp               = { version = "3.4.1",   default-features = false }
+rmcp               = { version = "3.17.0",  default-features = false }
 # Read, not configured: a URL MCP service's failed TLS handshake is told apart by rustls's own
 # certificate error, found among reqwest's sources. reqwest builds the TLS stack.
 rustls             = { version = "0.23.49", default-features = false }

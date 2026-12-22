@@ -21,10 +21,8 @@ use rmcp::ErrorData as McpError;
 use rmcp::ServerHandler;
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
-    Implementation, ListPromptsRequestMethod, ListPromptsResult,
-    ListResourceTemplatesRequestMethod, ListResourceTemplatesResult, ListResourcesRequestMethod,
-    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-    ServerCapabilities, ServerConfig, Tool,
+    Implementation, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities,
+    ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use serde_json::Value;
@@ -45,10 +43,10 @@ use crate::tool_name;
 ///
 /// Adding an entry here asserts that both [`ProxyServer`] and the `outrig mcp self`
 /// server meet that revision's requirements. Review it on every rmcp upgrade -- and
-/// with it the client's side: a URL service's client (`mcp/http.rs`) offers rmcp's
-/// `ProtocolVersion::LATEST` in a plain `initialize` and takes the revision the server
-/// answers, as the stdio client does, so an upgrade that moves `LATEST` moves what
-/// OutRig asks every URL server for.
+/// with it the client's side: both clients offer rmcp's
+/// [`ProtocolVersion::LATEST_WITH_INITIALIZE`] in a plain `initialize` and take any
+/// revision rmcp knows in answer, so an upgrade moves what OutRig asks every server for
+/// and what it accepts.
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[ProtocolVersion] = &[
     ProtocolVersion::V_2024_11_05,
     ProtocolVersion::V_2025_03_26,
@@ -396,37 +394,6 @@ impl<C: BackingClient> ServerHandler for ProxyServer<C> {
         _ctx: RequestContext<RoleServer>,
     ) -> std::result::Result<ListToolsResult, McpError> {
         Ok(self.list_tools_inner())
-    }
-
-    // rmcp answers these from default handler bodies with an empty, successful
-    // result -- advertised capabilities do not gate dispatch. That is wrong twice
-    // over: it claims a surface the proxy does not have, and from revision `2026-07-28`
-    // the default result is malformed, carrying `resultType` but neither `ttlMs`
-    // nor `cacheScope`. It advertises tools only, so say so.
-    async fn list_resources(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _ctx: RequestContext<RoleServer>,
-    ) -> std::result::Result<ListResourcesResult, McpError> {
-        Err(McpError::method_not_found::<ListResourcesRequestMethod>())
-    }
-
-    async fn list_resource_templates(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _ctx: RequestContext<RoleServer>,
-    ) -> std::result::Result<ListResourceTemplatesResult, McpError> {
-        Err(McpError::method_not_found::<
-            ListResourceTemplatesRequestMethod,
-        >())
-    }
-
-    async fn list_prompts(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _ctx: RequestContext<RoleServer>,
-    ) -> std::result::Result<ListPromptsResult, McpError> {
-        Err(McpError::method_not_found::<ListPromptsRequestMethod>())
     }
 
     /// rmcp answers a client's `notifications/cancelled` by firing `ctx.ct`

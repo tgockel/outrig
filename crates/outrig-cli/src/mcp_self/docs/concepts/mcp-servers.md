@@ -828,7 +828,8 @@ rather than a step down: a client asking for something older than anything liste
 list is refused with an error that lists the revisions served.
 
 From `2026-07-28` onward, list results must carry cache metadata (SEP-2549): how long the result
-may be treated as fresh, and who may cache it. Both servers tag `tools/list` accordingly:
+may be treated as fresh, and who may cache it. Both servers tag `tools/list` accordingly, and leave
+the tags out for a client speaking an older revision, which has none:
 
 `outrig mcp self`
 : `cacheScope: public`. The tool set is compiled into the binary, so it is identical for every

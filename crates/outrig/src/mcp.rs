@@ -24,13 +24,15 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientRequest,
-    CustomResult, ListToolsRequest, PaginatedRequestParams, RequestId, ServerResult,
+    CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientConfig,
+    ClientRequest, CustomResult, ListToolsRequest, PaginatedRequestParams, ProtocolVersion,
+    RequestId, ServerResult,
 };
 use rmcp::service::{
     NotificationContext, Peer, PeerRequestOptions, RoleClient, RunningService, ServiceError,
     serve_client,
 };
+use rmcp::transport::async_rw::AsyncRwTransport;
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -75,6 +77,16 @@ const ABANDONED_REASON: &str = "outrig stopped waiting for this call";
 /// How far off a call's deadline is when its bound is past what the clock
 /// can hold: thirty years.
 const NO_DEADLINE: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+
+/// The largest message read from a server, in bytes, whatever brings it: a line
+/// of a process's stdout, a JSON body, or a server-sent event. It is the
+/// ceiling of `service-result-max-bytes`. rmcp reads 16 MiB of each, a quarter
+/// of what the session's own bound takes unless configured, and would lose a
+/// call's larger result; so the bound that applies is the session's, which says
+/// how large the result was.
+fn max_message_bytes() -> usize {
+    usize::try_from(crate::config::SERVICE_RESULT_MAX_CEILING_BYTES).unwrap_or(usize::MAX)
+}
 
 /// On `Drop` without an explicit [`McpClient::shutdown`], the child is owned by
 /// outrig's process layer: it is SIGKILLed synchronously and reaped by the
@@ -328,12 +340,15 @@ impl McpClient {
         let stdin = child.take_stdin();
         let stdout = child.take_stdout();
 
-        // The unwrapped pipe halves go straight to rmcp via the blanket
-        // `IntoTransport for (R, W)` impl. Going through
+        // The unwrapped pipe halves go to rmcp as the transport its
+        // `IntoTransport for (R, W)` impl would make of them, but for the
+        // longest line it reads. Going through
         // `rmcp::transport::TokioChildProcess::new` would spawn its own child
         // internally, leaving us no `Child` handle for graceful shutdown.
+        let transport =
+            AsyncRwTransport::new(stdout, stdin).with_max_line_length(max_message_bytes());
         let handshake =
-            tokio::time::timeout_at(by, serve_client(Notices::default(), (stdout, stdin))).await;
+            tokio::time::timeout_at(by, serve_client(Notices::default(), transport)).await;
         // A handshake that failed is classified already: what diagnosing it
         // waits for is bounded by what its own bound left, so the caller's
         // bound does not end it as out of time. One that ran out of time is
@@ -592,9 +607,9 @@ impl McpClient {
     /// rmcp's `list_tools`, which caches and fails a page whole for one tool
     /// its typed decode refuses. Such a page arrives as `CustomResult`, the
     /// last of rmcp's untagged `ServerResult` variants, and its tools are
-    /// decoded one by one. A page that also carries `_meta` decodes as a
-    /// `CallToolResult` before it gets there, its tools lost, and fails as a
-    /// response of the wrong kind.
+    /// decoded one by one. A page that also carries another result's own
+    /// field -- a `content` list, say -- decodes as that result before it gets
+    /// there, its tools lost, and fails as a response of the wrong kind.
     async fn list_every_page(&self) -> std::result::Result<Listing, McpSessionError> {
         let mut listing = Listing::default();
         let mut seen = HashSet::new();
@@ -850,8 +865,8 @@ async fn notify_cancelled(peer: Peer<RoleClient>, id: RequestId) {
 /// have seen it -- and what failed there.
 #[derive(Debug)]
 pub(crate) struct McpCallFailure {
-    /// Where it ended: decided by where the failure happened, never read from
-    /// what failed.
+    /// Where it ended: decided by where the failure happened, never guessed
+    /// from what failed, as [`wait_state`] says.
     pub(crate) state: McpDispatchState,
     /// What failed.
     pub(crate) source: McpSessionError,
@@ -906,16 +921,21 @@ fn answered_call(
 }
 
 /// Where a `tools/call` whose wait failed with `source` ended. The server
-/// answered when it sent an error or a message the protocol does not allow
-/// there; anything else -- the transport closed, a failure this build does
-/// not classify -- came after the request was handed over and before any
-/// answer was read, so the server may have it. Decided by position, so a
-/// variant an SDK upgrade adds is may have dispatched, never guessed at.
+/// answered when it sent an error, a message the protocol does not allow
+/// there or rmcp could not use, or an HTTP status that refuses the call;
+/// anything else -- the transport closed, a failure this build does not
+/// classify -- came after the request was handed over and before any answer
+/// was read, so the server may have it. Decided by position, so a variant an
+/// SDK upgrade adds is may have dispatched, never guessed at.
 fn wait_state(source: &ServiceError) -> McpDispatchState {
     match source {
         ServiceError::McpError(_)
         | ServiceError::UnexpectedResponse
-        | ServiceError::InputRequiredRoundsExceeded { .. } => McpDispatchState::ResponseReceived,
+        | ServiceError::ResponseDecode { .. }
+        | ServiceError::ResponseTooLarge { .. }
+        | ServiceError::InputRequiredRoundsExceeded { .. }
+        | ServiceError::ListPaginationExceeded { .. } => McpDispatchState::ResponseReceived,
+        _ if http::refused(source) => McpDispatchState::ResponseReceived,
         _ => McpDispatchState::MayHaveDispatched,
     }
 }
@@ -969,8 +989,7 @@ impl Listing {
 
 /// What a client hears from its server unasked: here only that its tool
 /// listing changed, for whoever watches [`McpClient::list_changes`]; and
-/// whether it can still hear it. Its `get_info` is the trait's own, as `()`'s
-/// is, so the handshake is the one a client with no handler makes.
+/// whether it can still hear it.
 #[derive(Debug, Default)]
 pub(crate) struct Notices {
     changes: watch::Sender<()>,
@@ -981,6 +1000,14 @@ pub(crate) struct Notices {
 }
 
 impl rmcp::ClientHandler for Notices {
+    /// The trait's own but for the revision offered, the newest that has an
+    /// `initialize`. rmcp would offer the newest it knows, `2026-07-28`, which
+    /// has none: a server that agreed to it would have each request name the
+    /// revision, keep no session over HTTP, and send no listing change unasked.
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::default().with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+    }
+
     async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
         self.changes.send_replace(());
     }
@@ -1232,6 +1259,8 @@ fn init_error_class(
         }
         E::ExpectedInitResponse(_)
         | E::ExpectedInitResult(_)
+        | E::ResponseDecode { .. }
+        | E::ResponseTooLarge { .. }
         | E::ConflictInitResponseId(..)
         | E::UncorrelatedErrorResponse { .. } => (K::Protocol, C::Unclassified),
         E::Cancelled => (K::Canceled, C::Unclassified),
@@ -1479,10 +1508,14 @@ fn session_error_from_rmcp(source: &rmcp::service::ServiceError) -> McpSessionEr
     // carries the obligations, and `REVIEWED_RMCP` in `tests/reviewed_rmcp.rs`
     // makes the bump say so.
     let kind = match source {
+        E::TransportSend(_) if http::refused(source) => McpFailureKind::Protocol,
         E::TransportSend(_) | E::TransportClosed => McpFailureKind::Transport,
-        E::McpError(_) | E::UnexpectedResponse | E::InputRequiredRoundsExceeded { .. } => {
-            McpFailureKind::Protocol
-        }
+        E::McpError(_)
+        | E::UnexpectedResponse
+        | E::ResponseDecode { .. }
+        | E::ResponseTooLarge { .. }
+        | E::InputRequiredRoundsExceeded { .. }
+        | E::ListPaginationExceeded { .. } => McpFailureKind::Protocol,
         E::Timeout { .. } => McpFailureKind::Timeout,
         E::Cancelled { .. } => McpFailureKind::Canceled,
         // Everything else, `SubscriptionLagged` included -- a consumer that
@@ -1518,7 +1551,49 @@ pub(crate) mod tests {
         )
     }
 
-    /// All eight `ServiceError` variants rmcp 3.4.1 declares, named one by
+    /// A result rmcp could not decode as the one its request has.
+    fn undecodable() -> ServiceError {
+        ServiceError::ResponseDecode {
+            method: "tools/call",
+            path: "content".into(),
+            source: serde_json::from_str::<u8>("x").unwrap_err(),
+        }
+    }
+
+    /// The revision a client offers is the newest that has the `initialize` it is offered in,
+    /// and not rmcp's own default, the newest of all.
+    #[test]
+    fn a_client_offers_a_revision_with_a_handshake() {
+        let offered = rmcp::ClientHandler::get_info(&Notices::default()).protocol_version;
+        assert_eq!(offered, ProtocolVersion::V_2025_11_25);
+        assert!(offered.has_initialize());
+    }
+
+    /// A process's line is read past the 16 MiB rmcp stops at unless told otherwise: the
+    /// session's own bound, 64 MiB unless configured, is the one a result is held to.
+    #[tokio::test]
+    async fn a_processs_result_past_rmcps_own_limit_comes_through() {
+        const LARGE: &str = r#"next() {
+                read -r line
+                id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | head -n 1 | cut -d: -f2)
+            }
+            next
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"s","version":"0"}}}\n' "$id"
+            read -r initialized
+            next
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"' "$id"
+            head -c 17825792 /dev/zero | tr '\0' x
+            printf '"}]}}\n'
+            cat > /dev/null"#;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = McpClient::connect_script("svc", LARGE, dir.path(), Duration::from_secs(10))
+            .await
+            .expect("connects");
+        let result = client.call_tool("large", Value::Null).await;
+        assert_eq!(result.expect("answered").render_text().len(), 17 << 20);
+    }
+
+    /// All eleven `ServiceError` variants rmcp 3.17.0 declares, named one by
     /// one, because the classifier's wildcard means the list is the only
     /// record of what was classified on purpose. Also pins that the SDK's
     /// wording crosses the boundary verbatim: `kind` is the contract,
@@ -1536,7 +1611,10 @@ pub(crate) mod tests {
             (E::TransportClosed, K::Transport),
             (E::McpError(ErrorData::internal_error("upstream said no", None)), K::Protocol),
             (E::UnexpectedResponse, K::Protocol),
+            (undecodable(), K::Protocol),
+            (E::ResponseTooLarge { max_line_length: 8 }, K::Protocol),
             (E::InputRequiredRoundsExceeded { max_rounds: 3 }, K::Protocol),
+            (E::ListPaginationExceeded { max_pages: 2 }, K::Protocol),
             (E::Timeout { timeout: Duration::from_secs(5) }, K::Timeout),
             (E::Cancelled { reason: Some("the caller stopped".to_string()) }, K::Canceled),
             (E::SubscriptionLagged { capacity: 16 }, K::Other),
@@ -1551,11 +1629,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// Where a `tools/call` whose wait failed ended, for all eight `ServiceError` variants rmcp
-    /// 3.4.1 declares: an error the server answered, or a message it may not send there, is a
-    /// response; everything else came after the request was handed over and before any answer,
-    /// so the server may have it -- a variant this build files as `Other` included, which is how
-    /// one an SDK upgrade adds is read.
+    /// Where a `tools/call` whose wait failed ended, for all eleven `ServiceError` variants rmcp
+    /// 3.17.0 declares: an error the server answered, a message it may not send there, or one
+    /// rmcp could not use, is a response; everything else came after the request was handed over
+    /// and before any answer, so the server may have it -- a variant this build files as `Other`
+    /// included, which is how one an SDK upgrade adds is read.
     #[rustfmt::skip]
     #[test]
     fn a_failed_wait_is_placed_by_position() {
@@ -1569,7 +1647,10 @@ pub(crate) mod tests {
             (E::TransportClosed, S::MayHaveDispatched),
             (E::McpError(ErrorData::internal_error("upstream said no", None)), S::ResponseReceived),
             (E::UnexpectedResponse, S::ResponseReceived),
+            (undecodable(), S::ResponseReceived),
+            (E::ResponseTooLarge { max_line_length: 8 }, S::ResponseReceived),
             (E::InputRequiredRoundsExceeded { max_rounds: 3 }, S::ResponseReceived),
+            (E::ListPaginationExceeded { max_pages: 2 }, S::ResponseReceived),
             (E::Timeout { timeout: Duration::from_secs(5) }, S::MayHaveDispatched),
             (E::Cancelled { reason: None }, S::MayHaveDispatched),
             (E::SubscriptionLagged { capacity: 16 }, S::MayHaveDispatched),
@@ -1666,7 +1747,7 @@ pub(crate) mod tests {
         assert_eq!(next_cancel(&mut heard).await, "slow");
     }
 
-    /// All eleven `ClientInitializeError` variants rmcp 3.4.1 declares, named
+    /// All thirteen `ClientInitializeError` variants rmcp 3.17.0 declares, named
     /// one by one with the kind and the startup class each gets: the
     /// classifier's wildcard means this list is the only record of what was
     /// classified on purpose. The SDK's wording reaches `classified` verbatim.
@@ -1684,6 +1765,12 @@ pub(crate) mod tests {
         for (source, kind, class) in [
             (E::ExpectedInitResponse(None), K::Protocol, C::Unclassified),
             (E::ExpectedInitResult(None), K::Protocol, C::Unclassified),
+            (E::ResponseDecode {
+                method: "initialize",
+                path: "capabilities".into(),
+                source: serde_json::from_str::<u8>("x").unwrap_err(),
+            }, K::Protocol, C::Unclassified),
+            (E::ResponseTooLarge { max_line_length: 8 }, K::Protocol, C::Unclassified),
             (E::ConflictInitResponseId(id(1), id(2)), K::Protocol, C::Unclassified),
             (E::UncorrelatedErrorResponse { expected: id(1), received: id(2) }, K::Protocol,
              C::Unclassified),
@@ -2188,13 +2275,30 @@ pub(crate) mod tests {
         assert_eq!(asked, TOOLS_LIST_PAGE_CEILING);
     }
 
+    /// A structured content of `null` is none, as a server that always writes the field means it.
+    #[tokio::test]
+    async fn a_null_structured_content_is_none() {
+        use crate::harness::mcp_placement::fake::{Raw, Toolbox};
+
+        let toolbox = Toolbox::new(serde_json::json!([]));
+        toolbox.answer(
+            "t",
+            serde_json::json!({"content": [{"type": "text", "text": "a"}], "structuredContent": null}),
+        );
+        let (client, _dir) = client_against(Raw(toolbox)).await;
+        let result = client.call_tool("t", Value::Null).await.expect("answered");
+        assert_eq!(result.structured_content, None);
+        assert_eq!(result.render_text(), "a");
+    }
+
     /// The seam a tolerant listing stands on. rmcp's typed decode of a
     /// `tools/list` page fails the whole page for one tool whose `inputSchema`
     /// is not an object; sent through `send_request_with_option`, such a page
     /// arrives whole as `CustomResult`, the last of `ServerResult`'s untagged
-    /// variants. One that also carries `_meta` arrives as a `CallToolResult`
-    /// instead, its tools lost: that variant's decoder takes any object holding
-    /// one of its fields, and it comes first.
+    /// variants, its `_meta` with it. One that also carries a field of another
+    /// result's own, as `content` is a tool result's, arrives as that instead,
+    /// its tools lost: that variant's decoder takes any object holding one of
+    /// its fields, and it comes first.
     #[tokio::test]
     async fn a_page_the_typed_decode_refuses_arrives_whole() {
         use crate::harness::mcp_placement::fake::{Raw, Toolbox};
@@ -2223,13 +2327,20 @@ pub(crate) mod tests {
         };
         assert_eq!(page.0["tools"], tools);
 
-        toolbox.page_as(serde_json::json!({"tools": tools, "_meta": {"k": 1}}));
+        let page = serde_json::json!({"tools": tools, "_meta": {"k": 1}});
+        toolbox.page_as(page.clone());
+        let ServerResult::CustomResult(arrived) = ask().await else {
+            panic!("`_meta` is any result's, so it makes the page no other");
+        };
+        assert_eq!(arrived.0, page);
+
+        toolbox.page_as(serde_json::json!({"tools": tools, "content": []}));
         assert!(matches!(ask().await, ServerResult::CallToolResult(_)));
     }
 
-    /// A malformed tool costs a session's listing that tool alone, named with why; the facade's
-    /// listing still fails for it, now naming it; and a page whose `_meta` hides its tools from
-    /// the seam fails as a response of the wrong kind, as before.
+    /// A malformed tool costs a session's listing that tool alone, named with why, whether or
+    /// not its page carries `_meta`; the facade's listing still fails for it, now naming it; and
+    /// a page another result's field hides from the seam fails as a response of the wrong kind.
     #[tokio::test]
     async fn a_malformed_tool_costs_the_tolerant_listing_that_tool() {
         use crate::harness::mcp_placement::fake::{Raw, Toolbox};
@@ -2268,6 +2379,10 @@ pub(crate) mod tests {
         );
 
         toolbox.page_as(serde_json::json!({"tools": tools, "_meta": {"k": 1}}));
+        let listing = client.list_tools_tolerant_within(STARTUP_TIMEOUT).await;
+        assert_eq!(listing.expect("the listing is kept").tools.len(), 2);
+
+        toolbox.page_as(serde_json::json!({"tools": tools, "content": []}));
         let Err(OutrigError::McpToolsListFailed { source, .. }) =
             client.list_tools_tolerant_within(STARTUP_TIMEOUT).await
         else {

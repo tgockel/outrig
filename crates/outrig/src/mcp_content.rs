@@ -519,7 +519,9 @@ pub(crate) fn tool_to_rmcp(
 pub(crate) fn result_from_rmcp(result: CallToolResult) -> McpToolResult {
     McpToolResult {
         content: result.content.into_iter().map(content_from_rmcp).collect(),
-        structured_content: result.structured_content,
+        // A server that always writes the field means none by `null`. rmcp keeps
+        // the two apart, and its server would send the `null` on as text.
+        structured_content: result.structured_content.filter(|value| !value.is_null()),
         meta: result.meta.map(meta_from_rmcp),
         is_error: result.is_error.unwrap_or(false),
     }

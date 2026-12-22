@@ -35,6 +35,7 @@ use super::{
 };
 use crate::config::{EnvValue, McpServerSpec, McpTrust};
 use crate::error::McpFailureKind;
+use crate::mcp::McpClient;
 use crate::outrig_::{ConfiguredMcp, ConfiguredUrl, NOT_ASKED};
 use crate::python::testing::{until, within};
 
@@ -63,6 +64,8 @@ struct Front {
     canned: Arc<Mutex<VecDeque<Canned>>>,
     /// Tools whose call the server is handed, and whose connection is then cut, unanswered.
     cut: Arc<Mutex<Vec<String>>>,
+    /// Of those, the ones cut after a first event, which a client resumes from.
+    begun: Arc<Mutex<Vec<String>>>,
 }
 
 /// An answer a front gives in its server's place.
@@ -90,6 +93,8 @@ enum Said {
     Nothing,
     /// A JSON-RPC error answering the request.
     Error,
+    /// A tool's result answering the request, in a JSON body: this many bytes of text.
+    Text(usize),
     /// A first chunk and then nothing, the body never finished; with a `WWW-Authenticate`
     /// challenge when `challenge`.
     Stalled {
@@ -192,6 +197,18 @@ impl Server {
         self.front.cut.lock().unwrap().push(tool.to_string());
     }
 
+    /// As [`Self::cut`], each after an event that a client resumes from.
+    fn cut_once_begun(&self, tool: &str) {
+        self.front.begun.lock().unwrap().push(tool.to_string());
+        self.cut(tool);
+    }
+
+    /// Whether it was asked for a stream: the standing one, until a call's is resumed.
+    fn streams(&self) -> usize {
+        let seen = self.seen();
+        seen.iter().filter(|seen| seen.http == Method::GET).count()
+    }
+
     /// Stop it at once, every connection cut: its address, for a server to start at again.
     async fn stop(mut self) -> SocketAddr {
         let runtime = self.runtime.take().expect("running");
@@ -249,6 +266,15 @@ async fn record(State(front): State<Front>, request: Request, next: Next) -> Res
                 let json = [(http::header::CONTENT_TYPE, "application/json")];
                 (status, json, error.to_string()).into_response()
             }
+            Said::Text(bytes) => {
+                let result = json!({
+                    "jsonrpc": "2.0",
+                    "id": said["id"],
+                    "result": {"content": [{"type": "text", "text": "x".repeat(bytes)}]}
+                });
+                let json = [(http::header::CONTENT_TYPE, "application/json")];
+                (status, json, result.to_string()).into_response()
+            }
             Said::Stalled { challenge } => {
                 let begun = bytes::Bytes::from_static(b"denied, because");
                 let body = futures_util::stream::once(async { Ok::<_, std::io::Error>(begun) })
@@ -271,8 +297,20 @@ async fn record(State(front): State<Front>, request: Request, next: Next) -> Res
     }
     // The server has it, and does the work; its answer never leaves.
     tokio::spawn(async move { drop(next.run(request).await) });
-    let broken =
-        futures_util::stream::once(async { Err::<bytes::Bytes, _>(std::io::Error::other("cut")) });
+    let begun = front
+        .begun
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|tool| tool == called);
+    let first = begun.then(|| Ok(bytes::Bytes::from_static(b"id: 1\nretry: 50\ndata: \n\n")));
+    let broken = futures_util::stream::iter(first).chain(futures_util::stream::once(async move {
+        // A connection cut with what was written still on its way loses that too.
+        if begun {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err(std::io::Error::other("cut"))
+    }));
     Response::builder()
         .header("content-type", "text/event-stream")
         .body(Body::from_stream(broken))
@@ -840,8 +878,9 @@ async fn a_trust_anchor_decides_what_is_trusted() {
 
 /// A 401 at `initialize` is refused after one attempt, and so is one at `tools/list`, and so are
 /// a challenged 401 and an unchallenged 403 whose bodies never end; a 503 and then an answer is
-/// ready after two, with one retry, whether or not the 503's body is a JSON-RPC error; a 404 is
-/// misconfigured; a port nothing listens on is tried until the budget, then unavailable.
+/// ready after two, with one retry, whether or not the 503's body is a JSON-RPC error, and at
+/// `tools/list` as at `initialize`; a 404 is misconfigured; a port nothing listens on is tried
+/// until the budget, then unavailable.
 #[tokio::test]
 async fn http_failures_are_classified() {
     let [
@@ -850,6 +889,7 @@ async fn http_failures_are_classified() {
         missing,
         unlisting,
         throttled,
+        relisted,
         challenged,
         stalled,
     ] = std::array::from_fn(|_| Server::start(&toolbox()));
@@ -863,6 +903,11 @@ async fn http_failures_are_classified() {
         Said::Nothing,
     );
     throttled.answer_to(initialize, StatusCode::SERVICE_UNAVAILABLE, Said::Error);
+    relisted.answer_to(
+        Fits::Rpc("tools/list"),
+        StatusCode::SERVICE_UNAVAILABLE,
+        Said::Nothing,
+    );
     let challenge = Said::Stalled { challenge: true };
     challenged.answer_to(initialize, StatusCode::UNAUTHORIZED, challenge);
     let unchallenged = Said::Stalled { challenge: false };
@@ -877,6 +922,7 @@ async fn http_failures_are_classified() {
         .mcp("missing", McpServiceSpec::url(missing.url()))
         .mcp("unlisting", McpServiceSpec::url(unlisting.url()))
         .mcp("throttled", McpServiceSpec::url(throttled.url()))
+        .mcp("relisted", McpServiceSpec::url(relisted.url()))
         .mcp("challenged", McpServiceSpec::url(challenged.url()))
         .mcp("stalled", McpServiceSpec::url(stalled.url()))
         .mcp(
@@ -903,7 +949,7 @@ async fn http_failures_are_classified() {
         );
         assert!(cause.message.contains(says), "{name}: {}", cause.message);
     }
-    for name in ["busy", "throttled"] {
+    for name in ["busy", "throttled", "relisted"] {
         assert!(
             matches!(
                 outcome(&session, name),
@@ -925,7 +971,7 @@ async fn http_failures_are_classified() {
     assert!(cause.message.contains("connect"), "{}", cause.message);
     stop(session).await;
     let events = taken(&mut events);
-    for name in ["busy", "throttled"] {
+    for name in ["busy", "throttled", "relisted"] {
         assert_eq!(
             of_service(&events, "mcp.service.retry", name).len(),
             1,
@@ -1054,6 +1100,140 @@ async fn a_standing_stream_given_up_is_a_disconnect() {
     assert_eq!(of_kind(&heard.borrow(), "mcp.service.reconnected").len(), 1);
 }
 
+/// A standing stream that broke and that the server refuses to resume for good -- the session gone,
+/// no stream to give, a challenge -- is given up as one that cannot be reached is: rmcp would stop
+/// at the first such answer and say nothing, leaving the service up and deaf. The next call of one
+/// connects a new session.
+#[tokio::test]
+async fn a_standing_stream_refused_for_good_is_a_disconnect() {
+    let challenge = Said::Stalled { challenge: true };
+    let refusals = [
+        ("gone", StatusCode::NOT_FOUND, Said::Nothing),
+        ("streamless", StatusCode::METHOD_NOT_ALLOWED, Said::Nothing),
+        ("challenged", StatusCode::UNAUTHORIZED, challenge),
+        ("unscoped", StatusCode::FORBIDDEN, challenge),
+    ];
+    let mut builder = builder();
+    let mut servers = Vec::new();
+    for (name, status, said) in refusals {
+        let server = Server::start(&toolbox());
+        // Its opening fails, which is a stream that broke; and then each of its three resumes.
+        server.answer_to(Fits::Get, StatusCode::SERVICE_UNAVAILABLE, Said::Nothing);
+        for _ in 0..3 {
+            server.answer_to(Fits::Get, status, said);
+        }
+        builder = builder.mcp(name, McpServiceSpec::url(server.url()));
+        servers.push(server);
+    }
+    let (session, events) = dialed(builder, quick(Duration::from_secs(30)), starts()).await;
+    let (events, heard) = (RefCell::new(events), RefCell::new(Vec::new()));
+    let disconnects = |name: &str| {
+        heard.borrow_mut().extend(taken(&mut events.borrow_mut()));
+        of_service(&heard.borrow(), "mcp.service.disconnected", name)
+    };
+    for (name, status, _) in refusals {
+        until(&format!("the disconnect after {status}"), || {
+            !disconnects(name).is_empty()
+        })
+        .await;
+        assert_eq!(disconnects(name)[0]["cause"]["kind"], "transport", "{name}");
+    }
+    assert_eq!(
+        output(&session, "mcp(gone.echo, text='back')").await,
+        "ok back\n"
+    );
+    stop(session).await;
+}
+
+/// The stream a call's answer was to come on breaks, and the server refuses its resume for good:
+/// it had the call, and nothing says what came of it. rmcp would answer in the server's name, with
+/// an error that says only that the session expired.
+#[tokio::test]
+async fn a_call_whose_stream_is_refused_for_good_may_have_dispatched() {
+    let toolbox = toolbox();
+    let server = Server::start(&toolbox);
+    let builder = builder().mcp("fs", McpServiceSpec::url(server.url()));
+    let (session, _events) = dialed(builder, quick(Duration::from_secs(30)), starts()).await;
+    // The standing stream first, so that what follows answers the call's resumes.
+    until("the standing stream", || server.streams() == 1).await;
+    server.cut_once_begun("echo");
+    for _ in 0..3 {
+        server.answer_to(Fits::Get, StatusCode::NOT_FOUND, Said::Nothing);
+    }
+    assert_eq!(
+        output(&session, "mcp(fs.echo, text='x')").await,
+        "MayHaveDispatched unknown may_have_dispatched transport None\n"
+    );
+    assert_eq!(server.streams(), 4, "resumed three times");
+    assert_eq!(toolbox.calls(), ["echo"]);
+    stop(session).await;
+}
+
+/// A call the server refuses by HTTP status -- unauthorized, forbidden, asked too often -- was
+/// answered: nothing came of it, and nothing is wrong with the connection, so the service stays up
+/// for the next. rmcp files each as a request it could not send, with whatever JSON-RPC error came
+/// beside the status dropped, and as a broken transport each would spend one of a session's few
+/// reconnects.
+#[tokio::test]
+async fn a_call_refused_by_status_leaves_the_service_up() {
+    let toolbox = toolbox();
+    let server = Server::start(&toolbox);
+    let builder = builder().mcp("fs", McpServiceSpec::url(server.url()));
+    let (session, mut events) = dialed(builder, quick(Duration::from_secs(5)), starts()).await;
+    let challenge = Said::Stalled { challenge: true };
+    for (status, said) in [
+        (StatusCode::UNAUTHORIZED, Said::Error),
+        (StatusCode::UNAUTHORIZED, challenge),
+        (StatusCode::FORBIDDEN, Said::Error),
+        (StatusCode::FORBIDDEN, challenge),
+        (StatusCode::TOO_MANY_REQUESTS, Said::Error),
+        (StatusCode::TOO_MANY_REQUESTS, Said::Nothing),
+    ] {
+        server.answer_to(Fits::Rpc("tools/call"), status, said);
+        assert_eq!(
+            output(&session, "mcp(fs.echo, text='x')").await,
+            "ProtocolError raised response_received protocol None\n",
+            "{status}"
+        );
+    }
+    assert_eq!(output(&session, "mcp(fs.echo, text='y')").await, "ok y\n");
+    assert_eq!(
+        toolbox.calls(),
+        ["echo"],
+        "only the last reached the server"
+    );
+    stop(session).await;
+    let events = taken(&mut events);
+    assert!(of_service(&events, "mcp.service.disconnected", "fs").is_empty());
+}
+
+/// A result past the 16 MiB rmcp stops at unless told otherwise comes through, in a JSON body as
+/// in an event of a stream: the session's own bound, 64 MiB unless configured, is the one a result
+/// is held to.
+#[tokio::test]
+async fn a_result_past_rmcps_own_limit_comes_through() {
+    const LARGE: usize = 17 << 20;
+    let toolbox = toolbox();
+    let server = Server::start(&toolbox);
+    let client = crate::mcp::http_client(None, false).expect("a client");
+    let (headers, within) = (Default::default(), Duration::from_secs(5));
+    let client = McpClient::connect_http("fs", client, &server.url(), headers, true, within)
+        .await
+        .expect("connects");
+    server.answer_to(Fits::Rpc("tools/call"), StatusCode::OK, Said::Text(LARGE));
+    let in_a_body = client.call_tool("echo", Value::Null).await;
+    assert_eq!(in_a_body.expect("answered").render_text().len(), LARGE);
+    let text = "x".repeat(LARGE);
+    toolbox.answer("echo", json!({"content": [{"type": "text", "text": text}]}));
+    let in_an_event = client.call_tool("echo", Value::Null).await;
+    assert_eq!(in_an_event.expect("answered").render_text().len(), LARGE);
+    assert_eq!(
+        toolbox.calls(),
+        ["echo"],
+        "the first was answered for the server"
+    );
+}
+
 /// The server answers the first standing stream with a 503, and nothing else: the stream is
 /// opened again as a broken one is resumed, calls go on as before, no disconnect is made, and a
 /// change to the server's listing is heard.
@@ -1064,11 +1244,7 @@ async fn a_standing_stream_that_did_not_open_is_opened_again() {
     server.answer_to(Fits::Get, StatusCode::SERVICE_UNAVAILABLE, Said::Nothing);
     let builder = builder().mcp("fs", McpServiceSpec::url(server.url()));
     let (session, mut events) = dialed(builder, quick(Duration::from_secs(30)), starts()).await;
-    let streams = || {
-        let seen = server.seen();
-        seen.iter().filter(|seen| seen.http == Method::GET).count()
-    };
-    until("the standing stream again", || streams() == 2).await;
+    until("the standing stream again", || server.streams() == 2).await;
     // A call, so that the stream the server was just asked for is attached before the change
     // is announced on it: one announced before is not sent.
     assert_eq!(output(&session, "mcp(fs.echo, text='on')").await, "ok on\n");

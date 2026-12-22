@@ -330,7 +330,8 @@ fn mcp_self_refuses_the_session_options() {
 /// `2026-07-28` has no `initialize` handshake: a client speaking it names the
 /// revision in every request's `_meta`, and since rmcp 3.2 that is the only way
 /// the revision is served. An `initialize` asking for it is answered in the
-/// server's default instead, so the fields are checked on that path as well.
+/// server's default instead: an older revision, which has neither field, and
+/// since rmcp 3.12 is sent neither.
 ///
 /// Deliberately raw line-delimited JSON-RPC rather than rmcp's own client: both
 /// fields deserialize into `Option`, so a typed client happily accepts their
@@ -369,21 +370,20 @@ async fn tools_list_carries_cache_metadata_on_the_2026_07_28_revision() {
             listing["resultType"], result_type,
             "{client:?} should be answered in {served}: {listing}",
         );
-        assert!(
-            listing["ttlMs"].is_number(),
-            "tools/list must carry a numeric ttlMs on {served}: {listing}",
-        );
-        assert!(
-            matches!(listing["cacheScope"].as_str(), Some("public" | "private")),
-            "tools/list must carry a public/private cacheScope on {served}: {listing}",
+        // The self server's tool set is compiled in, so it is publicly cacheable,
+        // for the window the server declares.
+        let (cache_scope, ttl_ms) = if served < "2026-07-28" {
+            (Value::Null, Value::Null)
+        } else {
+            (Value::from("public"), Value::from(300_000))
+        };
+        assert_eq!(
+            listing["cacheScope"], cache_scope,
+            "tools/list's cacheScope on {served}: {listing}",
         );
         assert_eq!(
-            listing["cacheScope"], "public",
-            "the self server's tool set is compiled in, so it is publicly cacheable",
-        );
-        assert_eq!(
-            listing["ttlMs"], 300_000,
-            "tools/list TTL should match the server's declared freshness window",
+            listing["ttlMs"], ttl_ms,
+            "tools/list's ttlMs on {served}: {listing}",
         );
         assert!(
             !listing["tools"].as_array().expect("tools array").is_empty(),
@@ -391,9 +391,10 @@ async fn tools_list_carries_cache_metadata_on_the_2026_07_28_revision() {
         );
 
         // The capability set is tools-only, so the other list methods must say
-        // method-not-found rather than answer. rmcp's default handler bodies
-        // return an empty success carrying `resultType` but neither cache field
-        // -- the same malformed shape, on a surface this server does not have.
+        // method-not-found rather than answer. rmcp's default handlers do since
+        // 3.11; before it they returned an empty success carrying `resultType`
+        // but neither cache field -- the same malformed shape, on a surface this
+        // server does not have.
         for method in LIST_METHODS.into_iter().filter(|&m| m != "tools/list") {
             let error = &responses[method]["error"];
             assert_eq!(

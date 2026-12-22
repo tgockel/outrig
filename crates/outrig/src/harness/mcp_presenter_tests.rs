@@ -243,7 +243,7 @@ fn unmodeled() -> McpToolResult {
     ])
 }
 
-/// rmcp 3.4.1 declares no block kind outrig does not model, so no server's result can carry
+/// rmcp 3.17.0 declares no block kind outrig does not model, so no server's result can carry
 /// one; a block the host holds as `McpContent::Other` crosses as `McpOther`, its kind and its
 /// JSON intact, and renders as the host renders it.
 #[tokio::test]

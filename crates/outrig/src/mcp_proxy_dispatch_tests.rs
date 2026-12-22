@@ -744,6 +744,31 @@ async fn a_client_sees_the_mixed_result_through_the_proxy() {
     let _ = server.await;
 }
 
+/// The proxy advertises tools and nothing else, so a client that asks it for
+/// another list is told there is no such method, not handed an empty one. That
+/// is rmcp's default for a capability a server does not advertise.
+#[tokio::test]
+async fn a_list_the_proxy_does_not_advertise_is_no_method() {
+    use rmcp::model::{ClientRequest, ListPromptsRequest, ListResourcesRequest};
+    use rmcp::model::{ErrorCode, ListResourceTemplatesRequest};
+
+    let (client, server) = serve_in_memory(mixed_proxy().await).await;
+    for request in [
+        ClientRequest::ListResourcesRequest(ListResourcesRequest::default()),
+        ClientRequest::ListResourceTemplatesRequest(ListResourceTemplatesRequest::default()),
+        ClientRequest::ListPromptsRequest(ListPromptsRequest::default()),
+    ] {
+        let asked = request.method().to_string();
+        let answered = client.send_request(request).await;
+        let Err(rmcp::ServiceError::McpError(error)) = answered else {
+            panic!("{asked}: {answered:?}");
+        };
+        assert_eq!(error.code, ErrorCode::METHOD_NOT_FOUND, "{asked}");
+    }
+    client.cancel().await.expect("client shutdown");
+    let _ = server.await;
+}
+
 /// rmcp answers a client's `notifications/cancelled` by firing the handler's
 /// token and nothing more, so the proxy has to race it: the backing call is
 /// dropped, and dropping a real [`McpClient`](crate::McpClient) call is what
