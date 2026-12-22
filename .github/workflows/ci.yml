@@ -10,7 +10,7 @@ jobs:
     name: fmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -70,7 +70,7 @@ jobs:
           - { name: default,   runner: ubuntu-latest,    cargo_args: "" }
           - { name: arm64,     runner: ubuntu-24.04-arm, cargo_args: "" }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -84,10 +84,9 @@ jobs:
       # x86-64 only: nothing here sets `RUSTC_WRAPPER=sccache`, so this step
       # caches nothing on any row (see plan/next/ci-configuration-coverage.md,
       # which proposes wiring it up or dropping it). Until that is settled, keep
-      # a no-op step off the arm64 runner rather than betting that a pinned
-      # v0.0.3 resolves an aarch64 asset.
+      # a no-op step off the arm64 runner.
       - if: matrix.runner == 'ubuntu-latest'
-        uses: mozilla-actions/sccache-action@v0.0.3
+        uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.name }}
@@ -207,7 +206,7 @@ jobs:
           - { arch: x86-64,  runner: ubuntu-24.04 }
           - { arch: aarch64, runner: ubuntu-24.04-arm }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -256,7 +255,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # No `targets` and no `OUTRIG_REQUIRE_ENTER`: either one keeps the fallback from running.
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -282,7 +281,7 @@ jobs:
     name: public-api
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # `cargo install` below needs a compiler, and `Swatinem/rust-cache` needs a `rustc -vV`
       # to key on. Stable deliberately: this row installs the *tool*, while the pinned nightly
       # the tool reads rustdoc with is installed by the script, from the manifest.
@@ -312,7 +311,7 @@ jobs:
       # because `Swatinem/rust-cache` deletes loose files anywhere under the target directory
       # before saving, so the binary would be recompiled on every single run. Bumping the pin
       # renames the directory, so an older restored cache simply misses.
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ~/.cache/outrig/public-api-tools
           key: v0-public-api-tool-${{ hashFiles('Cargo.toml') }}
@@ -353,7 +352,7 @@ jobs:
       # payload from `src/python/archive.rs` as it ships, not as the tree has it.
       OUTRIG_REQUIRE_PYTHON: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
@@ -363,7 +362,7 @@ jobs:
     name: msrv
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The toolchain is read from the manifest, so the declared `rust-version` is the single
       # source of truth and cannot drift from what this job builds. Every other job runs on
       # `stable`, which cannot notice a dependency (or a git pin in `Cargo.lock`) that quietly
@@ -384,7 +383,7 @@ jobs:
     name: doc-style
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: python3 scripts/audit-doc-style.py
       - run: python3 scripts/documentation-test.py
       # `doc/reference/python.md` copies the `outrig` package's docstrings; this fails when a
@@ -408,8 +407,8 @@ jobs:
     env:
       UV_PYTHON_PREFERENCE: only-managed
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v10.2.0
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: false
       - run: uv run --script scripts/render-session-test.py
@@ -424,7 +423,7 @@ jobs:
     name: mdbook
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -436,7 +435,7 @@ jobs:
     name: links
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: lycheeverse/lychee-action@v2
         with:
           args: --offline --no-progress --include-fragments 'doc/**/*.md' 'README.md' 'CONTRIBUTING.md' 'SECURITY.md' 'CODE_OF_CONDUCT.md' 'RELEASING.md'

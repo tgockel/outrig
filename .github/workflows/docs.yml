@@ -21,15 +21,15 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  MDBOOK_VERSION: 0.5.2
-  MDBOOK_MERMAID_VERSION: 0.17.0
+  MDBOOK_VERSION: 0.5.4
+  MDBOOK_MERMAID_VERSION: 0.17.1
 
 jobs:
   build:
     name: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install mdbook + mdbook-mermaid (prebuilt)
         run: |
@@ -44,7 +44,7 @@ jobs:
       - name: Build the book
         run: mdbook build
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: target/book
 
@@ -57,4 +57,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

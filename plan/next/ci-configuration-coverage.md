@@ -75,9 +75,8 @@ rows don't race to save the same key.
 `.cargo/config.toml`; the action does not set them itself. Each row downloads sccache and runs a
 "Post Run sccache-cache" step that caches nothing -- roughly 5-15 s of pure waste per job.
 (0002-53 removed the e2e row that had made it a third payer, and did not add the step to
-`live-e2e`.) `@v0.0.3` also predates upstream's note that sccache before
-v0.10.0 "probably will not work." Either wire it up (and then reconsider its overlap with
-`rust-cache`) or drop the step.
+`live-e2e`.) Either wire it up (and then reconsider its overlap with `rust-cache`) or drop the
+step.
 
 ## Non-issue, recorded so it is not re-litigated
 
