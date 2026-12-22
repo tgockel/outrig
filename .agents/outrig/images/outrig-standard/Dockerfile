@@ -1,5 +1,5 @@
-# Fedora 43 supplies the Podman/Buildah/FUSE stack used by the repository e2e tests.
-FROM quay.io/fedora/fedora:43
+# Fedora 44 supplies the Podman/Buildah/FUSE stack used by the repository e2e tests.
+FROM quay.io/fedora/fedora:44
 
 # --setopt=install_weak_deps=False keeps the engine prerequisites explicit.
 # catatonit is needed for OutRig's --init containers; nft is used by its

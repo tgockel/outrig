@@ -1,10 +1,10 @@
 FROM docker.io/library/node:22-slim AS mcp
 
-RUN npm install -g mcp-searxng@1.14.0 \
+RUN npm install -g mcp-searxng@2.15.0 \
  && npm cache clean --force \
  && test -f /usr/local/lib/node_modules/mcp-searxng/dist/cli.js
 
-FROM docker.io/searxng/searxng:2026.7.19-6da6eee26
+FROM docker.io/searxng/searxng:2026.12.22-3d7dbb6a3
 
 COPY --from=mcp /usr/local/bin/node /usr/local/bin/node
 COPY --from=mcp /usr/local/lib/node_modules/mcp-searxng /usr/local/lib/node_modules/mcp-searxng

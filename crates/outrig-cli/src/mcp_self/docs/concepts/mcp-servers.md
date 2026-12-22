@@ -182,7 +182,7 @@ script to it:
 
 ```dockerfile
 FROM docker.io/library/python:3.13-slim
-RUN pip install --no-cache-dir mcp-server-git==2026.7.10 mcp==1.29.0
+RUN pip install --no-cache-dir mcp-server-git==2026.12.18 mcp==2.4.0
 ENTRYPOINT ["/usr/local/bin/python3", "/usr/local/bin/mcp-server-git"]
 ```
 

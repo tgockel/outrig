@@ -1,10 +1,10 @@
 FROM docker.io/library/python:3.13-slim
 
-# The SDK pin is load-bearing, not tidiness: mcp-server-git 2026.7.10 declares `mcp>=1.0.0`,
-# and mcp 2.0.0 dropped the low-level `Server.list_tools` decorator it builds its tool list
-# with, so an unpinned install crashes on the first request.
+# The SDK is pinned beside the server so that a rebuild makes the image this describes, and the
+# two move together: mcp-server-git 2026.12.18 takes any `mcp>=2.3,<3`. An older one declared
+# `mcp>=1.0.0`, and an unpinned install crashed on its first request once mcp 2.0.0 was out.
 # The `test` turns a moved install path into a build failure rather than a session-start one.
-RUN pip install --no-cache-dir mcp-server-git==2026.7.10 mcp==1.29.0 \
+RUN pip install --no-cache-dir mcp-server-git==2026.12.18 mcp==2.4.0 \
  && test -x /usr/local/bin/mcp-server-git
 
 # `outrig-enter` opens the ENTRYPOINT program before joining the primary's mount namespace
