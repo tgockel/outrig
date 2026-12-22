@@ -30,6 +30,9 @@
 //! the feature degrades to a runtime error whose hint resolves it, because the
 //! launcher source ships inside this (published) crate.
 //!
+//! It also builds `outrig-pause`, the idle keepalive, for musl only. Without
+//! that target idle starts keep their legacy `sleep infinity` command.
+//!
 //! It also fetches the static CPython every session mounts, verifies it against
 //! the pin below, and hands it to `include_bytes!` the same way (see
 //! `src/python/`), and does the same for each pure-Python wheel in [`WHEELS`],
@@ -90,6 +93,7 @@ fn main() {
     python_payload(Path::new(&out_dir));
     wheels(Path::new(&out_dir));
     programs(Path::new(&out_dir));
+    pause_helper(Path::new(&out_dir));
     let dest = Path::new(&out_dir).join("outrig-enter");
 
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -135,7 +139,7 @@ fn main() {
         // 183)". Native builds link either way -- only the cross does not, so
         // `.github/workflows/ci.yml` cross-compiles the launcher to keep this
         // honest on an x86-64-only runner.
-        match compile(&rustc, triple, "linker=rust-lld", &dest) {
+        match compile(&rustc, triple, "linker=rust-lld", &dest, LAUNCHER) {
             Ok(()) => return,
             Err(e) => format!("compiling the filesystem-view helper for `{triple}` failed ({e})"),
         }
@@ -163,7 +167,7 @@ fn main() {
     // `cc` to find the crt objects and `libc.a`. And rustc silently ignores
     // `+crt-static` on a target that cannot honor it, so only the output shows
     // whether the link really came out static.
-    let built = compile(&rustc, &host, "target-feature=+crt-static", &dest)
+    let built = compile(&rustc, &host, "target-feature=+crt-static", &dest, LAUNCHER)
         .map(|()| elf_interp(&std::fs::read(&dest).unwrap_or_default(), |_, _| Vec::new()));
     let why = match built {
         Ok(Ok(ElfKind::Static)) => {
@@ -189,10 +193,48 @@ fn main() {
     );
 }
 
+/// The idle helper intentionally has no host-static fallback: without musl,
+/// idle containers retain the historical `sleep infinity` launch.
+fn pause_helper(out_dir: &Path) {
+    const SOURCE: &str = "src/container/pause/launcher.rs";
+    const REQUIRE: &str = "OUTRIG_REQUIRE_PAUSE";
+    println!("cargo:rerun-if-changed={SOURCE}");
+    println!("cargo:rerun-if-env-changed={REQUIRE}");
+    let dest = out_dir.join("outrig-pause");
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target = format!("{arch}-unknown-linux-musl");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    // The enter build below watches this target's installation directory.
+    let built = match arch.as_str() {
+        "x86_64" | "aarch64" => {
+            if target_libdir(&rustc, &target).is_some_and(|dir| dir.is_dir()) {
+                compile(&rustc, &target, "linker=rust-lld", &dest, SOURCE)
+            } else {
+                Err(format!("target `{target}` is not installed"))
+            }
+        }
+        _ => Err(format!("unsupported architecture {arch:?}")),
+    };
+    if let Err(reason) = built {
+        assert!(
+            std::env::var_os(REQUIRE).is_none(),
+            "outrig-pause: {reason} ({REQUIRE} is set)"
+        );
+        println!("cargo:warning=outrig-pause: {reason}; idle containers will use sleep infinity");
+        std::fs::write(dest, []).expect("write empty pause artifact");
+    }
+}
+
 /// Compile the launcher for `target` into `dest` with one extra `-C` option.
 /// `Err` is rustc's exit status or why it could not be run. CI's cross-compile
 /// step repeats the musl command line by hand; keep the two in step.
-fn compile(rustc: &OsStr, target: &str, codegen: &str, dest: &Path) -> Result<(), String> {
+fn compile(
+    rustc: &OsStr,
+    target: &str,
+    codegen: &str,
+    dest: &Path,
+    source: &str,
+) -> Result<(), String> {
     let status = Command::new(rustc)
         .args(["--edition", "2024", "--target", target, "-C", codegen])
         .args([
@@ -205,7 +247,7 @@ fn compile(rustc: &OsStr, target: &str, codegen: &str, dest: &Path) -> Result<()
         ])
         .arg("-o")
         .arg(dest)
-        .arg(LAUNCHER)
+        .arg(source)
         .status();
     match status {
         Ok(s) if s.success() => Ok(()),

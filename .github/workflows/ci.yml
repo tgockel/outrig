@@ -29,6 +29,7 @@ jobs:
       # Both musl targets are installed below, so every row can satisfy it. The
       # fallback is `fallback-e2e`'s to test.
       OUTRIG_REQUIRE_ENTER: "1"
+      OUTRIG_REQUIRE_PAUSE: "1"
       # The same for the static CPython `build.rs` downloads and embeds: a
       # fetch that failed would otherwise be a warning, and every session in
       # the resulting binary a startup error.
@@ -154,6 +155,11 @@ jobs:
             -o "$RUNNER_TEMP/outrig-enter-aarch64" \
             crates/outrig/src/container/enter/launcher.rs
           file -b "$RUNNER_TEMP/outrig-enter-aarch64" | grep -q 'ARM aarch64'
+          rustc --edition 2024 --target aarch64-unknown-linux-musl \
+            -C linker=rust-lld -C opt-level=2 -C panic=abort -C strip=symbols \
+            -o "$RUNNER_TEMP/outrig-pause-aarch64" \
+            crates/outrig/src/container/pause/launcher.rs
+          file -b "$RUNNER_TEMP/outrig-pause-aarch64" | grep -q 'ARM aarch64'
       - run: cargo test ${{ matrix.cargo_args }}
       # `outrig`'s seal test, gated out of the line above on purpose: trybuild
       # compiles the crate's dev dependency graph again in a scratch target
@@ -193,6 +199,7 @@ jobs:
       # about the musl launcher, so a missing musl build fails the row here
       # instead; `fallback-e2e` runs the primary-view tests on the fallback.
       OUTRIG_REQUIRE_ENTER: "1"
+      OUTRIG_REQUIRE_PAUSE: "1"
       # Every `Outrig::launch` mounts the embedded CPython; without this a
       # failed fetch would surface as every library test failing to start.
       OUTRIG_REQUIRE_PYTHON: "1"
@@ -274,6 +281,9 @@ jobs:
           podman --version
           ldd --version | head -n 1
       - run: cargo test --locked -p outrig --test enter_embedded
+      # No musl also means no pause helper: check the actual sleep fallback launch.
+      - run: cargo test --locked -p outrig --features e2e --test container_lifecycle start_then_stop
+      - run: cargo test --locked -p outrig --features e2e --test library_surface pause_helper_preserves
       - run: cargo test --locked -p outrig --features e2e --test library_surface primary_view
       - run: cargo test --locked -p outrig-cli --features e2e --test primary_view_e2e
 
@@ -348,6 +358,7 @@ jobs:
       # `cargo package` applies it to the *packaged* archive rather than the working tree,
       # which is the copy nothing else here builds.
       OUTRIG_REQUIRE_ENTER: "1"
+      OUTRIG_REQUIRE_PAUSE: "1"
       # And the packaged `build.rs` has to fetch, verify, and embed the Python
       # payload from `src/python/archive.rs` as it ships, not as the tree has it.
       OUTRIG_REQUIRE_PYTHON: "1"

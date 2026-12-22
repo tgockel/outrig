@@ -25,6 +25,7 @@ pub(crate) mod ctr_log;
 pub mod embedded;
 pub mod enter;
 mod namespace;
+mod pause;
 pub mod sidecar;
 mod userdb;
 
@@ -162,6 +163,8 @@ pub struct Container {
     /// [`Container::create_initialized`]; `None` for every other container,
     /// and for one that was created where no log could be made.
     ctr_log: Option<CtrLog>,
+    /// Owns the idle helper bind source through held startup and teardown.
+    pause_helper: Option<pause::Helper>,
     /// Stands in for the engine call whose rendering contains the fragment,
     /// first match winning, so a test can wedge the stop or the removal in
     /// particular and hold the other one still, or answer an inspect as a
@@ -692,7 +695,7 @@ impl Container {
     /// listener that is not there, and wants [`Container::start_named`].
     ///
     /// Everything else is what `start_named` runs: the same flags, and the
-    /// same `sleep infinity` as the container's command. The returned
+    /// same idle helper (or `sleep infinity` fallback). The returned
     /// container is not running, so [`Container::bootstrap_user`] and every
     /// exec have to come after [`Container::release`].
     pub async fn start_named_held(
@@ -743,6 +746,25 @@ impl Container {
         reject_malformed_capabilities(&launch.capabilities)?;
         reject_bind_mount_separators(&launch)?;
         reject_init_mount_conflicts(&launch)?;
+        let mut launch_image = image.clone();
+        let helper = if pause::is_available() && launch.primary_view.is_none() {
+            let (id, entrypoint) =
+                crate::image::read_idle_image(image, transcript.as_ref()).await?;
+            // The policy belongs to this image, not whatever a concurrent
+            // build retags next. Keep the requested tag on the handle below.
+            launch_image = ImageTag::new(id.as_str());
+            if entrypoint.is_empty() {
+                pause::Helper::materialize()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if helper.is_some() {
+            reject_pause_mount_conflicts(&launch)?;
+        }
+        let helper_path = helper.as_ref().map(pause::Helper::path);
         let reserved = NameGuard::reserve(&name);
 
         let build = if held {
@@ -751,11 +773,12 @@ impl Container {
             build_podman_run_cmd
         };
         let cmd = build(
-            image,
+            &launch_image,
             &name,
             &launch,
             selinux_enforcing().await,
             &reserved.attempt_label(),
+            helper_path.as_deref(),
         );
         let created = process::run_capture_logged(cmd, "podman", transcript.as_ref()).await?;
         // Before the guard is released, so a creation that will not say what
@@ -775,7 +798,7 @@ impl Container {
             None => (PathBuf::new(), PathBuf::new()),
         };
         let attempt = reserved.release();
-        Ok(Self::handle(
+        let mut container = Self::handle(
             EngineIdentity::Owned { name, attempt, id },
             image.clone(),
             workspace,
@@ -784,7 +807,9 @@ impl Container {
                 dns_preconfigured: held,
                 net_admin: launch.capabilities.grants_net_admin(),
             },
-        ))
+        );
+        container.pause_helper = helper;
+        Ok(container)
     }
 
     /// Create and initialize a container without executing its ENTRYPOINT:
@@ -927,6 +952,7 @@ impl Container {
             image_id: OnceCell::new(),
             id,
             ctr_log: None,
+            pause_helper: None,
             #[cfg(test)]
             engine_override: Vec::new(),
             #[cfg(test)]
@@ -1677,9 +1703,9 @@ impl Container {
     /// Stops the container, waiting up to `grace` for its PID 1 to exit on
     /// SIGTERM before podman kills it.
     ///
-    /// A container from [`Self::start`] runs `sleep infinity` under podman's
-    /// reaping init (PID 1). It is created with `--stop-signal=SIGKILL`, so it
-    /// is killed at once and `grace` is never spent on it.
+    /// An idle helper exits on SIGTERM under podman's reaping init (PID 1).
+    /// The legacy `sleep infinity` path instead uses `--stop-signal=SIGKILL`
+    /// to avoid waiting for an image entrypoint that ignores signals.
     pub async fn stop(mut self, grace: Duration) -> Result<()> {
         self.stop_inner(grace).await
     }
@@ -2320,6 +2346,26 @@ fn reject_bind_mount_separators(launch: &ContainerLaunchSpec) -> Result<()> {
     Ok(())
 }
 
+/// Do not let a user bind hide the helper (or mount something beneath a file).
+fn reject_pause_mount_conflicts(launch: &ContainerLaunchSpec) -> Result<()> {
+    let destinations = launch
+        .workspace
+        .iter()
+        .map(|ws| &ws.container)
+        .chain(launch.mounts.iter().map(|mount| &mount.container));
+    let helper = Path::new(pause::MOUNT);
+    for destination in destinations {
+        let destination = fold_container_path(destination);
+        if helper.starts_with(&destination) || destination.starts_with(helper) {
+            return Err(OutrigError::Configuration(format!(
+                "bind destination {destination:?} conflicts with the idle helper at {}",
+                pause::MOUNT
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Podman's `--init` executes a host binary mounted at `/run/podman-init`.
 /// A bind over `/run` hides it and prevents startup. Check only idle starts:
 /// entrypoint-stdio containers do not use `--init` and may still bind `/run`.
@@ -2423,8 +2469,17 @@ fn build_podman_run_cmd(
     launch: &ContainerLaunchSpec,
     selinux: bool,
     attempt_label: &str,
+    pause_helper: Option<&Path>,
 ) -> Cmd {
-    build_idle_cmd(false, image, name, launch, selinux, attempt_label)
+    build_idle_cmd(
+        false,
+        image,
+        name,
+        launch,
+        selinux,
+        attempt_label,
+        pause_helper,
+    )
 }
 
 /// The argv of [`build_podman_run_cmd`] as a `podman create`, for
@@ -2435,12 +2490,21 @@ fn build_podman_held_cmd(
     launch: &ContainerLaunchSpec,
     selinux: bool,
     attempt_label: &str,
+    pause_helper: Option<&Path>,
 ) -> Cmd {
-    build_idle_cmd(true, image, name, launch, selinux, attempt_label)
+    build_idle_cmd(
+        true,
+        image,
+        name,
+        launch,
+        selinux,
+        attempt_label,
+        pause_helper,
+    )
 }
 
-/// What the two builders above share: a container whose command is `sleep
-/// infinity`, under podman's reaping init as PID 1. `held` makes it a
+/// What the two builders above share: an idle container under podman's
+/// reaping init as PID 1. `held` makes it a
 /// `podman create` that [`Container::release`] starts later, and with that
 /// the resolver is baked in: nothing can install it in a container that has
 /// not started.
@@ -2451,6 +2515,7 @@ fn build_idle_cmd(
     launch: &ContainerLaunchSpec,
     selinux: bool,
     attempt_label: &str,
+    pause_helper: Option<&Path>,
 ) -> Cmd {
     let verb: &[&str] = if held {
         &["create", "--rm"]
@@ -2465,19 +2530,36 @@ fn build_idle_cmd(
         // Preserve immediate teardown of idle containers, even if an image's
         // ENTRYPOINT ignores signals. Entrypoint-stdio servers keep their own
         // stop policy in build_podman_create_cmd.
-        .arg("--stop-signal=SIGKILL")
+        .arg(if pause_helper.is_some() {
+            "--stop-signal=SIGTERM"
+        } else {
+            "--stop-signal=SIGKILL"
+        })
         .args(["--name"])
         .arg(name);
     let mut cmd = append_launch_flags(cmd, launch, selinux);
     if held {
         cmd = append_intercept_dns(cmd);
     }
+    if let Some(helper) = pause_helper {
+        cmd = append_bind_mount(
+            cmd,
+            helper,
+            Path::new(pause::MOUNT),
+            MountAccess::ReadOnly,
+            selinux.then_some("Z"),
+        )
+        .args(["--entrypoint", pause::MOUNT]);
+    }
     // After the caller's labels, so podman's last-wins parsing cannot let one
     // of theirs displace the value cleanup removes by.
-    cmd.arg("--label")
-        .arg(attempt_label)
-        .arg(image.as_str())
-        .args(["sleep", "infinity"])
+    cmd = cmd.arg("--label").arg(attempt_label).arg(image.as_str());
+    if pause_helper.is_some() {
+        // An explicit --entrypoint also clears the image's CMD in podman.
+        cmd
+    } else {
+        cmd.args(["sleep", "infinity"])
+    }
 }
 
 /// Point the container's resolver at the interceptor, at create time.
@@ -3035,6 +3117,180 @@ fn parse_state_flag(name: &str, what: &str, cmd: &Cmd, output: &Output) -> Resul
 mod tests {
     use super::*;
     use crate::config::EnvValue;
+
+    #[tokio::test]
+    async fn idle_launch_uses_the_inspected_image_even_if_its_tag_moves() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "OUTRIG_PAUSE_IMAGE_TEST";
+        if !pause::is_available() {
+            return;
+        }
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = PathBuf::from(dir);
+            let requested = ImageTag::new("local:changing");
+            for held in [false, true] {
+                let container = Container::launch_named(
+                    &requested,
+                    ContainerLaunchSpec::default(),
+                    format!("outrig-pinned-{held}"),
+                    None,
+                    held,
+                )
+                .await
+                .unwrap();
+                assert_eq!(container.image_tag(), &requested);
+                let noexec = nix::sys::statvfs::statvfs("/tmp")
+                    .unwrap()
+                    .flags()
+                    .contains(nix::sys::statvfs::FsFlags::ST_NOEXEC);
+                let fallback = noexec || std::env::var_os("OUTRIG_PAUSE_EXPECT_FALLBACK").is_some();
+                assert_eq!(container.pause_helper.is_none(), fallback);
+                if held {
+                    container.release().await.unwrap();
+                }
+                let args = std::fs::read_to_string(dir.join("launch")).unwrap();
+                assert!(args.lines().any(|arg| arg == "a".repeat(64)), "{args}");
+                if fallback {
+                    assert!(args.ends_with("sleep\ninfinity\n"), "{args}");
+                    assert!(!args.lines().any(|arg| arg == "--entrypoint"), "{args}");
+                }
+                assert!(!args.lines().any(|arg| arg == requested.as_str()), "{args}");
+                assert_eq!(
+                    std::fs::read_to_string(dir.join("current-tag"))
+                        .unwrap()
+                        .trim(),
+                    "b".repeat(64)
+                );
+                container.stop(Duration::from_secs(1)).await.unwrap();
+            }
+            return;
+        }
+        // Isolate PATH in a subprocess, and place its engine stub beside the
+        // test executable so a noexec /tmp does not break the fixture itself.
+        let exe = std::env::current_exe().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("pause-image-test-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(exe.parent().unwrap())
+            .unwrap();
+        let podman = dir.path().join("podman");
+        std::fs::write(
+            &podman,
+            format!(
+                r#"#!/bin/sh
+case "$1" in
+  image)
+    # Report image A's policy, then retag the requested name to image B.
+    printf '%s\n' '{{"Id":"{a}","Entrypoint":null}}'
+    printf '%s\n' '{b}' > "$OUTRIG_PAUSE_IMAGE_TEST/current-tag"
+    ;;
+  run|create)
+    printf '%s\n' "$@" > "$OUTRIG_PAUSE_IMAGE_TEST/launch"
+    printf '%s\n' '{c}'
+    ;;
+  init|start|stop|rm) ;;
+  *) exit 1 ;;
+esac
+"#,
+                a = "a".repeat(64),
+                b = "b".repeat(64),
+                c = "c".repeat(64)
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&podman, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths(std::iter::once(dir.path().to_path_buf()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .unwrap();
+        let output = tokio::process::Command::new(exe)
+            .args([
+                "--exact",
+                "container::tests::idle_launch_uses_the_inspected_image_even_if_its_tag_moves",
+                "--nocapture",
+            ])
+            .env(CHILD, dir.path())
+            .env("PATH", path)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn idle_launch_helper_and_fallback_argv_for_run_and_held_create() {
+        for held in [false, true] {
+            for selinux in [false, true] {
+                for helper in [None, Some(Path::new("/tmp/helper/outrig-pause"))] {
+                    let args = argv(build_idle_cmd(
+                        held,
+                        &ImageTag::new("local:test"),
+                        "test",
+                        &ContainerLaunchSpec::default(),
+                        selinux,
+                        "org.outrig.attempt=test",
+                        helper,
+                    ));
+                    assert!(args.contains(&"--init".to_string()));
+                    assert_eq!(args[1], if held { "create" } else { "run" });
+                    if helper.is_some() {
+                        assert_eq!(args.last().unwrap(), "local:test");
+                        assert!(args.windows(2).any(|w| w == ["--entrypoint", pause::MOUNT]));
+                        let mount = format!(
+                            "/tmp/helper/outrig-pause:/outrig-pause:ro{}",
+                            if selinux { ",Z" } else { "" }
+                        );
+                        assert!(args.windows(2).any(|w| w == ["-v", &mount]));
+                        assert!(args.contains(&"--stop-signal=SIGTERM".to_string()));
+                        assert!(!args.contains(&"sleep".to_string()));
+                    } else {
+                        assert_eq!(&args[args.len() - 3..], ["local:test", "sleep", "infinity"]);
+                        assert!(!args.contains(&"--entrypoint".to_string()));
+                        assert!(args.contains(&"--stop-signal=SIGKILL".to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn idle_helper_mount_conflicts_are_rejected() {
+        for destination in [
+            "/",
+            "/outrig-pause",
+            "/outrig-pause/child",
+            "/other/../outrig-pause",
+        ] {
+            let launch = ContainerLaunchSpec::workspace("/host", destination);
+            assert!(
+                reject_pause_mount_conflicts(&launch).is_err(),
+                "{destination}"
+            );
+            let launch = ContainerLaunchSpec {
+                mounts: vec![ContainerMount {
+                    host: "/host".into(),
+                    container: destination.into(),
+                    access: MountAccess::ReadOnly,
+                    shared: false,
+                }],
+                ..Default::default()
+            };
+            assert!(
+                reject_pause_mount_conflicts(&launch).is_err(),
+                "{destination}"
+            );
+        }
+        assert!(
+            reject_pause_mount_conflicts(&ContainerLaunchSpec::workspace("/host", "/workspace"))
+                .is_ok()
+        );
+    }
 
     #[test]
     fn running_probe_distinguishes_absence_from_failed_queries() {
@@ -3908,6 +4164,7 @@ mod tests {
             &launch,
             false,
             "org.outrig.attempt=testtoken",
+            None,
         ));
 
         assert_eq!(
@@ -3966,6 +4223,7 @@ mod tests {
             &launch,
             false,
             "org.outrig.attempt=testtoken",
+            None,
         ));
 
         assert_eq!(
@@ -4026,6 +4284,7 @@ mod tests {
             &launch,
             false,
             "org.outrig.attempt=testtoken",
+            None,
         ));
 
         assert_eq!(
@@ -4082,6 +4341,7 @@ mod tests {
             &launch,
             true,
             "org.outrig.attempt=testtoken",
+            None,
         ));
 
         assert_eq!(
@@ -4130,6 +4390,7 @@ mod tests {
                 &launch,
                 selinux,
                 "org.outrig.attempt=testtoken",
+                None,
             ));
             args.iter()
                 .zip(args.iter().skip(1))
@@ -4272,6 +4533,7 @@ mod tests {
             &ContainerLaunchSpec::default(),
             false,
             "org.outrig.attempt=testtoken",
+            None,
         ));
         let create = argv(build_podman_create_cmd(
             &ContainerCreateOptions::new(image, ContainerLaunchSpec::default(), "outrig-test"),
@@ -4518,6 +4780,7 @@ mod tests {
             &launch,
             false,
             "org.outrig.attempt=testtoken",
+            None,
         ));
 
         assert_eq!(
@@ -4983,6 +5246,7 @@ mod tests {
             &launch,
             false,
             "org.outrig.attempt=testtoken",
+            None,
         ));
 
         assert_eq!(
@@ -5026,6 +5290,7 @@ mod tests {
             &launch,
             false,
             "org.outrig.attempt=testtoken",
+            None,
         ));
 
         assert_eq!(
@@ -5070,6 +5335,7 @@ mod tests {
             &launch,
             false,
             "org.outrig.attempt=testtoken",
+            None,
         ));
 
         assert_eq!(
@@ -5122,6 +5388,7 @@ mod tests {
             &launch,
             false,
             "org.outrig.attempt=testtoken",
+            None,
         ));
 
         assert_eq!(
@@ -5169,6 +5436,7 @@ mod tests {
             &launch,
             false,
             "org.outrig.attempt=testtoken",
+            None,
         ));
 
         assert_eq!(
@@ -5214,6 +5482,7 @@ mod tests {
             &launch,
             false,
             "org.outrig.attempt=testtoken",
+            None,
         ));
 
         assert_eq!(

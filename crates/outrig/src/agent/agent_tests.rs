@@ -8483,7 +8483,8 @@ mod e2e {
     }
 
     /// What the container named `name` mounts, each as its source, destination and whether it is
-    /// writable, read off the engine.
+    /// writable, read off the engine. Only the pause helper's per-container source is normalized;
+    /// its destination and access, and every other mount's source, remain part of the comparison.
     async fn mounts(name: &str) -> String {
         let output = tokio::process::Command::new("podman")
             .args(["container", "inspect", "--format"])
@@ -8495,10 +8496,48 @@ mod e2e {
         assert!(output.status.success(), "{output:?}");
         let mut lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
             .lines()
-            .map(str::to_string)
+            .map(normalize_pause_mount_source)
             .collect();
         lines.sort();
         lines.join("\n")
+    }
+
+    fn normalize_pause_mount_source(line: &str) -> String {
+        if let Some((source_and_destination, writable)) = line.rsplit_once(' ')
+            && let Some((_, destination)) = source_and_destination.rsplit_once(' ')
+            && destination == "/outrig-pause"
+        {
+            format!("<outrig-pause> {destination} {writable}")
+        } else {
+            line.to_string()
+        }
+    }
+
+    #[test]
+    fn mount_comparison_normalizes_only_the_pause_source() {
+        let first = "/tmp/outrig-pause-a/outrig-pause /outrig-pause false";
+        let second = "/tmp/outrig-pause-b/outrig-pause /outrig-pause false";
+        assert_eq!(
+            normalize_pause_mount_source(first),
+            normalize_pause_mount_source(second)
+        );
+        assert_eq!(
+            normalize_pause_mount_source(first),
+            "<outrig-pause> /outrig-pause false"
+        );
+        assert_ne!(
+            normalize_pause_mount_source(first),
+            normalize_pause_mount_source("/tmp/outrig-pause-a/outrig-pause /outrig-pause true")
+        );
+        for unchanged in [
+            "/tmp/outrig-pause-a/outrig-pause /another-destination false",
+            "/tmp/outrig-pause-a/outrig-pause /outrig-pause/child false",
+            "/workspace /workspace true",
+            "/skills /skills false",
+            "/a path containing /outrig-pause words /other false",
+        ] {
+            assert_eq!(normalize_pause_mount_source(unchanged), unchanged);
+        }
     }
 
     /// A session with skills mounts nothing a session without them does, and its agent imports a

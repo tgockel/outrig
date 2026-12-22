@@ -105,11 +105,14 @@ publish() {
   mv "$pending" "$journal/inv.${pending##*/pending.}"
 }
 
-# Enough of a real answer for the label read between build and commit; every
-# other verb only has to succeed.
+# Idle launches inspect the immutable image id and entrypoint before run/create.
+# The label read between build and commit must still see an empty label map.
 if [ "$1 $2" = "image inspect" ]; then
   publish
-  printf '{}\n'
+  case "$*" in
+    *'.Config.Entrypoint'*) printf '{"Id":"%064x","Entrypoint":null}\n' 1 ;;
+    *) printf '{}\n' ;;
+  esac
   exit 0
 fi
 
@@ -871,6 +874,29 @@ async fn expect_gone_within(pid: u32, ceiling: Duration) -> Duration {
 
 fn image() -> ImageTag {
     ImageTag::new("example.invalid/cancellation:latest")
+}
+
+#[tokio::test]
+async fn fake_image_inspection_distinguishes_idle_policy_from_labels() {
+    fake_runtime();
+    for (format, expected) in [
+        ("{{json .Config.Labels}}", serde_json::json!({})),
+        (
+            r#"{"Id":{{json .ID}},"Entrypoint":{{json .Config.Entrypoint}}}"#,
+            serde_json::json!({"Id": format!("{:064x}", 1), "Entrypoint": null}),
+        ),
+    ] {
+        let output = tokio::process::Command::new("podman")
+            .args(["image", "inspect", image().as_str(), "--format", format])
+            .output()
+            .await
+            .expect("the fake image inspect runs");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+            expected
+        );
+    }
 }
 
 /// `Container::start` cancelled mid-`podman run`: no `Container` has been

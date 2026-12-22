@@ -119,7 +119,7 @@ the exact command it is waiting on, which is the fastest way to reproduce the st
 ```sh
 $ RUST_LOG=debug outrig run
 [outrig] starting container outrig-20260726T170454-da0c6367
-DEBUG outrig::process: spawn command=podman run -d --rm --init --name outrig-... sleep infinity
+DEBUG outrig::process: spawn command=podman run -d --rm --init ... --entrypoint /outrig-pause image
 ```
 
 An env value that came from a `${VAR}` reference appears in that line as `'KEY=${VAR}'`, never
@@ -228,11 +228,15 @@ of the workspace (same tools) and `shell` is unavailable. Full details in
    local-only and are checked with `podman image exists`. A build or pull streams
    its output to stderr while it runs.
 4. **Start the container.** `podman run -d --rm --init --name outrig-<sid> -v <repo>:/workspace:rw
-   --userns=keep-id ... <image> sleep infinity`. Any `[workspace.mounts]` and `--volume` entries
-   become additional `-v` binds. [Podman's init](../concepts/containers.md#pid-1-and-orphan-reaping)
-   is PID 1 and reaps orphaned workloads. The trailing `sleep infinity` is its child and
-   overrides the image's `CMD`; an image that sets an `ENTRYPOINT` gets it appended instead, so
-   a primary image should not set one (see
+   --userns=keep-id ... --entrypoint /outrig-pause <image>`. For images without an `ENTRYPOINT`,
+   OutRig mounts its static keepalive read-only; the image needs no `sleep` binary. Any
+   `[workspace.mounts]` and `--volume` entries become additional `-v` binds.
+   [Podman's init](../concepts/containers.md#pid-1-and-orphan-reaping) is PID 1 and reaps orphaned
+   workloads. Images with an `ENTRYPOINT` keep it and receive `sleep infinity` as before, so
+   setup wrappers still work. A build without the helper, staging failures such as full or
+   unwritable `/tmp`, and noexec backing storage also select `sleep infinity`. The entrypoint
+   check and launch use the same immutable image ID.
+   Both paths override the image's `CMD` (see
    [Concepts -> Containers](../concepts/containers.md#dont-set-an-entrypoint)). With network
    interception on (step 7), the same flags go on a `podman create` followed by `podman init`,
    and `podman start` runs the container once the interceptor is attached to it, so even an

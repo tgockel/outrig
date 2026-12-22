@@ -38,6 +38,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inspection to architecture and config so history containing resolved build arguments does not
   reach verbose stderr or the session transcript.
 
+- Use a static `outrig-pause` keepalive for primary and exec-stdio images without an
+  `ENTRYPOINT`, so they need no `sleep` binary (#289). Preserve setup entrypoints and the
+  no-musl `sleep infinity` fallback. The helper exits on SIGTERM under Podman’s reaping init.
+  Create its host directory with mode `0700` even under a shared-group umask, and fall back
+  to the image's sleep if `/tmp` is noexec or helper staging fails (including full or unwritable
+  storage). Check the soft file-size limit before writing so an undersized `RLIMIT_FSIZE`
+  selects the fallback instead of terminating the embedding process with `SIGXFSZ`. Keep
+  image-inspection and mount-validation errors fatal. Read entrypoint policy and image ID
+  together and launch that immutable ID so a concurrent retag cannot bypass a setup wrapper.
+
 - Classify every event payload field and project subscriptions by audience. `subscribe()` and
   host `Session.events()` default to embedder; `subscribe_as(Audience::Operator)` and
   `outrig.Session(audience="operator")` opt into host evidence. `subscribe_with` takes capacity,

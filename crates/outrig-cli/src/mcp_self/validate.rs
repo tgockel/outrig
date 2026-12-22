@@ -48,7 +48,7 @@ pub fn validate_dockerfile(dockerfile: &str) -> DockerfileValidation {
         } else if starts_with_instruction(line, "ENTRYPOINT") {
             warnings.push(ValidationMessage {
                 code: "entrypoint_takes_args",
-                message: "OutRig appends `sleep infinity` after the image reference to keep the container alive. podman appends trailing arguments to an exec-form ENTRYPOINT rather than replacing it, so this image would run `<entrypoint> sleep infinity`. Leave ENTRYPOINT unset on any image OutRig starts this way -- the primary, and any sidecar whose servers are exec'd into it. An entrypoint-stdio sidecar image, whose ENTRYPOINT is the server itself, is a separate case and is fine.".to_string(),
+                message: "OutRig preserves an image ENTRYPOINT and appends `sleep infinity`, so this image runs `<entrypoint> sleep infinity`. A setup wrapper ending in `exec \"$@\"` works; a server entrypoint may reject those arguments. Leave ENTRYPOINT unset to use OutRig's static keepalive (when built in), without requiring sleep in the image. This applies to primary and exec-stdio containers; entrypoint-stdio sidecars run their server normally.".to_string(),
                 line: Some(line_no),
             });
         } else if starts_with_instruction(line, "CMD") {
@@ -60,7 +60,7 @@ pub fn validate_dockerfile(dockerfile: &str) -> DockerfileValidation {
         Some((line, cmd)) if !is_sleep_infinity_cmd(&cmd) => {
             warnings.push(ValidationMessage {
                 code: "cmd_ignored",
-                message: "OutRig appends `sleep infinity` after the image reference, which overrides this CMD -- it has no effect on an OutRig session. OutRig templates still use CMD [\"sleep\", \"infinity\"] so the image behaves the same under a plain `podman run`.".to_string(),
+                message: "OutRig overrides this CMD with its static keepalive, or with `sleep infinity` when preserving an ENTRYPOINT or when the helper is unavailable. This CMD has no effect on primary or exec-stdio launches. OutRig templates retain CMD [\"sleep\", \"infinity\"] for plain `podman run` use.".to_string(),
                 line: Some(line),
             });
         }
@@ -285,6 +285,8 @@ CMD ["sleep", "infinity"]
             .find(|w| w.code == "entrypoint_takes_args")
             .expect("an ENTRYPOINT warning");
         assert_eq!(warning.line, Some(3));
+        assert!(warning.message.contains("setup wrapper"));
+        assert!(warning.message.contains("static keepalive"));
     }
 
     #[test]

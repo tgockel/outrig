@@ -29,14 +29,15 @@ absolutely anywhere, with an absolute path.
 
 Primary containers and exec-stdio sidecars run with `podman run --init` (or `podman create
 --init` for a network-held primary). Podman's init, normally **catatonit**, is PID 1;
-`sleep infinity` is its child. The init adopts orphaned descendants of `podman exec` workloads
+the idle keepalive is its child. The init adopts orphaned descendants of `podman exec` workloads
 and waits for them when they exit, so zombies do not accumulate against the container's PID
 limit. `sleep` alone cannot do this.
 
-The init forwards catchable signals to its child. OutRig still creates these idle containers
-with `--stop-signal=SIGKILL`: stopping the session kills PID 1 immediately and tears down the
-PID namespace, without waiting out the stop grace. This is not a graceful shutdown contract
-for exec workloads. Entrypoint-stdio sidecars are unchanged: their server is the container's
+The init forwards catchable signals to its child. With `outrig-pause`, OutRig sets
+`--stop-signal=SIGTERM`; the helper exits on that signal without waiting out the stop grace.
+The legacy `sleep infinity` path retains `--stop-signal=SIGKILL`, so an image entrypoint that
+ignores signals cannot delay teardown. Neither path is a graceful shutdown contract for exec
+workloads. Entrypoint-stdio sidecars are unchanged: their server is the container's
 process and retains its own signal and shutdown behavior; OutRig does not add `--init` there.
 
 Podman mounts its init at `/run/podman-init`. For primary and exec-stdio containers, OutRig
@@ -68,16 +69,38 @@ the Python interpreter `outrig run-new`'s agent writes code for, shell commands 
 is launched via `podman exec` from outrig on the host, so the container's own process only has to
 stay alive.
 
-outrig arranges that itself: it appends `sleep infinity` after the image reference on the
-`podman run`, and trailing arguments there *are* the container's command. **Your `CMD` is
-overridden and does not matter.** Setting one is harmless -- outrig's own templates still end
-with `CMD ["sleep", "infinity"]`, which keeps the image behaving the same way under a plain
-`podman run <image>` -- but nothing depends on it.
+OutRig reads the image's `ENTRYPOINT` and immutable ID together, then launches that ID so a
+concurrent retag cannot change the entrypoint policy. For an image without an `ENTRYPOINT`,
+OutRig bind-mounts its static `outrig-pause` helper read-only at `/outrig-pause` and sets
+`--entrypoint /outrig-pause`,
+with no trailing command. Podman clears the image's `CMD` when an entrypoint is overridden.
+**Your `CMD` is overridden and does not matter**, and the image needs no `sleep` binary.
+The helper's host directory is created with mode `0700` under `/tmp`, regardless of umask,
+and lives as long as the container handle, including a held start. If staging fails (for example,
+`/tmp` is full or unwritable), or that filesystem is mounted `noexec`, OutRig warns and uses the
+legacy `sleep infinity` command instead. A soft file-size limit (`RLIMIT_FSIZE`) below the helper's
+size also selects that fallback before writing, without changing the process's limits or signal
+handling. Image-inspection and mount-validation errors still fail the launch. Rootless Podman
+cannot reliably make a noexec source executable through a bind mount. This is another client-host
+bind mount, not support for a remote Podman engine with a different filesystem. Bind destinations at
+or beneath `/outrig-pause` are reserved while the helper is in use.
 
-`ENTRYPOINT` is the one that matters, because podman *appends* trailing arguments to an
-exec-form `ENTRYPOINT` rather than replacing it. An image that sets one therefore runs
-`<entrypoint> sleep infinity`, which is rarely what either side intended. Leave `ENTRYPOINT`
-unset on an image you mean to use as a primary.
+If the image has an `ENTRYPOINT`, OutRig preserves it and appends `sleep infinity` after the
+image reference, just as before. A setup script ending in `exec "$@"` still works; a server
+entrypoint instead receives unwanted `sleep infinity` arguments. Leave `ENTRYPOINT` unset
+unless it is a setup wrapper meant to accept that command. OutRig does not bypass it
+implicitly.
+
+A build without the musl helper also uses `sleep infinity`, even when `ENTRYPOINT` is absent
+(see [Building without the musl target](https://tgockel.github.io/outrig/usage/no-musl.html)).
+Those launches still need a `sleep` accepting `infinity`. OutRig's templates retain
+`CMD ["sleep", "infinity"]` for plain `podman run <image>` use, independent of OutRig's own
+launch command.
+
+This does not make a true `FROM scratch` primary usable: user bootstrap still requires
+`/etc/passwd` and `/etc/group` in a writable `/etc`, plus a creatable home directory. Primary-view
+sidecars also need the primary's `/mnt` and `/proc`. Network interception does not require an
+image shell; resolver installation runs from the host.
 
 Under `--network audit` or `--network filter`, outrig holds the primary's process back until the
 network interceptor is attached to it, so an `ENTRYPOINT` that does reach the network is audited
@@ -91,14 +114,10 @@ sidecar is the opposite case: there the image's `ENTRYPOINT` is the server, outr
 command of its own, and `args` supply its arguments. See
 [MCP Servers](mcp-servers.md#sidecar-placement) for which entries are which.
 
-The one thing the image has to supply is a `sleep` that accepts `infinity`. GNU coreutils has
-always understood it, and busybox has since 1.30 -- Alpine 3.10, June 2019 -- so any current
-base is fine. An older busybox exits immediately with `sleep: invalid number 'infinity'`, and
-an image with no `sleep` at all (`FROM scratch`, some distroless bases) has nothing to run.
-
-When either of these bites, the container exits moments after starting and the failure surfaces
-one step later, as a bootstrap error reporting that the container `has no running namespaces`.
-`podman logs outrig-<sid>` has the real cause.
+On the legacy path, `sleep` must accept `infinity`. GNU coreutils always has; busybox has
+since 1.30 (Alpine 3.10). An older or missing `sleep`, or an incompatible `ENTRYPOINT`, can
+still make the container exit before bootstrap, reporting `has no running namespaces`.
+`podman logs outrig-<sid>` has the real cause when the container is still available.
 
 ### Don't set up a user in the Dockerfile
 
@@ -111,8 +130,8 @@ The image needs no user tooling for this. outrig writes the matching `/etc/passw
 `/etc/group` entries into the container itself, from the host, so an image with no `useradd`,
 `groupadd`, or `getent` -- an unadorned `FROM docker.io/library/alpine`, or a distroless base --
 works unchanged. What it does need is the two files to already exist and a writable `/etc`; a
-base so minimal that it ships neither cannot be bootstrapped, and neither can one without the
-`sleep` the section above describes.
+base so minimal that it ships neither cannot be bootstrapped. Only the legacy keepalive path
+requires the `sleep` described above.
 
 What the image installs has to work for that user. The build runs as root, but outrig execs as
 you: every exec gets your UID and `HOME=/home/<user>` (see
@@ -611,8 +630,9 @@ outrig adds `--userns=keep-id`, the primary workspace bind-mount, any configured
 workspace mounts, for an `outrig run-new` primary its own read-only mounts under `/outrig` (see
 [The image needs no Python for `outrig run-new`](#the-image-needs-no-python-for-outrig-run-new)),
 and the runtime user-mapping bootstrap (see [Workspace](workspace.md)). It
-also supplies the container's command: `sleep infinity`, appended after the image reference,
-which overrides the image's `CMD` (see [Don't set an `ENTRYPOINT`](#dont-set-an-entrypoint)).
+also supplies the container's keepalive: `outrig-pause` for images without an entrypoint,
+or the legacy `sleep infinity` command. Both override the image's `CMD` (see
+[Don't set an `ENTRYPOINT`](#dont-set-an-entrypoint)).
 With network interception on, it is `podman create` and `podman init` rather than `podman run -d`:
 the interceptor attaches to the initialized container's network namespace, its resolver given to
 the create as `--dns`, and only then does `podman start` run the container's process. Without

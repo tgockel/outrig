@@ -114,7 +114,7 @@ fn build_image_from_dockerfile(tag: &str, dockerfile: &str) {
 /// symlinks to one static binary, so deleting the shell's names leaves the
 /// rest working. The argv exec form exists precisely so an image like this
 /// stays usable, and nothing else in the suite has one. No `CMD` is needed:
-/// `build_podman_run_cmd` appends `sleep infinity` after the image ref.
+/// OutRig supplies the keepalive independently of the image CMD.
 fn build_shell_less_image(tag: &str) {
     build_image_from_dockerfile(
         tag,
@@ -1541,6 +1541,132 @@ async fn exec_capture_runs_a_command_in_the_primary() {
     assert!(child.wait().await.expect("wait").success());
 
     outrig.shutdown().await.expect("shutdown");
+}
+
+/// No image-provided sleep is needed; CMD is cleared rather than passed to the helper.
+#[tokio::test]
+async fn pause_helper_runs_a_session_without_sleep() {
+    if nix::sys::statvfs::statvfs("/tmp")
+        .unwrap()
+        .flags()
+        .contains(nix::sys::statvfs::FsFlags::ST_NOEXEC)
+    {
+        eprintln!("noexec /tmp selects the legacy command; this fixture needs the helper");
+        return;
+    }
+
+    if include_bytes!(concat!(env!("OUT_DIR"), "/outrig-pause")).is_empty() {
+        eprintln!("no musl pause helper; legacy starts require sleep");
+        return;
+    }
+    let _guard = E2E_LOCK.lock().await;
+    let tag = format!(
+        "localhost/outrig-library-surface-nosleep-{}:latest",
+        std::process::id()
+    );
+    build_image_from_dockerfile(
+        &tag,
+        "FROM docker.io/library/alpine:latest\nRUN rm -f /bin/sleep /usr/bin/sleep\nCMD [\"false\"]\n",
+    );
+    let host_ws = tempfile::tempdir().unwrap();
+    let session_dir = tempfile::tempdir().unwrap();
+    let spec = LaunchSpec::from_image(
+        tag.clone(),
+        BTreeMap::new(),
+        session_dir.path().join("logs"),
+    )
+    .with_workspace(outrig::WorkspaceSpec::new(host_ws.path(), "/workspace"));
+    let outrig = Outrig::launch(&spec).await.expect("session without sleep");
+    let missing = outrig
+        .exec_capture(&["sleep".into(), "0".into()], &ExecOptions::new())
+        .await
+        .unwrap();
+    assert!(!missing.status.success(), "fixture must not supply sleep");
+    let output = outrig
+        .exec_capture(&["pwd".into()], &ExecOptions::new())
+        .await
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "/workspace");
+    outrig.shutdown().await.unwrap();
+
+    // Both normal and network-held starts share the policy, including low-level
+    // callers without a session directory. A long grace must not be spent.
+    for held in [false, true] {
+        let name = format!("outrig-pause-stop-{}-{held}", std::process::id());
+        let image = ImageTag::new(&tag);
+        let ctr = if held {
+            let ctr =
+                Container::start_named_held(&image, ContainerLaunchSpec::default(), name, None)
+                    .await
+                    .unwrap();
+            ctr.release().await.unwrap();
+            ctr
+        } else {
+            Container::start_named(&image, ContainerLaunchSpec::default(), name, None)
+                .await
+                .unwrap()
+        };
+        let inspect = std::process::Command::new("podman")
+            .args(["inspect", ctr.name(), "--format", "{{json .Config}}"])
+            .output()
+            .unwrap();
+        assert!(inspect.status.success());
+        let config: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
+        // Older podman inspect versions render a container entrypoint as a string.
+        assert!(
+            config["Entrypoint"] == serde_json::json!(["/outrig-pause"])
+                || config["Entrypoint"] == "/outrig-pause",
+            "{config}"
+        );
+        assert!(config["Cmd"].is_null() || config["Cmd"] == serde_json::json!([]));
+        let started = std::time::Instant::now();
+        ctr.stop(Duration::from_secs(30)).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "SIGTERM must not use the stop grace"
+        );
+    }
+}
+
+/// An image setup script still receives exactly the legacy sleep command.
+#[tokio::test]
+async fn pause_helper_preserves_setup_entrypoints() {
+    let _guard = E2E_LOCK.lock().await;
+    let tag = format!(
+        "localhost/outrig-library-surface-setup-{}:latest",
+        std::process::id()
+    );
+    build_image_with_entrypoint(
+        &tag,
+        ALPINE_IMAGE,
+        &[
+            "/bin/sh",
+            "-c",
+            "printf '%s\\n' \"$@\" > /workspace/entrypoint-args; exec \"$@\"",
+            "setup",
+        ],
+    );
+    let host_ws = tempfile::tempdir().unwrap();
+    let session_dir = tempfile::tempdir().unwrap();
+    let spec = LaunchSpec::from_image(tag, BTreeMap::new(), session_dir.path().join("logs"))
+        .with_workspace(outrig::WorkspaceSpec::new(host_ws.path(), "/workspace"));
+    let outrig = Outrig::launch(&spec).await.unwrap();
+    // Detached startup can return before the setup script writes its marker.
+    let args = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(args) = std::fs::read_to_string(host_ws.path().join("entrypoint-args"))
+                && !args.is_empty()
+            {
+                break args;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("setup entrypoint ran");
+    assert_eq!(args, "sleep\ninfinity\n");
+    outrig.shutdown().await.unwrap();
 }
 
 /// `ExecOptions::with_workdir` against an image with no shell -- the case the

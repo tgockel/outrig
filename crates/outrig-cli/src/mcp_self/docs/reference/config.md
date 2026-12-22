@@ -299,8 +299,8 @@ Nothing from the image runs. The only program either mode enters into a containe
 descriptor a forked child opens inside the container's user and mount namespaces. So an image
 with no shell intercepts like any other. What a container does have to supply is the existing,
 writable `/etc` the user bootstrap already asks of it (see
-[Containers](../concepts/containers.md#dont-set-up-a-user-in-the-dockerfile), where the `sleep`
-a minimal base also needs is described), and even that only where the resolver was not baked in
+[Containers](../concepts/containers.md#dont-set-up-a-user-in-the-dockerfile)), and even that only
+where the resolver was not baked in
 at create time: the primary under either mode, and every entrypoint-stdio sidecar, is created
 with `--dns` naming the listener, so no file of theirs is touched, while a sidecar whose servers
 are `podman exec`'d into it has its `/etc/resolv.conf` rewritten at attach and put back at
@@ -1515,9 +1515,9 @@ view  = "primary"
 ```
 
 `buildpack-deps:bookworm-scm` is the smallest official image that carries `git`, `curl`, and
-`ca-certificates` while setting no `ENTRYPOINT` and baking in no user -- both of which outrig
-needs, since it appends `sleep infinity` after the image ref (which an `ENTRYPOINT` would
-swallow as arguments) and writes the runtime user's `/etc/passwd` entry at start. Because both
+`ca-certificates` while setting no `ENTRYPOINT` and baking in no user. OutRig supplies its
+own keepalive (or `sleep infinity` without the musl helper) and writes the runtime user's
+`/etc/passwd` entry at start. Because both
 servers run with `view = "primary"`, the commands they spawn resolve in *this* container's
 filesystem, which is why the primary is the one that needs `git`.
 

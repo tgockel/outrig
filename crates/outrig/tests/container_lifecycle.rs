@@ -111,8 +111,30 @@ async fn start_then_stop_leaves_no_container() {
     );
     assert!(container::is_tracked(&name), "name should be tracked");
 
-    // Idle containers retain immediate teardown, even with a reaping init.
-    // `--stop-signal=SIGKILL` must not spend the supplied grace.
+    let inspect = run_capture(Command::new("podman").args([
+        "inspect",
+        &name,
+        "--format",
+        "{{json .Config}}",
+    ]));
+    let config: Value = serde_json::from_slice(&inspect.stdout).expect("inspect config");
+    if include_bytes!(concat!(env!("OUT_DIR"), "/outrig-pause")).is_empty()
+        || nix::sys::statvfs::statvfs("/tmp")
+            .unwrap()
+            .flags()
+            .contains(nix::sys::statvfs::FsFlags::ST_NOEXEC)
+    {
+        assert_eq!(config["Cmd"], serde_json::json!(["sleep", "infinity"]));
+    } else {
+        // Older podman inspect versions render a container entrypoint as a string.
+        assert!(
+            config["Entrypoint"] == serde_json::json!(["/outrig-pause"])
+                || config["Entrypoint"] == "/outrig-pause",
+            "{config}"
+        );
+    }
+
+    // Both the helper's SIGTERM and the fallback's SIGKILL must avoid the grace.
     let started = Instant::now();
     container.stop(Duration::from_secs(10)).await.expect("stop");
     assert!(
@@ -389,7 +411,7 @@ async fn drop_without_stop_cleans_up() {
 
     // Poll for the detached cleanup to finish. Under podman's 10 s default
     // stop timeout, which `rm -f` waits out for a PID 1 that ignores SIGTERM,
-    // so a regression of `--stop-signal=SIGKILL` cannot pass.
+    // so a regression of the helper or legacy stop policy cannot pass.
     let deadline = Instant::now() + Duration::from_secs(9);
     loop {
         if !podman_ps_lists(&name, true).await {

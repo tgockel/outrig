@@ -1884,6 +1884,46 @@ async fn read_labels_of(
     })
 }
 
+/// Read an idle launch's entrypoint policy and immutable image id in one
+/// inspect. Run/create must use this id: resolving the tag again could select
+/// a replacement image whose setup entrypoint the helper would bypass.
+pub(crate) async fn read_idle_image(
+    tag: &ImageTag,
+    transcript: Option<&Transcript>,
+) -> Result<(ImageId, Vec<String>)> {
+    let cmd = Cmd::new("podman")
+        .args(["image", "inspect"])
+        .arg(tag.as_str())
+        .args([
+            "--format",
+            r#"{"Id":{{json .ID}},"Entrypoint":{{json .Config.Entrypoint}}}"#,
+        ]);
+    let output = process::run_capture_logged(cmd, "podman", transcript).await?;
+    parse_idle_image(tag, &String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_idle_image(tag: &ImageTag, text: &str) -> Result<(ImageId, Vec<String>)> {
+    #[derive(serde::Deserialize)]
+    struct Inspect {
+        #[serde(rename = "Id")]
+        id: String,
+        #[serde(rename = "Entrypoint")]
+        entrypoint: Option<Vec<String>>,
+    }
+    let inspected: Inspect = serde_json::from_str(text.trim()).map_err(|source| {
+        OutrigError::Configuration(format!(
+            "podman image inspect {tag}: invalid idle image JSON: {source}"
+        ))
+    })?;
+    let id = image_id(&inspected.id).ok_or_else(|| {
+        OutrigError::Configuration(format!(
+            "podman image inspect {tag}: no immutable image id in {:?}",
+            inspected.id
+        ))
+    })?;
+    Ok((id, inspected.entrypoint.unwrap_or_default()))
+}
+
 /// Read a local image's ENTRYPOINT and CMD (OCI `Config.Entrypoint` /
 /// `Config.Cmd`) via `podman image inspect`. Either is empty when the image
 /// leaves it unset (podman renders the field as `null`). Used to reconstruct
@@ -4315,6 +4355,37 @@ mod tests {
             warn_image_architecture("old-image", &metadata, "Python");
         });
         assert!(captured.is_empty(), "{captured}");
+    }
+
+    #[test]
+    fn idle_inspection_keeps_entrypoint_and_immutable_id_together() {
+        let tag = ImageTag::new("local:changing");
+        for entrypoint in [
+            serde_json::Value::Null,
+            serde_json::json!([]),
+            serde_json::json!(["/setup.sh"]),
+        ] {
+            let id = "a".repeat(64);
+            let text = serde_json::json!({"Id": id, "Entrypoint": entrypoint}).to_string();
+            let (read_id, read_entrypoint) = parse_idle_image(&tag, &text).unwrap();
+            assert_eq!(read_id.as_str(), id);
+            assert_eq!(
+                read_entrypoint,
+                if entrypoint.is_null() {
+                    Vec::<String>::new()
+                } else {
+                    serde_json::from_value(entrypoint).unwrap()
+                }
+            );
+        }
+        for id in ["", "local:changing", "abc123"] {
+            let text = serde_json::json!({"Id": id, "Entrypoint": null}).to_string();
+            let error = parse_idle_image(&tag, &text).unwrap_err().to_string();
+            assert!(error.contains("immutable image id"), "{error}");
+            assert!(error.contains(tag.as_str()), "{error}");
+        }
+        assert!(parse_idle_image(&tag, "{}").is_err());
+        assert!(parse_idle_image(&tag, "not json").is_err());
     }
 
     /// An image id is taken only from output that is one. Anything else --

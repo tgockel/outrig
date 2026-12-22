@@ -87,3 +87,11 @@ Setting `OUTRIG_REQUIRE_ENTER` to any value turns a missing musl build into a bu
 fallback is not tried, and the build does not go on without a launcher. CI and the release
 checklist set it, so that a launcher which stopped compiling for musl fails there rather than
 passing on a different build.
+
+## Idle keepalive helper
+
+The same musl target builds `outrig-pause`, the keepalive for primary and exec-stdio containers
+whose image sets no `ENTRYPOINT`. It has no host-static fallback: when its musl build is
+unavailable, those containers keep using the image's `sleep infinity`. Existing image
+entrypoints always keep that legacy command. Installing the musl target and rebuilding enables
+the helper automatically. `OUTRIG_REQUIRE_PAUSE` makes a missing helper a build error in CI.
