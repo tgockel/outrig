@@ -3,6 +3,8 @@
 //! against `git` for a git-hosted context, and an in-process directory walk
 //! otherwise.
 
+use crate::config::McpServerSpec;
+
 use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
@@ -10,9 +12,9 @@ use std::path::Path;
 use std::process::Command;
 
 use super::{
-    CacheKey, ImageConfig, ImageTag, KEY_HEX_LEN, McpServerSpec, OutrigError, TreeHasher,
-    UNNAMED_IMAGE, check_ignore_cmd, compute_tag, compute_tag_for, ensure_key_still_holds,
-    hash_context, key_before_build, pairs_block, refuse_session_dir_in_build_context,
+    CacheKey, ImageConfig, ImageTag, KEY_HEX_LEN, OutrigError, TreeHasher, UNNAMED_IMAGE,
+    check_ignore_cmd, compute_tag, compute_tag_for, ensure_key_still_holds, hash_context,
+    key_before_build, pairs_block, refuse_session_dir_in_build_context,
 };
 
 fn make_ctx(files: &[(&str, &str)]) -> tempfile::TempDir {

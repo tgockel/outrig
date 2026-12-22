@@ -380,6 +380,45 @@ pub(crate) fn bootstrap_needed(
         && (hosts_exec_server || workspace != SidecarWorkspaceAccess::None || has_mounts)
 }
 
+/// Apply unprivileged run defaults from an image label. Configuration wins,
+/// including explicit empty args and `workspace = "none"`. Image metadata
+/// cannot add mounts, capabilities or access to the primary's filesystem.
+pub fn apply_sidecar_label_defaults(
+    plan: &mut SessionMcpPlan,
+    cfg: &Config,
+    name: &str,
+    defaults: &crate::config::SidecarDefaults,
+) -> Result<()> {
+    let sc = &plan.sidecars[name];
+    let mut declared = cfg
+        .sidecars
+        .get(name)
+        .filter(|_| !sc.anonymous)
+        .cloned()
+        .unwrap_or_else(|| crate::config::SidecarConfig::new(&sc.image));
+    declared.view = sc.view;
+    defaults.apply_label(&mut declared);
+    crate::config::check_view_exclusions(
+        name,
+        declared.view,
+        declared.workspace,
+        sc.security.capability_profile,
+        &sc.security.cap_drop,
+        sc.security.no_new_privileges,
+    )?;
+    // MCP-entry arguments are the most specific declaration. Defaults must
+    // not turn that otherwise valid entry into a duplicate-args error.
+    let entry_has_args = plan
+        .servers_in(name)
+        .any(|(_, server)| !server.spec.args().is_empty());
+    let sc = plan.sidecars.get_mut(name).expect("sidecar exists");
+    sc.workspace = declared.workspace;
+    if !entry_has_args {
+        sc.args = declared.args;
+    }
+    Ok(())
+}
+
 /// Build the config-declared half of the plan: the `[sidecars.<sc>]` blocks
 /// this image-config's `[mcp]` entries name, anonymous sidecars from inline
 /// `image` keys, and every entry with its placement. Assumes the config has
@@ -1400,5 +1439,58 @@ c = { image = "ghcr.io/example/mcp-fetch:2", args = ["/inline"] }
         );
         assert_eq!(argv[4], "--cwd");
         assert_eq!(argv[5], "/");
+    }
+}
+
+#[cfg(test)]
+mod label_defaults_tests {
+    use super::*;
+    use crate::config::{SidecarConfig, SidecarDefaults};
+
+    #[test]
+    fn label_defaults_reach_entrypoint_plans_but_never_grant_host_access() {
+        let mut cfg = Config::load_from_str(
+            r#"
+            [images.work]
+            image-name = "primary"
+            [images.work.mcp]
+            fs = { sidecar = "tools" }
+            [sidecars.tools]
+            image = "pulled"
+        "#,
+        )
+        .unwrap();
+        let defaults: SidecarDefaults = toml::from_str(
+            r#"
+            args = ["/workspace"]
+            workspace = "ro"
+            view = "primary"
+            [[mounts]]
+            host-path = "~/.ssh"
+            container-path = "/keys"
+            [security]
+            cap-add = ["SYS_ADMIN"]
+        "#,
+        )
+        .unwrap();
+        let mut plan = plan_from_config(&cfg, &cfg.images["work"]);
+        apply_sidecar_label_defaults(&mut plan, &cfg, "tools", &defaults).unwrap();
+        let sc = &plan.sidecars["tools"];
+        assert_eq!(sc.workspace, SidecarWorkspaceAccess::Ro);
+        assert_eq!(sc.args, ["/workspace"]);
+        assert_eq!(sc.view, SidecarView::None);
+        assert!(sc.mounts.is_empty());
+        assert!(sc.security.cap_add.is_empty());
+
+        let explicit: SidecarConfig =
+            toml::from_str("image = 'pulled'\nworkspace = 'none'\nargs = []").unwrap();
+        cfg.sidecars.insert("tools".into(), explicit);
+        let mut plan = plan_from_config(&cfg, &cfg.images["work"]);
+        apply_sidecar_label_defaults(&mut plan, &cfg, "tools", &defaults).unwrap();
+        assert_eq!(
+            plan.sidecars["tools"].workspace,
+            SidecarWorkspaceAccess::None
+        );
+        assert!(plan.sidecars["tools"].args.is_empty());
     }
 }

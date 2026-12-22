@@ -5,6 +5,23 @@ The container is the agent's whole world. It's where `outrig run`'s MCP servers 
 You define it with a `Dockerfile` you commit to your repo, and outrig builds it with `buildah` and
 runs it with `podman`.
 
+## Images shared across repositories
+
+The CLI discovers standalone projects in the `images/` directory beside the resolved global
+config. A project is a reusable image-config by directory name, below global and repo entries
+in precedence. Its build paths and sidecar mount defaults belong to the project, not to the
+consuming repository. Content-hash tags reuse the machine-wide image store across repositories;
+`outrig image build --user` pays for a changed project's next build deliberately. See the
+[per-user image library](../usage/image.md#per-user-image-library).
+
+Local `[sidecar]` defaults are trusted operator configuration. The same block stamped into an
+image's `org.outrig.sidecar` label is metadata, not authority: only workspace access and
+entrypoint arguments are inherited from labels. Host mounts, security settings, and
+`view = "primary"` require local declarations. Repository-declared writable mounts and implicit
+workspaces cannot cover the user library, just as they cannot rewrite the global config.
+Symlinked project targets and the directories used to resolve them are protected even while
+the target is absent: a session may not create the trusted defaults a later session will read.
+
 ## Default location
 
 [`outrig image add`](../usage/image.md#outrig-image-add) writes image files

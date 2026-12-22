@@ -32,6 +32,7 @@ internal_modules! {
 // Reached only from inside the crate, so these stay private either way.
 pub(crate) mod builtin_image;
 pub(crate) mod builtin_tool;
+pub(crate) mod image_library;
 pub(crate) mod mcp_self;
 pub(crate) mod notice;
 pub(crate) mod self_tool;

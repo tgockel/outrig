@@ -22,6 +22,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Explain the static keepalive and preserved setup entrypoints in Dockerfile validation
   warnings (#289); CMD is still overridden for primary and exec-stdio containers.
 
+- Protect dangling library-project symlink targets before they become trusted projects.
+  Keep user-build and standalone validation cancellation responsive with stalled stderr,
+  await validation cleanup, and report image-store failures as unavailable rather than missing.
+
+- Index per-user image projects beside the global config; add `image init --user`,
+  `image build --user`, and `image ls`, with content-hash caching and sidecar defaults (#291).
+
 - Keep `run-new`'s terminal event subscription explicitly operator-audience. The session renderer
   shows redaction metadata in embedder-written recordings and identifies the projection evidence
   in its facts, without treating absence of redaction as proof of an operator recording.

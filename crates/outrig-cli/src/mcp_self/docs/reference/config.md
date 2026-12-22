@@ -29,6 +29,23 @@ This page covers both agent loops, and uses `outrig run-new`'s words where they 
 **turn** is one model call and the tool calls it asked for. See
 [Vocabulary](https://tgockel.github.io/outrig/concepts/python-runtime.html#vocabulary).
 
+## Library image names
+
+The CLI also indexes `<directory of the resolved global config>/images/*/image.toml`.
+Each directory name is a build-shape image-config, usable in `--image`, `default-image`,
+`agents.<name>.image`, and `sidecars.<name>.image`. Precedence is library < global < repo;
+replacement is by whole image entry, with a warning when a config file shadows a project.
+Broken projects warn and are skipped. Library indexing does not change `Config::load*` for
+library embedders.
+
+A project's optional `[sidecar]` supplies `args`, `workspace`, `view`, `mounts`, and `security`
+defaults to named sidecars using it. Explicit consuming keys win, including empty lists and
+`workspace = "none"`; `security` overrides the whole default security block. Relative build
+and inherited mount paths resolve against the project directory. Local project defaults have
+the global config's trust; image labels can supply only `workspace` and `args`, never mounts,
+security, or primary-view access. See [the image library](../usage/image.md#per-user-image-library)
+for commands and examples.
+
 ## Top level
 
 ```toml

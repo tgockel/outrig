@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use outrig::config::{ImageConfig, McpServerSpec};
 use outrig::container::embedded::{
-    LABEL_DESCRIPTION, LABEL_MCP, LABEL_SCHEMA, LABEL_TAGS, LABEL_VERSION,
+    LABEL_DESCRIPTION, LABEL_MCP, LABEL_SCHEMA, LABEL_SIDECAR, LABEL_TAGS, LABEL_VERSION,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -26,6 +26,7 @@ pub struct ConfigPaths {
 #[derive(Debug, Clone, Serialize)]
 pub struct ImageLabels {
     pub mcp: &'static str,
+    pub sidecar: &'static str,
     pub schema: &'static str,
     pub description: &'static str,
     pub version: &'static str,
@@ -44,6 +45,7 @@ pub fn get_config_schema() -> ConfigSchemaResponse {
         },
         image_labels: ImageLabels {
             mcp: LABEL_MCP,
+            sidecar: LABEL_SIDECAR,
             schema: LABEL_SCHEMA,
             description: LABEL_DESCRIPTION,
             version: LABEL_VERSION,

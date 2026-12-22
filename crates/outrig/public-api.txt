@@ -806,6 +806,7 @@ pub fn outrig::config::ImageConfig::context(&self) -> core::option::Option<&std:
 pub fn outrig::config::ImageConfig::dockerfile(&self) -> core::option::Option<&std::path::Path>
 pub fn outrig::config::ImageConfig::from_dockerfile(impl core::convert::Into<std::path::PathBuf>, impl core::convert::Into<std::path::PathBuf>) -> Self
 pub fn outrig::config::ImageConfig::from_image_name(impl core::convert::Into<alloc::string::String>) -> Self
+pub fn outrig::config::ImageConfig::from_project(impl core::convert::Into<std::path::PathBuf>, &outrig::container::embedded::StandaloneImageToml) -> outrig::error::Result<Self>
 pub fn outrig::config::ImageConfig::image_name(&self) -> core::option::Option<&str>
 pub fn outrig::config::ImageConfig::mcp(&self) -> &alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::McpServerSpec>
 pub fn outrig::config::ImageConfig::mcp_mut(&mut self) -> &mut alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::McpServerSpec>
@@ -921,6 +922,22 @@ pub outrig::config::SidecarConfig::view: outrig::config::SidecarView
 pub outrig::config::SidecarConfig::workspace: outrig::config::SidecarWorkspaceAccess
 impl outrig::config::SidecarConfig
 pub fn outrig::config::SidecarConfig::new(impl core::convert::Into<alloc::string::String>) -> Self
+impl core::cmp::PartialEq for outrig::config::SidecarConfig
+pub fn outrig::config::SidecarConfig::eq(&self, &Self) -> bool
+impl serde_core::ser::Serialize for outrig::config::SidecarConfig
+pub fn outrig::config::SidecarConfig::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
+impl<'de> serde_core::de::Deserialize<'de> for outrig::config::SidecarConfig
+pub fn outrig::config::SidecarConfig::deserialize<D: serde_core::de::Deserializer<'de>>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
+#[non_exhaustive] pub struct outrig::config::SidecarDefaults
+pub outrig::config::SidecarDefaults::args: core::option::Option<alloc::vec::Vec<alloc::string::String>>
+pub outrig::config::SidecarDefaults::mounts: core::option::Option<alloc::vec::Vec<outrig::config::MountConfig>>
+pub outrig::config::SidecarDefaults::security: core::option::Option<outrig::config::ContainerSecurity>
+pub outrig::config::SidecarDefaults::view: core::option::Option<outrig::config::SidecarView>
+pub outrig::config::SidecarDefaults::workspace: core::option::Option<outrig::config::SidecarWorkspaceAccess>
+impl outrig::config::SidecarDefaults
+pub fn outrig::config::SidecarDefaults::apply_label(&self, &mut outrig::config::SidecarConfig)
+pub fn outrig::config::SidecarDefaults::apply_project(&self, &mut outrig::config::SidecarConfig, &std::path::Path)
+pub fn outrig::config::SidecarDefaults::validate(&self) -> core::result::Result<(), outrig::config::ConfigValidationError>
 #[non_exhaustive] pub struct outrig::config::Workspace
 pub outrig::config::Workspace::mounts: alloc::vec::Vec<outrig::config::MountConfig>
 impl outrig::config::Workspace
@@ -1012,6 +1029,7 @@ pub outrig::container::embedded::StandaloneImageTomlError::PlacementInLabel
 pub outrig::container::embedded::StandaloneImageTomlError::PlacementInLabel::server: alloc::string::String
 pub outrig::container::embedded::StandaloneImageTomlError::ReservedMcpServerName
 pub outrig::container::embedded::StandaloneImageTomlError::ReservedMcpServerName::server: alloc::string::String
+pub outrig::container::embedded::StandaloneImageTomlError::Sidecar(outrig::config::ConfigValidationError)
 pub outrig::container::embedded::StandaloneImageTomlError::Toml(toml::de::error::Error)
 #[non_exhaustive] pub struct outrig::container::embedded::McpServerSpecWithSource
 pub outrig::container::embedded::McpServerSpecWithSource::source: outrig::container::embedded::McpDeclarationSource
@@ -1024,6 +1042,7 @@ pub fn outrig::container::embedded::StandaloneBuildConfig::default() -> Self
 #[non_exhaustive] pub struct outrig::container::embedded::StandaloneImageLabels
 pub outrig::container::embedded::StandaloneImageLabels::description: core::option::Option<alloc::string::String>
 pub outrig::container::embedded::StandaloneImageLabels::mcp: core::option::Option<alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::McpServerSpec>>
+pub outrig::container::embedded::StandaloneImageLabels::sidecar: core::option::Option<outrig::config::SidecarDefaults>
 pub outrig::container::embedded::StandaloneImageLabels::tags: alloc::vec::Vec<alloc::string::String>
 pub outrig::container::embedded::StandaloneImageLabels::version: core::option::Option<alloc::string::String>
 #[non_exhaustive] pub struct outrig::container::embedded::StandaloneImageMetadata
@@ -1035,19 +1054,23 @@ pub outrig::container::embedded::StandaloneImageMetadata::version: core::option:
 pub outrig::container::embedded::StandaloneImageToml::build: outrig::container::embedded::StandaloneBuildConfig
 pub outrig::container::embedded::StandaloneImageToml::image: outrig::container::embedded::StandaloneImageMetadata
 pub outrig::container::embedded::StandaloneImageToml::mcp: alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::McpServerSpec>
+pub outrig::container::embedded::StandaloneImageToml::sidecar: core::option::Option<outrig::config::SidecarDefaults>
 pub const outrig::container::embedded::LABEL_DESCRIPTION: &str
 pub const outrig::container::embedded::LABEL_MCP: &str
 pub const outrig::container::embedded::LABEL_SCHEMA: &str
 pub const outrig::container::embedded::LABEL_SCHEMA_VERSION: &str
+pub const outrig::container::embedded::LABEL_SIDECAR: &str
 pub const outrig::container::embedded::LABEL_TAGS: &str
 pub const outrig::container::embedded::LABEL_VERSION: &str
 pub fn outrig::container::embedded::check_label_server_env(&str, &str, &outrig::config::McpServerSpec, &[alloc::string::String]) -> outrig::error::Result<()>
+pub fn outrig::container::embedded::embedded_mcp_from_labels(&str, &alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>) -> outrig::error::Result<alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::McpServerSpec>>
 pub async fn outrig::container::embedded::merged_mcp(&outrig::container::Container, &alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::McpServerSpec>) -> outrig::error::Result<alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::McpServerSpec>>
 pub fn outrig::container::embedded::parse_standalone_image_labels(&str, &alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>) -> outrig::error::Result<outrig::container::embedded::StandaloneImageLabels>
 pub fn outrig::container::embedded::parse_standalone_image_toml(&str) -> core::result::Result<outrig::container::embedded::StandaloneImageToml, outrig::container::embedded::StandaloneImageTomlError>
 pub async fn outrig::container::embedded::read_embedded_mcp(&outrig::image::ImageTag, core::option::Option<&outrig::Transcript>) -> outrig::error::Result<alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::McpServerSpec>>
 pub async fn outrig::container::embedded::read_embedded_mcp_of(&outrig::container::Container) -> outrig::error::Result<alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::McpServerSpec>>
 pub async fn outrig::container::embedded::read_standalone_image_mcp(&outrig::container::Container) -> outrig::error::Result<alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::McpServerSpec>>
+pub fn outrig::container::embedded::sidecar_defaults_from_labels(&str, &alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>) -> outrig::error::Result<core::option::Option<outrig::config::SidecarDefaults>>
 pub fn outrig::container::embedded::standalone_config_to_labels(&outrig::container::embedded::StandaloneImageToml) -> outrig::error::Result<alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>>
 pub mod outrig::container::enter
 pub fn outrig::container::enter::is_available() -> bool
@@ -1087,6 +1110,7 @@ pub outrig::container::sidecar::SidecarPlan::view: outrig::config::SidecarView
 pub outrig::container::sidecar::SidecarPlan::workspace: outrig::config::SidecarWorkspaceAccess
 impl outrig::container::sidecar::SidecarPlan
 pub fn outrig::container::sidecar::SidecarPlan::image_declared_by(&self) -> alloc::string::String
+pub fn outrig::container::sidecar::apply_sidecar_label_defaults(&mut outrig::container::sidecar::SessionMcpPlan, &outrig::config::Config, &str, &outrig::config::SidecarDefaults) -> outrig::error::Result<()>
 pub fn outrig::container::sidecar::build_primary_view_argv(&[alloc::string::String], &[alloc::string::String], &[alloc::string::String], &str, &str, &str, core::option::Option<(u32, u32)>) -> alloc::vec::Vec<alloc::string::String>
 pub fn outrig::container::sidecar::entrypoint_args<'a>(&'a outrig::config::McpServerSpec, &'a outrig::container::sidecar::SidecarPlan) -> &'a [alloc::string::String]
 pub fn outrig::container::sidecar::entrypoint_create_args(outrig::config::SidecarView, &[alloc::string::String], &[alloc::string::String], &[alloc::string::String], &std::path::Path, core::option::Option<(u32, u32)>) -> alloc::vec::Vec<alloc::string::String>
@@ -3950,6 +3974,7 @@ pub async fn outrig::image::ensure_local_image_requested_by(&str, &outrig::image
 pub async fn outrig::image::ensure_tagged_image_for(&str, &outrig::config::ImageConfig, &std::path::Path, &outrig::image::ImageTag, bool, core::option::Option<&outrig::Transcript>) -> outrig::error::Result<outrig::image::ImageBuildOutcome>
 pub async fn outrig::image::ensure_tagged_image_for_with_output(&str, &outrig::config::ImageConfig, &std::path::Path, &outrig::image::ImageTag, bool, core::option::Option<&outrig::Transcript>, outrig::image::BuildOutput) -> outrig::error::Result<outrig::image::ImageBuildOutcome>
 pub async fn outrig::image::probe_cached(&outrig::image::ImageTag) -> outrig::error::Result<bool>
+pub async fn outrig::image::probe_local_image(&outrig::image::ImageTag) -> outrig::error::Result<bool>
 pub async fn outrig::image::probe_pulled(&outrig::image::ImageTag) -> outrig::error::Result<bool>
 pub async fn outrig::image::pull_image(&outrig::image::ImageTag) -> outrig::error::Result<()>
 pub async fn outrig::image::read_image_entrypoint_cmd(&outrig::image::ImageTag, core::option::Option<&outrig::Transcript>) -> outrig::error::Result<(alloc::vec::Vec<alloc::string::String>, alloc::vec::Vec<alloc::string::String>)>

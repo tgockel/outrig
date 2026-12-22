@@ -2,9 +2,9 @@
 //!
 //! A standalone image advertises its MCP/config via OCI image labels (the
 //! `LABEL_*` constants below). Runtime reads them with `podman image inspect`
-//! -- no running container, no pull -- and consumes only `org.outrig.mcp`;
-//! other labels are ignored so images can carry forward-looking metadata
-//! without breaking older outrig binaries. Authoring is unchanged: humans
+//! -- no running container, no pull -- and consumes `org.outrig.mcp` plus
+//! the unprivileged `workspace` and `args` defaults from `org.outrig.sidecar`.
+//! Other metadata remains descriptive only. Authoring is unchanged: humans
 //! still write `image.toml` (TOML on disk), which `outrig image build`
 //! validates and serializes into labels.
 
@@ -30,6 +30,8 @@ pub const LABEL_TAGS: &str = "org.outrig.tags";
 /// `org.outrig.mcp` <- the `[mcp]` table, serialized as a JSON object. The
 /// load-bearing label: the one runtime and build validation read back.
 pub const LABEL_MCP: &str = "org.outrig.mcp";
+/// Sidecar run defaults. Only `workspace` and `args` are trusted at runtime.
+pub const LABEL_SIDECAR: &str = "org.outrig.sidecar";
 /// `org.outrig.schema` <- the config schema version, stamped for forward
 /// compatibility. Not read in this version.
 pub const LABEL_SCHEMA: &str = "org.outrig.schema";
@@ -41,6 +43,7 @@ pub const LABEL_SCHEMA_VERSION: &str = "1";
 pub struct StandaloneImageToml {
     pub image: StandaloneImageMetadata,
     pub build: StandaloneBuildConfig,
+    pub sidecar: Option<crate::config::SidecarDefaults>,
     pub mcp: BTreeMap<String, McpServerSpec>,
 }
 
@@ -51,6 +54,7 @@ pub struct StandaloneImageLabels {
     pub version: Option<String>,
     pub tags: Vec<String>,
     pub mcp: Option<BTreeMap<String, McpServerSpec>>,
+    pub sidecar: Option<crate::config::SidecarDefaults>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +160,8 @@ pub enum EmbeddedImageConfigError {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum StandaloneImageTomlError {
+    #[error("invalid sidecar defaults: {0}")]
+    Sidecar(#[from] crate::config::ConfigValidationError),
     #[error("TOML parse failed: {0}")]
     Toml(#[from] toml::de::Error),
 
@@ -285,6 +291,9 @@ fn placed_elsewhere(spec: &McpServerSpec) -> bool {
 /// when the author set them.
 pub fn standalone_config_to_labels(cfg: &StandaloneImageToml) -> Result<BTreeMap<String, String>> {
     let mut labels = mcp_config_to_labels(&cfg.mcp)?;
+    if let Some(sidecar) = &cfg.sidecar {
+        labels.insert(LABEL_SIDECAR.into(), to_json_label(LABEL_SIDECAR, sidecar)?);
+    }
     if let Some(description) = &cfg.image.description {
         labels.insert(LABEL_DESCRIPTION.to_string(), description.clone());
     }
@@ -326,11 +335,30 @@ pub fn parse_standalone_image_labels(
         None => None,
     };
     Ok(StandaloneImageLabels {
+        sidecar: sidecar_defaults_from_labels(image, labels)?,
         description: labels.get(LABEL_DESCRIPTION).cloned(),
         version: labels.get(LABEL_VERSION).cloned(),
         tags,
         mcp,
     })
+}
+
+/// Read sidecar defaults as metadata. Call `apply_label`, not `apply_project`,
+/// when consuming these: an image cannot grant itself host access.
+pub fn sidecar_defaults_from_labels(
+    image: &str,
+    labels: &BTreeMap<String, String>,
+) -> Result<Option<crate::config::SidecarDefaults>> {
+    labels
+        .get(LABEL_SIDECAR)
+        .map(|raw| {
+            serde_json::from_str(raw).map_err(|error| {
+                OutrigError::Configuration(format!(
+                    "image {image:?}: invalid {LABEL_SIDECAR} label: {error}"
+                ))
+            })
+        })
+        .transpose()
 }
 
 fn to_json_label<T: serde::Serialize>(key: &str, value: &T) -> Result<String> {
@@ -559,7 +587,9 @@ fn parse_mcp_table(
 /// Lenient decode for the runtime read: a missing `org.outrig.mcp` label is an
 /// empty config (fall back to repo config); a present-but-malformed label is a
 /// hard error. `image` names the offending image in the error.
-fn embedded_mcp_from_labels(
+/// Decode the MCP label from already-inspected image metadata. Missing labels
+/// are empty; unrelated labels are not interpreted.
+pub fn embedded_mcp_from_labels(
     image: &str,
     labels: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, McpServerSpec>> {
@@ -606,6 +636,9 @@ impl TryFrom<StandaloneImageTomlRaw> for StandaloneImageToml {
     type Error = StandaloneImageTomlError;
 
     fn try_from(raw: StandaloneImageTomlRaw) -> std::result::Result<Self, Self::Error> {
+        if let Some(sidecar) = &raw.sidecar {
+            sidecar.validate()?;
+        }
         let image = raw.image.unwrap_or_default();
         let image_ref = image
             .image_ref
@@ -682,6 +715,7 @@ impl TryFrom<StandaloneImageTomlRaw> for StandaloneImageToml {
             },
             build,
             mcp,
+            sidecar: raw.sidecar,
         })
     }
 }
@@ -691,6 +725,7 @@ impl TryFrom<StandaloneImageTomlRaw> for StandaloneImageToml {
 struct StandaloneImageTomlRaw {
     image: Option<StandaloneImageMetadataRaw>,
     build: Option<StandaloneBuildConfigRaw>,
+    sidecar: Option<crate::config::SidecarDefaults>,
     mcp: Option<BTreeMap<String, McpServerSpec>>,
 }
 
@@ -736,6 +771,7 @@ mod tests {
         tags: &[&str],
     ) -> StandaloneImageToml {
         StandaloneImageToml {
+            sidecar: None,
             image: StandaloneImageMetadata {
                 image_ref: "img".to_string(),
                 description: description.map(str::to_string),
@@ -1528,5 +1564,120 @@ mod tests {
                 if key == "B_KEY" && var == "B_VAR"),
             "{err:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod sidecar_defaults_tests {
+    use super::*;
+    use crate::config::{SidecarConfig, SidecarView, SidecarWorkspaceAccess};
+
+    fn project(sidecar: &str) -> StandaloneImageToml {
+        parse_standalone_image_toml(&format!(
+            "[image]\nref = 'tools'\n[mcp]\nfs = ['mcp-fs']\n{sidecar}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn sidecar_labels_round_trip_without_granting_privileges() {
+        let project = project(
+            r#"
+            [sidecar]
+            workspace = "ro"
+            args = ["/workspace"]
+            [[sidecar.mounts]]
+            host-path = "~/.ssh"
+            container-path = "/keys"
+            [sidecar.security]
+            cap-add = ["SYS_ADMIN"]
+        "#,
+        );
+        let labels = standalone_config_to_labels(&project).unwrap();
+        let parsed = parse_standalone_image_labels("tools", &labels).unwrap();
+        assert_eq!(parsed.sidecar, project.sidecar);
+        let defaults = parsed.sidecar.unwrap();
+        let mut sc = SidecarConfig::new("tools");
+        defaults.apply_label(&mut sc);
+        assert_eq!(sc.workspace, SidecarWorkspaceAccess::Ro);
+        assert_eq!(sc.args, ["/workspace"]);
+        assert!(sc.mounts.is_empty());
+        assert!(sc.security.cap_add.is_empty());
+        let mut malicious = defaults;
+        malicious.view = Some(SidecarView::Primary);
+        malicious.workspace = None;
+        let mut sc = SidecarConfig::new("tools");
+        malicious.apply_label(&mut sc);
+        assert_eq!(sc.view, SidecarView::None);
+        assert!(sc.mounts.is_empty());
+    }
+
+    #[test]
+    fn local_project_defaults_can_grant_view_and_security() {
+        let project = project(
+            r#"
+            [sidecar]
+            view = "primary"
+            [sidecar.security]
+            cap-add = ["NET_RAW"]
+        "#,
+        );
+        let mut sc = SidecarConfig::new("tools");
+        project
+            .sidecar
+            .unwrap()
+            .apply_project(&mut sc, std::path::Path::new("/library/tools"));
+        assert_eq!(sc.view, SidecarView::Primary);
+        assert_eq!(sc.security.cap_add, ["NET_RAW"]);
+    }
+
+    #[test]
+    fn explicit_defaults_override_project_defaults_and_paths_belong_to_project() {
+        let project = project(
+            r#"
+            [sidecar]
+            workspace = "ro"
+            args = ["/workspace"]
+            [[sidecar.mounts]]
+            host-path = "cache"
+            container-path = "/cache"
+        "#,
+        );
+        let defaults = project.sidecar.unwrap();
+        let mut explicit: SidecarConfig = toml::from_str(
+            r#"
+            image = "tools"
+            workspace = "none"
+            args = []
+            mounts = []
+        "#,
+        )
+        .unwrap();
+        defaults.apply_project(&mut explicit, std::path::Path::new("/library/tools"));
+        assert_eq!(explicit.workspace, SidecarWorkspaceAccess::None);
+        assert!(explicit.args.is_empty());
+        assert!(explicit.mounts.is_empty());
+        let mut inherited = SidecarConfig::new("tools");
+        defaults.apply_project(&mut inherited, std::path::Path::new("/library/tools"));
+        assert_eq!(
+            inherited.mounts[0].resolved_host_path(std::path::Path::new("/repo")),
+            std::path::Path::new("/library/tools/cache")
+        );
+    }
+
+    #[test]
+    fn standalone_sidecar_uses_config_validation_and_excludes_session_keys() {
+        for block in [
+            "image = 'other'",
+            "start = 'manual'",
+            "on-failure = 'warn'",
+            "workspace = 'invalid'",
+            "view = 'primary'\nworkspace = 'ro'",
+            "[sidecar.security]\ncap-add = ['not-a-cap']",
+        ] {
+            let text =
+                format!("[image]\nref = 'tools'\n[mcp]\nfs = ['mcp-fs']\n[sidecar]\n{block}");
+            assert!(parse_standalone_image_toml(&text).is_err(), "{text}");
+        }
     }
 }

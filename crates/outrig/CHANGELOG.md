@@ -31,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failure, so slow-start diagnostics exclude preparation, interception, inspection, and bootstrap
   (#284).
 
+- Preserve sidecar declaration intent through TOML and JSON serialization, including
+  explicit empty/default overrides. Add a local-image probe that distinguishes absence
+  from operational engine failures.
+
+- Add standalone `[sidecar]` metadata and project-backed `ImageConfig` construction.
+  Image labels may supply workspace access and arguments, never mounts, view, or security (#291).
+
 - Warn when a primary-view sidecar image or its actual ELF payload differs from the embedded
   launcher's architecture, naming both before loader or library errors. Also diagnose a primary
   image that differs from embedded Python. Matching architectures stay quiet, and emulated

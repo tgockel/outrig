@@ -30,7 +30,21 @@ use outrig::error::IoPathExt as _;
 /// already have been written. An existing README is always preserved.
 pub fn run(cwd: &Path, dir: Option<&Path>, force: bool) -> Result<()> {
     let target_dir = dir.map_or_else(|| cwd.to_path_buf(), |d| cwd.join(d));
-    let name = derive_name(&target_dir)?;
+    scaffold(cwd, &target_dir, force)?;
+    eprintln!("[outrig] next: build this image with `outrig image build`");
+    Ok(())
+}
+
+/// Scaffold at the library location, with a next command that works from any repo.
+pub(crate) fn run_user(cwd: &Path, target_dir: &Path, force: bool) -> Result<()> {
+    let name = derive_name(target_dir)?;
+    scaffold(cwd, target_dir, force)?;
+    eprintln!("[outrig] next: build this image with `outrig image build --user {name}`");
+    Ok(())
+}
+
+fn scaffold(cwd: &Path, target_dir: &Path, force: bool) -> Result<()> {
+    let name = derive_name(target_dir)?;
 
     let dockerfile_path = target_dir.join("Dockerfile");
     let image_toml_path = target_dir.join("image.toml");
@@ -64,7 +78,6 @@ pub fn run(cwd: &Path, dir: Option<&Path>, force: bool) -> Result<()> {
         eprintln!("[outrig] wrote {}", display_rel(&readme_path, cwd));
     }
 
-    eprintln!("[outrig] next: build this image with `outrig image build`");
     Ok(())
 }
 

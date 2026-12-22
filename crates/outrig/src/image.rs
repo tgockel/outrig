@@ -23,9 +23,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::config::{
-    ImageConfig, ImageSourceRef, McpServerSpec, ResolvedEnvValue, resolve_against,
-};
+use crate::config::{ImageConfig, ImageSourceRef, ResolvedEnvValue, resolve_against};
 use crate::container::embedded::{self, mcp_config_to_labels, merged_mcp_config_to_labels};
 use crate::engine_env;
 use crate::error::{IoPathExt, OutrigError, Result};
@@ -497,7 +495,11 @@ pub(crate) fn resolve_build_args(
 fn repo_build_cache_labels(cfg: &ImageConfig) -> Result<BTreeMap<String, String>> {
     // Sidecar-placed entries run in other containers; they neither belong in
     // this image's label nor affect its cache key.
-    mcp_config_to_labels(&embedded::primary_scoped_mcp(cfg.mcp()))
+    let mut labels = cfg.project_labels.clone();
+    labels.extend(mcp_config_to_labels(&embedded::primary_scoped_mcp(
+        cfg.mcp(),
+    ))?);
+    Ok(labels)
 }
 
 /// Compute the deterministic `<repo>:<key>` tag for `cfg` without touching
@@ -1389,6 +1391,23 @@ pub async fn probe_pulled(tag: &ImageTag) -> Result<bool> {
     Ok(probe.status.success())
 }
 
+/// Check the shared local image store without turning engine failures into
+/// cache misses. Podman's `image exists` exits 0 for a hit, 1 for absence,
+/// and 125 for operational errors. Unexpected exits and signals are errors too.
+/// Unlike the lenient build-decision probes, this is suitable for diagnostics.
+pub async fn probe_local_image(tag: &ImageTag) -> Result<bool> {
+    let cmd = Cmd::new("podman")
+        .args(["image", "exists"])
+        .arg(tag.as_str());
+    match process::run_capture(cmd).await {
+        Ok(_) => Ok(true),
+        Err(OutrigError::Process {
+            exit_code: Some(1), ..
+        }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Logged sibling of [`probe_pulled`].
 async fn probe_pulled_logged(tag: &ImageTag, transcript: Option<&Transcript>) -> Result<bool> {
     let probe = process::try_capture_logged(
@@ -1576,7 +1595,7 @@ async fn build_image_with_build_args(
         )
         .await?;
         ensure_key_still_holds(image, cfg, repo_root, build_args, tag, &before).await?;
-        stamp_repo_image_labels(image, temp_tag, tag, cfg.mcp(), no_cache, None, owing).await
+        stamp_repo_image_labels(image, temp_tag, tag, cfg, no_cache, None, owing).await
     })
     .await
 }
@@ -1603,7 +1622,7 @@ async fn build_image_logged_with_build_args(
         )
         .await?;
         ensure_key_still_holds(image, cfg, repo_root, build_args, tag, &before).await?;
-        stamp_repo_image_labels(image, temp_tag, tag, cfg.mcp(), no_cache, transcript, owing).await
+        stamp_repo_image_labels(image, temp_tag, tag, cfg, no_cache, transcript, owing).await
     })
     .await
 }
@@ -2253,13 +2272,14 @@ async fn stamp_repo_image_labels(
     image: &str,
     source_tag: &ImageTag,
     final_tag: &ImageTag,
-    config_mcp: &BTreeMap<String, McpServerSpec>,
+    cfg: &ImageConfig,
     no_cache: bool,
     transcript: Option<&Transcript>,
     owing: &mut Owing,
 ) -> Result<()> {
     let inherited = read_image_labels(source_tag, transcript).await?;
-    let labels = merged_mcp_config_to_labels(image, &inherited, config_mcp)?;
+    let mut labels = cfg.project_labels.clone();
+    labels.extend(merged_mcp_config_to_labels(image, &inherited, cfg.mcp())?);
     commit_image_with_labels(source_tag, final_tag, &labels, no_cache, transcript, owing).await
 }
 

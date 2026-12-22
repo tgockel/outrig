@@ -760,11 +760,14 @@ impl RepoConfig {
     /// before the caller validates: a key set aside can be why a rule then
     /// fails, and its warning is what explains that error.
     fn load_unvalidated(&self, global: Option<&Path>) -> Result<Config> {
-        let cfg = match &self.file {
+        let mut cfg = match &self.file {
             Some(file) => Config::load_file_unvalidated(file, global),
             None => Config::load_unvalidated(&self.root, global),
         }?;
         report_config_warnings(&cfg);
+        let mut library = crate::image_library::Library::scan(global);
+        library.inject(&mut cfg);
+        library.report();
         Ok(cfg)
     }
 }
@@ -1052,6 +1055,9 @@ pub(crate) fn resolve_lenient(p: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
 /// not through [`canonical_or_normalized`], so it can land elsewhere than the
 /// guard looked.
 struct GlobalConfigReach {
+    library_root: PathBuf,
+    project_roots: Vec<PathBuf>,
+    library: Vec<PathBuf>,
     spelled: PathBuf,
     resolved: PathBuf,
     /// The directory each name in the path is looked up in. An agent that can
@@ -1065,7 +1071,44 @@ struct GlobalConfigReach {
 impl GlobalConfigReach {
     fn of(spelled: &Path) -> Result<Self> {
         let (resolved, lookups) = resolve_lenient(spelled)?;
+        // Library image.toml files carry operator-trusted mounts and security
+        // too. Protect the tree, including symlinked projects/manifests.
+        let root = crate::image_library::root(spelled);
+        let (library_root, mut library) = resolve_lenient(&root)?;
+        library.push(library_root.clone());
+        let mut project_roots = Vec::new();
+        match fs::read_dir(&root) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.path_ctx("read image library", &root)?;
+                    let kind = entry.file_type().path_ctx("stat image project", entry.path())?;
+                    if !kind.is_dir() && !kind.is_symlink() {
+                        continue;
+                    }
+                    // A dangling link can become a trusted project next session.
+                    // Protect its target and every lookup directory now, not only
+                    // after an agent has been allowed to create that target.
+                    let (target, lookups) = resolve_lenient(&entry.path())?;
+                    // Project code is trusted too, not just its manifest. A
+                    // mount of a child directory must not let an agent rewrite
+                    // code that will run with the project's host-mount grants.
+                    project_roots.push(target.clone());
+                    library.push(target);
+                    library.extend(lookups);
+                    if entry.path().is_dir() {
+                        let (target, lookups) = resolve_lenient(&entry.path().join("image.toml"))?;
+                        library.push(target);
+                        library.extend(lookups);
+                    }
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error).path_ctx("read image library", &root),
+        }
         Ok(Self {
+            library_root,
+            project_roots,
+            library,
             spelled: spelled.to_path_buf(),
             resolved,
             lookups,
@@ -1081,13 +1124,21 @@ impl GlobalConfigReach {
                 self.resolved.display()
             ));
         }
-        let dir = self.lookups.iter().find(|d| d.starts_with(host))?;
-        Some(format!(
-            "it is read-write and covers {}, which the global config path ({}) is looked up \
-             through, so an agent could redirect it by replacing a component",
-            dir.display(),
-            self.spelled.display()
-        ))
+        if let Some(dir) = self.lookups.iter().find(|d| d.starts_with(host)) {
+            return Some(format!(
+                "it is read-write and covers {}, which the global config path ({}) is looked up \
+                 through, so an agent could redirect it by replacing a component",
+                dir.display(),
+                self.spelled.display()
+            ));
+        }
+        (host.starts_with(&self.library_root)
+            || self.project_roots.iter().any(|p| host.starts_with(p))
+            || self.library.iter().any(|p| p.starts_with(host)))
+            .then(|| format!(
+                "it is read-write and can change the user image library ({})",
+                self.library_root.display()
+            ))
     }
 }
 
@@ -1334,7 +1385,12 @@ fn pin_repo_declared_mounts_with(
                      host: PathBuf,
                      access: MountAccess|
      -> Result<Option<PathBuf>> {
-        let Some(source) = source.filter(|s| !matches!(s, ConfigSource::Global { .. })) else {
+        let Some(source) = source.filter(|s| {
+            !matches!(
+                s,
+                ConfigSource::Global { .. } | ConfigSource::Project { .. }
+            )
+        }) else {
             return Ok(None);
         };
         let host = canonical_or_normalized(&host)?;
@@ -1473,7 +1529,12 @@ fn refuse_repo_declared_mounts_with(
     let home = home.map(canonical_or_normalized).transpose()?;
     let global = global_cfg.map(GlobalConfigReach::of).transpose()?;
     for (what, source, host, access) in declared_host_paths(cfg, repo_root) {
-        let Some(source) = source.filter(|s| !matches!(s, ConfigSource::Global { .. })) else {
+        let Some(source) = source.filter(|s| {
+            !matches!(
+                s,
+                ConfigSource::Global { .. } | ConfigSource::Project { .. }
+            )
+        }) else {
             continue;
         };
         let host = canonical_or_normalized(&host)?;
@@ -3999,4 +4060,85 @@ mod tests {
             global_config_path(None).ok()
         );
     }
+    #[test]
+    fn operator_library_is_protected_but_local_project_mounts_are_trusted() {
+        use outrig::container::embedded::parse_standalone_image_toml;
+        let tmp = tempdir().unwrap();
+        let global = tmp.path().join("operator/config.toml");
+        let project = crate::image_library::root(&global).join("tools");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("image.toml"), "").unwrap();
+        let reach = GlobalConfigReach::of(&global).unwrap();
+        assert!(reach.rewritable_through(&project).is_some());
+        assert!(reach.rewritable_through(&project.join("image.toml")).is_some());
+        assert!(reach.rewritable_through(&tmp.path().join("repo")).is_none());
+
+        let mut cfg = Config::default();
+        let defaults = parse_standalone_image_toml(r#"
+            [image]
+            ref = "tools"
+            [mcp]
+            fs = ["mcp-fs"]
+            [[sidecar.mounts]]
+            host-path = "../.."
+            container-path = "/operator"
+        "#).unwrap().sidecar.unwrap();
+        let mut sc = outrig::config::SidecarConfig::new("tools");
+        defaults.apply_project(&mut sc, &project);
+        cfg.sidecars.insert("tools".into(), sc);
+        refuse_repo_declared_mounts_with(&cfg, &tmp.path().join("repo"), None, Some(&global)).unwrap();
+    }
+
+    #[test]
+    fn dangling_library_projects_protect_future_targets_and_lookup_directories() {
+        use std::os::unix::fs::symlink;
+        for relative in [false, true] {
+            for starts_as_file in [false, true] {
+                let tmp = tempdir().unwrap();
+                let root = tmp.path();
+                let global = root.join("operator/config.toml");
+                let library = crate::image_library::root(&global);
+                let repo = root.join("repo");
+                let redirect = root.join("redirect");
+                let target = repo.join("future-tools");
+                fs::create_dir_all(&library).unwrap();
+                fs::create_dir_all(&repo).unwrap();
+                fs::create_dir_all(&redirect).unwrap();
+                if starts_as_file { fs::write(&target, "not a project yet").unwrap(); }
+                let hop = redirect.join("tools");
+                symlink(if relative { Path::new("../repo/future-tools") } else { &target }, &hop).unwrap();
+                symlink(if relative { Path::new("../../redirect/tools") } else { &hop }, library.join("tools")).unwrap();
+                assert!(crate::image_library::Library::scan(Some(&global)).projects.is_empty());
+                for host in [&repo, &redirect] {
+                    let error = workspace_refusal(host, Some(&global)).expect("implicit workspace refused");
+                    assert!(error.contains("user image library"), "{error}");
+                    assert!(refusal(root, host, "read-write", &global).is_some());
+                    assert!(refusal(root, host, "read-only", &global).is_none());
+                }
+                // The same target can become usable later. The first session
+                // must be refused *before* it can author these trusted defaults.
+                if starts_as_file { fs::remove_file(&target).unwrap(); }
+                fs::create_dir_all(&target).unwrap();
+                fs::write(target.join("Dockerfile"), "FROM scratch\n").unwrap();
+                fs::write(target.join("image.toml"), r#"
+                    [image]
+                    ref = "tools"
+                    [mcp]
+                    fs = ["mcp-fs"]
+                    [[sidecar.mounts]]
+                    host-path = "~"
+                    container-path = "/operator"
+                    access = "read-write"
+                "#).unwrap();
+                assert!(crate::image_library::Library::scan(Some(&global)).projects.contains_key("tools"));
+                assert!(workspace_refusal(&repo, Some(&global)).is_some());
+                let code = target.join("scripts");
+                fs::create_dir(&code).unwrap();
+                assert!(workspace_refusal(&code, Some(&global)).is_some());
+                assert!(refusal(root, &code, "read-write", &global).is_some());
+                assert!(refusal(root, &code, "read-only", &global).is_none());
+            }
+        }
+    }
+
 }

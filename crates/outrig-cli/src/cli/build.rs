@@ -90,6 +90,12 @@ async fn execute_inner(
     // injection below, and `--all` never sees it. The built-in stays reachable
     // by name, which is the deliberate way to pre-warm it.
     if args.all {
+        cfg.images.retain(|_, image| {
+            !matches!(
+                image.config_source(),
+                Some(outrig::config::ConfigSource::Project { .. })
+            )
+        });
         if cfg.images.is_empty() {
             return Err(OutrigError::Configuration(
                 "--all requires at least one [images.<name>] block".to_string(),

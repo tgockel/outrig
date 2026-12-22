@@ -142,6 +142,9 @@ enum ImageCmd {
     },
     /// Scaffold a standalone image project (Dockerfile + image.toml + README).
     Init {
+        /// Create a named project in the per-user image library.
+        #[arg(long, requires = "dir")]
+        user: bool,
         /// Project directory. Defaults to the current directory; its name
         /// becomes the image ref.
         dir: Option<PathBuf>,
@@ -151,6 +154,9 @@ enum ImageCmd {
     },
     /// Build a standalone image project and validate the built image.
     Build {
+        /// Build a named library project, or every project when no name is given.
+        #[arg(long, conflicts_with = "tag")]
+        user: bool,
         /// Project directory holding `image.toml`. Defaults to the current
         /// directory.
         dir: Option<PathBuf>,
@@ -166,6 +172,8 @@ enum ImageCmd {
         #[arg(long = "no-cache")]
         no_cache: bool,
     },
+    /// List visible image-configs, their sources, shapes and local cache state.
+    Ls,
     /// Inspect an image's OutRig labels without starting it.
     Inspect {
         /// Inspect the registry ref with skopeo instead of the local image store.
@@ -288,7 +296,9 @@ fn config_ignored_by(cmd: &Cmd) -> Option<(&'static str, &'static str)> {
             ConfigCmd::Init { .. } => ("config init", GLOBAL_ONLY),
         }),
         Cmd::Init { .. } => Some(("init", CWD_ONLY)),
+        Cmd::Image(ImageArgs { cmd: ImageCmd::Ls }) => None,
         Cmd::Image(args) => Some(match &args.cmd {
+            ImageCmd::Ls => unreachable!("handled above"),
             ImageCmd::Add { .. } => ("image add", WALKS_UP),
             ImageCmd::Init { .. } => ("image init", NO_REPO_CONFIG),
             ImageCmd::Build { .. } => ("image build", NO_REPO_CONFIG),
@@ -434,12 +444,25 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 ))?;
                 Ok(0)
             }
-            ImageCmd::Init { dir, force } => {
+            ImageCmd::Init { dir, force, user } => {
                 let cwd = crate::paths::current_dir()?;
-                image_setup::init::run(&cwd, dir.as_deref(), *force)?;
+                let target = if *user {
+                    Some(crate::image_library::user_project(
+                        &crate::paths::global_config_path(cli.global_config.as_deref())?,
+                        dir.as_deref().expect("--user requires a name"),
+                    )?)
+                } else {
+                    dir.clone()
+                };
+                if *user {
+                    image_setup::init::run_user(&cwd, target.as_deref().expect("user target"), *force)?;
+                } else {
+                    image_setup::init::run(&cwd, target.as_deref(), *force)?;
+                }
                 Ok(0)
             }
             ImageCmd::Build {
+                user,
                 dir,
                 tag,
                 no_test,
@@ -449,14 +472,38 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
-                runtime.block_on(image_setup::build::run(
-                    &cwd,
-                    dir.as_deref(),
-                    tag.as_deref(),
-                    *no_test,
-                    *no_cache,
-                ))?;
-                Ok(0)
+                if *user {
+                    let global = crate::paths::global_config_path(cli.global_config.as_deref())?;
+                    block_on_session(runtime, async {
+                        crate::image_library::build_user(
+                            &global,
+                            dir.as_deref(),
+                            *no_test,
+                            *no_cache,
+                        )
+                        .await?;
+                        Ok(0)
+                    })
+                } else {
+                    block_on_session(runtime, async {
+                        image_setup::build::run(
+                            &cwd, dir.as_deref(), tag.as_deref(), *no_test, *no_cache,
+                        ).await?;
+                        Ok(0)
+                    })
+                }
+            }
+            ImageCmd::Ls => {
+                let cwd = crate::paths::current_dir()?;
+                let repo = resolve_repo_config_optional(cli.config.as_deref(), &cwd)?;
+                let global = resolve_global_config(cli.global_config.as_deref())?;
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                block_on_session(runtime, async {
+                    crate::image_library::list(&repo, global.as_deref()).await?;
+                    Ok(0)
+                })
             }
             ImageCmd::Inspect { remote, image_ref } => {
                 let runtime = tokio::runtime::Builder::new_current_thread()
@@ -959,4 +1006,19 @@ mod tests {
         assert!(remote);
         assert_eq!(image_ref, "quay.io/acme/rust-dev:latest");
     }
+    #[test]
+    fn user_image_commands_and_listing_parse() {
+        assert!(Cli::try_parse_from(["outrig", "image", "init", "--user"]).is_err());
+        assert!(Cli::try_parse_from(["outrig", "image", "build", "--user", "--tag", "x"]).is_err());
+        for argv in [
+            vec!["outrig", "image", "init", "--user", "tools"],
+            vec!["outrig", "image", "build", "--user"],
+            vec!["outrig", "image", "build", "--user", "tools", "--no-test"],
+        ] {
+            Cli::try_parse_from(argv).unwrap();
+        }
+        let cli = Cli::try_parse_from(["outrig", "--config", "repo.toml", "image", "ls"]).unwrap();
+        assert!(config_ignored_by(&cli.cmd).is_none());
+    }
+
 }

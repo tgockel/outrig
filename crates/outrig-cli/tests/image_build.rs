@@ -396,3 +396,63 @@ async fn probe_client_running(id: &str) -> bool {
         .expect("spawn pgrep")
         .success()
 }
+
+/// The library's pre-warm command shares session cache tags rather than the
+/// standalone project's stable ref, and stamps the full sidecar metadata.
+#[tokio::test]
+async fn user_library_build_caches_and_inspects_sidecar_defaults() {
+    let _guard = E2E_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let global = tmp.path().join("config.toml");
+    std::fs::write(&global, "").unwrap();
+    let name = format!("outrig-library-{}", std::process::id());
+    let project = tmp.path().join("images").join(&name);
+    write_project(
+        &project,
+        "FROM docker.io/library/alpine:latest\nCMD [\"sleep\", \"infinity\"]\n",
+        "[image]\nref = 'unused-stable-ref'\n[mcp]\nfs = ['mcp-fs']\n[sidecar]\nworkspace = 'ro'\n",
+    );
+    let args = [
+        "--global-config",
+        global.to_str().unwrap(),
+        "image",
+        "build",
+        "--user",
+        "--no-test",
+    ];
+    let first = timeout(
+        LIGHT_TIMEOUT,
+        Command::new(env!("CARGO_BIN_EXE_outrig"))
+            .args(args)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(first.status.success(), "{stderr}");
+    let tag = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("[outrig] building image "))
+        .expect("build prints content-hash tag");
+    assert!(tag.starts_with(&format!("{name}:")), "{tag}");
+    let second = timeout(
+        LIGHT_TIMEOUT,
+        Command::new(env!("CARGO_BIN_EXE_outrig"))
+            .args(args)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(String::from_utf8_lossy(&second.stderr).contains("cached:"));
+    let inspect = outrig_image_inspect(tag, LIGHT_TIMEOUT).await;
+    assert!(inspect.status.success());
+    assert!(String::from_utf8_lossy(&inspect.stdout).contains("sidecar: {\"workspace\":\"ro\"}"));
+    let _ = Command::new("podman").args(["rmi", tag]).output().await;
+}

@@ -55,6 +55,12 @@ pub fn render_inspect(image_ref: &str, labels: &StandaloneImageLabels) -> String
         out.push('\n');
     }
 
+    if let Some(sidecar) = &labels.sidecar {
+        out.push_str("sidecar: ");
+        out.push_str(&json(sidecar));
+        out.push('\n');
+    }
+
     if let Some(mcp) = &labels.mcp {
         out.push_str("mcp:\n");
         for (server, spec) in mcp {
@@ -150,4 +156,17 @@ mod tests {
 
         assert_eq!(render_inspect("plain", &labels), "image: plain\n");
     }
+    #[test]
+    fn inspect_reports_privileged_defaults_without_applying_them() {
+        let raw = BTreeMap::from([(
+            outrig::container::embedded::LABEL_SIDECAR.into(),
+            r#"{"workspace":"ro","view":"primary","mounts":[{"host-path":"~/.ssh","container-path":"/keys"}],"security":{"cap-add":["SYS_ADMIN"]}}"#.into(),
+        )]);
+        let labels = parse_standalone_image_labels("pulled", &raw).unwrap();
+        let shown = render_inspect("pulled", &labels);
+        for key in ["sidecar:", "workspace", "mounts", "~/.ssh", "view", "primary", "security", "SYS_ADMIN"] {
+            assert!(shown.contains(key), "{shown}");
+        }
+    }
+
 }

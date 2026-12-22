@@ -5,8 +5,89 @@
 bundle); `outrig image init` scaffolds a standalone image project whose build output is a
 reusable image, `outrig image build` builds and validates that project, and
 `outrig image inspect` reads an image's declared labels locally by default, or from a
-registry with `--remote`. The rest of the group (`image ls`, `image rm`) is reserved for
-later.
+registry with `--remote`. `outrig image ls` lists the visible image-configs. `image rm` is
+reserved for later.
+
+## Per-user image library
+
+A standalone project under `<global-config-directory>/images/<name>/` is visible by name in
+every repo. The default root is `~/.outrig/images/`, or `$XDG_CONFIG_HOME/outrig/images/` when
+`XDG_CONFIG_HOME` is absolute. `--global-config /p/x.toml` selects `/p/images/` instead; it does
+not also search your home directory. Only immediate child directories with an `image.toml`
+are indexed. The directory name, not `[image].ref`, is the image-config name.
+
+```sh
+outrig image init --user git-tools
+# Edit the new Dockerfile and image.toml to install and declare your Git server.
+outrig image build --user git-tools
+outrig image build --user                 # pre-warm every usable library project
+outrig image ls
+outrig run --image git-tools
+```
+
+Library names also work in `default-image`, `agents.<name>.image`, and
+`sidecars.<name>.image`. You need no `[images.<name>]` block. A global or repo block of the same
+name replaces the whole library entry and warns with both source paths. A malformed project
+warns and is skipped, rather than breaking sessions that do not use it.
+
+Library builds use `<name>:<content-hash>`, sharing cache hits across repositories. Changes to
+the Dockerfile, build context, or stamped metadata invalidate the tag. `image build --user`
+skips cached images; `--no-cache` rebuilds, and `--no-test` skips the live MCP probe on a build.
+Signals can cancel progress output even when stderr is full and its reader remains open.
+Validation still waits for its container to stop before exiting.
+It does not accept `--tag`. Ordinary `image build <dir>` still uses the stable `[image].ref`.
+`outrig build --all` builds only config-file entries, not library projects or the built-in.
+
+### Sidecar defaults
+
+An optional `[sidecar]` in `image.toml` supplies run defaults when the project is used as a
+sidecar:
+
+```toml
+[image]
+ref = "git-tools"
+
+[sidecar]
+workspace = "ro"
+
+[mcp]
+git = { command = ["mcp-server-git", "--repository", "/workspace"] }
+```
+
+A consuming repository can then write:
+
+```toml
+[sidecars.git]
+image = "git-tools"
+
+[images.coding.mcp.git]
+sidecar = "git"
+command = ["mcp-server-git", "--repository", "/workspace"]
+```
+
+A commandless `git = { sidecar = "git" }` still runs the image's ENTRYPOINT. It does not
+look up the project's same-named `[mcp]` entry. Declare `command` for an exec-stdio server,
+as above; library discovery does not change this distinction.
+
+The block accepts `args`, `workspace`, `view`, `mounts`, and `security`, with the same rules as
+`[sidecars.<name>]`. It cannot set `image`, `start`, or `on-failure`. A consuming sidecar's own
+keys override defaults individually, including explicit `workspace = "none"`, `args = []`, and
+`mounts = []`; a declared `security` block replaces that default block. Relative mount paths
+in the project resolve beside its `image.toml`. Saving and reloading configuration preserves
+both omitted defaults and explicitly empty overrides, including an empty `security` block.
+
+A local library project is operator configuration, like the global config. Builds record the
+whole block in `org.outrig.sidecar`. Reading that label from an image honors **only `workspace`
+and `args`**: `mounts`, `view`, and `security` are reported by `image inspect`, never granted by
+an image. Inspecting a label does not start a container or apply any defaults.
+
+## `outrig image ls`
+
+Lists every visible image-config with its name, source (repo, global, library, or built-in),
+shape (build or pull), and local cache state. It never builds or pulls. Only a store response
+that the image is absent means `missing`; storage, connection, and other engine failures leave
+the entry visible with an `unavailable` cache state. `--config` and
+`--global-config` select the same configuration as a session.
 
 ## `outrig image add`
 
@@ -290,6 +371,7 @@ defaults to the target directory's name.
 
 ```
 outrig image init [<dir>] [--force]
+outrig image init --user <name> [--force]
 ```
 
 | Argument / flag | Default     | Description                                         |
@@ -381,6 +463,7 @@ stamping those labels onto the image. Then it always validates the built image, 
 
 ```
 outrig image build [<dir>] [--tag <ref>] [--no-test] [--no-cache]
+outrig image build --user [<name>] [--no-test] [--no-cache]
 ```
 
 | Argument / flag | Default       | Description                                           |
@@ -491,8 +574,8 @@ mcp:
       TOKEN: "${DB_TOKEN}"
 ```
 
-`description`, `version`, and `tags` appear only when the image carries those labels. If the
-image has no `org.outrig.mcp` label, inspect still prints the image ref and any metadata labels it
+`description`, `version`, `tags`, and `sidecar` appear only when the image carries those labels.
+If the image has no `org.outrig.mcp` label, inspect still prints the image ref and any metadata it
 finds, then omits the `mcp:` section.
 
 Repo-local images built by `outrig build`, `outrig run`, or `outrig mcp` are stamped with an
@@ -522,7 +605,8 @@ The command exits nonzero -- printing `error: ...` -- in these cases:
 - **The registry request fails**: `skopeo` errors, including missing credentials or denied access,
   are reported with the command and stderr tail.
 - **The remote ref uses an unsupported transport**: use a plain registry ref or `docker://<ref>`.
-- **A declared OutRig label is malformed**: invalid `org.outrig.tags` or `org.outrig.mcp` values
+- **A declared OutRig label is malformed**: invalid `org.outrig.tags`, `org.outrig.sidecar`,
+  or `org.outrig.mcp` values
   fail before anything is started.
 
 ## See also

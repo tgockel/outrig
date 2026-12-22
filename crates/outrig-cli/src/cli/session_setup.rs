@@ -1237,6 +1237,15 @@ async fn setup_sidecars(
             }
         };
 
+        match &resolution.sidecar {
+            Ok(Some(defaults)) => {
+                sidecar::apply_sidecar_label_defaults(&mut plan, args.cfg, &name, defaults)?
+            }
+            Ok(None) => {}
+            Err(message) => return Err(shared_image_error(message)),
+        }
+        let sc = plan.sidecars[&name].clone();
+
         if plan.sidecar_honors_labels(&sc) {
             let label_mcp = match resolution
                 .labels
@@ -1295,14 +1304,15 @@ async fn setup_sidecars(
 /// image-ensure result; `labels` is the `org.outrig.mcp` read, present only
 /// when some sidecar using the image honors labels (see
 /// [`SessionMcpPlan::sidecar_honors_labels`]) -- otherwise it is never
-/// inspected, since inspecting it could newly fail a session on a malformed
-/// label nothing would have consumed. A failure
+/// decoded as MCP; run defaults are read for every sidecar, including
+/// entrypoint hosts. A failure
 /// is kept as its `Display` text -- one image feeds many sidecars but
 /// [`CliError`] is not `Clone` -- and [`shared_image_error`] re-wraps it
 /// verbatim per consumer.
 struct ImageResolution {
     tag: std::result::Result<ImageTag, String>,
     labels: Option<std::result::Result<BTreeMap<String, McpServerSpec>, String>>,
+    sidecar: std::result::Result<Option<outrig::config::SidecarDefaults>, String>,
 }
 
 /// Ensure every distinct sidecar image (and read its labels when needed),
@@ -1324,8 +1334,8 @@ async fn resolve_sidecar_images(
     transcript: Option<&Transcript>,
 ) -> HashMap<String, ImageResolution> {
     // Distinct images, each flagged for a label read iff some sidecar using
-    // it honors labels (an image only anonymous or entrypoint hosts use is
-    // never inspected), and carrying where every sidecar using it wrote it:
+    // it honors MCP labels (anonymous and entrypoint hosts still read run
+    // defaults), and carrying where every sidecar using it wrote it:
     // one ensure serves them all, so a miss names them all.
     let mut images: BTreeMap<&str, (bool, Vec<String>)> = BTreeMap::new();
     for sc in plan.sidecars.values() {
@@ -1340,28 +1350,40 @@ async fn resolve_sidecar_images(
         let (read_labels, declared_by) = wanted;
         let ensured = {
             let _turn = one_ensure_at_a_time.lock().await;
-            ensure_sidecar_image(cfg, repo_root, image, &declared_by.join(" and "), transcript)
-                .await
+            ensure_sidecar_image(
+                cfg,
+                repo_root,
+                image,
+                &declared_by.join(" and "),
+                transcript,
+            )
+            .await
         };
         let resolution = match ensured {
             Ok(tag) => {
+                let raw = image::read_image_labels(&tag, transcript).await;
+                let sidecar = raw.as_ref().map_err(|e| e.to_string()).and_then(|raw| {
+                    embedded::sidecar_defaults_from_labels(tag.as_str(), raw)
+                        .map_err(|e| e.to_string())
+                });
                 let labels = if read_labels {
-                    Some(
-                        embedded::read_embedded_mcp(&tag, transcript)
-                            .await
-                            .map_err(|e| e.to_string()),
-                    )
+                    Some(raw.as_ref().map_err(|e| e.to_string()).and_then(|raw| {
+                        embedded::embedded_mcp_from_labels(tag.as_str(), raw)
+                            .map_err(|e| e.to_string())
+                    }))
                 } else {
                     None
                 };
                 ImageResolution {
                     tag: Ok(tag),
                     labels,
+                    sidecar,
                 }
             }
             Err(e) => ImageResolution {
                 tag: Err(e.to_string()),
                 labels: None,
+                sidecar: Ok(None),
             },
         };
         (image.to_string(), resolution)

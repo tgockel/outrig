@@ -3041,6 +3041,10 @@ pub struct ImageConfig {
     #[serde(skip)]
     #[schemars(skip)]
     source: Option<ConfigSource>,
+    /// Labels supplied by a local standalone project, never by config TOML.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) project_labels: BTreeMap<String, String>,
     /// Whether a repo config file declared this entry; `false` for the global
     /// config's, and for one no file declared. Set at load time beside
     /// [`source`](Self::config_source) and never deserialized, but kept apart
@@ -3064,10 +3068,13 @@ pub struct ImageConfig {
 /// image-configs, exactly like `[models.<n>]` or `[providers.<n>]`. A session
 /// starts the sidecars its image-config's `[mcp]` entries name, and only
 /// those -- declaring a block instantiates nothing on its own.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 #[non_exhaustive]
 pub struct SidecarConfig {
+    #[serde(skip)]
+    #[schemars(skip)]
+    declared: std::collections::BTreeSet<String>,
     /// Image reference, resolved exactly like `--image`: a sibling
     /// `[images.<name>]` config name first, else a raw podman ref that must
     /// be present locally (`--pull=never` semantics).
@@ -3075,7 +3082,7 @@ pub struct SidecarConfig {
     /// Positional arguments for the image's ENTRYPOINT, used only when this
     /// block is an entrypoint host (its one MCP entry carries no `command`).
     /// The same key exists on the MCP entry; setting both is a config error.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub workspace: SidecarWorkspaceAccess,
@@ -3089,9 +3096,9 @@ pub struct SidecarConfig {
     pub start: SidecarStart,
     #[serde(default)]
     pub on_failure: SidecarOnFailure,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub mounts: Vec<MountConfig>,
-    #[serde(default, skip_serializing_if = "ContainerSecurity::is_default")]
+    #[serde(default)]
     pub security: ContainerSecurity,
 }
 
@@ -3101,6 +3108,7 @@ impl SidecarConfig {
     /// extra mounts, automatic start, abort on failure.
     pub fn new(image: impl Into<String>) -> Self {
         Self {
+            declared: Default::default(),
             image: image.into(),
             args: Vec::new(),
             workspace: SidecarWorkspaceAccess::default(),
@@ -3109,6 +3117,195 @@ impl SidecarConfig {
             on_failure: SidecarOnFailure::default(),
             mounts: Vec::new(),
             security: ContainerSecurity::default(),
+        }
+    }
+}
+
+impl PartialEq for SidecarConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.image == other.image
+            && self.args == other.args
+            && self.workspace == other.workspace
+            && self.view == other.view
+            && self.mounts == other.mounts
+            && self.security == other.security
+            && self.start == other.start
+            && self.on_failure == other.on_failure
+    }
+}
+
+// Omission means "inherit", not "use the type's default". Preserve that
+// distinction across both TOML and JSON, including explicitly empty overrides.
+impl Serialize for SidecarConfig {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("image", &self.image)?;
+        if self.declared.contains("args") || !self.args.is_empty() {
+            map.serialize_entry("args", &self.args)?;
+        }
+        if self.declared.contains("workspace")
+            || self.workspace != SidecarWorkspaceAccess::default()
+        {
+            map.serialize_entry("workspace", &self.workspace)?;
+        }
+        if self.declared.contains("view") || self.view != SidecarView::default() {
+            map.serialize_entry("view", &self.view)?;
+        }
+        if self.declared.contains("mounts") || !self.mounts.is_empty() {
+            map.serialize_entry("mounts", &self.mounts)?;
+        }
+        if self.declared.contains("security") || !self.security.is_default() {
+            map.serialize_entry("security", &self.security)?;
+        }
+        if self.declared.contains("start") || self.start != SidecarStart::default() {
+            map.serialize_entry("start", &self.start)?;
+        }
+        if self.declared.contains("on_failure") || self.on_failure != SidecarOnFailure::default() {
+            map.serialize_entry("on-failure", &self.on_failure)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for SidecarConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields, rename_all = "kebab-case")]
+        struct Raw {
+            image: String,
+            args: Option<Vec<String>>,
+            workspace: Option<SidecarWorkspaceAccess>,
+            view: Option<SidecarView>,
+            mounts: Option<Vec<MountConfig>>,
+            security: Option<ContainerSecurity>,
+            start: Option<SidecarStart>,
+            on_failure: Option<SidecarOnFailure>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let mut out = Self::new(raw.image);
+        if let Some(value) = raw.args {
+            out.declared.insert("args".into());
+            out.args = value;
+        }
+        if let Some(value) = raw.workspace {
+            out.declared.insert("workspace".into());
+            out.workspace = value;
+        }
+        if let Some(value) = raw.view {
+            out.declared.insert("view".into());
+            out.view = value;
+        }
+        if let Some(value) = raw.mounts {
+            out.declared.insert("mounts".into());
+            out.mounts = value;
+        }
+        if let Some(value) = raw.security {
+            out.declared.insert("security".into());
+            out.security = value;
+        }
+        if let Some(value) = raw.start {
+            out.declared.insert("start".into());
+            out.start = value;
+        }
+        if let Some(value) = raw.on_failure {
+            out.declared.insert("on_failure".into());
+            out.on_failure = value;
+        }
+        Ok(out)
+    }
+}
+
+/// Run defaults carried by a standalone image. Session lifecycle and image
+/// selection are deliberately not part of this block.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+#[non_exhaustive]
+pub struct SidecarDefaults {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<SidecarWorkspaceAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<SidecarView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounts: Option<Vec<MountConfig>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<ContainerSecurity>,
+}
+
+impl SidecarDefaults {
+    /// Validate the same mount, security and view rules as a named sidecar.
+    pub fn validate(&self) -> std::result::Result<(), ConfigValidationError> {
+        let mut sidecar = SidecarConfig::new("project");
+        self.apply(&mut sidecar, None);
+        validate::validate_sidecar(&Config::default(), None, "project", &sidecar)
+    }
+
+    /// Inherit local project defaults, retaining each explicitly declared key.
+    /// Relative mount paths belong to the project, not the consuming repository.
+    pub fn apply_project(&self, sidecar: &mut SidecarConfig, dir: &Path) {
+        self.apply(sidecar, Some(dir));
+    }
+
+    /// Inherit only the unprivileged defaults from an image label. Mounts,
+    /// security and primary-view access are never granted by image metadata.
+    pub fn apply_label(&self, sidecar: &mut SidecarConfig) {
+        let safe = Self {
+            args: self.args.clone(),
+            workspace: self.workspace,
+            ..Self::default()
+        };
+        safe.apply(sidecar, None);
+    }
+
+    fn apply(&self, sidecar: &mut SidecarConfig, dir: Option<&Path>) {
+        if !sidecar.declared.contains("args")
+            && sidecar.args.is_empty()
+            && let Some(value) = &self.args
+        {
+            sidecar.args = value.clone();
+            sidecar.declared.insert("args".into());
+        }
+        if !sidecar.declared.contains("workspace")
+            && sidecar.workspace == SidecarWorkspaceAccess::default()
+            && let Some(value) = &self.workspace
+        {
+            sidecar.workspace = *value;
+            sidecar.declared.insert("workspace".into());
+        }
+        if !sidecar.declared.contains("view")
+            && sidecar.view == SidecarView::default()
+            && let Some(value) = &self.view
+        {
+            sidecar.view = *value;
+            sidecar.declared.insert("view".into());
+        }
+        if !sidecar.declared.contains("mounts")
+            && sidecar.mounts.is_empty()
+            && let Some(value) = &self.mounts
+        {
+            sidecar.mounts = value.clone();
+            sidecar.declared.insert("mounts".into());
+            if let Some(dir) = dir {
+                for mount in &mut sidecar.mounts {
+                    mount.set_config_source(ConfigSource::Project {
+                        dir: dir.to_path_buf(),
+                    });
+                }
+            }
+        }
+        if !sidecar.declared.contains("security")
+            && sidecar.security == ContainerSecurity::default()
+            && let Some(value) = &self.security
+        {
+            sidecar.security = value.clone();
+            sidecar.declared.insert("security".into());
         }
     }
 }
@@ -3237,8 +3434,23 @@ impl ImageConfig {
             security: ContainerSecurity::default(),
             source: None,
             repo_declared: false,
+            project_labels: BTreeMap::new(),
             mcp: BTreeMap::new(),
         }
+    }
+
+    /// A local standalone project, resolved relative to `dir` and built with
+    /// its metadata labels. Unlike repository declarations, its environment
+    /// references belong to the operator.
+    pub fn from_project(
+        dir: impl Into<PathBuf>,
+        project: &crate::container::embedded::StandaloneImageToml,
+    ) -> Result<Self> {
+        let mut image = Self::from_dockerfile(&project.build.dockerfile, &project.build.context);
+        image.source = Some(ConfigSource::Project { dir: dir.into() });
+        image.mcp = project.mcp.clone();
+        image.project_labels = crate::container::embedded::standalone_config_to_labels(project)?;
+        Ok(image)
     }
 
     /// The image reference of a pull-source config, or `None` on a build-source
@@ -3275,6 +3487,7 @@ impl ImageConfig {
         self.dockerfile = Some(dockerfile.into());
         self.context = Some(context.into());
         self.source = None;
+        self.project_labels.clear();
     }
 
     /// Make this a pull-source config: name the image, clear both build paths,
@@ -3292,6 +3505,7 @@ impl ImageConfig {
         self.dockerfile = None;
         self.context = None;
         self.source = None;
+        self.project_labels.clear();
     }
 
     /// The `--build-arg` values a build-source config passes, by name. Empty on
@@ -4193,3 +4407,6 @@ headers = { Authorization = "Bearer ${HEADER_X}-$${ESCAPED}" }
         assert_eq!(serde_json::from_str::<McpServerSpec>(&json).unwrap(), spec);
     }
 }
+
+#[cfg(test)]
+mod sidecar_serialization_tests;

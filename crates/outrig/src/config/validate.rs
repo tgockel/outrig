@@ -2131,7 +2131,7 @@ fn validate_sidecar_args_reachable(
 /// `image` value is deliberately *not* cross-checked against `[images.<name>]`
 /// blocks -- like `--image`, an unmatched name falls through to raw-podman-ref
 /// semantics and fails at start time if the ref is absent locally.
-fn validate_sidecar(
+pub(crate) fn validate_sidecar(
     cfg: &Config,
     repo_root: Option<&Path>,
     sidecar_name: &str,

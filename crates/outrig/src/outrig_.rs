@@ -698,12 +698,28 @@ impl LaunchSpec {
             tag: tag.into_string(),
         };
 
-        let plan = sidecar::plan_from_config(config, cfg);
+        let mut plan = sidecar::plan_from_config(config, cfg);
+        let mut images = BTreeMap::new();
+        let auto: Vec<_> = plan
+            .sidecars
+            .values()
+            .filter(|sc| sc.start == SidecarStart::Auto)
+            .map(|sc| sc.name.clone())
+            .collect();
+        for name in auto {
+            let sc = &plan.sidecars[&name];
+            let tag =
+                resolve_sidecar_image_tag(config, repo_root, &sc.image, &sc.image_declared_by())
+                    .await?;
+            let labels = image::read_image_labels(&ImageTag::new(&tag), None).await?;
+            if let Some(defaults) = embedded::sidecar_defaults_from_labels(&tag, &labels)? {
+                sidecar::apply_sidecar_label_defaults(&mut plan, config, &name, &defaults)?;
+            }
+            images.insert(name, tag);
+        }
         let (mcp, mut sidecars) = plan_to_launch_parts(&plan, repo_root);
         for sidecar in &mut sidecars {
-            let declared_by = plan.sidecars[&sidecar.name].image_declared_by();
-            sidecar.image =
-                resolve_sidecar_image_tag(config, repo_root, &sidecar.image, &declared_by).await?;
+            sidecar.image = images.remove(&sidecar.name).expect("auto sidecar resolved");
         }
 
         Ok(Self {
@@ -1109,12 +1125,27 @@ impl ConfiguredMcp {
             let Some(tag) = images.get(name) else {
                 continue;
             };
+            let raw = image::read_image_labels(&ImageTag::new(tag.clone()), None).await;
+            let defaults = raw.as_ref().map_err(|e| e.to_string()).and_then(|raw| {
+                embedded::sidecar_defaults_from_labels(tag, raw).map_err(|e| e.to_string())
+            });
+            let defaults = defaults.and_then(|defaults| {
+                if let Some(defaults) = defaults {
+                    sidecar::apply_sidecar_label_defaults(&mut plan, config, name, &defaults)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            });
+            if let Err(error) = defaults {
+                failed.insert(name.clone(), error);
+                continue;
+            }
             if !honors && !conditional {
                 continue;
             }
-            let labels = embedded::read_embedded_mcp(&ImageTag::new(tag.clone()), None)
-                .await
-                .map_err(|e| e.to_string());
+            let labels = raw.as_ref().map_err(|e| e.to_string()).and_then(|raw| {
+                embedded::embedded_mcp_from_labels(tag, raw).map_err(|e| e.to_string())
+            });
             if conditional {
                 deferred_sidecar_labels.insert(name.clone(), labels);
             } else {

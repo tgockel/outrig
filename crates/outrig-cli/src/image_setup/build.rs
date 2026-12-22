@@ -25,6 +25,7 @@ use outrig::image::{self, ImageTag};
 use crate::cli::session_setup::plural;
 use crate::cli::signals::Signals;
 use crate::error::{OutrigError, Result};
+use crate::notice;
 use outrig::error::IoPathExt;
 
 const STOP_GRACE: Duration = Duration::from_secs(2);
@@ -60,6 +61,15 @@ pub async fn run(
     .await?;
     eprintln!("[outrig] image ready");
 
+    let mut signals = Signals::install()?;
+    notice::with_async_notices(async {
+        let result = test_image(&tag, no_test, &mut signals).await;
+        let _ = tokio::time::timeout(Duration::from_millis(100), notice::flush_async()).await;
+        result
+    }).await
+}
+
+pub(crate) async fn test_image(tag: &ImageTag, no_test: bool, signals: &mut Signals) -> Result<()> {
     // One throwaway tempdir holds both the workspace bind-mount target and the
     // per-server MCP stderr logs; it (and the logs) vanish when `run` returns.
     // Startup/tools-list failures are already enriched into the returned error,
@@ -75,12 +85,11 @@ pub async fn run(
     // start guard and each `McpClient` clean up after themselves -- and the
     // stop below still runs. The build above is left alone: buildah gets the
     // terminal's SIGINT and removes its own working containers.
-    let mut signals = Signals::install()?;
     let mut container = signals
         .race_ending(
             "the validation",
             Container::start(
-                &tag,
+                tag,
                 ContainerLaunchSpec::workspace(&host_ws, Path::new("/workspace")),
             ),
         )
@@ -99,7 +108,7 @@ pub async fn run(
     outcome?;
     stop?;
 
-    eprintln!("[outrig] image ok");
+    notice::line(format_args!("[outrig] image ok"));
     Ok(())
 }
 
@@ -122,13 +131,13 @@ fn load_project_image_toml(project_dir: &Path) -> Result<StandaloneImageToml> {
 async fn validate_and_test(container: &mut Container, log_dir: &Path, no_test: bool) -> Result<()> {
     let mcp = read_standalone_image_mcp(container).await?;
     let count = mcp.len();
-    eprintln!(
+    notice::line_async(format!(
         "[outrig] image config validated ({count} mcp {})",
         plural(count, "server", "servers")
-    );
+    )).await;
 
     if no_test {
-        eprintln!("[outrig] skipping live mcp test (--no-test)");
+        notice::line_async("[outrig] skipping live mcp test (--no-test)".into()).await;
         return Ok(());
     }
 
@@ -138,10 +147,10 @@ async fn validate_and_test(container: &mut Container, log_dir: &Path, no_test: b
             McpClient::connect_via_podman_exec(container, spec, name, log_dir, &BTreeMap::new())
                 .await?;
         let tools = client.list_tools().await?.len();
-        eprintln!(
+        notice::line_async(format!(
             "[outrig] mcp {name}: initialized ({tools} {})",
             plural(tools, "tool", "tools")
-        );
+        )).await;
         client.shutdown().await?;
     }
     Ok(())

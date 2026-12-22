@@ -11,8 +11,8 @@ outrig --help
 ## Global flags
 
 Every subcommand accepts these, with one exception: `--config` names the repo config, and only
-`run`, `run-new`, `mcp` (serving a repo), and `build` read one. Any other subcommand refuses the
-flag, naming itself, rather than accepting a flag it would ignore.
+`run`, `run-new`, `mcp` (serving a repo), `build`, and `image ls` read one. Other commands refuse
+the flag, naming themselves, rather than accepting a flag they would ignore.
 
 | Flag                     | Description                                                 |
 |--------------------------|-------------------------------------------------------------|
