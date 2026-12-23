@@ -612,7 +612,8 @@ fn resolved_names(bindings: &Bindings, ip: IpAddr) -> ResolvedNames {
 #[derive(Debug)]
 pub struct NetworkInterceptor {
     cancel: CancellationToken,
-    policy: Arc<CompiledNetworkPolicy>,
+    /// Compatibility default for `attach`; compiled separately per attachment.
+    default_policy: NetworkPolicy,
     audit: AuditSink,
     /// Kept rather than a table name, because the name is per attach: see
     /// [`nft_table_name`].
@@ -677,13 +678,13 @@ impl NetworkInterceptor {
         Ok(interceptor)
     }
 
-    /// Session-level construction: validates host tooling, compiles the
+    /// Session-level construction: validates host tooling and the default
     /// policy, and opens the audit sink. Containers are covered only once
     /// [`attach`](Self::attach)ed.
     pub async fn new(log_dir: &Path, session_id: &str, policy: NetworkPolicy) -> Result<Self> {
         require_tool("nft")?;
         require_tool("nsenter")?;
-        let policy = Arc::new(CompiledNetworkPolicy::new(policy)?);
+        CompiledNetworkPolicy::new(policy.clone())?;
 
         tokio::fs::create_dir_all(log_dir)
             .await
@@ -692,7 +693,7 @@ impl NetworkInterceptor {
 
         Ok(Self {
             cancel: CancellationToken::new(),
-            policy,
+            default_policy: policy,
             audit,
             session_id: session_id.to_string(),
             generation: 0,
@@ -727,6 +728,19 @@ impl NetworkInterceptor {
     /// refused the same way if the engine reports the capability in its effective
     /// or bounding set: it could regain a bounding-only capability (#549, #887).
     pub async fn attach(&mut self, container: &Container) -> Result<()> {
+        self.attach_with_policy(container, self.default_policy.clone())
+            .await
+    }
+
+    /// Like [`attach`](Self::attach), but uses only this attachment's `policy`.
+    /// The policy controls TCP, DNS, and the non-TCP kernel default independently
+    /// of every other attachment. The session audit sink remains shared.
+    pub async fn attach_with_policy(
+        &mut self,
+        container: &Container,
+        policy: NetworkPolicy,
+    ) -> Result<()> {
+        let policy = Arc::new(CompiledNetworkPolicy::new(policy)?);
         let name = container.name();
         if self.attachments.contains_key(name) {
             return Err(OutrigError::Configuration(format!(
@@ -822,7 +836,7 @@ impl NetworkInterceptor {
                 dns: dns_port,
                 dns_tcp: dns_tcp_port,
             },
-            self.policy.default,
+            policy.default,
             nflog_group,
         )
         .await
@@ -864,7 +878,7 @@ impl NetworkInterceptor {
             sockets.tcp,
             self.audit.for_attachment(name, generation),
             bindings.clone(),
-            self.policy.clone(),
+            policy.clone(),
             host_alias,
             cancel.clone(),
             live,
@@ -875,7 +889,7 @@ impl NetworkInterceptor {
                 socket,
                 self.audit.for_attachment(name, generation),
                 bindings.clone(),
-                self.policy.default,
+                policy.default,
                 cancel.clone(),
             ));
         }
@@ -884,7 +898,7 @@ impl NetworkInterceptor {
             sockets.dns,
             resolvers,
             bindings,
-            self.policy.clone(),
+            policy.clone(),
             self.audit.for_attachment(name, generation),
             cancel.clone(),
         ));
@@ -892,7 +906,7 @@ impl NetworkInterceptor {
             sockets.dns_tcp,
             resolvers_tcp,
             bindings_tcp,
-            self.policy.clone(),
+            policy.clone(),
             self.audit.for_attachment(name, generation),
             cancel.clone(),
         ));
@@ -910,6 +924,10 @@ impl NetworkInterceptor {
             },
         );
         Ok(())
+    }
+
+    pub(crate) fn is_attached(&self, container: &str) -> bool {
+        self.attachments.contains_key(container)
     }
 
     /// Detaches one container, undoing exactly what [`attach`](Self::attach)
@@ -12374,7 +12392,7 @@ options edns0
             .expect("open sink");
         let mut interceptor = NetworkInterceptor {
             cancel: CancellationToken::new(),
-            policy: Arc::new(compiled(NetworkPolicy::allow_all())),
+            default_policy: NetworkPolicy::allow_all(),
             audit,
             session_id: "sid-1".to_string(),
             generation: 0,
@@ -12423,7 +12441,7 @@ options edns0
                 .expect("open sink");
             let mut interceptor = NetworkInterceptor {
                 cancel: CancellationToken::new(),
-                policy: Arc::new(compiled(NetworkPolicy::allow_all())),
+                default_policy: NetworkPolicy::allow_all(),
                 audit,
                 session_id: "sid-1".to_string(),
                 generation: 0,
@@ -12466,7 +12484,7 @@ options edns0
             .expect("open sink");
         let mut interceptor = NetworkInterceptor {
             cancel: CancellationToken::new(),
-            policy: Arc::new(compiled(NetworkPolicy::allow_all())),
+            default_policy: NetworkPolicy::allow_all(),
             audit,
             session_id: "sid-1".to_string(),
             generation: 0,

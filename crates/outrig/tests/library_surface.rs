@@ -704,6 +704,145 @@ async fn primary_view_sidecar_from_library_sees_the_primary_filesystem() {
     );
 }
 
+/// A primary filesystem view must not import the primary's network-namespace
+/// resolver. This uses real DNS (as the network-interceptor DNS e2e tests do).
+#[tokio::test]
+async fn primary_view_sidecars_keep_their_own_resolver_under_network_overrides() {
+    let _guard = E2E_LOCK.lock().await;
+    init_tracing();
+    ensure_image(MCP_FS_IMAGE);
+    ensure_image(ALPINE_IMAGE);
+    let sidecar_tag = format!("localhost/outrig-view-dns-{}:latest", std::process::id());
+    build_image_with_entrypoint(&sidecar_tag, MCP_FS_IMAGE, &["/usr/local/bin/node"]);
+    let workspace = tempfile::tempdir().unwrap();
+    // Builtins only: the script is in the primary's workspace, but Node is
+    // the sidecar's. Read and resolve inside the actual launched payload,
+    // not a podman exec, whose namespace selection does not establish the
+    // payload's view.
+    std::fs::write(
+        workspace.path().join("probe.cjs"),
+        r#"
+const fs = require('node:fs');
+const dns = require('node:dns').promises;
+const lines = require('node:readline').createInterface({ input: process.stdin });
+lines.on('line', async line => {
+    const request = JSON.parse(line);
+    if (request.id === undefined) return;
+    let result;
+    if (request.method === 'initialize') {
+        result = { protocolVersion: request.params.protocolVersion,
+            capabilities: { tools: {} }, serverInfo: { name: 'dns-probe', version: '1' } };
+    } else if (request.method === 'tools/list') {
+        result = { tools: [{ name: 'probe', inputSchema: { type: 'object' } }] };
+    } else if (request.method === 'tools/call') {
+        const report = { resolver: fs.readFileSync('/etc/resolv.conf', 'utf8'),
+            netns: fs.readlinkSync('/proc/self/ns/net') };
+        try { report.address = (await dns.lookup('example.com')).address; }
+        catch (error) { report.error = error.message; }
+        result = { content: [{ type: 'text', text: JSON.stringify(report) }] };
+    } else { result = {}; }
+    console.log(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }));
+});
+"#,
+    )
+    .unwrap();
+
+    for (primary_mode, override_mode) in [
+        (NetworkMode::Audit, Some(NetworkMode::Default)),
+        (NetworkMode::Filter, Some(NetworkMode::Default)),
+        (NetworkMode::Audit, None),
+        (NetworkMode::Filter, None),
+        (NetworkMode::Default, Some(NetworkMode::Audit)),
+    ] {
+        let logs = tempfile::tempdir().unwrap();
+        let policy = NetworkPolicy::builder().allow_host("*").build().unwrap();
+        let spec = LaunchSpec::from_image(ALPINE_IMAGE, BTreeMap::new(), logs.path().into())
+            .with_workspace(outrig::WorkspaceSpec::new(workspace.path(), "/workspace"))
+            .with_network_filter(policy)
+            .with_network_mode(primary_mode);
+        let mut session = Outrig::launch(&spec).await.unwrap();
+        let primary_resolver = session
+            .exec_capture(
+                &["cat".into(), "/etc/resolv.conf".into()],
+                &ExecOptions::new(),
+            )
+            .await
+            .unwrap();
+        assert!(primary_resolver.status.success());
+        let primary_netns = session
+            .exec_capture(
+                &["readlink".into(), "/proc/self/ns/net".into()],
+                &ExecOptions::new(),
+            )
+            .await
+            .unwrap();
+        assert!(primary_netns.status.success());
+        let mut sidecar = SidecarSpec::from_image("dns-probe", &sidecar_tag)
+            .with_view(SidecarView::Primary)
+            .with_entrypoint_server("dns-probe", ["/workspace/probe.cjs"]);
+        if let Some(mode) = override_mode {
+            sidecar = sidecar.with_network_mode(mode);
+        }
+        session.add_sidecar(sidecar).await.unwrap();
+        let names = sidecar_containers_labeled("dns-probe");
+        assert_eq!(names.len(), 1);
+        // Inspect Podman's backing file, not podman exec: an entrypoint can
+        // itself be the container init, so exec can join its changed mount view.
+        let resolver_path = std::process::Command::new("podman")
+            .args(["inspect", "--format", "{{.ResolvConfPath}}", &names[0]])
+            .output()
+            .unwrap();
+        assert!(resolver_path.status.success(), "{resolver_path:?}");
+        let own_resolver =
+            std::fs::read(String::from_utf8(resolver_path.stdout).unwrap().trim()).unwrap();
+        let result = session
+            .call_tool("dns-probe", "probe", serde_json::json!({}))
+            .await
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_str(&result.render_text()).unwrap();
+        assert_eq!(
+            report["resolver"].as_str().unwrap().as_bytes(),
+            own_resolver,
+            "{primary_mode:?}/{override_mode:?}: payload must keep its own resolver"
+        );
+        assert!(report["address"].as_str().is_some(), "DNS failed: {report}");
+        assert_ne!(
+            report["netns"].as_str().unwrap(),
+            String::from_utf8_lossy(&primary_netns.stdout).trim()
+        );
+        let after = session
+            .exec_capture(
+                &["cat".into(), "/etc/resolv.conf".into()],
+                &ExecOptions::new(),
+            )
+            .await
+            .unwrap();
+        assert!(after.status.success());
+        assert_eq!(
+            after.stdout, primary_resolver.stdout,
+            "never rewrite the primary's resolver"
+        );
+        let intercepting = override_mode.unwrap_or(primary_mode) != NetworkMode::Default;
+        assert_eq!(
+            report["resolver"]
+                .as_str()
+                .unwrap()
+                .contains("nameserver 127.0.0.1"),
+            intercepting
+        );
+        session.shutdown().await.unwrap();
+        let audit = std::fs::read_to_string(logs.path().join("network.jsonl")).unwrap();
+        assert_eq!(
+            audit.lines().any(|line| {
+                let record: serde_json::Value = serde_json::from_str(line).unwrap();
+                record["outrig.container"] == names[0]
+            }),
+            intercepting,
+            "Default sidecars must not be intercepted or audited"
+        );
+    }
+}
+
 /// Run a `view = "primary"` sidecar that `add_sidecar` would refuse, and hand
 /// back what happened to its payload. It is built below that validation, the
 /// way a caller holding a [`ContainerLaunchSpec`] can, so the launcher's own
@@ -2362,27 +2501,27 @@ async fn added_sidecar_egress_obeys_network_policy() {
     );
 }
 
-/// An image that sets an `ENTRYPOINT` -- which `containers.md` asks nobody to
-/// do, and which podman gives `sleep infinity` as its arguments -- runs it the
-/// moment the primary starts. Under interception the primary is held until the
-/// interceptor is attached, so what the entrypoint reaches for first is
-/// already under policy (#395).
-///
-/// The entrypoint's only action is one request to a listener on the host, whose
-/// port it reads from the workspace. The request has to be one that *completes*
-/// if nothing stands in its way: a target that never answers keeps retransmitting
-/// its SYN, and the redirect that is installed later catches the retransmission,
-/// so even a primary that started too early would be recorded. Started before
-/// the interceptor attached, this request is answered by the listener, unseen;
-/// started after, the deny-all policy refuses it before any upstream connection
-/// is made, and writes a record naming the primary.
 #[tokio::test]
 async fn the_primarys_entrypoint_egress_obeys_network_policy() {
+    entrypoint_egress_obeys_network_policy(false).await;
+}
+
+/// An exec-stdio sidecar can still have an image ENTRYPOINT. Its first packet
+/// must already be filtered, even though the primary has no interceptor.
+#[tokio::test]
+async fn a_sidecars_entrypoint_is_filtered_before_it_runs_in_a_default_session() {
+    entrypoint_egress_obeys_network_policy(true).await;
+}
+
+/// An image ENTRYPOINT runs as soon as the container is released. Its request
+/// targets a live host listener: without enforcement it completes immediately,
+/// rather than retransmitting a SYN that a late attachment could intercept.
+async fn entrypoint_egress_obeys_network_policy(sidecar: bool) {
     let _guard = E2E_LOCK.lock().await;
     init_tracing();
 
     let tag = format!(
-        "localhost/outrig-library-surface-primary-entrypoint-{}:latest",
+        "localhost/outrig-library-surface-entrypoint-{sidecar}-{}:latest",
         std::process::id(),
     );
     build_image_with_entrypoint(
@@ -2413,21 +2552,29 @@ async fn the_primarys_entrypoint_egress_obeys_network_policy() {
         .allow_host_port("github.com", 443)
         .build()
         .expect("policy builds");
-    let spec = LaunchSpec::from_image(tag.clone(), BTreeMap::new(), log_dir.clone())
-        .with_workspace(outrig::WorkspaceSpec::new(host_ws.path(), "/workspace"))
-        .with_network_filter(policy);
+    let spec = if sidecar {
+        LaunchSpec::from_image(ALPINE_IMAGE, BTreeMap::new(), log_dir.clone()).with_sidecar(
+            SidecarSpec::from_image("entrypoint", &tag)
+                .with_workspace_access(SidecarWorkspaceAccess::Ro)
+                .with_network_filter(policy),
+        )
+    } else {
+        LaunchSpec::from_image(tag.clone(), BTreeMap::new(), log_dir.clone())
+            .with_network_filter(policy)
+    }
+    .with_workspace(outrig::WorkspaceSpec::new(host_ws.path(), "/workspace"));
 
     let outrig = Outrig::launch(&spec).await.expect("Outrig::launch");
 
-    let primaries = containers_of_image(&tag);
+    let containers = containers_of_image(&tag);
     assert_eq!(
-        primaries.len(),
+        containers.len(),
         1,
-        "expected one primary container: {primaries:?}"
+        "expected one entrypoint container: {containers:?}"
     );
-    let primary = &primaries[0];
+    let container = &containers[0];
 
-    // The entrypoint runs when the primary is released, which is before
+    // The entrypoint runs when the container is released, which is before
     // `launch` returns but not necessarily before its one request has been
     // decided, so wait for the record rather than for the shutdown to flush it.
     let log_path = log_dir.join("network.jsonl");
@@ -2450,8 +2597,8 @@ async fn the_primarys_entrypoint_egress_obeys_network_policy() {
     };
     assert_eq!(
         record["outrig.container"].as_str(),
-        Some(primary.as_str()),
-        "the entrypoint's request is the primary's: {record:#?}"
+        Some(container.as_str()),
+        "the entrypoint's request is the entrypoint container's: {record:#?}"
     );
     assert_eq!(
         record["outrig.action"].as_str(),

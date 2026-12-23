@@ -16,6 +16,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   until the serving runtime lands; `run`, `run-legacy` and `mcp` permanently refuse resources
   before image/container work, naming the declaring file. Policy alone does not block launch.
 
+- Keep offline primary-view sidecars working when Podman omits `/etc/resolv.conf` under
+  `netns = "none"`. Check source and destination absence independently: leave a missing primary
+  destination absent even if the sidecar supplies a resolver, or privately mask an existing
+  primary resolver when the sidecar has none. Never import the primary's DNS configuration or
+  create mount points in its filesystem (#491).
+
+- Preserve a primary-view sidecar's own resolver in its private mount namespace, including
+  when it overrides an intercepted session to Default mode. Keep the primary's resolver
+  unchanged, and preserve the sidecar's loopback listener when it is intercepted (#491).
+
+- Add library-only per-sidecar network policies with `SidecarSpec::with_network_filter` and
+  `with_network_mode` (#491). Unset sidecars inherit the session policy; explicit Default or
+  Audit replaces it. Interception starts lazily for the first container that needs it, including
+  a sidecar added to a Default-mode session. Policies and DNS bindings are per attachment; the
+  audit log stays shared and container-attributed. Filtered sidecars are held until attachment,
+  before their entrypoint runs. Store overrides indirectly to keep sidecar placements compact
+  without changing `McpPlacement::Sidecar(SidecarSpec)`. TOML policy ownership is unchanged.
+
 - Keep optional NFLOG auditing from blocking network enforcement when the kernel lacks the
   independent nftables log expression. Validate support without publishing a table, count
   observations lost to a stalled audit writer without blocking packet reception, and distinguish
