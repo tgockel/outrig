@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Fix resource daemon bootstrap lifetime checks before admission and between mounts. Failed startup
+  cannot resume mounting after controller timeout; earlier mounts still require explicit cleanup.
+
+- Add the private host resource-daemon entry point and gated production-service FUSE coverage;
+  ordinary resource launches and human/agent resource commands remain unavailable.
+
 - Close resource-admission gaps around protected nested filesystems and owner-supplied MCP
   sidecars. Inspect regular-file mountpoints without admitting them as source roots, reserve
   binding-aware workspace destinations, and stamp relative repository loads with absolute origins.

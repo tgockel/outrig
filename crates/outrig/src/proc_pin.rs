@@ -48,6 +48,34 @@ impl ProcPin {
         })
     }
 
+    /// Adopt a process-directory capability transferred by an explicitly launched helper.
+    /// Unlike opening its reported PID, this cannot pin a recycled process.
+    pub(crate) fn from_directory(pid: u32, directory: File) -> io::Result<Self> {
+        let mut filesystem = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: fstatfs initializes the output on success and only borrows this descriptor.
+        if unsafe { libc::fstatfs(directory.as_raw_fd(), filesystem.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // A directory containing a user-written `stat` is not a process capability.
+        if i128::from(unsafe { filesystem.assume_init() }.f_type)
+            != i128::from(libc::PROC_SUPER_MAGIC)
+            || !directory.metadata()?.is_dir()
+        {
+            return Err(io::Error::other(
+                "helper did not transfer a proc process directory",
+            ));
+        }
+        let pin = Self {
+            pid,
+            dir: directory.into(),
+        };
+        let stat = pin.stat()?;
+        if !stat.starts_with(format!("{pid} (").as_bytes()) {
+            return Err(io::Error::other("helper process identity mismatch"));
+        }
+        Ok(pin)
+    }
+
     /// Pin one member of this process's task directory, never a recycled TID in another process.
     pub(crate) fn task(&self, tid: u32) -> io::Result<Self> {
         let path = CString::new(format!("task/{tid}")).expect("digits only");
@@ -191,5 +219,17 @@ mod tests {
             matches!(err.raw_os_error(), Some(libc::ESRCH | libc::ENOENT)),
             "{err}"
         );
+    }
+    #[test]
+    fn transferred_process_directories_must_be_procfs_not_a_stat_lookalike() {
+        let pid = std::process::id();
+        let source = File::open("/proc/self").unwrap();
+        ProcPin::from_directory(pid, source)
+            .unwrap()
+            .ensure_live()
+            .unwrap();
+        let fake = tempfile::tempdir().unwrap();
+        std::fs::write(fake.path().join("stat"), format!("{pid} (fake) S 1 1 0")).unwrap();
+        assert!(ProcPin::from_directory(pid, File::open(fake.path()).unwrap()).is_err());
     }
 }

@@ -1,16 +1,29 @@
-//! Contracts for dynamic read-only resources. No FUSE or daemon is started here.
+//! Dynamic read-only resource contracts and explicitly launched host service.
+//! Ordinary session launches remain refused until lifecycle/recovery integration lands.
 //!
 //! Grants name pinned objects, never mutable pathnames. Agent removal is session-wide
 //! but only affects agent-added grants; seeds and human grants remain operator-owned.
 //! The controller derives requester class from its transport, not request arguments.
 
 mod admission;
+mod audit;
 mod catalog;
 mod control;
+mod daemon;
+mod filesystem;
+mod health;
+mod manager;
+mod protocol;
 pub use admission::{AdmittedSource, SourceAdmission};
 pub use catalog::{
     CatalogRevision, EntryKind, LayerEntry, RemovalResult, RequesterClass, SourceCatalog,
     SourceGeneration, SourceId, UnionEntry, select_entry,
+};
+#[doc(hidden)]
+pub use daemon::run_resource_daemon;
+pub use manager::{
+    ResourceChange, ResourceDaemonIdentity, ResourceEffect, ResourceFailure, ResourceLauncher,
+    ResourceManager, ResourceServiceConfig, ResourceSourceView,
 };
 
 use crate::config::ConfigSource;

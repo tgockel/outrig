@@ -350,6 +350,11 @@ impl UserMountNs {
         Ok(Self { user, mount })
     }
 
+    /// Descriptors a forked helper must retain when closing unrelated inherited capabilities.
+    pub(crate) fn raw_fds(&self) -> [RawFd; 2] {
+        [self.user.as_raw_fd(), self.mount.as_raw_fd()]
+    }
+
     /// Join the container's namespaces as its root when mapped. For a rootless
     /// podman nested under keep-id with no subordinate IDs, only the caller's
     /// UID/GID are mapped; the image is unpacked as that user (with

@@ -4061,6 +4061,9 @@ pub outrig::resources::RemovalResult::Revoked::revision: outrig::resources::Cata
 pub outrig::resources::RequesterClass::Agent
 pub outrig::resources::RequesterClass::Human
 pub outrig::resources::RequesterClass::Seed
+pub enum outrig::resources::ResourceEffect
+pub outrig::resources::ResourceEffect::NotApplied
+pub outrig::resources::ResourceEffect::PossiblyApplied
 #[non_exhaustive] pub enum outrig::resources::UnionEntry
 pub outrig::resources::UnionEntry::Directories(alloc::vec::Vec<outrig::resources::SourceId>)
 pub outrig::resources::UnionEntry::File(outrig::resources::SourceId)
@@ -4076,6 +4079,50 @@ pub fn outrig::resources::CatalogRevision::get(self) -> u64
 pub struct outrig::resources::LayerEntry
 pub outrig::resources::LayerEntry::kind: outrig::resources::EntryKind
 pub outrig::resources::LayerEntry::source: outrig::resources::SourceId
+pub struct outrig::resources::ResourceChange
+pub outrig::resources::ResourceChange::changed: bool
+pub outrig::resources::ResourceChange::revision: u64
+pub outrig::resources::ResourceChange::source_id: outrig::resources::SourceId
+pub struct outrig::resources::ResourceDaemonIdentity
+pub outrig::resources::ResourceDaemonIdentity::boot_id: alloc::string::String
+pub outrig::resources::ResourceDaemonIdentity::mount_namespace: (u64, u64)
+pub outrig::resources::ResourceDaemonIdentity::mountpoints: alloc::vec::Vec<std::path::PathBuf>
+pub outrig::resources::ResourceDaemonIdentity::nonce: alloc::string::String
+pub outrig::resources::ResourceDaemonIdentity::pid: u32
+pub outrig::resources::ResourceDaemonIdentity::start_time_ticks: u64
+pub outrig::resources::ResourceDaemonIdentity::user_namespace: (u64, u64)
+pub struct outrig::resources::ResourceFailure
+pub outrig::resources::ResourceFailure::effect: outrig::resources::ResourceEffect
+pub outrig::resources::ResourceFailure::message: alloc::string::String
+pub struct outrig::resources::ResourceLauncher
+impl outrig::resources::ResourceLauncher
+pub fn outrig::resources::ResourceLauncher::new(std::path::PathBuf, std::path::PathBuf) -> core::io::error::Result<Self>
+pub struct outrig::resources::ResourceManager
+impl outrig::resources::ResourceManager
+pub fn outrig::resources::ResourceManager::add_agent(&mut self, &str, &str, &std::path::Path) -> core::result::Result<outrig::resources::ResourceChange, outrig::resources::ResourceFailure>
+pub fn outrig::resources::ResourceManager::add_human(&mut self, &str, &str, &std::path::Path) -> core::result::Result<outrig::resources::ResourceChange, outrig::resources::ResourceFailure>
+pub fn outrig::resources::ResourceManager::health(&mut self) -> core::result::Result<(), outrig::resources::ResourceFailure>
+pub fn outrig::resources::ResourceManager::identity(&self) -> &outrig::resources::ResourceDaemonIdentity
+pub fn outrig::resources::ResourceManager::prepare(outrig::resources::ResourceServiceConfig, outrig::resources::SourceAdmission, &outrig::resources::ResourceLauncher) -> core::result::Result<Self, outrig::resources::ResourceFailure>
+pub fn outrig::resources::ResourceManager::remove_agent(&mut self, &str, outrig::resources::SourceId) -> core::result::Result<outrig::resources::ResourceChange, outrig::resources::ResourceFailure>
+pub fn outrig::resources::ResourceManager::remove_human(&mut self, &str, outrig::resources::SourceId) -> core::result::Result<outrig::resources::ResourceChange, outrig::resources::ResourceFailure>
+pub fn outrig::resources::ResourceManager::shutdown(&mut self) -> core::result::Result<(), outrig::resources::ResourceFailure>
+pub fn outrig::resources::ResourceManager::start(&mut self) -> core::result::Result<(), outrig::resources::ResourceFailure>
+pub fn outrig::resources::ResourceManager::subscribe_failures(&self) -> tokio::sync::watch::Receiver<core::option::Option<outrig::resources::ResourceFailure>>
+pub fn outrig::resources::ResourceManager::view_agent(&self) -> alloc::vec::Vec<outrig::resources::ResourceSourceView>
+pub fn outrig::resources::ResourceManager::view_human(&self) -> alloc::vec::Vec<outrig::resources::ResourceSourceView>
+pub struct outrig::resources::ResourceServiceConfig
+pub outrig::resources::ResourceServiceConfig::log_dir: std::path::PathBuf
+pub outrig::resources::ResourceServiceConfig::mount_dir: std::path::PathBuf
+pub outrig::resources::ResourceServiceConfig::resources: alloc::vec::Vec<outrig::resources::ResourceSpec>
+pub outrig::resources::ResourceServiceConfig::runtime_dir: std::path::PathBuf
+pub outrig::resources::ResourceServiceConfig::session_dir: std::path::PathBuf
+pub outrig::resources::ResourceServiceConfig::session_id: alloc::string::String
+pub struct outrig::resources::ResourceSourceView
+pub outrig::resources::ResourceSourceView::active: core::option::Option<bool>
+pub outrig::resources::ResourceSourceView::path: core::option::Option<std::path::PathBuf>
+pub outrig::resources::ResourceSourceView::slot: alloc::string::String
+pub outrig::resources::ResourceSourceView::source_id: outrig::resources::SourceId
 pub struct outrig::resources::ResourceSpec
 impl outrig::resources::ResourceSpec
 pub fn outrig::resources::ResourceSpec::config_source(&self) -> core::option::Option<&outrig::config::ConfigSource>
