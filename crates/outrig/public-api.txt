@@ -261,6 +261,7 @@ pub outrig::config::ConfigValidationError::RequestTimeoutSecsZero::path: alloc::
 pub outrig::config::ConfigValidationError::ReservedMcpServerName
 pub outrig::config::ConfigValidationError::ReservedMcpServerName::image: alloc::string::String
 pub outrig::config::ConfigValidationError::ReservedMcpServerName::server: alloc::string::String
+pub outrig::config::ConfigValidationError::Resource(alloc::string::String)
 pub outrig::config::ConfigValidationError::RetryBudgetSecsTooLarge
 pub outrig::config::ConfigValidationError::RetryBudgetSecsTooLarge::max: u64
 pub outrig::config::ConfigValidationError::RetryBudgetSecsTooLarge::path: alloc::string::String
@@ -719,6 +720,7 @@ pub outrig::config::Config::providers: alloc::collections::btree::map::BTreeMap<
 pub outrig::config::Config::repo: outrig::config::RepoPolicy
 pub outrig::config::Config::request_timeout_secs: core::option::Option<u64>
 pub outrig::config::Config::requests_max: core::option::Option<u32>
+pub outrig::config::Config::resource_policy: core::option::Option<outrig::config::ResourcePolicy>
 pub outrig::config::Config::retry_budget_secs: core::option::Option<u64>
 pub outrig::config::Config::service_result_max_bytes: core::option::Option<u64>
 pub outrig::config::Config::session_root: core::option::Option<std::path::PathBuf>
@@ -750,6 +752,8 @@ pub fn outrig::config::Config::validate_for_run(&self, core::option::Option<&std
 pub fn outrig::config::Config::validate_with(&self, core::option::Option<&std::path::Path>, outrig::config::ConfigValidationOptions<'_>) -> outrig::error::Result<()>
 pub fn outrig::config::Config::validate_workspace_mounts(&self, core::option::Option<&std::path::Path>) -> outrig::error::Result<()>
 pub fn outrig::config::Config::warnings(&self) -> &[outrig::config::ConfigWarning]
+impl outrig::config::Config
+pub fn outrig::config::Config::refuse_resources(&self, &str) -> outrig::error::Result<()>
 #[non_exhaustive] pub struct outrig::config::ConfigValidationOptions<'a>
 impl<'a> outrig::config::ConfigValidationOptions<'a>
 pub fn outrig::config::ConfigValidationOptions<'a>::new() -> Self
@@ -902,6 +906,18 @@ pub fn outrig::config::ResolvedEnvValue::source(&self) -> &outrig::config::EnvVa
 pub fn outrig::config::ResolvedEnvValue::value(&self) -> &str
 impl core::fmt::Debug for outrig::config::ResolvedEnvValue
 pub fn outrig::config::ResolvedEnvValue::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub struct outrig::config::ResourceConfig
+impl outrig::config::ResourceConfig
+pub fn outrig::config::ResourceConfig::config_source(&self) -> core::option::Option<&outrig::config::ConfigSource>
+pub fn outrig::config::ResourceConfig::container_path(&self) -> &std::path::Path
+pub fn outrig::config::ResourceConfig::name(&self) -> &str
+pub fn outrig::config::ResourceConfig::new(impl core::convert::Into<alloc::string::String>, impl core::convert::Into<std::path::PathBuf>, alloc::vec::Vec<std::path::PathBuf>) -> Self
+pub fn outrig::config::ResourceConfig::resolve(&self, &std::path::Path) -> outrig::error::Result<outrig::resources::ResourceSpec>
+pub fn outrig::config::ResourceConfig::sources(&self) -> &[std::path::PathBuf]
+#[non_exhaustive] pub struct outrig::config::ResourcePolicy
+pub outrig::config::ResourcePolicy::agent_roots: alloc::vec::Vec<std::path::PathBuf>
+impl outrig::config::ResourcePolicy
+pub fn outrig::config::ResourcePolicy::new(alloc::vec::Vec<std::path::PathBuf>) -> Self
 #[non_exhaustive] pub struct outrig::config::ResponsesOptions
 pub outrig::config::ResponsesOptions::request_timeout_secs: core::option::Option<u64>
 pub outrig::config::ResponsesOptions::retry_budget_secs: core::option::Option<u64>
@@ -916,6 +932,7 @@ pub outrig::config::SidecarConfig::args: alloc::vec::Vec<alloc::string::String>
 pub outrig::config::SidecarConfig::image: alloc::string::String
 pub outrig::config::SidecarConfig::mounts: alloc::vec::Vec<outrig::config::MountConfig>
 pub outrig::config::SidecarConfig::on_failure: outrig::config::SidecarOnFailure
+pub outrig::config::SidecarConfig::resources: alloc::vec::Vec<alloc::string::String>
 pub outrig::config::SidecarConfig::security: outrig::config::ContainerSecurity
 pub outrig::config::SidecarConfig::start: outrig::config::SidecarStart
 pub outrig::config::SidecarConfig::view: outrig::config::SidecarView
@@ -940,6 +957,7 @@ pub fn outrig::config::SidecarDefaults::apply_project(&self, &mut outrig::config
 pub fn outrig::config::SidecarDefaults::validate(&self) -> core::result::Result<(), outrig::config::ConfigValidationError>
 #[non_exhaustive] pub struct outrig::config::Workspace
 pub outrig::config::Workspace::mounts: alloc::vec::Vec<outrig::config::MountConfig>
+pub outrig::config::Workspace::resources: alloc::vec::Vec<outrig::config::ResourceConfig>
 impl outrig::config::Workspace
 pub fn outrig::config::Workspace::config_source(&self) -> core::option::Option<&outrig::config::ConfigSource>
 pub fn outrig::config::Workspace::container_path(&self) -> &std::path::Path
@@ -1104,6 +1122,7 @@ pub outrig::container::sidecar::SidecarPlan::image: alloc::string::String
 pub outrig::container::sidecar::SidecarPlan::mounts: alloc::vec::Vec<outrig::config::MountConfig>
 pub outrig::container::sidecar::SidecarPlan::name: alloc::string::String
 pub outrig::container::sidecar::SidecarPlan::on_failure: outrig::config::SidecarOnFailure
+pub outrig::container::sidecar::SidecarPlan::resources: alloc::vec::Vec<alloc::string::String>
 pub outrig::container::sidecar::SidecarPlan::security: outrig::config::ContainerSecurity
 pub outrig::container::sidecar::SidecarPlan::start: outrig::config::SidecarStart
 pub outrig::container::sidecar::SidecarPlan::view: outrig::config::SidecarView
@@ -4029,6 +4048,64 @@ pub fn outrig::network::NetworkInterceptor::drop(&mut self)
 pub mod outrig::plugins
 pub fn outrig::plugins::binding(&str) -> core::option::Option<outrig::config::Binding>
 pub fn outrig::plugins::names() -> &'static [&'static str]
+pub mod outrig::resources
+#[non_exhaustive] pub enum outrig::resources::EntryKind
+pub outrig::resources::EntryKind::Directory
+pub outrig::resources::EntryKind::File
+pub outrig::resources::EntryKind::Unsupported
+#[non_exhaustive] pub enum outrig::resources::RemovalResult
+pub outrig::resources::RemovalResult::AlreadyRevoked
+pub outrig::resources::RemovalResult::Revoked
+pub outrig::resources::RemovalResult::Revoked::revision: outrig::resources::CatalogRevision
+#[non_exhaustive] pub enum outrig::resources::RequesterClass
+pub outrig::resources::RequesterClass::Agent
+pub outrig::resources::RequesterClass::Human
+pub outrig::resources::RequesterClass::Seed
+#[non_exhaustive] pub enum outrig::resources::UnionEntry
+pub outrig::resources::UnionEntry::Directories(alloc::vec::Vec<outrig::resources::SourceId>)
+pub outrig::resources::UnionEntry::File(outrig::resources::SourceId)
+pub outrig::resources::UnionEntry::Missing
+pub outrig::resources::UnionEntry::Refused
+pub struct outrig::resources::AdmittedSource
+impl outrig::resources::AdmittedSource
+pub fn outrig::resources::AdmittedSource::open_relative(&self, &std::path::Path) -> core::io::error::Result<std::fs::File>
+pub fn outrig::resources::AdmittedSource::requester_class(&self) -> outrig::resources::RequesterClass
+pub struct outrig::resources::CatalogRevision(_)
+impl outrig::resources::CatalogRevision
+pub fn outrig::resources::CatalogRevision::get(self) -> u64
+pub struct outrig::resources::LayerEntry
+pub outrig::resources::LayerEntry::kind: outrig::resources::EntryKind
+pub outrig::resources::LayerEntry::source: outrig::resources::SourceId
+pub struct outrig::resources::ResourceSpec
+impl outrig::resources::ResourceSpec
+pub fn outrig::resources::ResourceSpec::config_source(&self) -> core::option::Option<&outrig::config::ConfigSource>
+pub fn outrig::resources::ResourceSpec::container_path(&self) -> &std::path::Path
+pub fn outrig::resources::ResourceSpec::name(&self) -> &str
+pub fn outrig::resources::ResourceSpec::new(impl core::convert::Into<alloc::string::String>, impl core::convert::Into<std::path::PathBuf>, alloc::vec::Vec<std::path::PathBuf>, &std::path::Path) -> outrig::error::Result<Self>
+pub fn outrig::resources::ResourceSpec::sources(&self) -> &[std::path::PathBuf]
+pub struct outrig::resources::SourceAdmission
+impl outrig::resources::SourceAdmission
+pub fn outrig::resources::SourceAdmission::admit_agent(&self, &std::path::Path) -> core::io::error::Result<outrig::resources::AdmittedSource>
+pub fn outrig::resources::SourceAdmission::admit_human(&self, &std::path::Path) -> core::io::error::Result<outrig::resources::AdmittedSource>
+pub fn outrig::resources::SourceAdmission::admit_seed(&self, &outrig::resources::ResourceSpec, usize) -> core::io::error::Result<outrig::resources::AdmittedSource>
+pub fn outrig::resources::SourceAdmission::check_visible_tree(&self, &std::path::Path) -> core::io::error::Result<outrig::resources::AdmittedSource>
+pub fn outrig::resources::SourceAdmission::new(&outrig::config::ResourcePolicy, &std::path::Path, &std::path::Path, &std::path::Path) -> core::io::error::Result<Self>
+pub struct outrig::resources::SourceCatalog
+impl outrig::resources::SourceCatalog
+pub fn outrig::resources::SourceCatalog::add(&mut self, &str, outrig::resources::AdmittedSource) -> core::io::error::Result<(outrig::resources::SourceId, outrig::resources::SourceGeneration)>
+pub fn outrig::resources::SourceCatalog::check_revision(&self, outrig::resources::CatalogRevision) -> core::io::error::Result<()>
+pub fn outrig::resources::SourceCatalog::new(&[outrig::resources::ResourceSpec]) -> core::io::error::Result<Self>
+pub fn outrig::resources::SourceCatalog::remove(&mut self, outrig::resources::SourceId, outrig::resources::RequesterClass) -> core::io::error::Result<outrig::resources::RemovalResult>
+pub fn outrig::resources::SourceCatalog::revision(&self) -> outrig::resources::CatalogRevision
+pub fn outrig::resources::SourceCatalog::source(&self, outrig::resources::SourceId, outrig::resources::SourceGeneration) -> core::io::error::Result<&outrig::resources::AdmittedSource>
+pub fn outrig::resources::SourceCatalog::sources(&self, &str) -> core::io::error::Result<alloc::vec::Vec<(outrig::resources::SourceId, outrig::resources::SourceGeneration)>>
+pub struct outrig::resources::SourceGeneration(_)
+impl outrig::resources::SourceGeneration
+pub fn outrig::resources::SourceGeneration::get(self) -> u64
+pub struct outrig::resources::SourceId(_)
+impl outrig::resources::SourceId
+pub fn outrig::resources::SourceId::get(self) -> u64
+pub fn outrig::resources::select_entry(&[outrig::resources::LayerEntry]) -> outrig::resources::UnionEntry
 #[non_exhaustive] pub enum outrig::CapabilityProfile
 pub outrig::CapabilityProfile::Default
 pub outrig::CapabilityProfile::DropAll
@@ -4157,6 +4234,8 @@ pub outrig::LaunchSpec::mcp: alloc::collections::btree::map::BTreeMap<alloc::str
 pub outrig::LaunchSpec::mcp_call_timeout_secs: core::option::Option<u64>
 pub outrig::LaunchSpec::mounts: alloc::vec::Vec<outrig::MountSpec>
 pub outrig::LaunchSpec::network: outrig::NetworkSpec
+pub outrig::LaunchSpec::resource_policy: outrig::config::ResourcePolicy
+pub outrig::LaunchSpec::resources: alloc::vec::Vec<outrig::resources::ResourceSpec>
 pub outrig::LaunchSpec::security: outrig::SecuritySpec
 pub outrig::LaunchSpec::session_id: core::option::Option<alloc::string::String>
 pub outrig::LaunchSpec::sidecars: alloc::vec::Vec<outrig::SidecarSpec>
@@ -4322,6 +4401,7 @@ pub fn outrig::SecuritySpec::default() -> Self
 #[non_exhaustive] pub struct outrig::SidecarSpec
 pub outrig::SidecarSpec::mounts: alloc::vec::Vec<outrig::MountSpec>
 pub outrig::SidecarSpec::name: alloc::string::String
+pub outrig::SidecarSpec::resources: alloc::vec::Vec<alloc::string::String>
 pub outrig::SidecarSpec::security: outrig::SecuritySpec
 pub outrig::SidecarSpec::servers: alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::SidecarServerSpec>
 pub outrig::SidecarSpec::view: outrig::config::SidecarView

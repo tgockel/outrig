@@ -318,6 +318,7 @@ pub fn parse_standalone_image_labels(
     image: &str,
     labels: &BTreeMap<String, String>,
 ) -> Result<StandaloneImageLabels> {
+    refuse_resource_labels(image, labels)?;
     let tags = match labels.get(LABEL_TAGS) {
         Some(raw) => serde_json::from_str::<Vec<String>>(raw).map_err(|source| {
             OutrigError::Configuration(format!(
@@ -349,6 +350,7 @@ pub fn sidecar_defaults_from_labels(
     image: &str,
     labels: &BTreeMap<String, String>,
 ) -> Result<Option<crate::config::SidecarDefaults>> {
+    refuse_resource_labels(image, labels)?;
     labels
         .get(LABEL_SIDECAR)
         .map(|raw| {
@@ -593,6 +595,7 @@ pub fn embedded_mcp_from_labels(
     image: &str,
     labels: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, McpServerSpec>> {
+    refuse_resource_labels(image, labels)?;
     match labels.get(LABEL_MCP) {
         None => Ok(BTreeMap::new()),
         Some(raw) => {
@@ -744,6 +747,18 @@ struct StandaloneImageMetadataRaw {
 struct StandaloneBuildConfigRaw {
     dockerfile: Option<PathBuf>,
     context: Option<PathBuf>,
+}
+
+/// Image metadata cannot declare host authority or resource slots.
+fn refuse_resource_labels(image: &str, labels: &BTreeMap<String, String>) -> Result<()> {
+    for key in ["org.outrig.resource-policy", "org.outrig.resources"] {
+        if labels.contains_key(key) {
+            return Err(OutrigError::Configuration(format!(
+                "image {image:?}: {key} is not allowed in image labels"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

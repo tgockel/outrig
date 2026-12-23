@@ -443,6 +443,7 @@ pub async fn setup(args: SessionSetupArgs<'_>) -> Result<SessionSetup> {
     } else {
         args.repo.load(args.global_cfg_path)?
     };
+    cfg.refuse_resources("outrig run, run-legacy and mcp (including --attach)")?;
     let config_banner = super::startup_banner::config_row(args.repo, args.global_cfg_path)?;
     // Named before anything runs, so a config picked up from somewhere
     // unexpected is on screen before it mounts or starts anything. A

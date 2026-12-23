@@ -7,7 +7,10 @@ mod env_value;
 mod lenient;
 mod merge;
 mod plugin;
+mod resource;
 mod validate;
+
+pub use resource::{ResourceConfig, ResourcePolicy};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -427,6 +430,9 @@ impl ContinuationConfig {
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 #[non_exhaustive]
 pub struct Config {
+    /// Operator-only source authority. Even an empty table is forbidden in a repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_policy: Option<ResourcePolicy>,
     /// Session-owned automatic saves, disabled unless a cadence is configured.
     #[serde(default, skip_serializing_if = "ContinuationConfig::is_empty")]
     pub continuation: ContinuationConfig,
@@ -737,18 +743,16 @@ impl Config {
     /// built-in defaults). Mirrors the global-file handling in
     /// [`load_global`](Self::load_global).
     fn read_repo(repo_root: &Path) -> Result<Self> {
-        let repo_path = crate::repo::repo_config_path(repo_root);
+        // Capture the origin before reading, as read_resolved does for explicit
+        // files. Every stamped path must keep its meaning after a cwd change.
+        let repo_root = std::path::absolute(repo_root).path_ctx("resolve", repo_root)?;
+        let repo_path = crate::repo::repo_config_path(&repo_root);
         let repo_text = match fs::read_to_string(&repo_path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e).path_ctx("read", &repo_path),
         };
-        Self::repo_side(
-            &repo_text,
-            &ConfigSource::Repo {
-                root: repo_root.to_path_buf(),
-            },
-        )
+        Self::repo_side(&repo_text, &ConfigSource::Repo { root: repo_root })
     }
 
     fn read_repo_file(repo_cfg: &Path) -> Result<Self> {
@@ -910,7 +914,7 @@ impl Config {
     /// before the merge: `extend` and the mount concatenation move whole
     /// entries, and nothing afterwards can tell the two files apart.
     ///
-    /// Only images, mounts, bindings, plugins, and `[workspace].host-path` are stamped
+    /// Images, mounts, resources, bindings, plugins, and `[workspace].host-path` are stamped
     /// -- the last of those only when the file declared it, since the built-in
     /// `.` belongs to no file. Providers, models, and agents have no path
     /// fields, so a base directory would buy them nothing. A binding's paths
@@ -928,6 +932,9 @@ impl Config {
             plugin.source = Some(src.clone());
         }
         self.workspace.set_config_source(src.clone());
+        for resource in &mut self.workspace.resources {
+            resource.set_config_source(src.clone());
+        }
         // Every mount, wherever it lives -- one expression, so a future
         // mount-bearing block extends here and nowhere else.
         let mounts = self.workspace.mounts.iter_mut().chain(
@@ -1965,6 +1972,9 @@ pub struct Workspace {
     container_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<MountConfig>,
+    /// Named read-only resource slots, global first and then repository.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<ResourceConfig>,
     /// Source of `host_path` alone, set at load time, never deserialized. The
     /// two primary fields are selected independently. See [`ConfigSource`].
     #[serde(skip)]
@@ -3099,6 +3109,9 @@ pub struct SidecarConfig {
     pub on_failure: SidecarOnFailure,
     #[serde(default)]
     pub mounts: Vec<MountConfig>,
+    /// Resource names visible in this sidecar; does not start it.
+    #[serde(default)]
+    pub resources: Vec<String>,
     #[serde(default)]
     pub security: ContainerSecurity,
 }
@@ -3117,6 +3130,7 @@ impl SidecarConfig {
             start: SidecarStart::default(),
             on_failure: SidecarOnFailure::default(),
             mounts: Vec::new(),
+            resources: Vec::new(),
             security: ContainerSecurity::default(),
         }
     }
@@ -3129,6 +3143,7 @@ impl PartialEq for SidecarConfig {
             && self.workspace == other.workspace
             && self.view == other.view
             && self.mounts == other.mounts
+            && self.resources == other.resources
             && self.security == other.security
             && self.start == other.start
             && self.on_failure == other.on_failure
@@ -3155,6 +3170,9 @@ impl Serialize for SidecarConfig {
         }
         if self.declared.contains("view") || self.view != SidecarView::default() {
             map.serialize_entry("view", &self.view)?;
+        }
+        if self.declared.contains("resources") || !self.resources.is_empty() {
+            map.serialize_entry("resources", &self.resources)?;
         }
         if self.declared.contains("mounts") || !self.mounts.is_empty() {
             map.serialize_entry("mounts", &self.mounts)?;
@@ -3184,6 +3202,7 @@ impl<'de> Deserialize<'de> for SidecarConfig {
             workspace: Option<SidecarWorkspaceAccess>,
             view: Option<SidecarView>,
             mounts: Option<Vec<MountConfig>>,
+            resources: Option<Vec<String>>,
             security: Option<ContainerSecurity>,
             start: Option<SidecarStart>,
             on_failure: Option<SidecarOnFailure>,
@@ -3201,6 +3220,10 @@ impl<'de> Deserialize<'de> for SidecarConfig {
         if let Some(value) = raw.view {
             out.declared.insert("view".into());
             out.view = value;
+        }
+        if let Some(value) = raw.resources {
+            out.declared.insert("resources".into());
+            out.resources = value;
         }
         if let Some(value) = raw.mounts {
             out.declared.insert("mounts".into());

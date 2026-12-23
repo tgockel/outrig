@@ -316,6 +316,8 @@ pub struct SidecarSpec {
     /// exclusive with `workspace`, and needs the `outrig-enter` helper.
     pub view: SidecarView,
     pub mounts: Vec<MountSpec>,
+    /// Names of session resources visible in this sidecar.
+    pub resources: Vec<String>,
     pub security: SecuritySpec,
     pub servers: BTreeMap<String, SidecarServerSpec>,
 }
@@ -331,6 +333,7 @@ impl SidecarSpec {
             workspace: SidecarWorkspaceAccess::None,
             view: SidecarView::None,
             mounts: Vec::new(),
+            resources: Vec::new(),
             security: SecuritySpec::default(),
             servers: BTreeMap::new(),
         }
@@ -489,6 +492,10 @@ pub struct LaunchSpec {
     pub(crate) source: LaunchSource,
     pub workspace: Option<WorkspaceSpec>,
     pub mounts: Vec<MountSpec>,
+    /// Read-only slots. Launch refuses these until the resource runtime is available.
+    pub resources: Vec<crate::resources::ResourceSpec>,
+    /// Operator-supplied source authority; no agent roots by default.
+    pub resource_policy: crate::config::ResourcePolicy,
     pub security: SecuritySpec,
     pub network: NetworkSpec,
     pub embedded_mcp_policy: EmbeddedMcpPolicy,
@@ -574,6 +581,8 @@ impl LaunchSpec {
             },
             workspace: Some(workspace),
             mounts: Vec::new(),
+            resources: Vec::new(),
+            resource_policy: Default::default(),
             security: SecuritySpec::default(),
             network: NetworkSpec::default(),
             embedded_mcp_policy: EmbeddedMcpPolicy::default(),
@@ -600,6 +609,8 @@ impl LaunchSpec {
             source: LaunchSource::Image { tag: image.into() },
             workspace: None,
             mounts: Vec::new(),
+            resources: Vec::new(),
+            resource_policy: Default::default(),
             security: SecuritySpec::default(),
             network: NetworkSpec::default(),
             embedded_mcp_policy: EmbeddedMcpPolicy::default(),
@@ -668,6 +679,7 @@ impl LaunchSpec {
         repo_root: &Path,
         log_dir: PathBuf,
     ) -> Result<Self> {
+        config.refuse_resources("LaunchSpec (resource runtime not yet available)")?;
         let cfg = config.images.get(image_name).ok_or_else(|| {
             OutrigError::Configuration(format!(
                 "image-config {image_name:?} does not match any [images.<name>]"
@@ -726,6 +738,8 @@ impl LaunchSpec {
             source,
             workspace: Some(ws),
             mounts,
+            resources: Vec::new(),
+            resource_policy: config.resource_policy.clone().unwrap_or_default(),
             security: SecuritySpec::from(cfg.security()),
             network: NetworkSpec::from(&config.network),
             embedded_mcp_policy: EmbeddedMcpPolicy::default(),
@@ -955,6 +969,7 @@ fn plan_to_launch_parts(
             workspace: sc.workspace,
             view: sc.view,
             mounts,
+            resources: sc.resources.clone(),
             security: SecuritySpec::from(&sc.security),
             servers,
         });
@@ -1330,6 +1345,10 @@ impl Outrig {
         spec: &LaunchSpec,
         mut progress: impl FnMut(ContainerStartProgress),
     ) -> Result<Self> {
+        crate::resources::refuse_launch(&spec.resources)?;
+        for sidecar in &spec.sidecars {
+            refuse_sidecar_resources(sidecar)?;
+        }
         let workspace = spec.workspace.iter().map(|workspace| &workspace.container);
         let mounts = spec.mounts.iter().map(|mount| &mount.container);
         for destination in workspace.chain(mounts) {
@@ -1550,6 +1569,7 @@ impl Outrig {
     /// `ConfigValidationError::SidecarViewDropsCaps`, `SidecarViewCapDrop` and
     /// `SidecarViewNoNewPrivsOff` say which.
     pub async fn add_sidecar(&mut self, spec: SidecarSpec) -> Result<Vec<ToolHandle>> {
+        refuse_sidecar_resources(&spec)?;
         validate_sidecar_spec(&spec, &self.clients, &self.sidecars, enter::is_available())?;
         let host = self.sidecar_host().await?;
         // Validation guarantees an entrypoint host serves exactly one server,
@@ -1936,6 +1956,8 @@ impl SidecarHost {
         entrypoint: Option<(&SidecarServerSpec, BTreeMap<String, ResolvedEnvValue>)>,
         abandoned: &mut Vec<Container>,
     ) -> Result<Container> {
+        // MCP placements also reach this boundary directly, without add_sidecar.
+        refuse_sidecar_resources(spec)?;
         let workspace_access = spec.workspace.mount_access();
         if workspace_access.is_some() && self.host_workspace.as_os_str().is_empty() {
             return Err(OutrigError::Configuration(format!(
@@ -2365,9 +2387,44 @@ fn tool_handles(server: &str, listed: Vec<McpTool>) -> Vec<ToolHandle> {
         .collect()
 }
 
+pub(crate) fn refuse_sidecar_resources(spec: &SidecarSpec) -> Result<()> {
+    if !spec.resources.is_empty() {
+        return Err(OutrigError::Configuration(
+            "sidecar resources require the resource runtime, which is not yet available".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_sidecar_preparation_refuses_resources_for_both_start_modes() {
+        let host = SidecarHost::bare(None);
+        let mut spec = SidecarSpec::from_image("reader", "localhost/never-resource-reader");
+        spec.resources.push("context".into());
+        let server = SidecarServerSpec::entrypoint(Vec::<String>::new());
+        for entrypoint in [false, true] {
+            let mut abandoned = Vec::new();
+            let error = host
+                .prepare(
+                    &spec,
+                    "never-resource-reader".into(),
+                    entrypoint.then(|| (&server, BTreeMap::new())),
+                    &mut abandoned,
+                )
+                .await
+                .expect_err("resources must be refused")
+                .to_string();
+            assert!(
+                error.contains("sidecar resources require the resource runtime"),
+                "{error}"
+            );
+            assert!(abandoned.is_empty());
+        }
+    }
 
     #[test]
     fn shared_host_keeps_both_servers_until_primary_label_precedence_is_known() {

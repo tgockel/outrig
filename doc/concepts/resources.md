@@ -2,8 +2,11 @@
 
 TODO: Incomplete
 
-This is the design for [issue #293](https://github.com/tgockel/outrig/issues/293), not an
-available configuration or command. The implementation is split into GitHub sub-issues; the parent
+This is the design for [issue #293](https://github.com/tgockel/outrig/issues/293). Configuration
+declarations and engine-free library admission/catalog contracts are implemented (#1173); the
+serving runtime and resource commands are not yet available. Nonempty resources are refused at
+launch, including in `run-new` and the library, until that runtime lands. The implementation is
+split into GitHub sub-issues; the parent
 closes only when their combined acceptance tests pass. Static
 [workspace mounts](workspace.md) keep their existing behavior.
 
@@ -39,7 +42,7 @@ file, or new prerequisite. Existing launch, cleanup, and configuration behavior 
 
 ## Configuration and visibility
 
-Proposed repository configuration:
+Resource declaration (currently refused at launch):
 
 ```toml
 [[workspace.resources]]
@@ -52,7 +55,7 @@ image = "reader-image"
 resources = ["context"]
 ```
 
-Proposed **global, operator-only** configuration:
+**Global, operator-only** policy (does not itself declare a resource):
 
 ```toml
 [resource-policy]
@@ -103,6 +106,34 @@ accepting a declaration and silently ignoring it is not a valid intermediate imp
 The library knows a session's `log_dir`, not a session directory. A Rust caller that declares
 resources also names the directory their mountpoints go in. `run-new` and host-program sessions use
 `<session_dir>/resources`.
+
+### Library contracts available before the runtime
+
+`config::ResourceConfig::resolve(base)` produces a `resources::ResourceSpec` with absolute seed
+paths and provenance. The base must be absolute; a declaration read from a file uses that file's
+parent instead. The resolved value does not open a source or grant access.
+
+`resources::SourceAdmission` pins operator allowlist roots and protected session, log and runtime
+directories. Admission uses Linux `openat2`; unavailable kernel support fails closed. Protected
+path checks also require `/proc/self/fd`, `/proc/self/fdinfo` and `/proc/self/mountinfo`. They
+compare filesystem-relative locations, including bind aliases, and refuse replaced protected paths
+or a changing mount namespace. Mounted descendants of protected directories are excluded too,
+including their aliases outside those directories. `check_visible_tree` checks static/workspace
+trees and nested directory or regular-file mount aliases. The runtime must call it again for late
+sidecars and bind the checked object. No CLI-only source guard is needed.
+Source lookups never rejoin an original source pathname.
+
+`SourceCatalog` is a serialized, engine-free catalog, not a daemon or durable controller. It keeps
+up to 4096 grants including revoked IDs, assigns increasing IDs/generations and revisions, refuses
+duplicate pinned directories within a slot, and checks stale generations and directory revisions.
+`select_entry` defines file shadowing, directory union and unsupported-entry refusals. A serving
+backend must check a grant at every read admission and invalidate cached inodes before acknowledging
+revocation; a `RemovalResult` from the catalog alone does not acknowledge a client request.
+
+The private control decoder accepts only view, add and remove shapes, with no requester field. A
+frame is at most 16384 bytes, an addition path at most 4096 bytes, and a name at most 64 bytes. The
+future transport must enforce the frame bound before allocation, derive authority from its channel,
+and implement the audit and invalidation boundaries below. The daemon wire format remains private.
 
 ## Source catalog and filesystem semantics
 

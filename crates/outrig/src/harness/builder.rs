@@ -673,6 +673,7 @@ impl SessionBuilder {
     /// fails here all the same, as does an agent the configuration does not
     /// define.
     pub fn check(&self) -> Result<(), SessionError> {
+        self.check_resources()?;
         self.check_task()?;
         if self.primary || self.model.is_some() {
             self.resolved()?;
@@ -688,6 +689,24 @@ impl SessionBuilder {
         application::check(self.application.as_ref()).map_err(start_error)?;
         self.check_root()?;
         self.attached().map(|_| ())
+    }
+
+    fn check_resources(&self) -> Result<(), SessionError> {
+        self.config
+            .refuse_resources("SessionBuilder (resource runtime not yet available)")
+            .map_err(start_error)?;
+        for (_, service) in &self.mcp {
+            if let mcp::McpPlacement::Sidecar(sidecar) = &service.placement {
+                crate::outrig_::refuse_sidecar_resources(sidecar).map_err(start_error)?;
+            }
+        }
+        if let Some(spec) = &self.container {
+            crate::resources::refuse_launch(&spec.resources).map_err(start_error)?;
+            for sidecar in &spec.sidecars {
+                crate::outrig_::refuse_sidecar_resources(sidecar).map_err(start_error)?;
+            }
+        }
+        Ok(())
     }
 
     /// The conversation given to attach to the primary agent, checked and in
@@ -947,6 +966,7 @@ impl SessionBuilder {
         mut self,
         writes: Arc<std::sync::Mutex<Vec<String>>>,
     ) -> Result<Session, SessionError> {
+        self.check_resources()?;
         self.check_task()?;
         let mut resume = self.prepare_resume().await?;
         let mut resolved = self.resolution()?;
@@ -1899,6 +1919,7 @@ pub async fn container_spec(
     repo_root: &Path,
     log_dir: PathBuf,
 ) -> Result<ContainerSpec, OutrigError> {
+    config.refuse_resources("container_spec (resource runtime not yet available)")?;
     // For the session's MCP table, read before the block is cleared or
     // replaced below.
     let configured = crate::outrig_::ConfiguredMcp::from_config(config, image, repo_root).await;

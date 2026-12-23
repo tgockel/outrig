@@ -46,6 +46,7 @@ pub async fn execute(
         .split_first()
         .expect("a program is its script and then its arguments");
     let mut cfg = repo.load(global_cfg_path)?;
+    cfg.refuse_resources("outrig run-new (resource runtime not yet available)")?;
     // The repo config sits in a directory an agent can write, and a program is shown what it
     // declares (`outrig.config()`) to mount in a session of its own, so what it declares is held
     // to the rules `run-new` holds it to before the program starts: a mount of the home

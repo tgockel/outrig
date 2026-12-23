@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Close resource-admission gaps around protected nested filesystems and owner-supplied MCP
+  sidecars. Inspect regular-file mountpoints without admitting them as source roots, reserve
+  binding-aware workspace destinations, and stamp relative repository loads with absolute origins.
+
+- Define read-only resource declarations, global-only agent source policy, sidecar visibility,
+  and library-owned descriptor admission/catalog contracts (#1173). Launches fail explicitly
+  until the serving runtime lands; `run`, `run-legacy` and `mcp` permanently refuse resources
+  before image/container work, naming the declaring file. Policy alone does not block launch.
+
 - Keep optional NFLOG auditing from blocking network enforcement when the kernel lacks the
   independent nftables log expression. Validate support without publishing a table, count
   observations lost to a stalled audit writer without blocking packet reception, and distinguish

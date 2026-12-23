@@ -56,6 +56,7 @@ mod proc_pin;
 mod process;
 mod python;
 mod repo;
+pub mod resources;
 mod supervise;
 mod tool_name;
 

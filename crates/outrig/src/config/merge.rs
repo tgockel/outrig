@@ -1,6 +1,6 @@
 //! Merge global + repo `Config` values. Repo entries replace global entries
 //! with the same key (no per-key merging within an entry), except extra
-//! workspace mounts which are concatenated in global-then-repo order.
+//! workspace mounts and resources which concatenate in global-then-repo order.
 
 use super::Config;
 
@@ -26,6 +26,8 @@ use super::Config;
 /// - `session-root` is global-only: it is taken from `global` and never read
 ///   from `repo`, so a repo value cannot move where this machine writes,
 ///   whatever built it.
+/// - `[resource-policy]` is global-only. It is never taken from the repo side,
+///   even for a hand-built config; file loads reject it before merging.
 /// - `[repo]` is global-only too, for the same reason: a repo value cannot
 ///   widen which host variables a repo config may reference, whatever built
 ///   it. [`Config::validate`] reads that list off the merged result.
@@ -83,6 +85,9 @@ pub fn merge(global: Config, repo: Config) -> Config {
     let mut mounts = global.workspace.mounts;
     mounts.extend(workspace.mounts);
     workspace.mounts = mounts;
+    let mut resources = global.workspace.resources;
+    resources.extend(workspace.resources);
+    workspace.resources = resources;
 
     let mut network = global.network;
     network.apply_repo_overrides(&repo.network);
@@ -97,6 +102,7 @@ pub fn merge(global: Config, repo: Config) -> Config {
     warnings.extend(repo.warnings);
 
     Config {
+        resource_policy: global.resource_policy,
         continuation: super::ContinuationConfig {
             rounds: repo.continuation.rounds.or(global.continuation.rounds),
             minutes: repo.continuation.minutes.or(global.continuation.minutes),

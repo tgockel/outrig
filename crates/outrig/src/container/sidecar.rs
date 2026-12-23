@@ -89,6 +89,8 @@ pub struct SidecarPlan {
     pub start: SidecarStart,
     pub on_failure: SidecarOnFailure,
     pub mounts: Vec<MountConfig>,
+    /// Explicit resource visibility; no resources by default.
+    pub resources: Vec<String>,
     pub security: ContainerSecurity,
     /// Anonymous sidecars come from an inline `image` key on one MCP entry;
     /// they take all defaults and their image's `org.outrig.mcp` label is
@@ -121,6 +123,7 @@ impl SidecarPlan {
             start: SidecarStart::Auto,
             on_failure: SidecarOnFailure::Abort,
             mounts: Vec::new(),
+            resources: Vec::new(),
             security: ContainerSecurity::default(),
             anonymous: true,
         }
@@ -449,6 +452,7 @@ pub fn plan_from_config(cfg: &Config, image_cfg: &ImageConfig) -> SessionMcpPlan
                 start: sidecar.start,
                 on_failure: sidecar.on_failure,
                 mounts: sidecar.mounts.clone(),
+                resources: sidecar.resources.clone(),
                 security: sidecar.security.clone(),
                 anonymous: false,
             },
@@ -519,6 +523,7 @@ pub fn merge_global_mcp(plan: &mut SessionMcpPlan, cfg: &Config) -> Vec<String> 
                         start: sidecar.start,
                         on_failure: sidecar.on_failure,
                         mounts: sidecar.mounts.clone(),
+                        resources: sidecar.resources.clone(),
                         security: sidecar.security.clone(),
                         anonymous: false,
                     });

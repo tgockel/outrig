@@ -1366,6 +1366,61 @@ written inside the container appear with your host UID/GID. Extra mounts default
 set `access = "read-write"` only for directories the agent should be able to modify. See
 [Concepts -> Workspace](../concepts/workspace.md).
 
+## `[[workspace.resources]]` and `[resource-policy]`
+
+The declarations and library admission contracts are available; the serving runtime is not yet
+available. `run-new` and library launches currently refuse nonempty resources rather than ignore
+them. `run`, `run-legacy`, and `mcp` (including `--attach`) permanently refuse them, naming the
+file that declares the first slot, before any image or container work. A global declaration thus
+stops those commands in every repository. A `[resource-policy]` alone stops none of them.
+
+```toml
+[[workspace.resources]]
+name = "context"
+container-path = "/resources/context"
+sources = ["../briefs"]
+
+[sidecars.reader]
+image = "reader-image"
+resources = ["context"]
+```
+
+- `name` (string, required): ASCII letter followed by ASCII letters, digits, `_` or `-`, at most
+  64 characters. Names are unique session-wide, not paths.
+- `container-path` (path, required): absolute, non-root, without `:`, and outside `/outrig`.
+  Normalized ancestor/descendant overlaps with the workspace, static mounts or other resources
+  are errors. A sidecar's resource destinations must not overlap its static mounts either.
+- `sources` (array of paths, optional, default: `[]`): initial read-only directory grants, ordered
+  lowest priority first. Relative resource paths resolve beside the declaring file, including
+  `.agents/outrig/config.toml`; hand-built specs require an explicit absolute resolution base.
+- Global and repository slots concatenate, global first. Duplicate names or destinations are
+  errors, not overrides. In-memory provenance survives merging but not serialization.
+- Every slot is visible in the primary. A sidecar's `resources` list defaults empty; each name
+  must be declared and appear only once. It does not start the sidecar. A `view = "primary"`
+  sidecar inherits the primary's resources and must not declare a list, even an empty one.
+
+Only the global configuration may declare policy, even an empty table:
+
+```toml
+[resource-policy]
+agent-roots = ["/srv/reference"]
+```
+
+`agent-roots` defaults empty. Entries must be absolute directories without `..`; the library pins
+these objects before admitting agent additions. Repository policy is rejected before merge, and
+image labels cannot declare resources or policy. Configured seeds and human additions are distinct
+from agent grants. Agent removal applies only to agent-added grants, session-wide, not per child.
+No requester field supplied by an agent can turn a request into an operator's request.
+
+The library applies repository read-only source guards and protected-state exclusions, not just
+the CLI. Session directories, mountpoint parents, logs and runtime registry paths must be outside
+all container-visible host trees. Source traversal is descriptor-relative, rejects symlinks and
+nested mounts, and serves only regular files and directories. Renaming a pinned source is not a
+new grant to whatever replaces its old pathname. See [Dynamic read-only resources][resources]
+for union, revocation and runtime integration contracts.
+
+[resources]: https://tgockel.github.io/outrig/concepts/resources.html
+
 ## `[bindings.<name>]`
 
 > `outrig run-new` and the library's `harness` only; `outrig run` ignores bindings.

@@ -171,6 +171,7 @@ pub async fn execute(
     let repo_root = repo.root.clone();
     let span = ProgressSpan::start("loading config");
     let mut cfg = repo.load_for_run(global_cfg_path, args.agent.as_deref(), args.model.as_deref())?;
+    cfg.refuse_resources("outrig run-new (resource runtime not yet available)")?;
     span.done("config loaded");
     if !repo.config_path().exists() {
         eprint_best_effort(format_args!(

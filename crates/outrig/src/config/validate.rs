@@ -45,6 +45,9 @@ fn declared_in_clause(declared_in: &Option<PathBuf>) -> String {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ConfigValidationError {
+    /// Resource declaration, authority or visibility contract violation.
+    #[error("{0}")]
+    Resource(String),
     #[error("default-image {name:?} does not match any [images.<name>]")]
     UnknownDefaultImage { name: String },
 
@@ -948,6 +951,7 @@ pub(super) fn validate_with_options(
     validate_workspace_host_path(cfg, repo_root)?;
     validate_workspace_container_path(cfg)?;
     validate_workspace_mounts(cfg, repo_root)?;
+    super::resource::validate(cfg, repo_root)?;
     validate_bindings(cfg, repo_root)?;
 
     if let Some(name) = &cfg.default_image
@@ -1274,6 +1278,11 @@ pub(super) fn validate_with_options(
 /// style the key goes only to that provider's `base-url`. Checked in schema
 /// order. See [`Config::validate_as_repo`](super::Config::validate_as_repo).
 pub(super) fn validate_as_repo(cfg: &Config) -> Result<(), ConfigValidationError> {
+    if cfg.resource_policy.is_some() {
+        return Err(ConfigValidationError::RepoGlobalOnlyKey {
+            key: "[resource-policy]",
+        });
+    }
     if !cfg.mcp.is_empty() {
         return Err(ConfigValidationError::RepoGlobalOnlyKey { key: "[mcp]" });
     }
@@ -2278,7 +2287,7 @@ pub(super) fn validate_workspace_mounts(
 
 /// Where the workspace appears in the container: its container path, or with
 /// a binding its host path (`validate_bindings`), when that can be known.
-fn workspace_container_path(cfg: &Config, repo_root: Option<&Path>) -> Option<PathBuf> {
+pub(super) fn workspace_container_path(cfg: &Config, repo_root: Option<&Path>) -> Option<PathBuf> {
     match cfg.bindings.is_empty() && cfg.plugins.is_empty() {
         true => Some(cfg.workspace.container_path().to_path_buf()),
         false => cfg.workspace.known_host_path(repo_root),
@@ -2598,7 +2607,7 @@ pub(crate) fn fold_container_path(path: &Path) -> PathBuf {
 /// duplicates (including against `reserved` paths already claimed by the
 /// owning block), and -- when a repo root is known -- host paths that exist
 /// and are directories.
-fn check_mount_list(
+pub(super) fn check_mount_list(
     mounts: &[super::MountConfig],
     mut reserved: BTreeSet<PathBuf>,
     repo_root: Option<&Path>,
