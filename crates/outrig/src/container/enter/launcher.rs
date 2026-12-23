@@ -45,6 +45,18 @@
 //! PID namespace, which this process never joined, so `/proc/self` resolves to
 //! nothing there and payloads that read it fail obscurely.
 //!
+//! The network namespace is also still the sidecar's. Clone its resolver mount
+//! before joining the primary's mount namespace, then place it over
+//! `/etc/resolv.conf` in the private copy, for static and dynamic payloads alike.
+//! Importing the primary's loopback resolver would require a listener in a
+//! network namespace this process never joined. No resolver file is rewritten,
+//! and the mount never propagates back to the primary. A missing primary path
+//! stays missing even if the sidecar has a resolver: no mount point is created
+//! in the primary's filesystem. If the sidecar has no resolver (Podman can omit
+//! it under `netns = "none"`), mask an existing primary resolver with the
+//! sidecar's `/dev/null`. An offline payload must neither require a resolver
+//! nor inherit the primary's.
+//!
 //! **The ordering contract, which the privilege drop depends on:** every step
 //! up to and including the `chdir` needs `CAP_SYS_ADMIN`/`CAP_SYS_PTRACE` --
 //! `open_tree`, `open(ns)`, `setns`, `unshare`, `mount`, `move_mount`, and a
@@ -163,6 +175,7 @@ const AT_EMPTY_PATH: c_long = 0x1000;
 const AT_RECURSIVE: c_long = 0x8000;
 const OPEN_TREE_CLONE: c_long = 1;
 const MOVE_MOUNT_F_EMPTY_PATH: c_long = 0x04;
+const MOVE_MOUNT_T_SYMLINKS: c_long = 0x10;
 const CLONE_NEWNS: c_int = 0x0002_0000;
 const PR_SET_NO_NEW_PRIVS: c_int = 38;
 const MS_NOSUID: c_ulong = 2;
@@ -598,6 +611,32 @@ fn main() {
         }
     };
 
+    // Pin a detached clone while this is still the sidecar's /etc. Unlike
+    // the rootfs graft this is needed even for a static payload: DNS belongs
+    // to the network namespace, which the launcher does not change.
+    let resolver = cstr(b"/etc/resolv.conf");
+    let mut resolver_fd = unsafe {
+        syscall(SYS_OPEN_TREE, AT_FDCWD, resolver.as_ptr(), OPEN_TREE_CLONE)
+    } as c_int;
+    let resolver_absent = resolver_fd < 0
+        && matches!(std::io::Error::last_os_error().raw_os_error(), Some(ENOENT | ENOTDIR));
+    if resolver_fd < 0 {
+        if !resolver_absent {
+            die("open_tree(/etc/resolv.conf)", " (preserving the sidecar's resolver)");
+        }
+        // No-network containers can deliberately have no resolver. Capture an
+        // empty source now, rather than borrow any file from the primary after
+        // setns. It is used only if the primary has a resolver to hide. Other
+        // capture errors (permissions, a symlink loop, etc.) remain fatal.
+        let dev_null = cstr(b"/dev/null");
+        resolver_fd = unsafe {
+            syscall(SYS_OPEN_TREE, AT_FDCWD, dev_null.as_ptr(), OPEN_TREE_CLONE)
+        } as c_int;
+        if resolver_fd < 0 {
+            die("open_tree(/dev/null)", " (masking an absent sidecar resolver)");
+        }
+    }
+
     let root = cstr(b"/");
     // A static payload resolves nothing through either rootfs, so it needs no
     // graft -- only the dynamic path snapshots the sidecar's root before setns.
@@ -649,6 +688,31 @@ fn main() {
     {
         die("mount(MS_REC|MS_SLAVE)", "");
     }
+
+    // Only after unshare and making the mount tree slave: neither the mount
+    // nor any writes to the sidecar's file may replace the primary's resolver.
+    // Follow a symlink at the target as a normal resolver open would. This
+    // uses a detached mount descriptor, not a path through the dynamic graft
+    // or /proc (which still belongs to the primary's PID namespace here).
+    if !absent("/etc/resolv.conf") {
+        let empty = cstr(b"");
+        if unsafe {
+            syscall(
+                SYS_MOVE_MOUNT,
+                resolver_fd as c_long,
+                empty.as_ptr(),
+                AT_FDCWD,
+                resolver.as_ptr(),
+                MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_SYMLINKS,
+            )
+        } < 0 {
+            die("move_mount -> /etc/resolv.conf", " (preserving the sidecar's resolver)");
+        }
+    }
+    // Never create a mount point in the primary's filesystem. An absent
+    // destination stays absent even when the sidecar supplied a resolver;
+    // an offline payload can run without it.
+    unsafe { close(resolver_fd) };
 
     if let Some(tree_fd) = tree_fd {
         let graft_c = cstr(graft.as_bytes());

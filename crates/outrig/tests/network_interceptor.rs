@@ -1398,6 +1398,186 @@ async fn two_containers_attribute_audit_records_and_detach_cleanly() {
     shutdown_and_stop(interceptor, [container_a, container_b]).await;
 }
 
+/// A Default primary is never attached, even when a sidecar opts into filtering.
+/// Run both declaration paths: an initial sidecar and the first intercepted
+/// container added to a session that launched without any interception.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sidecar_policy_does_not_filter_a_default_primary() {
+    use outrig::{LaunchSpec, NetworkMode, Outrig, SidecarSpec};
+    let _guard = E2E_LOCK.lock().await;
+    common::init_tracing();
+    let context = tempfile::tempdir().unwrap();
+    write_curl_image_context(context.path());
+    let image = ensure_curl_image(context.path()).await;
+
+    for at_launch in [true, false] {
+        let logs = tempfile::tempdir().unwrap();
+        let id = format!("own-policy-{}-{at_launch}", std::process::id());
+        let primary = Container::attach(format!("outrig-{id}"), image.clone(), None, None);
+        let sidecar = Container::attach(format!("outrig-{id}-web"), image.clone(), None, None);
+        let mut spec =
+            LaunchSpec::from_image(image.as_str(), Default::default(), logs.path().into())
+                .with_session_id(&id);
+        // Pasta's host alias is link-local. Also deny private/CGNAT/IPv6 local
+        // ranges, as a public-egress sidecar would; loopback stays exempt.
+        let policy = NetworkPolicy::builder()
+            .allow_host("*")
+            .deny_host("10.0.0.0/8")
+            .deny_host("172.16.0.0/12")
+            .deny_host("192.168.0.0/16")
+            .deny_host("169.254.0.0/16")
+            .deny_host("100.64.0.0/10")
+            .deny_host("fc00::/7")
+            .deny_host("fe80::/10")
+            .build()
+            .unwrap();
+        let web = SidecarSpec::from_image("web", image.as_str()).with_network_filter(policy);
+        if at_launch {
+            spec = spec.with_sidecar(web.clone());
+        }
+        let mut session = Outrig::launch(&spec).await.unwrap();
+        if !at_launch {
+            assert!(!logs.path().join("network.jsonl").exists());
+            session.add_sidecar(web).await.unwrap();
+        }
+        let host_ip = container_host_ipv4(&primary);
+        assert!(!netns_has_outrig_table(container_root_pid(&primary)));
+        assert!(netns_has_complete_redirect(container_root_pid(&sidecar)));
+        let (addr, fixture) = start_http_fixture();
+        let url = format!("http://{host_ip}:{}/", addr.port());
+        assert!(
+            !try_capture(&mut curl_cmd(&sidecar, &[], &url))
+                .status
+                .success()
+        );
+        run_capture(&mut curl_cmd(&primary, &[], &url));
+        fixture.join().unwrap();
+        let records = read_audit_records_until(logs.path(), |records| {
+            records
+                .iter()
+                .any(|r| record_container(r) == Some(sidecar.name()) && r["proto"] == "tcp")
+        })
+        .await;
+        assert!(
+            records
+                .iter()
+                .any(|r| record_container(r) == Some(sidecar.name())
+                    && r["id.resp_p"] == addr.port()
+                    && r["outrig.action"] == "deny")
+        );
+        assert!(
+            records
+                .iter()
+                .all(|r| record_container(r) != Some(primary.name()))
+        );
+
+        // An explicit Default sidecar must not inherit the fact that a sibling
+        // caused the session interceptor to start (including DNS preconfiguration).
+        session
+            .add_sidecar(
+                SidecarSpec::from_image("plain", image.as_str())
+                    .with_network_mode(NetworkMode::Default),
+            )
+            .await
+            .unwrap();
+        let plain = Container::attach(format!("outrig-{id}-plain"), image.clone(), None, None);
+        assert!(!netns_has_outrig_table(container_root_pid(&plain)));
+        session.shutdown().await.unwrap();
+    }
+}
+
+/// Different policies in one audit sink, plus legacy inheritance from the
+/// session. Audit overrides saved filter rules, while Default installs nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sidecars_can_inherit_a_filter_or_override_it_with_audit_or_default() {
+    use outrig::{LaunchSpec, NetworkMode, Outrig, SidecarSpec};
+    let _guard = E2E_LOCK.lock().await;
+    common::init_tracing();
+    let context = tempfile::tempdir().unwrap();
+    write_curl_image_context(context.path());
+    let image = ensure_curl_image(context.path()).await;
+    let logs = tempfile::tempdir().unwrap();
+    let id = format!("inherited-policy-{}", std::process::id());
+    let policy = NetworkPolicy::builder()
+        .allow_host("allowed.example")
+        .build()
+        .unwrap();
+    let spec = LaunchSpec::from_image(image.as_str(), Default::default(), logs.path().into())
+        .with_session_id(&id)
+        .with_network_filter(policy.clone())
+        .with_sidecar(SidecarSpec::from_image("inherited", image.as_str()))
+        .with_sidecar(
+            SidecarSpec::from_image("audit", image.as_str())
+                .with_network_filter(policy)
+                .with_network_mode(NetworkMode::Audit),
+        )
+        .with_sidecar(
+            SidecarSpec::from_image("plain", image.as_str())
+                .with_network_mode(NetworkMode::Default),
+        );
+    let session = Outrig::launch(&spec).await.unwrap();
+    let primary = Container::attach(format!("outrig-{id}"), image.clone(), None, None);
+    let host_ip = container_host_ipv4(&primary);
+    for (name, action) in [
+        (primary.name().to_string(), "deny"),
+        (format!("outrig-{id}-inherited"), "deny"),
+        (format!("outrig-{id}-audit"), "allow"),
+        (format!("outrig-{id}-plain"), "unobserved"),
+    ] {
+        let container = Container::attach(&name, image.clone(), None, None);
+        let denied_listener = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        denied_listener.set_nonblocking(true).unwrap();
+        let (addr, fixture) = if action == "deny" {
+            (denied_listener.local_addr().unwrap(), None)
+        } else {
+            let (addr, fixture) = start_http_fixture();
+            (addr, Some(fixture))
+        };
+        let output = try_capture(&mut curl_cmd(
+            &container,
+            &[],
+            &format!("http://{host_ip}:{}/", addr.port()),
+        ));
+        assert_eq!(
+            output.status.success(),
+            action != "deny",
+            "{name}: {output:?}"
+        );
+        if let Some(fixture) = fixture {
+            fixture.join().unwrap();
+        } else {
+            assert_eq!(
+                denied_listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+        if action == "unobserved" {
+            assert!(!netns_has_outrig_table(container_root_pid(&container)));
+        } else {
+            let records = read_audit_records_until(logs.path(), |records| {
+                records
+                    .iter()
+                    .any(|r| record_container(r) == Some(&name) && r["id.resp_p"] == addr.port())
+            })
+            .await;
+            assert!(records.iter().any(|r| record_container(r) == Some(&name)
+                && r["id.resp_p"] == addr.port()
+                && r["outrig.action"] == action));
+            let rules = nft_in_netns(container_root_pid(&container), &["list", "ruleset"]);
+            assert!(
+                String::from_utf8_lossy(&rules.stdout).contains(if action == "deny" {
+                    "policy drop"
+                } else {
+                    "policy accept"
+                })
+            );
+        }
+    }
+    session.shutdown().await.unwrap();
+    let log = std::fs::read_to_string(logs.path().join("network.jsonl")).unwrap();
+    assert!(!log.contains(&format!("outrig-{id}-plain")));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_containers_filter_mode_attributes_denials() {
     let _guard = E2E_LOCK.lock().await;

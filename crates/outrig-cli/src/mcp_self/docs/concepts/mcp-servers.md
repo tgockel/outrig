@@ -216,6 +216,19 @@ which is what a program asking about itself intends. Programs that read it are m
 than they look: rustup's `cargo` shim resolves its own toolchain that way. The trade is that
 the primary's process list is not visible through the view -- it is a filesystem view.
 
+**`/etc/resolv.conf` is the sidecar's own.** Its network namespace stays separate from the
+primary's, so a resolver pointing at loopback must mean the sidecar's listener, not the primary's.
+Before joining the primary's mount namespace, the launcher clones the sidecar's resolver mount.
+It places that clone over an existing `/etc/resolv.conf` in the payload's private mount namespace,
+without rewriting either container's file. This also holds for static payloads. A library caller
+can leave a primary-view sidecar in Default mode beside an intercepted primary without inheriting
+an unreachable loopback resolver; an intercepted sidecar keeps its own loopback listener.
+Under Podman's `netns = "none"`, either container can lack a resolver and still run offline.
+An absent primary destination stays absent even if the sidecar image supplies a resolver: the
+launcher creates no mount point in the primary's filesystem. If the primary has a resolver but
+the sidecar does not, the launcher privately covers it with the sidecar's `/dev/null`, so the
+payload reads no DNS configuration. Permission and other capture errors are not treated as absence.
+
 **`/etc/ld.so.preload` is empty for the payload.** glibc's loader reads that file on every start,
 by that absolute name, and no loader option turns it off. After the join it is the *primary's*
 file, so a primary that ships one -- for an allocator, say, or a shim -- would have its library

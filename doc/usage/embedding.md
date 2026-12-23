@@ -235,3 +235,46 @@ missing event as proof nothing happened, a closing text as task completion, `ser
 as proof of remote rollback, or a staged/publication event as the storage adapter's durable
 acknowledgement. Use request outcomes, stop/roster reads, backend records, storage answers and the
 direct shutdown report for those decisions. See [Events](../reference/events.md).
+
+## Per-sidecar network policy
+
+The `Outrig::launch` facade takes the primary's network mode and policy from `LaunchSpec`.
+A `SidecarSpec` with no network setting inherits those values, including when it is added later
+through `Outrig::add_sidecar`. A library caller can replace them for just that sidecar:
+
+```rust,no_run
+use outrig::{NetworkPolicy, SidecarSpec};
+
+let public_egress = NetworkPolicy::builder()
+    .allow_host("*")
+    .deny_host("10.0.0.0/8")
+    .deny_host("172.16.0.0/12")
+    .deny_host("192.168.0.0/16")
+    .deny_host("169.254.0.0/16")
+    .deny_host("100.64.0.0/10")
+    .deny_host("fc00::/7")
+    .deny_host("fe80::/10")
+    .build()?;
+let web = SidecarSpec::from_image("web", "my-web-server:latest")
+    .with_network_filter(public_egress);
+```
+
+This example blocks private, link-local, and CGNAT destinations; it is not an exhaustive list of
+special-use addresses. Loopback inside each container remains exempt from interception. The
+builder's deny default still drops non-TCP traffic other than intercepted DNS in the kernel.
+
+Use `with_network_mode(NetworkMode::Default)` to leave a sidecar unintercepted, or `Audit` to
+allow and record its traffic without applying saved filter rules. An override replaces, rather
+than merges with, the session policy. Selecting `Filter` alone requires a policy previously set
+on that sidecar; it does not borrow the session's rules. Set `sidecar.network = None` to restore
+inheritance.
+
+A Default-mode primary stays unintercepted even if a sidecar is filtered. The session checks for
+host `nft` and `nsenter` and opens `network.jsonl` only when its first intercepted container is
+prepared. Intercepted containers share the audit file, with records naming their container, but
+not policies or DNS bindings. This also applies to sidecars added after launch.
+
+These overrides are library-only. TOML sidecars still inherit `[network]`; there is no
+`[sidecars.<name>.network]` table. Filter rules remain global-config-only, and repository policy
+restrictions are unchanged. The lower-level `NetworkInterceptor::attach_with_policy` selects a
+policy per attachment; `attach` keeps using the policy supplied at interceptor construction.
