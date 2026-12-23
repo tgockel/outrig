@@ -286,7 +286,7 @@ Accepted modes:
   not write `logs/network.jsonl`.
 - `audit`: allow all outbound session-container traffic, short of the per-container connection
   limit below, but write Zeek `conn.log`-style records to `<session_dir>/logs/network.jsonl`:
-  one per TCP connection and one per name lookup.
+  one per TCP connection, one per name lookup, and one per non-redirected flow (see below).
 - `filter`: install the same interceptor as audit mode, write the same audit log, and enforce
   global allow/deny policy before opening upstream TCP connections and before answering a name
   lookup (see [Name lookups](#name-lookups)). Traffic the interceptor cannot carry -- UDP to any
@@ -386,11 +386,38 @@ match, and so stop, is bounded: see [What a hostname rule matches](#what-a-hostn
 for. Anything else the container sends -- UDP to any port but 53, which is how QUIC and so HTTP/3
 travel, ICMP, any other transport -- matches no entry and takes `default` directly. Under `default =
 "deny"` the kernel drops it, by a rule in the same nftables table: the sending tool fails at once
-with "Operation not permitted" rather than reaching the network. Such a datagram never reaches the
-interceptor, so it writes no `network.jsonl` record. Under `default = "allow"`, and in audit mode,
-it leaves by podman's default route, unrecorded. Name lookups, which are over UDP or TCP port 53,
+with "Operation not permitted" rather than reaching the network. Under `default = "allow"`, and in
+audit mode, it leaves by podman's default route. Name lookups, which are over UDP or TCP port 53,
 are decided by the name asked for instead; see below. Traffic between processes in the container
 over loopback is carried either way.
+
+When the kernel supports NFLOG (`CONFIG_NETFILTER_NETLINK_LOG`) and the nftables log expression
+(`CONFIG_NFT_LOG`), the same table copies non-redirected packets to an observer socket in the
+container's network namespace. `network.jsonl`
+records the first packet of each flow, keyed by source/destination addresses, ports, and IP
+protocol. A burst is one record; five seconds without a packet starts a new observation. Each
+attachment remembers at most 4096 flows, evicting the least recently seen, so a busy container can
+produce extra records rather than grow memory without bound. Allow-default flows remain visible
+after receiving replies. Loopback traffic and the TCP/DNS listeners' replies are not duplicated.
+
+These records carry `proto` (`udp`, `icmp`, `sctp`, `gre`, `esp`, `ah`, or `unknown` for other IP
+protocols), `conn_state = "S0"`, `outrig.rule = "default"`, and the kernel verdict as
+`outrig.action` (`deny` or `allow`). `outrig.host` and `outrig.resolved` come only from that
+attachment's live DNS bindings. Ports are zero for protocols without ports. Duration and byte
+counts are zero: an observation does not establish delivery, count a whole flow, or mediate UDP
+in userspace. Noninitial fragments are not separate flows; malformed headers and IPv6 extension
+chains whose transport header lies beyond the copied 512-byte prefix cannot be decoded.
+
+If the NFLOG socket cannot be configured, or a check-only nftables transaction cannot validate the
+log expression, OutRig warns that non-redirected traffic will be missing from the log, closes the
+observer, and installs the same filtering rules without logging. The check publishes no table;
+failures of the actual enforcement transaction remain fatal. This does not weaken a deny default.
+
+The observer does not wait for the shared audit writer: it hands observations to its bounded queue
+without blocking reception or deduplication. A full or closed queue counts each refused observation
+as lost and reports the attachment's losses at teardown, rather than merging packets from separate
+idle windows while waiting for disk. A receive failure after setup, including a kernel buffer
+overrun, is reported as an `nflog` listener failure at teardown.
 
 ### Name lookups
 

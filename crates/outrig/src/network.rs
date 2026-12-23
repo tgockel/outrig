@@ -57,6 +57,7 @@ use crate::proc_pin::ProcPin;
 use crate::process::{self, Cmd, Transcript};
 use crate::supervise::{Reissue, detach_cleanup_chain};
 
+mod nflog;
 mod resolv_conf;
 use resolv_conf::{Resolver, Restore};
 
@@ -636,7 +637,7 @@ pub struct NetworkInterceptor {
 #[derive(Debug)]
 struct Attachment {
     cancel: CancellationToken,
-    /// The accept and DNS loops. A `JoinSet` rather than handles because
+    /// The accept, DNS, and optional NFLOG loops. A `JoinSet` rather than handles because
     /// dropping one aborts what it holds: an interceptor that is dropped
     /// rather than shut down leaves nothing behind still moving bytes. Each
     /// ends in an error if its listener stopped taking traffic first.
@@ -755,6 +756,17 @@ impl NetworkInterceptor {
         let pin = container.pinned().await?;
         let pid = pin.pid();
         let sockets = bind_interceptor_sockets(&pin)?;
+        // Optional observability, never optional enforcement. A kernel without
+        // nfnetlink_log still gets the same redirect and drop rules.
+        let datagrams = nflog::bind(&pin);
+        let datagrams = match datagrams {
+            Ok(socket) => Some(socket),
+            Err(error) => {
+                tracing::warn!(target: "outrig::network", container = name, %error,
+                    "NFLOG unavailable; non-redirected traffic will not appear in network.jsonl; filtering is unchanged");
+                None
+            }
+        };
         // Before the redirect exists, so the probe leaves through pasta the way
         // a client's connection does without interception.
         let host_alias = if container.uses_pasta().await? {
@@ -789,6 +801,17 @@ impl NetworkInterceptor {
         // Before the first mutation, so a namespace that cannot be identified
         // is a refusal to start rather than an undo that cannot be trusted.
         let mut rollback = Rollback::new(&pin)?;
+        // nfnetlink_log and nft_log are independent kernel facilities. Check
+        // the expression without committing anything before choosing the
+        // optional observer. An enforcement apply is never retried by name.
+        let nflog_group = checked_nflog_group(
+            &run,
+            &target,
+            rollback.netns_inode(),
+            datagrams.as_ref().map(|socket| socket.group),
+        )
+        .await;
+        let datagrams = datagrams.filter(|_| nflog_group.is_some());
         if let Err(e) = install_interception(
             &run,
             &mut rollback,
@@ -800,6 +823,7 @@ impl NetworkInterceptor {
                 dns_tcp: dns_tcp_port,
             },
             self.policy.default,
+            nflog_group,
         )
         .await
         {
@@ -846,6 +870,15 @@ impl NetworkInterceptor {
             live,
             panics.clone(),
         ));
+        if let Some(socket) = datagrams {
+            tasks.spawn(nflog::audit_loop(
+                socket,
+                self.audit.for_attachment(name, generation),
+                bindings.clone(),
+                self.policy.default,
+                cancel.clone(),
+            ));
+        }
         let (resolvers_tcp, bindings_tcp) = (resolvers.clone(), bindings.clone());
         tasks.spawn(dns_loop(
             sockets.dns,
@@ -1514,6 +1547,52 @@ async fn run_step(cmd: Cmd, transcript: Option<Transcript>) -> Result<Vec<u8>> {
         .map(|output| output.stdout)
 }
 
+/// Probe the optional nft log expression with a check-only transaction. A
+/// successful NFLOG subscription does not imply CONFIG_NFT_LOG is available.
+/// No table is published, so cancellation needs no undo and cannot lose table
+/// ownership. The enforcement transaction still uses its ordinary namespace,
+/// echo, completeness, and handle checks, and any failure of that apply is fatal.
+async fn checked_nflog_group<F, Fut>(
+    run: &F,
+    target: &Target,
+    netns: u64,
+    group: Option<u16>,
+) -> Option<u16>
+where
+    F: Fn(Cmd) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>>>,
+{
+    let group = group?;
+    let checked: Result<()> = async {
+        let mut probe = tempfile::NamedTempFile::new()?;
+        write!(
+            probe,
+            "create table inet {}\nadd chain inet {} probe\n{}",
+            target.table,
+            target.table,
+            nft_log_rule(&target.table, "probe", group)
+        )?;
+        probe.as_file_mut().sync_all()?;
+        run(nsenter_net(target.pid)
+            .args(["--", "sh", "-c"])
+            .arg(NFT_CHECK_IN_NAMESPACE)
+            .arg("_")
+            .arg(format!("net:[{netns}]"))
+            .arg(probe.path()))
+        .await?;
+        Ok(())
+    }
+    .await;
+    match checked {
+        Ok(()) => Some(group),
+        Err(error) => {
+            tracing::warn!(target: "outrig::network", pid = target.pid, %error,
+                "nft NFLOG expression unavailable; non-redirected traffic will not appear in network.jsonl; filtering is unchanged");
+            None
+        }
+    }
+}
+
 /// The container-mutating half of [`NetworkInterceptor::attach`]: snapshot the
 /// resolver and point it at the DNS listener, then install the redirect
 /// table, whose `egress` chain gives traffic the redirects do not carry the
@@ -1533,6 +1612,7 @@ async fn install_interception<F, Fut>(
     resolver: Option<Resolver>,
     ports: ListenerPorts,
     policy_default: NetworkAction,
+    nflog_group: Option<u16>,
 ) -> Result<()>
 where
     F: Fn(Cmd) -> Fut,
@@ -1562,6 +1642,7 @@ where
         ports.dns,
         ports.dns_tcp,
         policy_default,
+        nflog_group,
     );
     let mut rules = tempfile::NamedTempFile::new()?;
     rules.write_all(script.as_bytes())?;
@@ -1808,6 +1889,17 @@ impl AuditSink {
         }
     }
 
+    /// Observers cannot backpressure packets the kernel has already decided.
+    /// Keep receiving and deduplicating while the shared writer stalls; a full
+    /// or closed bounded queue counts this observation as lost at teardown.
+    fn try_queue(&self, record: &AuditRecord) -> Result<()> {
+        self.sink
+            .try_enqueue(self.owner(), encode_audit(record)?, || {
+                "the network observer's audit queue is full".to_string()
+            });
+        Ok(())
+    }
+
     /// The queueing half of [`write`](Self::write): hands the record to the
     /// writer and returns what the writer answers on once it is in the file.
     /// Cancellation-safe -- dropped before it returns, it queued nothing.
@@ -1930,7 +2022,7 @@ impl AuditRecord {
 
 #[derive(Debug, Clone)]
 struct AuditEvent {
-    /// `tcp` for a connection, `udp` for a lookup.
+    /// Transport label: TCP, DNS over UDP, or an observed IP protocol.
     proto: &'static str,
     opened: SystemTime,
     duration: Duration,
@@ -3866,6 +3958,15 @@ const NFT_APPLY_IN_NAMESPACE: &str = "now=\"$(readlink /proc/self/ns/net)\"; \
      exit 1; }; \
      exec nft --echo --handle -f \"$2\"";
 
+/// Validate the optional log expression in the pinned namespace, without
+/// creating even a temporary table. Independent from the real apply: neither
+/// a failed check nor cancellation here can publish a name needing an undo.
+const NFT_CHECK_IN_NAMESPACE: &str = "now=\"$(readlink /proc/self/ns/net)\"; \
+     [ \"$now\" = \"$1\" ] || { \
+     echo \"refusing to check NFLOG in network namespace $now: expected $1\" >&2; \
+     exit 1; }; \
+     exec nft --check -f \"$2\"";
+
 /// The handle nft reports for `table`, from either the echo of the transaction
 /// that created it (`create table inet <name> # handle 3`) or a later listing
 /// of it (`table inet <name> { # handle 3`).
@@ -3974,8 +4075,11 @@ fn nft_table_name(session_id: &str) -> String {
 /// it matches no `allow` or `deny` entry, which the proxy evaluates, and
 /// `default` is what unmatched traffic gets. The chain's policy is `drop`
 /// under a deny default and `accept` under an allow one -- audit mode, or
-/// `default = "allow"` with a deny list -- where it changes nothing, and the
-/// script keeps one shape for both.
+/// `default = "allow"` with a deny list -- where it changes nothing. When
+/// NFLOG is available, a copy of each default-verdict packet goes to its
+/// per-attachment observer. Under allow, logging precedes the established
+/// accept so UDP stays observable after a reply; reply-direction established
+/// traffic is accepted first so the listeners' replies are not duplicated.
 ///
 /// What the chain accepts is what stays in the namespace. It hooks `output`
 /// at `filter` priority, after the nat chain at `dstnat` has rewritten a
@@ -4007,10 +4111,23 @@ fn nft_rules(
     dns_port: u16,
     dns_tcp_port: u16,
     policy_default: NetworkAction,
+    nflog_group: Option<u16>,
 ) -> String {
     let verdict = match policy_default {
         NetworkAction::Allow => "accept",
         NetworkAction::Deny => "drop",
+    };
+    let log = nflog_group.map_or_else(String::new, |group| nft_log_rule(table, "egress", group));
+    // Allow-default flows must remain visible after receiving a reply and
+    // becoming established. Do not log the listeners' replies, however.
+    let (before_established, after_established) = match policy_default {
+        NetworkAction::Allow if nflog_group.is_some() => (
+            format!(
+                "add rule inet {table} egress ct state established,related ct direction reply accept\n{log}"
+            ),
+            String::new(),
+        ),
+        _ => (String::new(), log),
     };
     format!(
         "\
@@ -4024,8 +4141,15 @@ add rule inet {table} output udp dport 53 redirect to :{dns_port}
 add chain inet {table} egress {{ type filter hook output priority filter; policy {verdict}; }}
 add rule inet {table} egress ip daddr 127.0.0.0/8 accept
 add rule inet {table} egress ip6 daddr ::1 accept
-add rule inet {table} egress ct state established,related accept
-"
+{before_established}add rule inet {table} egress ct state established,related accept
+{after_established}"
+    )
+}
+
+fn nft_log_rule(table: &str, chain: &str, group: u16) -> String {
+    format!(
+        "add rule inet {table} {chain} log group {group} snaplen {} queue-threshold 1\n",
+        nflog::COPY_RANGE
     )
 }
 
@@ -4921,7 +5045,14 @@ mod tests {
     /// generation line. Built from [`nft_rules`] so a complete commit is the
     /// script's own size, whatever that comes to.
     fn commit_echo(objects: usize) -> Vec<u8> {
-        let script = nft_rules(&target().table, 4001, 4002, 4003, NetworkAction::Allow);
+        let script = nft_rules(
+            &target().table,
+            4001,
+            4002,
+            4003,
+            NetworkAction::Allow,
+            None,
+        );
         let mut echo: String = script
             .lines()
             .take(objects)
@@ -5142,6 +5273,7 @@ nft() {{
                 dns_tcp: 4003,
             },
             NetworkAction::Allow,
+            None,
         )
         .await
     }
@@ -6317,6 +6449,171 @@ nft() {{
         );
     }
 
+    #[tokio::test]
+    async fn an_unavailable_nft_log_expression_keeps_enforcement_and_handle_ownership() {
+        for action in [NetworkAction::Allow, NetworkAction::Deny] {
+            let fake = FakeRunner {
+                fail_on: Some("nft --check"),
+                ..Default::default()
+            };
+            let run = |cmd: Cmd| fake.run(cmd);
+            let mut rollback = this_process_rollback().unwrap();
+            let group =
+                checked_nflog_group(&run, &target(), rollback.netns_inode(), Some(123)).await;
+            assert_eq!(group, None);
+            assert!(rollback.armed().is_empty(), "the probe publishes no table");
+            assert!(!*fake.table_exists.lock().unwrap());
+            install_interception(
+                &run,
+                &mut rollback,
+                &target(),
+                None,
+                ListenerPorts {
+                    tcp: 4001,
+                    dns: 4002,
+                    dns_tcp: 4003,
+                },
+                action,
+                group,
+            )
+            .await
+            .expect("enforcement does not require nft_log");
+            assert_eq!(fake.ran().len(), 2, "one check, one commit");
+            let undo = rollback.armed().join("\n");
+            assert!(
+                undo.contains("delete table inet handle")
+                    && undo.contains(&FAKE_HANDLE.to_string()),
+                "{undo}"
+            );
+            assert!(
+                !undo.contains("outrig_test"),
+                "the undo must own a handle, not a name"
+            );
+            assert!(rollback.undo_now(&run).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_supported_nft_log_expression_is_checked_without_publishing_a_table() {
+        for action in [NetworkAction::Allow, NetworkAction::Deny] {
+            let script = nft_rules("outrig_test", 4001, 4002, 4003, action, Some(123));
+            let echo = script
+                .lines()
+                .zip(FAKE_HANDLE..)
+                .map(|(line, handle)| format!("{line} # handle {handle}\n"))
+                .collect::<String>()
+                .into_bytes();
+            let fake = FakeRunner {
+                echo: Some(echo),
+                ..Default::default()
+            };
+            let run = |cmd: Cmd| fake.run(cmd);
+            let mut rollback = this_process_rollback().unwrap();
+            assert_eq!(
+                checked_nflog_group(&run, &target(), rollback.netns_inode(), None).await,
+                None
+            );
+            assert!(fake.ran().is_empty(), "no socket needs no expression check");
+            let group =
+                checked_nflog_group(&run, &target(), rollback.netns_inode(), Some(123)).await;
+            assert_eq!(group, Some(123));
+            assert!(!*fake.table_exists.lock().unwrap());
+            assert!(rollback.armed().is_empty());
+            install_interception(
+                &run,
+                &mut rollback,
+                &target(),
+                None,
+                ListenerPorts {
+                    tcp: 4001,
+                    dns: 4002,
+                    dns_tcp: 4003,
+                },
+                action,
+                group,
+            )
+            .await
+            .expect("logging commit passes completeness checks");
+            assert_eq!(fake.ran().len(), 2);
+            let undo = rollback.armed().join("\n");
+            assert!(
+                undo.contains("delete table inet handle")
+                    && undo.contains(&FAKE_HANDLE.to_string()),
+                "{undo}"
+            );
+            assert!(rollback.undo_now(&run).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn optional_nft_logging_never_retries_or_hides_an_enforcement_failure() {
+        for supported in [false, true] {
+            let fake = FakeRunner {
+                fail_on: Some("--echo --handle"),
+                ..Default::default()
+            };
+            let run = |cmd: Cmd| {
+                let fake = &fake;
+                async move {
+                    if !supported && cmd.render().contains("nft --check") {
+                        Err(OutrigError::Configuration("nft_log unavailable".into()))
+                    } else {
+                        fake.run(cmd).await
+                    }
+                }
+            };
+            let mut rollback = this_process_rollback().unwrap();
+            let group =
+                checked_nflog_group(&run, &target(), rollback.netns_inode(), Some(123)).await;
+            assert_eq!(group.is_some(), supported);
+            let error = install_interception(
+                &run,
+                &mut rollback,
+                &target(),
+                None,
+                ListenerPorts {
+                    tcp: 4001,
+                    dns: 4002,
+                    dns_tcp: 4003,
+                },
+                NetworkAction::Deny,
+                group,
+            )
+            .await
+            .expect_err("enforcement failure is fatal with or without logging");
+            assert!(error.to_string().contains("injected failure"));
+            assert_eq!(
+                fake.ran()
+                    .iter()
+                    .filter(|cmd| cmd.contains("--echo --handle"))
+                    .count(),
+                1
+            );
+            assert!(rollback.undo_now(&run).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_nft_log_probe_owns_no_table_or_undo() {
+        let fake = FakeRunner {
+            hang_on: Some("nft --check"),
+            ..Default::default()
+        };
+        let run = |cmd: Cmd| fake.run(cmd);
+        let rollback = this_process_rollback().unwrap();
+        let target = target();
+        let mut checking = Box::pin(checked_nflog_group(
+            &run,
+            &target,
+            rollback.netns_inode(),
+            Some(123),
+        ));
+        assert!(futures_util::poll!(&mut checking).is_pending());
+        drop(checking);
+        assert!(rollback.armed().is_empty());
+        assert!(!*fake.table_exists.lock().unwrap());
+    }
+
     /// A container whose resolver was baked in at create time is neither read
     /// nor written, so there is nothing about it to put back.
     #[tokio::test]
@@ -6336,6 +6633,7 @@ nft() {{
                 dns_tcp: 4003,
             },
             NetworkAction::Allow,
+            None,
         )
         .await
         .expect("install interception");
@@ -6420,6 +6718,23 @@ nft() {{
     /// reaches nft; in the one named it hands the rules file to nft.
     #[test]
     fn the_apply_script_runs_nft_only_in_the_namespace_it_names() {
+        assert_nft_namespace_guard(
+            NFT_APPLY_IN_NAMESPACE,
+            "refusing to apply the redirect",
+            "--echo --handle -f /rules ",
+        );
+    }
+
+    #[test]
+    fn the_nft_log_check_runs_only_in_the_namespace_it_names() {
+        assert_nft_namespace_guard(
+            NFT_CHECK_IN_NAMESPACE,
+            "refusing to check NFLOG",
+            "--check -f /rules ",
+        );
+    }
+
+    fn assert_nft_namespace_guard(script: &str, refusal: &str, expected_args: &str) {
         let bin = tempfile::tempdir().expect("tempdir");
         let marker = bin.path().join("ran");
         let nft = bin.path().join("nft");
@@ -6440,7 +6755,7 @@ nft() {{
         );
         let apply = |netns: &str| {
             std::process::Command::new("sh")
-                .args(["-c", NFT_APPLY_IN_NAMESPACE, "_", netns, "/rules"])
+                .args(["-c", script, "_", netns, "/rules"])
                 .env("PATH", &path)
                 .output()
                 .expect("run sh")
@@ -6449,7 +6764,7 @@ nft() {{
         let wrong = apply("net:[0]");
         assert!(!wrong.status.success(), "{wrong:?}");
         assert!(
-            String::from_utf8_lossy(&wrong.stderr).contains("refusing to apply the redirect"),
+            String::from_utf8_lossy(&wrong.stderr).contains(refusal),
             "{wrong:?}"
         );
         assert!(
@@ -6479,7 +6794,7 @@ nft() {{
         assert!(right.status.success(), "{right:?}");
         assert_eq!(
             std::fs::read_to_string(&marker).expect("nft ran"),
-            "--echo --handle -f /rules "
+            expected_args
         );
     }
 
@@ -9755,7 +10070,14 @@ nft() {{
 
     #[test]
     fn nft_rules_redirect_tcp_and_dns_but_skip_loopback() {
-        let rules = nft_rules("outrig_test", 44123, 44124, 44125, NetworkAction::Allow);
+        let rules = nft_rules(
+            "outrig_test",
+            44123,
+            44124,
+            44125,
+            NetworkAction::Allow,
+            None,
+        );
         assert_flat_nft_script(&rules);
         assert!(rules.contains("add rule inet outrig_test output ip daddr 127.0.0.0/8 return"));
         assert!(rules.contains("add rule inet outrig_test output ip6 daddr ::1 return"));
@@ -9783,8 +10105,22 @@ nft() {{
                  {{ type filter hook output priority filter; policy {verdict}; }}\n"
             )
         };
-        let allow = nft_rules("outrig_test", 44123, 44124, 44125, NetworkAction::Allow);
-        let deny = nft_rules("outrig_test", 44123, 44124, 44125, NetworkAction::Deny);
+        let allow = nft_rules(
+            "outrig_test",
+            44123,
+            44124,
+            44125,
+            NetworkAction::Allow,
+            None,
+        );
+        let deny = nft_rules(
+            "outrig_test",
+            44123,
+            44124,
+            44125,
+            NetworkAction::Deny,
+            None,
+        );
         assert_flat_nft_script(&deny);
         assert!(allow.contains(&chain("accept")), "{allow}");
         assert!(deny.contains(&chain("drop")), "{deny}");
@@ -9799,6 +10135,45 @@ nft() {{
             "add rule inet outrig_test egress ct state established,related accept",
         ] {
             assert!(deny.contains(rule), "{deny}");
+        }
+    }
+
+    #[test]
+    fn nflog_observes_only_the_default_verdict_without_losing_established_udp() {
+        for action in [NetworkAction::Allow, NetworkAction::Deny] {
+            let rules = nft_rules("outrig_test", 4001, 53, 53, action, Some(123));
+            assert_flat_nft_script(&rules);
+            let log = rules
+                .find("egress log group 123 snaplen 512 queue-threshold 1")
+                .unwrap();
+            for family in ["ip daddr 127.0.0.0/8", "ip6 daddr ::1"] {
+                assert!(rules.find(&format!("egress {family} accept")).unwrap() < log);
+            }
+            let established = rules
+                .find("egress ct state established,related accept")
+                .unwrap();
+            if action == NetworkAction::Allow {
+                assert!(
+                    log < established,
+                    "established original-direction UDP stays visible"
+                );
+                assert!(
+                    rules.find("ct direction reply accept").unwrap() < log,
+                    "the TCP/DNS listeners' replies are not recorded twice"
+                );
+            } else {
+                assert!(
+                    established < log,
+                    "only packets that will be dropped get a deny record"
+                );
+            }
+            let fallback = nft_rules("outrig_test", 4001, 53, 53, action, None);
+            assert!(!fallback.contains("log group"));
+            assert!(fallback.contains(if action == NetworkAction::Allow {
+                "priority filter; policy accept;"
+            } else {
+                "priority filter; policy drop;"
+            }));
         }
     }
 

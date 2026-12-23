@@ -291,3 +291,23 @@ async fn within<F: std::future::Future>(f: F) -> F::Output {
         .await
         .expect("in time")
 }
+
+/// A nonblocking observer counts refused handoffs even after the writer has
+/// stopped, not only while its queue is full. The two closed-sender forms
+/// occur before and after LineSink::close takes away the sender.
+#[tokio::test]
+async fn nonblocking_records_refused_by_a_closed_writer_are_counted_once() {
+    let (records, queue) = mpsc::channel(1);
+    let mut sink = LineSink::queuing_to(records, None, &LABELS);
+    drop(queue);
+    for sender_present in [true, false] {
+        if !sender_present {
+            sink.records = None;
+        }
+        assert!(!sink.try_enqueue("a", b"observation\n".to_vec(), || "full".into()));
+        let lost = sink.take_loss(&"a").expect("one refused observation");
+        assert_eq!(lost.records, 1);
+        assert!(lost.source.to_string().contains("writer has stopped"));
+        assert!(sink.take_loss(&"a").is_none());
+    }
+}

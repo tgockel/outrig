@@ -455,9 +455,11 @@ impl<K: Ord + Clone + Send + 'static> LineSink<K> {
 
     /// Queue `line` as one of `who`'s records if there is room now, without
     /// waiting. A record there is no room for is lost, and counted as `who`'s
-    /// like any other loss, with `full` as why. Whether it was queued.
+    /// like any other loss, with `full` as why. A closed writer also counts
+    /// the unsent record as lost. Whether it was queued.
     pub(crate) fn try_enqueue(&self, who: K, line: Vec<u8>, full: impl FnOnce() -> String) -> bool {
         let Some(records) = self.records.as_ref() else {
+            self.lose(&who, io::Error::other(self.stopped().to_string()));
             return false;
         };
         match records.try_reserve() {
@@ -471,7 +473,10 @@ impl<K: Ord + Clone + Send + 'static> LineSink<K> {
                 self.lose(&who, io::Error::other(full()));
                 false
             }
-            Err(mpsc::error::TrySendError::Closed(())) => false,
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                self.lose(&who, io::Error::other(self.stopped().to_string()));
+                false
+            }
         }
     }
 

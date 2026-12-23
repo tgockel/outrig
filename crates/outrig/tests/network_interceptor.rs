@@ -44,6 +44,20 @@ RUN apk add --no-cache ca-certificates curl shadow
     .expect("write Dockerfile");
 }
 
+/// A controlled datagram sender, including the errno from one sendto. A
+/// client's retry loop under a deny default can flood the NFLOG buffer;
+/// these tests need known packets, not a command-line client's retry policy.
+fn write_udp_image_context(dir: &Path) {
+    std::fs::write(
+        dir.join("Dockerfile"),
+        r#"
+FROM docker.io/library/alpine:latest
+RUN apk add --no-cache python3 shadow
+"#,
+    )
+    .expect("write UDP fixture Dockerfile");
+}
+
 /// [`write_curl_image_context`] with `dig`, which can ask over TCP.
 fn write_dig_image_context(dir: &Path) {
     std::fs::write(
@@ -64,8 +78,27 @@ async fn ensure_curl_image(context: &Path) -> ImageTag {
         .tag
 }
 
-async fn read_audit_records(log_dir: &Path) -> Vec<Value> {
-    read_audit_records_until(log_dir, |records| !records.is_empty()).await
+/// Kernel datagram observations (and DNS lookups) can precede the connection
+/// a TCP test is waiting for. Their presence is not evidence it was recorded.
+async fn read_tcp_audit_records(log_dir: &Path) -> Vec<Value> {
+    read_audit_records_until(log_dir, |records| {
+        records.iter().any(|r| r["proto"] == "tcp")
+    })
+    .await
+}
+
+#[tokio::test]
+async fn tcp_audit_wait_does_not_finish_on_datagram_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("network.jsonl");
+    let datagrams = "{\"proto\":\"icmp\"}\n{\"proto\":\"udp\"}\n";
+    std::fs::write(&path, datagrams).unwrap();
+    let mut waiting = Box::pin(read_tcp_audit_records(dir.path()));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    std::fs::write(&path, format!("{datagrams}{{\"proto\":\"tcp\"}}\n")).unwrap();
+    let records = waiting.await;
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[2]["proto"], "tcp");
 }
 
 /// Polls the audit log until `ready` accepts the parsed records, so tests
@@ -182,26 +215,147 @@ fn netns_has_outrig_table(pid: u32) -> bool {
 /// the script gives them. An empty table passes the name alone while
 /// redirecting nothing.
 ///
-/// The counts are those of `nft_rules`, which this crate cannot call: `output`
-/// carries the five redirect rules and `egress` the three that keep the
-/// namespace's own traffic. A rule added to the script fails this loudly.
+/// Accept the explicit enforcement-only, allow-with-log, and deny-with-log
+/// shapes. Counts alone missed both incomplete rules and optional NFLOG rules.
 fn netns_has_complete_redirect(pid: u32) -> bool {
     let Some(table) = outrig_table_name(pid) else {
         return false;
     };
     let listed = nft_in_netns(pid, &["list", "table", "inet", &table]);
-    let listing = String::from_utf8_lossy(&listed.stdout);
-    chain_rules(&listing, "output") == Some(5) && chain_rules(&listing, "egress") == Some(3)
+    listed.status.success() && complete_redirect(&String::from_utf8_lossy(&listed.stdout))
 }
 
-/// How many rules `chain` holds in an `nft list table` listing, or `None`
-/// when the listing has no such chain.
-fn chain_rules(listing: &str, chain: &str) -> Option<usize> {
+fn complete_redirect(listing: &str) -> bool {
+    let Some(output) = chain_lines(listing, "output") else {
+        return false;
+    };
+    let Some(egress) = chain_lines(listing, "egress") else {
+        return false;
+    };
+    if output.len() != 6 || egress.len() < 4 {
+        return false;
+    }
+    let redirect = |rule: &str, prefix: &str| {
+        rule.strip_prefix(prefix)
+            .is_some_and(|port| port.parse::<u16>().is_ok_and(|p| p != 0))
+    };
+    if output[0] != "type nat hook output priority dstnat; policy accept;"
+        || output[1] != "ip daddr 127.0.0.0/8 return"
+        || output[2] != "ip6 daddr ::1 return"
+        || !redirect(output[3], "tcp dport 53 redirect to :")
+        || !redirect(output[4], "meta l4proto tcp redirect to :")
+        || !redirect(output[5], "udp dport 53 redirect to :")
+        || egress[1] != "ip daddr 127.0.0.0/8 accept"
+        || egress[2] != "ip6 daddr ::1 accept"
+    {
+        return false;
+    }
+    let allow = match egress[0] {
+        "type filter hook output priority filter; policy accept;" => true,
+        "type filter hook output priority filter; policy drop;" => false,
+        _ => return false,
+    };
+    let log = |rule: &str| {
+        rule.strip_prefix("log group ")
+            .and_then(|tail| tail.strip_suffix(" snaplen 512 queue-threshold 1"))
+            .is_some_and(|group| group.parse::<u16>().is_ok_and(|g| g != 0))
+    };
+    const ESTABLISHED: &str = "ct state established,related accept";
+    const REPLIES: &str = "ct state established,related ct direction reply accept";
+    match &egress[3..] {
+        [established] => *established == ESTABLISHED,
+        [replies, logged, established] if allow => {
+            *replies == REPLIES && log(logged) && *established == ESTABLISHED
+        }
+        [established, logged] if !allow => *established == ESTABLISHED && log(logged),
+        _ => false,
+    }
+}
+
+/// Header and rules, in order. A missing closing brace is not a chain.
+fn chain_lines<'a>(listing: &'a str, chain: &str) -> Option<Vec<&'a str>> {
     let opening = format!("chain {chain} {{");
     let mut lines = listing.lines().map(str::trim);
     lines.find(|line| *line == opening)?;
-    // The line after the opening is the chain's `type ... hook ...` header.
-    Some(lines.skip(1).take_while(|line| *line != "}").count())
+    let mut rules = Vec::new();
+    for line in lines {
+        if line == "}" {
+            return Some(rules);
+        }
+        rules.push(line);
+    }
+    None
+}
+
+#[test]
+fn redirect_completeness_checks_each_supported_shape_and_required_order() {
+    let log = "log group 123 snaplen 512 queue-threshold 1";
+    let established = "ct state established,related accept";
+    let replies = "ct state established,related ct direction reply accept";
+    for (policy, tail) in [
+        ("accept", established.to_string()),
+        ("drop", established.to_string()),
+        ("accept", format!("{replies}\n{log}\n{established}")),
+        ("drop", format!("{established}\n{log}")),
+    ] {
+        let listing = format!(
+            "\
+chain output {{
+    type nat hook output priority dstnat; policy accept;
+    ip daddr 127.0.0.0/8 return
+    ip6 daddr ::1 return
+    tcp dport 53 redirect to :53
+    meta l4proto tcp redirect to :4001
+    udp dport 53 redirect to :53
+}}
+chain egress {{
+    type filter hook output priority filter; policy {policy};
+    ip daddr 127.0.0.0/8 accept
+    ip6 daddr ::1 accept
+    {tail}
+}}
+"
+        );
+        assert!(complete_redirect(&listing), "{listing}");
+        // Every mandatory line matters, not only the number of rules.
+        for line in listing
+            .lines()
+            .filter(|line| !line.trim().is_empty() && !line.contains('{') && !line.contains('}'))
+        {
+            // Removing optional observation lines can produce the valid
+            // enforcement-only shape; all other omissions must be refused.
+            if line.trim() == log || line.trim() == replies {
+                continue;
+            }
+            assert!(
+                !complete_redirect(&listing.replacen(line, "", 1)),
+                "missing {line}"
+            );
+        }
+        assert!(!complete_redirect(
+            &listing.replace("tcp dport 53", "tcp dport 54")
+        ));
+        assert!(!complete_redirect(&listing.replace(":4001", ":0")));
+        assert!(!complete_redirect(&listing.replace(
+            "ct state established,related accept",
+            "ct state established accept"
+        )));
+        assert!(!complete_redirect(
+            &listing.replace("ip6 daddr ::1 accept", "accept")
+        ));
+        if tail.contains(log) {
+            assert!(!complete_redirect(
+                &listing.replace("snaplen 512", "snaplen 1")
+            ));
+            let reversed = if policy == "accept" {
+                format!("{replies}\n{established}\n{log}")
+            } else {
+                format!("{log}\n{established}")
+            };
+            assert!(!complete_redirect(&listing.replace(&tail, &reversed)));
+        }
+    }
+    assert!(!complete_redirect("table inet outrig_empty {}"));
 }
 
 /// Wait for the reaper to delete a dropped attachment's redirect table.
@@ -524,7 +678,7 @@ async fn curl_http_host_writes_allow_audit_record() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let records = read_audit_records(&log_dir).await;
+    let records = read_tcp_audit_records(&log_dir).await;
     let record = records
         .iter()
         .find(|record| {
@@ -812,7 +966,7 @@ async fn filter_mode_denies_matching_host_before_upstream_bytes() {
         "curl should fail when example.com is denied"
     );
 
-    let records = read_audit_records(&log_dir).await;
+    let records = read_tcp_audit_records(&log_dir).await;
     let record = records
         .iter()
         .find(|record| {
@@ -1298,16 +1452,22 @@ async fn two_containers_filter_mode_attributes_denials() {
         [container_a.name(), container_b.name()]
             .iter()
             .all(|container| {
-                records
-                    .iter()
-                    .any(|r| record_container(r) == Some(container))
+                records.iter().any(|r| {
+                    record_container(r) == Some(container)
+                        && r["proto"] == "tcp"
+                        && r["id.resp_p"] == 443
+                })
             })
     })
     .await;
     for container in [container_a.name(), container_b.name()] {
         let record = records
             .iter()
-            .find(|r| record_container(r) == Some(container))
+            .find(|r| {
+                record_container(r) == Some(container)
+                    && r["proto"] == "tcp"
+                    && r["id.resp_p"] == 443
+            })
             .unwrap_or_else(|| panic!("no audit record for {container} in {records:#?}"));
         assert_eq!(record_host(record), Some("example.com"));
         assert_eq!(
@@ -1437,7 +1597,7 @@ async fn a_forged_sni_does_not_grant_a_hostname_allow() {
         "a client-asserted name must not grant a hostname allow"
     );
 
-    let records = read_audit_records(&log_dir).await;
+    let records = read_tcp_audit_records(&log_dir).await;
     let record = records
         .iter()
         .find(|record| record.get("id.resp_p").and_then(Value::as_u64) == Some(443))
@@ -1533,7 +1693,14 @@ async fn ipv6_connections_are_intercepted_recorded_and_filtered() {
         assert!(!output.status.success(), "{url} should have been denied");
     }
 
-    let records = read_audit_records_until(&log_dir, |records| records.len() >= 2).await;
+    let records = read_audit_records_until(&log_dir, |records| {
+        ["2001:db8:b::1", "2001:db8:c::1"].iter().all(|dst| {
+            records
+                .iter()
+                .any(|r| r["proto"] == "tcp" && r["id.resp_h"] == *dst && r["id.resp_p"] == 9443)
+        })
+    })
+    .await;
     for (dst, rule) in [("2001:db8:b::1", "deny[0]"), ("2001:db8:c::1", "deny[1]")] {
         let record = records
             .iter()
@@ -1962,7 +2129,7 @@ async fn a_datagram_the_redirects_do_not_carry_is_dropped_under_a_deny_default()
     common::init_tracing();
 
     let image_context = tempfile::tempdir().expect("image context");
-    write_curl_image_context(image_context.path());
+    write_udp_image_context(image_context.path());
     let image = ensure_curl_image(image_context.path()).await;
 
     let workspace = tempfile::tempdir().expect("workspace");
@@ -1979,9 +2146,9 @@ async fn a_datagram_the_redirects_do_not_carry_is_dropped_under_a_deny_default()
     let send_probe = || {
         let mut cmd = Command::new("podman");
         cmd.arg("exec").arg(container.name()).args([
-            "sh",
+            "python3",
             "-c",
-            &format!("echo probe | nc -u -w1 {host_ip} {sink_port}"),
+            &format!("import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.sendto(b'probe', ('{host_ip}', {sink_port}))"),
         ]);
         try_capture(&mut cmd)
     };
@@ -2001,7 +2168,11 @@ async fn a_datagram_the_redirects_do_not_carry_is_dropped_under_a_deny_default()
     .expect("start network interceptor");
 
     let dropped = send_probe();
-    // `nc -w1` idles a second after sending, so anything that left is here.
+    assert!(
+        !dropped.status.success()
+            && String::from_utf8_lossy(&dropped.stderr).contains("Operation not permitted"),
+        "sendto must be refused by the kernel: {dropped:?}"
+    );
     sink.set_read_timeout(Some(Duration::from_millis(500)))
         .expect("sink read timeout");
     let leaked = sink
@@ -2009,10 +2180,27 @@ async fn a_datagram_the_redirects_do_not_carry_is_dropped_under_a_deny_default()
         .map(|(len, _)| String::from_utf8_lossy(&buf[..len]).into_owned());
     assert!(
         leaked.is_err(),
-        "a UDP datagram left a deny-default container: {leaked:?}; nc exited {:?}, stderr: {}",
+        "a UDP datagram left a deny-default container: {leaked:?}; sender exited {:?}, stderr: {}",
         dropped.status,
         String::from_utf8_lossy(&dropped.stderr)
     );
+
+    if has_nflog(&container) {
+        let records = read_audit_records_until(&log_dir, |records| {
+            records
+                .iter()
+                .any(|r| r["proto"] == "udp" && r["id.resp_p"] == sink_port)
+        })
+        .await;
+        let record = records
+            .iter()
+            .find(|r| r["proto"] == "udp" && r["id.resp_p"] == sink_port)
+            .unwrap();
+        assert_eq!(record["outrig.action"], "deny", "{record:#?}");
+        assert_eq!(record["outrig.rule"], "default", "{record:#?}");
+        assert_eq!(record["conn_state"], "S0", "{record:#?}");
+        assert_eq!(record["id.resp_h"], host_ip, "{record:#?}");
+    }
 
     interceptor
         .shutdown()
@@ -2025,13 +2213,135 @@ async fn a_datagram_the_redirects_do_not_carry_is_dropped_under_a_deny_default()
     let (len, _) = sink.recv_from(&mut buf).unwrap_or_else(|e| {
         panic!(
             "the same datagram should reach the host once the interceptor is gone: {e}; \
-             nc exited {:?}, stderr: {}",
+             sender exited {:?}, stderr: {}",
             delivered.status,
             String::from_utf8_lossy(&delivered.stderr)
         )
     });
     assert_eq!(String::from_utf8_lossy(&buf[..len]).trim(), "probe");
 
+    container
+        .stop(Duration::from_secs(2))
+        .await
+        .expect("stop container");
+}
+
+/// NFLOG is optional on the host. The enforcement test above must pass even
+/// without it; these audit assertions need CONFIG_NETFILTER_NETLINK_LOG.
+fn has_nflog(container: &Container) -> bool {
+    let pid = container_root_pid(container);
+    let table = outrig_table_name(pid).expect("interception table");
+    let rules = nft_in_netns(pid, &["list", "table", "inet", &table]);
+    let present = String::from_utf8_lossy(&rules.stdout).contains("log group");
+    if !present {
+        eprintln!(
+            "NFLOG unavailable: skipping datagram audit assertions (filtering remains tested)"
+        );
+    }
+    present
+}
+
+/// Uses one UDP socket across a reply and an idle window: a logger placed
+/// after `ct state established accept` would miss its second observation.
+/// Both audit and filter/allow-default must record it as the default, never
+/// as a hostname deny entry (UDP is not mediated by those entries).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passed_datagrams_are_audited_even_after_becoming_established() {
+    let _guard = E2E_LOCK.lock().await;
+    common::init_tracing();
+    let context = tempfile::tempdir().expect("image context");
+    write_udp_image_context(context.path());
+    let image = ensure_curl_image(context.path()).await;
+    let workspace = tempfile::tempdir().expect("workspace");
+    let container = start_bootstrapped_container(&image, workspace.path()).await;
+    let host_ip = container_host_ipv4(&container);
+    for policy in [
+        None,
+        Some(
+            NetworkPolicy::builder()
+                .default_action(NetworkAction::Allow)
+                .deny_host("example.invalid")
+                .build()
+                .expect("policy"),
+        ),
+    ] {
+        let session = tempfile::tempdir().expect("session");
+        let log_dir = session.path().join("logs");
+        let interceptor = match policy {
+            None => {
+                NetworkInterceptor::start(&container, &log_dir, container.session_suffix()).await
+            }
+            Some(policy) => {
+                NetworkInterceptor::start_with_policy(
+                    &container,
+                    &log_dir,
+                    container.session_suffix(),
+                    policy,
+                )
+                .await
+            }
+        }
+        .expect("interceptor");
+        if !has_nflog(&container) {
+            interceptor.shutdown().await.expect("shutdown");
+            break;
+        }
+        let sink = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .await
+            .expect("sink");
+        let port = sink.local_addr().unwrap().port();
+        let echo = tokio::spawn(async move {
+            let mut buf = [0; 64];
+            for _ in 0..3 {
+                let (len, peer) =
+                    tokio::time::timeout(Duration::from_secs(15), sink.recv_from(&mut buf))
+                        .await
+                        .expect("receive deadline")
+                        .expect("receive");
+                sink.send_to(&buf[..len], peer).await.expect("reply");
+            }
+        });
+        // Two packets in one burst, then the same 5-tuple after the idle window.
+        let script = format!(
+            r#"
+import socket, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(5)
+for delay in (0, 0, 6):
+    time.sleep(delay)
+    s.sendto(b'probe', ('{host_ip}', {port}))
+    assert s.recv(64) == b'probe'
+"#
+        );
+        run_capture(Command::new("podman").args([
+            "exec",
+            container.name(),
+            "python3",
+            "-c",
+            &script,
+        ]));
+        echo.await.expect("echo task");
+        let records = read_audit_records_until(&log_dir, |records| {
+            records
+                .iter()
+                .filter(|r| r["proto"] == "udp" && r["id.resp_p"] == port)
+                .count()
+                >= 2
+        })
+        .await;
+        let flows: Vec<_> = records
+            .iter()
+            .filter(|r| r["proto"] == "udp" && r["id.resp_p"] == port)
+            .collect();
+        assert_eq!(flows.len(), 2, "{records:#?}");
+        for record in flows {
+            assert_eq!(record["outrig.action"], "allow", "{record:#?}");
+            assert_eq!(record["outrig.rule"], "default", "{record:#?}");
+            assert_eq!(record["conn_state"], "S0", "{record:#?}");
+            assert_eq!(record["outrig.container"], container.name(), "{record:#?}");
+        }
+        interceptor.shutdown().await.expect("shutdown");
+    }
     container
         .stop(Duration::from_secs(2))
         .await

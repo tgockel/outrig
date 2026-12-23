@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Keep optional NFLOG auditing from blocking network enforcement when the kernel lacks the
+  independent nftables log expression. Validate support without publishing a table, count
+  observations lost to a stalled audit writer without blocking packet reception, and distinguish
+  UDP-Lite and DCCP flows by their ports (#419).
+
+- Record non-redirected UDP, ICMP, and other IP flows in `network.jsonl` via NFLOG (#419),
+  including deny-default drops and allow-default/audit traffic. Records use the attachment's
+  DNS bindings and bounded five-second idle deduplication. Kernels without NFLOG retain the
+  existing filtering behavior and warn about the audit gap; UDP policy mediation is unchanged.
+
 - **rmcp 3.17.0 or newer is required**, up from 3.4.1. rmcp is public here through
   `mcp_proxy::ProxyServer`. It holds servers and clients closer to the protocol:
   - A server that answers `initialize` with a protocol revision rmcp does not know fails to start,
