@@ -385,7 +385,8 @@ fn ends(sending: Sending, turn: usize, messages: &[Message]) -> Option<(Role, Ro
 }
 
 /// A provider's refusal of a call for what it carried, made of a reply it
-/// ended with a finish reason such as `content_filter`. The results of
+/// ended with a finish reason such as `content_filter`, or of a `400`'s policy
+/// code, which stands as one. The results of
 /// `turn`, the turn the call answered, are the one thing that call carried no
 /// earlier one had, so each is sent as a [`notice`] in their place.
 #[derive(Debug, Clone, PartialEq, Eq)]

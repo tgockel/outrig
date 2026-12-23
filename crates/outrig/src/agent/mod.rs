@@ -682,7 +682,8 @@ pub(crate) enum AgentError {
 
     /// [`Prompt`](Self::Prompt) or [`PromptAfterWork`](Self::PromptAfterWork),
     /// the one it holds, for a call the provider would not answer for what
-    /// it carried: a reply it ended with `content_filter` or `refusal`, sent
+    /// it carried: a reply it ended with `content_filter` or `refusal`, or a
+    /// `400` naming its content policy, sent
     /// once more without the turn's results and refused again. Worded as the
     /// one it holds; a child's runner does not send the round again.
     #[error(transparent)]

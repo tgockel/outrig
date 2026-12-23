@@ -123,6 +123,12 @@ without touching each other, from one ensured image. [The container facade besid
 
 ### Fixed
 
+- A provider's content-policy refusal sent as an HTTP 400, such as OpenAI's `cyber_policy`, is
+  handled as a reply ended with `content_filter` is: the call is sent once more without the latest
+  turn's results, its class is `content-policy`, and `model.attempt` records the code as its
+  `finish_reason`. The round used to fail at once, saying to start a new session, though the
+  session could go on (#1208).
+
 - Retain newly resolved backend recovery references through restored-request completion and holder
   release, including resolutions that finish after local termination. Release checkpoints no longer
   revert to the original save's obsolete or missing ticket.

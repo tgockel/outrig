@@ -622,7 +622,8 @@ impl RoundHook {
 
     /// Whether `err`, a failed call, failed because the provider would not
     /// answer for what it carried: the call's last request was a reply it
-    /// ended with `content_filter` or `refusal`. Only a failed call has such
+    /// ended with `content_filter` or `refusal`, or was refused with a `400`
+    /// naming its content policy. Only a failed call has such
     /// a request; the slot holds the latest call's, which an error from
     /// anywhere else is not about.
     fn refused(&self, err: &PromptError) -> bool {

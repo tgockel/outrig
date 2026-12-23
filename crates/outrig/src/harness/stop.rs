@@ -63,7 +63,8 @@ pub enum AgentState {
         round: u32,
     },
     /// The provider would not answer for what the last round carried: a reply it ended with
-    /// `content_filter` or `refusal`, sent again without the turn's results and refused again.
+    /// `content_filter` or `refusal`, or a `400` naming its content policy, sent again without
+    /// the turn's results and refused again.
     /// It is not sent a third time. The agent keeps what it holds, and its next round opens
     /// once that changes -- a new request arrives, or one it holds ends; the refused round
     /// taking one is no change.
@@ -278,8 +279,8 @@ pub enum FailureClass {
     Outage,
     /// A `401` or `403`: the provider refused the key.
     Authentication,
-    /// A reply the provider ended for its content, `content_filter` or `refusal`, sent again
-    /// without the turn's results and refused again.
+    /// A reply the provider ended for its content, `content_filter` or `refusal`, or a `400`
+    /// naming its content policy, sent again without the turn's results and refused again.
     ContentPolicy,
     /// A call the model's window could not hold, or that its provider rejected as over its
     /// input limit after the call was sent again smaller.

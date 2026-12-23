@@ -1407,8 +1407,8 @@ pub enum Payload {
         /// named directly.
         policy: Option<Selection>,
     },
-    /// `model` refused call `call_id` for what it carried, ending an empty
-    /// reply with `finish_reason`, and the call is sent to it again with a
+    /// `model` refused call `call_id` for what it carried, ending a reply with
+    /// `finish_reason` or answering a `400` with it as the code, and the call is sent to it again with a
     /// notice in place of each result of `turn`, the turn it answers. Once
     /// that is answered, every later call is sent the notice too.
     #[non_exhaustive]
@@ -1420,7 +1420,8 @@ pub enum Payload {
         /// The turn whose results are left out: the one the call answers.
         turn: u64,
         /// The finish reason the refusal ended with, such as `content_filter`
-        /// or `refusal`.
+        /// or `refusal`, or a `400`'s content-policy code, such as
+        /// `cyber_policy`.
         finish_reason: String,
     },
     /// A usage record that arrived after its attempt's event, accepted: it
@@ -3117,7 +3118,8 @@ pub struct ModelAttempt {
     /// What the provider reported it used, or `None` when it reported nothing.
     pub usage: Option<Usage>,
     /// The provider's own reason the model stopped -- `stop`, `end_turn`,
-    /// `tool_calls`, `length` -- or `None` when its response named none, or no
+    /// `tool_calls`, `length` -- or the content-policy code of a `400` that
+    /// refused the request, or `None` when its response named none, or no
     /// response came back.
     pub finish_reason: Option<String>,
 }

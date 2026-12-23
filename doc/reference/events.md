@@ -845,6 +845,8 @@ reported when it gave none. Where a provider reported nothing, the usage is `nul
     nothing to add.
   - `finish_reason`: the provider's own reason the model stopped, such as `stop`, `end_turn`,
     `tool_calls`, or `length`, or `null` when its response named none or no response came back.
+    For an HTTP 400 that refused the request on content policy, the code it gave, such as
+    `cyber_policy`.
   - `usage`: what the provider reported it used, or `null`. A request that failed before a
     response came back reports none. An unusable response -- a `200` OutRig could not make a
     completion of -- carries the usage its body reported beside its `error`, because the provider
@@ -917,7 +919,8 @@ between a child's failed rounds is in that read and has no event of its own.
   directly. Only a sticky alias applies it: under `head`, or on a model named directly, it is
   kept, and the agent's next export carries it unchanged.
 - `model.withheld` -- a model refused a call for what it carried, ending a reply with a
-  finish reason of `content_filter` or `refusal`, and the call is sent to that
+  finish reason of `content_filter` or `refusal`, or answering with an HTTP 400 whose
+  content-policy code stands as the `finish_reason`, and the call is sent to that
   model once more, without retries, with a notice in place of each result of the turn it answers:
   the one thing it carried that no earlier call had. `model`, the `[models.<name>]` row;
   `call_id`; `turn`, the turn whose results are left out; and `finish_reason`. If that call is

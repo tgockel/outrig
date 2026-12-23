@@ -68,8 +68,9 @@
 //!   moves the pin to whichever candidate answers. What kind of failure each
 //!   is, [`classify`] says, from what the retry loops already read.
 //! * **A refusal of what a call carried is not the last word.** A candidate
-//!   that ends a reply for its content -- `content_filter`, `refusal`
-//!   -- is sent the call once more, without identical retries, with the results of the
+//!   that ends a reply for its content -- `content_filter`, `refusal` -- or
+//!   refuses the request with a `400` that names its content policy, is sent
+//!   the call once more, without identical retries, with the results of the
 //!   turn it answers replaced by a notice: the one thing that call carried no
 //!   earlier one had. Answered, every later call is sent the notice too, so a
 //!   result the provider will not read cannot refuse the rest of the session;
@@ -127,7 +128,8 @@ use super::budget::{Budget, Calibration, Wire};
 use super::history::{Adjacent, History, Refused, TooLarge, Why};
 use super::ledger::CallSlot;
 use super::retry::{
-    BudgetSpent, RetryPolicy, RetryingModel, candidate_failure_label, is_content_refusal, status_of,
+    BudgetSpent, RetryPolicy, RetryingModel, candidate_failure_label, is_content_refusal,
+    policy_code, status_of,
 };
 use crate::harness::FailureClass;
 use crate::harness::event::{CallId, Payload};
@@ -699,6 +701,9 @@ pub(crate) fn may_clear(err: &ProviderError) -> bool {
 ///   names a permanent cause, or a wrong `base-url` that answers `200` with
 ///   something else, reads the same; the reason carries the error or the body,
 ///   and the advice is what every failed round gave.
+/// - A `400` that refuses the request on content policy ([`policy_code`]). The
+///   provider's verdict on one conversation can differ from call to call, and
+///   the next round's is a different request.
 ///
 /// Anything else -- a `401`, a model that does not exist, a provider-reported
 /// fault -- stays terminal.
@@ -706,6 +711,7 @@ fn candidate_may_clear(err: &ProviderError) -> bool {
     match err {
         ProviderError::Json(_) => true,
         ProviderError::Request(inner) => (**inner).is::<TooLarge>(),
+        other if policy_refusal(other) => true,
         other
             if other
                 .provider_response_status()
@@ -715,6 +721,14 @@ fn candidate_may_clear(err: &ProviderError) -> bool {
         }
         other => super::retry::is_recoverable(other),
     }
+}
+
+/// Whether `err` is a provider's refusal of a request on content policy, made
+/// with a `400` rather than a reply.
+fn policy_refusal(err: &ProviderError) -> bool {
+    err.provider_response_status()
+        .zip(err.provider_response_body())
+        .is_some_and(|(status, body)| policy_code(status, body).is_some())
 }
 
 /// What kind of failure `err`, a candidate's, is: what a sticky alias decides
@@ -2580,6 +2594,11 @@ mod tests {
                 FailureClass::ContentPolicy,
             ),
             (filtered(), Some("refusal"), FailureClass::ContentPolicy),
+            (
+                rejection(r#"{"error":{"code":"cyber_policy"}}"#),
+                Some("cyber_policy"),
+                FailureClass::ContentPolicy,
+            ),
             (too_large, None, FailureClass::ContextWindow),
             (
                 rejection("prompt is too long: 250000 tokens > 200000 maximum"),
@@ -2686,6 +2705,14 @@ mod tests {
             assert_eq!(slot.pin().member().as_deref(), Some("a"));
         }
         assert!(!may_clear(&http_status(401)), "a refused key is terminal");
+        assert!(
+            may_clear(&rejection(r#"{"error":{"code":"cyber_policy"}}"#)),
+            "a policy refusal is not"
+        );
+        assert!(
+            !may_clear(&rejection(r#"{"error":{"code":"invalid_value"}}"#)),
+            "any other 400 is"
+        );
 
         // Refused for its content: sent once more without the results, as
         // under `head`, and refused again it ends there.

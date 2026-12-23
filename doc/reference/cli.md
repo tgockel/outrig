@@ -561,29 +561,30 @@ may clear -- a rate limit, a 5xx, a dropped connection, a response OutRig cannot
 again within `retry-budget-secs`, as in `run`, and stderr says so. A reply with nothing in it that
 the provider ends with `stop` or `end_turn` is no such failure: it is a model with nothing to add,
 and the round ends without an error, keeping any Python it ran. One the provider ends with
-`content_filter` or `refusal` is a refusal of what the call carried: past its retries, the call is
-sent to that model once more with a note in place of each result of the turn it answers -- the one
-thing no earlier call carried -- saying why, and that the results are whole in `runtime.history`.
-The conversation says so too, in a line beginning `[outrig]`. If that call is answered, every later
-call is sent the note in their place, so one result a provider will not read does not refuse the
-rest of the session; if not, nothing is left out, and the call fails as any other. A round's first
-call has no results to leave out. When the model is an alias of
-several, a call that still fails moves to the next, as in `run`, and each call starts again at
-the first. Each model a call goes to is sent a conversation chosen for its own window, which may
-leave out more than another's did. When every model has failed, the round ends with each one's
-reason and keeps any Python it ran. Unlike `run`, no failure ends the session; `/quit` does.
-The error, printed as `[outrig] error: a model call failed: ...`, says what became of your messages
-and whether another one could help. It says whether any Python ran: when none did, nothing of the
-round is kept, and when some did, what ran is kept in the conversation. Either way the messages the
-agent had not read are unread and still queued, and the round that a message starts announces them
-again. If any model failed in a way that may clear -- a rate limit that outlasted the budget, an
-unreachable host, a response that could not be decoded, an error a gateway sent with a success
-status, a turn too large for a later model's window, which the next call leaves out -- it says to
-send any message to try again, or, when Python ran, to send one that continues rather than a copy
-of an earlier one, which would ask for that work a second time. If none did, such as a key every
-model refuses, it says that sending another message fails the same way until the cause is fixed,
-and to fix what the error names and then start a new session. With `[events] mode = "record"`, the
-event log records each retry and each move, and names the model that answered each call.
+`content_filter` or `refusal` is a refusal of what the call carried, and so is an HTTP 400 that
+names the provider's content policy. Neither is retried as it was: the call is sent to that model
+once more with a note in place of each result of the turn it answers -- the one thing no earlier
+call carried -- saying why, and that the results are whole in `runtime.history`. The conversation
+says so too, in a line beginning `[outrig]`. If that call is answered, every later call is sent the
+note in their place, so one result a provider will not read does not refuse the rest of the session;
+if not, nothing is left out, and the call fails as any other. A round's first call has no results to
+leave out. When the model is an alias of several, a call that still fails moves to the next, as in
+`run`, and each call starts again at the first. Each model a call goes to is sent a conversation
+chosen for its own window, which may leave out more than another's did. When every model has failed,
+the round ends with each one's reason and keeps any Python it ran. Unlike `run`, no failure ends the
+session; `/quit` does. The error, printed as `[outrig] error: a model call failed: ...`, says what
+became of your messages and whether another one could help. It says whether any Python ran: when
+none did, nothing of the round is kept, and when some did, what ran is kept in the conversation.
+Either way the messages the agent had not read are unread and still queued, and the round that a
+message starts announces them again. If any model failed in a way that may clear -- a rate limit
+that outlasted the budget, an unreachable host, a refusal on content policy, a response that could
+not be decoded, an error a gateway sent with a success status, a turn too large for a later model's
+window, which the next call leaves out -- it says to send any message to try again, or, when Python
+ran, to send one that continues rather than a copy of an earlier one, which would ask for that work
+a second time. If none did, such as a key every model refuses, it says that sending another message
+fails the same way until the cause is fixed, and to fix what the error names and then start a new
+session. With `[events] mode = "record"`, the event log records each retry and each move, and names
+the model that answered each call.
 
 **On a terminal.** When stdin and stdout are both the terminal `run-new` was started from, it holds
 that terminal with a screen. The conversation -- each line you send, marked `›`, each message

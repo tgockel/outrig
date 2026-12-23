@@ -12,7 +12,8 @@
 //! provider that requires the user's and the model's turns to alternate, which
 //! refuses a request whose roles repeat as a gateway in front of one would, and
 //! as [`start_filtering`], a provider whose content filter refuses a request
-//! carrying [`FILTERED`].
+//! carrying [`FILTERED`], or [`start_policing`], one that refuses it with a
+//! `400`.
 //!
 //! A session asks a model's provider for its window before it starts, which is
 //! no part of any script: that request is answered `404`, and not recorded,
@@ -754,6 +755,45 @@ fn content_refusal(body: &Value) -> Option<CannedResponse> {
         Some(_) => Style::Messages.empty("refusal"),
         None => Style::ChatCompletions.empty("content_filter"),
     })
+}
+
+/// [`start_filtering`], as a provider that refuses such a request with
+/// [`policy_refusal`] rather than a reply.
+pub(super) async fn start_policing(
+    script: Vec<CannedResponse>,
+) -> (
+    std::net::SocketAddr,
+    mpsc::UnboundedReceiver<RecordedRequest>,
+) {
+    start_with(
+        script,
+        |body| {
+            body.to_string()
+                .contains(FILTERED)
+                .then(|| policy_refusal("cyber_policy"))
+        },
+        None,
+    )
+    .await
+}
+
+/// A `400` refusing a request on content policy, as LiteLLM hands on OpenAI's:
+/// its own `code` is the status, and the provider's, `code`, is beside it.
+pub(super) fn policy_refusal(code: &str) -> CannedResponse {
+    CannedResponse::new(
+        400,
+        json!({
+            "error": {
+                "message": "litellm.BadRequestError: litellm.ContentPolicyViolationError: \
+                            ContentPolicyViolationError: OpenaiException - This content was \
+                            flagged for possible cybersecurity risk.",
+                "type": "invalid_request",
+                "param": null,
+                "code": "400",
+                "provider_specific_fields": { "code": code },
+            },
+        }),
+    )
 }
 
 /// The most a conversation [`start_limited`]'s provider takes, in bytes of its

@@ -51,7 +51,8 @@
 //! model-policy.md`, "A child at its limit, and `0003-37`").
 //!
 //! A round the provider would not answer for what it carried -- a reply it
-//! ended with `content_filter` or `refusal`, refused again when sent without
+//! ended with `content_filter` or `refusal`, or a `400` naming its content
+//! policy, refused again when sent without
 //! the turn's results -- is not opened again, since the same request is
 //! refused the same way, and does not break the child, since another may not
 //! be. No round opens, the warning included, until the requests the child

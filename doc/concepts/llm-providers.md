@@ -235,10 +235,11 @@ and tool calls alone. A `responses` candidate is sent only reasoning that carrie
 `outrig run-new` fails over the same way, with three differences. A call that moves is sent a
 conversation chosen for the window of the model it moves to, since each model's `context-window`
 is its own, so a smaller model is sent less. A candidate that refuses a call for what it carried
--- a reply ending in `content_filter` or `refusal` -- is first sent the call once more
-without the results it was refused for (see [Transient failures](#transient-failures)), and only
-that failing too moves the call on. And when every candidate has failed, the **round** ends
-whatever the reasons, keeping any Python it ran, and the session goes on.
+-- a reply ending in `content_filter` or `refusal`, or an HTTP 400 that names its content policy --
+is first sent the call once more without the results it was refused for (see [Transient
+failures](#transient-failures)), and only that failing too moves the call on. And when every
+candidate has failed, the **round** ends whatever the reasons, keeping any Python it ran, and the
+session goes on.
 
 #### Staying on a member
 
@@ -643,7 +644,12 @@ call carried no earlier one had. The note says why, and that the results are who
 `runtime.history`, so the model neither works blind nor runs the same code again to see them. If
 that call is answered, every later call is sent the note in their place too; otherwise nothing is
 left out, and the round fails naming the finish reason. Without this, every later call would carry
-the refused result and be refused the same way.
+the refused result and could be refused the same way.
+
+Some providers refuse the request itself instead, with an HTTP 400 whose error `code` is
+`content_filter`, `content_policy_violation` or `cyber_policy`. `run-new` treats that the same way,
+with the code as the finish reason. It finds the provider's code where LiteLLM keeps it, and takes
+any error LiteLLM calls a `ContentPolicyViolationError` as one.
 
 Both retries happen beneath a single model call, which is what keeps them safe. A round is a
 model -> tool -> model loop, and retrying the *round* would re-run container tool calls that

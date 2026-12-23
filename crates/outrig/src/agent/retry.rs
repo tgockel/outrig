@@ -770,15 +770,50 @@ pub(crate) fn is_normal_stop(reason: &str) -> bool {
     matches!(reason, "stop" | "end_turn" | "completed")
 }
 
+/// The codes a provider refuses a request on content policy with, in a `400`:
+/// Azure's, whose word is also a finish reason, and OpenAI's two.
+const POLICY_CODES: [&str; 3] = [CONTENT_FILTER, CONTENT_POLICY_VIOLATION, "cyber_policy"];
+const CONTENT_FILTER: &str = "content_filter";
+const CONTENT_POLICY_VIOLATION: &str = "content_policy_violation";
+
 /// Whether `reason`, a provider's finish reason, says the provider would not
 /// answer for what the request or the reply held: OpenAI's `content_filter`
-/// and Anthropic's `refusal`. A reply ending so is unusable, whatever it holds,
-/// and a call a chain sends once more without the latest results it carried
+/// and Anthropic's `refusal`, or the code of a `400` that said so instead
+/// ([`policy_code`]). A reply ending so is unusable, whatever it holds, and a
+/// call a chain sends once more without the latest results it carried
 /// ([`FailoverModel`]).
 ///
 /// [`FailoverModel`]: super::failover::FailoverModel
 pub(crate) fn is_content_refusal(reason: &str) -> bool {
-    matches!(reason, "content_filter" | "refusal")
+    reason == "refusal" || POLICY_CODES.contains(&reason)
+}
+
+/// The code a provider refused a request on content policy with, when `status`
+/// and `body` are such a refusal: one of [`POLICY_CODES`] as the error's own
+/// `code`, or beside it where LiteLLM keeps the provider's, whose own is the
+/// status. LiteLLM names the class of every such refusal in its message, which
+/// is what tells one whose code is not known here.
+pub(crate) fn policy_code(status: StatusCode, body: &str) -> Option<&'static str> {
+    if status != StatusCode::BAD_REQUEST {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    let error = body.get("error")?;
+    [
+        error.get("code"),
+        error.pointer("/provider_specific_fields/code"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(serde_json::Value::as_str)
+    .find_map(|code| POLICY_CODES.into_iter().find(|known| *known == code))
+    .or_else(|| {
+        error
+            .get("message")?
+            .as_str()?
+            .contains("ContentPolicyViolationError")
+            .then_some(CONTENT_POLICY_VIOLATION)
+    })
 }
 
 /// What a `200`'s body says it used, for a body rig made no completion of and
@@ -1128,9 +1163,10 @@ async fn send_with_retry(
                     .text()
                     .await
                     .unwrap_or_else(|error| format!("failed to read error response body: {error}"));
+                let refused = policy_code(status, &message);
                 let err = HttpError::non_success_with_details(status, response_headers, message);
                 if !is_retryable_status(status) {
-                    settle_failed(pending, &err);
+                    settle_failed(pending, &err, refused);
                     return Err(err);
                 }
                 (err, retry_after)
@@ -1140,7 +1176,7 @@ async fn send_with_retry(
             // budget -- and with it a failover chain's -- on replays.
             Err(error) if is_permanent(&error) => {
                 let err = HttpError::permanent(error);
-                settle_failed(pending, &err);
+                settle_failed(pending, &err, None);
                 return Err(err);
             }
             // Read timeouts, connection resets, and the like -- all
@@ -1157,7 +1193,7 @@ async fn send_with_retry(
         // holds no place.
         drop(place);
         let label = failure_label(&err);
-        let ids = pending.map(|pending| pending.failed(label.clone()));
+        let ids = pending.map(|pending| pending.failed(label.clone(), None));
         let elapsed = started.elapsed();
         let Some(delay) = next_delay(&policy, attempt, elapsed, answered, retry_after, jitter())
         else {
@@ -1186,9 +1222,14 @@ async fn send_with_retry(
     }
 }
 
-/// Record the attempt `pending` as failed with `err`, when it is one.
-fn settle_failed(pending: Option<Pending>, err: &HttpError) -> Option<(CallId, AttemptId)> {
-    pending.map(|pending| pending.failed(failure_label(err)))
+/// Record the attempt `pending` as failed with `err`, when it is one, and as
+/// `refused` on content policy, when its body gave such a code.
+fn settle_failed(
+    pending: Option<Pending>,
+    err: &HttpError,
+    refused: Option<&str>,
+) -> Option<(CallId, AttemptId)> {
+    pending.map(|pending| pending.failed(failure_label(err), refused))
 }
 
 /// Repackage a successful response whose body was read inside the retry loop.
@@ -1923,11 +1964,52 @@ mod tests {
         for cut_short in ["length", "max_tokens", "tool_calls", ""] {
             assert!(!is_normal_stop(cut_short), "{cut_short}");
         }
-        for refused in ["content_filter", "refusal"] {
+        for refused in ["refusal"].into_iter().chain(POLICY_CODES) {
             assert!(is_content_refusal(refused), "{refused}");
         }
         for answered in ["stop", "end_turn", "length", "max_tokens", "tool_calls", ""] {
             assert!(!is_content_refusal(answered), "{answered}");
+        }
+    }
+
+    /// A `400` that refuses on content policy is told from any other by the
+    /// code in its body, wherever a provider or a gateway puts it.
+    #[test]
+    fn a_policy_refusal_is_read_from_a_400s_code() {
+        let of = |error: serde_json::Value| {
+            let body = serde_json::json!({ "error": error }).to_string();
+            policy_code(StatusCode::BAD_REQUEST, &body)
+        };
+        for code in POLICY_CODES {
+            assert_eq!(of(serde_json::json!({ "code": code })), Some(code));
+            let wrapped = serde_json::json!({
+                "code": "400",
+                "provider_specific_fields": { "code": code },
+            });
+            assert_eq!(of(wrapped.clone()), Some(code));
+            let body = serde_json::json!({ "error": wrapped }).to_string();
+            for status in [StatusCode::UNAUTHORIZED, StatusCode::TOO_MANY_REQUESTS] {
+                assert_eq!(policy_code(status, &body), None, "{status}");
+            }
+        }
+        assert_eq!(
+            of(serde_json::json!({
+                "code": "400",
+                "message": "litellm.ContentPolicyViolationError: refused",
+                "provider_specific_fields": { "code": "a_policy_not_known_here" },
+            })),
+            Some(CONTENT_POLICY_VIOLATION)
+        );
+        for other in [
+            serde_json::json!({ "code": "context_length_exceeded", "message": "too long" }),
+            serde_json::json!({ "code": 400, "message": "messages: roles must alternate" }),
+            serde_json::json!({ "code": null }),
+            serde_json::json!("cyber_policy"),
+        ] {
+            assert_eq!(of(other.clone()), None, "{other}");
+        }
+        for body in ["", "<html>content_filter</html>", "{}"] {
+            assert_eq!(policy_code(StatusCode::BAD_REQUEST, body), None, "{body}");
         }
     }
 

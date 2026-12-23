@@ -711,7 +711,7 @@ impl CallSlot {
 
     /// The finish reason the current candidate's latest attempt was refused
     /// with for what it carried, when it was: a reply the provider ended with
-    /// `content_filter` or `refusal`.
+    /// `content_filter` or `refusal`, or a `400` with a content-policy code.
     pub(crate) fn filtered(&self) -> Option<String> {
         self.state().call.as_ref()?.filtered.clone()
     }
@@ -839,9 +839,10 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
-    /// It failed for `error`, reporting no usage. The ids, for the retry it
-    /// leads to.
-    pub(crate) fn failed(mut self, error: String) -> (CallId, AttemptId) {
+    /// It failed for `error`, reporting no usage; `refused` is the code the
+    /// provider refused it on content policy with, when it did, which stands
+    /// as the attempt's finish reason. The ids, for the retry it leads to.
+    pub(crate) fn failed(mut self, error: String, refused: Option<&str>) -> (CallId, AttemptId) {
         self.done = true;
         self.slot.record(
             self.call,
@@ -849,7 +850,7 @@ impl Pending {
             &self.settings,
             Some(error),
             None,
-            None,
+            refused.map(str::to_string),
             false,
         );
         (self.call, self.attempt)
@@ -1344,7 +1345,7 @@ mod tests {
         slot.begin_call();
         slot.candidate(&Budget::with_room("head", 100_000).identified(MODEL), None);
         let pending = slot.sending().expect("a call in flight");
-        let (_, attempt) = pending.failed("HTTP 503 Service Unavailable".to_string());
+        let (_, attempt) = pending.failed("HTTP 503 Service Unavailable".to_string(), None);
         slot.candidate(
             &Budget::with_room("fallback", 100_000).identified(MODEL),
             None,

@@ -5660,6 +5660,98 @@ async fn a_provider_that_refuses_everything_fails_the_round_and_leaves_nothing_o
     assert!(body.contains("read me") && !body.contains(NOTICE), "{body}");
 }
 
+/// A provider that refuses on content policy with a `400`, and so with no
+/// finish reason, is sent the call once more without the latest results, as one
+/// that ends a reply with `content_filter` is.
+#[tokio::test]
+async fn a_result_refused_with_a_policy_400_is_left_out_and_the_round_goes_on() {
+    for style in Style::ALL {
+        let var = format!(
+            "OUTRIG_TEST_AGENT_POLICY_400_{}",
+            style.name().to_uppercase().replace('-', "_")
+        );
+        let dir = tempfile::tempdir().expect("a log dir");
+        let (addr, mut requests) = mock_http::start_policing(vec![
+            style.submit("call_1", "print('the-mock-will-' + 'not-read-this')"),
+            style.text("done"),
+            style.text("and again"),
+        ])
+        .await;
+        let mut cfg = config_in(style, addr, &var, MODEL, "", "max-tokens = 4096");
+        retrying(&mut cfg, "claude");
+        let mut agent = agent_of(&cfg, &var, events::opened(dir.path()).await).await;
+
+        assert_eq!(round(&mut agent, "read it").await, "done", "{style:?}");
+        assert_eq!(round(&mut agent, "more").await, "and again", "{style:?}");
+        shut_down(agent).await;
+
+        let carried: Vec<(bool, bool)> = mock_http::drain(&mut requests)
+            .iter()
+            .map(|request| request.body.to_string())
+            .map(|body| (body.contains(mock_http::FILTERED), body.contains(NOTICE)))
+            .collect();
+        assert_eq!(
+            carried,
+            [(false, false), (true, false), (false, true), (false, true)],
+            "{style:?}: refused once, then sent the note, in the next round too"
+        );
+        let records = events::recorded(dir.path());
+        let withheld = events::of_kind(&records, "model.withheld");
+        assert_eq!(withheld.len(), 1, "{style:?}: {withheld:#?}");
+        assert_eq!(withheld[0]["finish_reason"], "cyber_policy", "{style:?}");
+        let attempts = events::of_kind(&records, "model.attempt");
+        assert_eq!(
+            (&attempts[1]["error"], &attempts[1]["finish_reason"]),
+            (&json!("HTTP 400 Bad Request"), &json!("cyber_policy")),
+            "{style:?}"
+        );
+        assert!(
+            events::of_kind(&records, "model.retry").is_empty(),
+            "{style:?}: the same request is not sent again"
+        );
+    }
+}
+
+/// Refused with a `400` without the results too, the round fails with nothing
+/// left out. Its error does not call the session over, and it is not: the
+/// provider's next verdict on the same conversation can differ.
+#[tokio::test]
+async fn a_policy_400_refused_twice_fails_the_round_but_not_the_session() {
+    let style = Style::Responses;
+    let refusal = || mock_http::policy_refusal("cyber_policy");
+    let (mut agent, mut requests) = retrying_agent_in(
+        style,
+        "OUTRIG_TEST_AGENT_POLICY_400_TWICE",
+        Events::off(),
+        vec![
+            style.submit("call_1", "print('read ' + 'me')"),
+            refusal(),
+            refusal(),
+            style.text("done"),
+        ],
+    )
+    .await;
+
+    post(&agent, "run it").await;
+    let (err, ran) = failed_round(
+        within(agent.round())
+            .await
+            .expect_err("both calls are refused"),
+    );
+    assert!(ran, "{err}");
+    assert!(err.contains("cyber_policy"), "{err}");
+    assert!(
+        err.contains("Send a message to continue") && !err.contains("start a new session"),
+        "{err}"
+    );
+    assert_eq!(mock_http::drain(&mut requests).len(), 1 + 1 + 1);
+
+    assert_eq!(round(&mut agent, "continue").await, "done");
+    shut_down(agent).await;
+    let body = mock_http::drain(&mut requests)[0].body.to_string();
+    assert!(body.contains("read me") && !body.contains(NOTICE), "{body}");
+}
+
 /// The model declined -- in OpenAI's `refusal` field, which rig reads as the
 /// reply's text -- and stopped. That is the model's word, not an empty turn:
 /// the round ends on it, and nothing is retried.
