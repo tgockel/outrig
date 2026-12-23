@@ -312,6 +312,8 @@ A typical startup looks like:
 [outrig] tool-result max:   262144 bytes
 [outrig] image-config:  coding
 [outrig] image:             coding:8c2a4f7e91d6b5a3
+[outrig] config:            /work/repo/.agents/outrig/config.toml (+ /home/me/.outrig/config.toml)
+[outrig] workspace:         /work/repo -> /workspace (rw)
 [outrig] container started: outrig-20260502T103412-3f2a98ac
 [outrig] mcp fs:    initialized (3 tools)
 [outrig] mcp shell: initialized (1 tool)
@@ -320,6 +322,12 @@ A typical startup looks like:
 [outrig] entering REPL
 >
 ```
+
+The `config:` row names the repo-side file read, or `none` when there was none. With
+`--config`, it names that file instead of the repo's own. The parenthesized `+` names the global
+config only when one was read; paths are absolute. The `workspace:` row shows the resolved host
+directory mounted at the container path, with `(rw)` marking read-write access. These rows remain
+visible even when the session uses the built-in default image.
 
 When the image is not cached, the build runs between `ensuring image` and `image ready`, and its
 output is shown as it happens:
@@ -671,6 +679,8 @@ The selected `[images.<name>]` block is incomplete. See
 $ outrig run
 [outrig] image-config: coding
 [outrig] image:            coding:8c2a4f7e91d6b5a3 (cache hit)
+[outrig] config:            /work/repo/.agents/outrig/config.toml (+ /home/me/.outrig/config.toml)
+[outrig] workspace:         /work/repo -> /workspace (rw)
 [outrig] container started: outrig-20260501T134412-3f2ad11c
 [outrig] mcp fs: error: failed to spawn `mcp-server-filesystem` in container
 [outrig] caused by: exec: "mcp-server-filesystem": executable file not found in $PATH
@@ -695,6 +705,8 @@ place of `(from --image)`.
 $ outrig run
 [outrig] image-config: coding
 [outrig] image:            coding:8c2a4f7e91d6b5a3 (cache hit)
+[outrig] config:            /work/repo/.agents/outrig/config.toml (+ /home/me/.outrig/config.toml)
+[outrig] workspace:         /work/repo -> /workspace (rw)
 [outrig] container started: outrig-20260501T134412-3f2ad11c
 [outrig] mcp fs: initialized
 [outrig] mcp shell: initialized

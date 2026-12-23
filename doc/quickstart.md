@@ -266,6 +266,8 @@ Diagnostics arrive on stderr:
 [outrig] tool-result max:   262144 bytes
 [outrig] image-config:  hello-outrig-standard
 [outrig] image:             hello-outrig-standard:8c2a4f7e91d6b5a3 (cache hit)
+[outrig] config:            /hello-outrig/.agents/outrig/config.toml (+ /home/u/.outrig/config.toml)
+[outrig] workspace:         /hello-outrig -> /workspace (rw)
 [outrig] container started: outrig-20260502T103412-3f2a98ac
 [outrig] mcp fs:    initialized (3 tools)
 [outrig] mcp shell: initialized (1 tool)
@@ -273,6 +275,10 @@ Diagnostics arrive on stderr:
 [outrig] session id: 20260502T103412-3f2a98ac   (Ctrl-D to exit, /help for slash commands)
 > 
 ```
+
+The `config:` row identifies the repo and global files read. The `workspace:` row shows which
+host directory is mounted read-write in the container. Check these paths before prompting the
+agent, especially when running from a subdirectory or using `--config`.
 
 Anything you type at `> ` is a prompt to the agent. Replies (only the assistant text) come back on
 stdout:

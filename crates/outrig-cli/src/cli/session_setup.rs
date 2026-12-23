@@ -384,6 +384,8 @@ impl SessionRuntime {
 /// started + bootstrapped; the session row is already on disk.
 pub struct SessionSetup {
     pub cfg: Config,
+    /// Config files captured at load time for the startup banner.
+    pub(crate) config_banner: String,
     pub image_cfg_name: String,
     pub image_tag: ImageTag,
     pub containers: SessionContainers,
@@ -441,6 +443,7 @@ pub async fn setup(args: SessionSetupArgs<'_>) -> Result<SessionSetup> {
     } else {
         args.repo.load(args.global_cfg_path)?
     };
+    let config_banner = super::startup_banner::config_row(args.repo, args.global_cfg_path)?;
     // Named before anything runs, so a config picked up from somewhere
     // unexpected is on screen before it mounts or starts anything. A
     // `--config` file was checked to exist when it was resolved.
@@ -1065,6 +1068,7 @@ pub async fn setup(args: SessionSetupArgs<'_>) -> Result<SessionSetup> {
 
     Ok(SessionSetup {
         cfg,
+        config_banner,
         image_cfg_name,
         image_tag,
         containers,

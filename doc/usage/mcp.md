@@ -422,6 +422,8 @@ answered `tools/list`, `outrig mcp` prints one banner to stderr:
 ```
 [outrig] image-config:  coding
 [outrig] image:             outrig:coding-1f3a2b
+[outrig] config:            /work/repo/.agents/outrig/config.toml (+ /home/me/.outrig/config.toml)
+[outrig] workspace:         /work/repo -> /workspace (rw)
 [outrig] container started: outrig-coding-2026-05-04-a83f
 [outrig] mcp fs:    initialized (3 tools)
 [outrig] mcp shell: initialized (1 tool)
@@ -434,7 +436,13 @@ answered `tools/list`, `outrig mcp` prints one banner to stderr:
 Everything in that banner is on stderr. The client should treat stdout as protocol
 bytes only for stdio transport.
 
-Attach mode prints `container attached:` in the same position.
+The `config:` row names the repo-side file read (`--config` when given), or `none`, plus the
+global config when one was read. Paths are absolute. The `workspace:` row names the resolved
+primary read-write mount, not any sidecar or extra volume.
+
+Attach mode prints `container attached:` in the same position. It creates no mount and does not
+inspect the borrowed container's mounts, so its workspace row reads
+`workspace:         not inspected (attached container)` rather than claiming a read-write mount.
 
 With `--listen`, the banner says `transport: streamable-http`, then prints the bound
 endpoint before the ready line:

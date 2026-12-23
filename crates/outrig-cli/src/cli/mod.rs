@@ -22,6 +22,7 @@ pub mod run_new_only_keys;
 pub mod session_setup;
 pub mod signals;
 mod skills;
+mod startup_banner;
 pub mod volume_arg;
 pub mod watcher;
 

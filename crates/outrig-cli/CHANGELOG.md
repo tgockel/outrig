@@ -35,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `outrig run` and `outrig mcp` startup banners name the repo-side and global config files
+  read and the resolved primary read-write workspace mount (#414). Attached containers explicitly
+  report that their mounts have not been inspected.
+
 - Slow container starts explain the possible first-run `--userns=keep-id` or inherited-mapping
   layer copy after 30 seconds and report elapsed time every 30 seconds, without adding a timeout.
   Covers primary containers and legacy sidecar startup, including primary-view sidecars; fast

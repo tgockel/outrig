@@ -167,6 +167,7 @@ async fn serve(
     listen: Option<&ListenAddr>,
 ) -> Result<i32> {
     let SessionSetup {
+        config_banner,
         image_cfg_name,
         image_tag,
         containers,
@@ -197,6 +198,7 @@ async fn serve(
         &repo_root,
         used_builtin_default,
         &image_tag,
+        &config_banner,
         &mut runtime.containers,
         &log_dir,
         sid.as_str(),
@@ -225,6 +227,7 @@ async fn show_merged(setup: SessionSetup) -> Result<i32> {
         watcher,
         session_lock,
         cfg: _,
+        config_banner: _,
         image_cfg_name: _,
         image_tag: _,
         session: _,
@@ -270,6 +273,7 @@ async fn serve_inner(
     repo_root: &Path,
     used_builtin_default: bool,
     image_tag: &ImageTag,
+    config_banner: &str,
     containers: &mut SessionContainers,
     log_dir: &Path,
     session_id: &str,
@@ -335,6 +339,13 @@ async fn serve_inner(
         container_name: image_cfg_name,
         builtin_default: used_builtin_default,
         image_tag,
+        config_banner,
+        workspace: (!attached).then(|| {
+            (
+                containers.primary.host_workspace(),
+                containers.primary.container_workspace(),
+            )
+        }),
         container_pod_name: containers.primary.name(),
         per_server_counts: &per_server_counts,
         public_names: &public_names,
@@ -1351,6 +1362,8 @@ struct StartupBanner<'a> {
     /// The session fell through to outrig's built-in default image-config.
     builtin_default: bool,
     image_tag: &'a ImageTag,
+    config_banner: &'a str,
+    workspace: Option<(&'a Path, &'a Path)>,
     container_pod_name: &'a str,
     per_server_counts: &'a [(String, usize)],
     public_names: &'a [String],
@@ -1377,6 +1390,8 @@ fn render_banner(banner: StartupBanner<'_>) -> String {
         )
     );
     let _ = writeln!(buf, "[outrig] image:             {}", banner.image_tag);
+    buf.push_str(banner.config_banner);
+    buf.push_str(&super::startup_banner::workspace_row(banner.workspace));
     let container_action = if banner.attached {
         "attached"
     } else {
@@ -1407,12 +1422,25 @@ fn render_banner(banner: StartupBanner<'_>) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_banner_names_config_and_workspace_between_image_and_container() {
+        let banner = render_test_banner("rust-dev", false);
+        assert!(banner.contains(concat!(
+            "[outrig] image:             outrig/session:abc123\n",
+            "[outrig] config:            /repo/.agents/outrig/config.toml (+ /home/me/.outrig/config.toml)\n",
+            "[outrig] workspace:         /host/project -> /src (rw)\n",
+            "[outrig] container started: outrig-session-abc123\n",
+        )), "{banner}");
+    }
+
     fn render_test_banner(container_name: &str, builtin_default: bool) -> String {
         let image_tag = ImageTag::new("outrig/session:abc123");
         render_banner(StartupBanner {
             container_name,
             builtin_default,
             image_tag: &image_tag,
+            config_banner: "[outrig] config:            /repo/.agents/outrig/config.toml (+ /home/me/.outrig/config.toml)\n",
+            workspace: Some((Path::new("/host/project"), Path::new("/src"))),
             container_pod_name: "outrig-session-abc123",
             per_server_counts: &[("fs".to_string(), 3)],
             public_names: &["fs__read_file".to_string()],
@@ -1438,6 +1466,32 @@ mod tests {
             !configured.contains("built-in default"),
             "a configured image-config is not the built-in default: {configured}"
         );
+    }
+
+    #[test]
+    fn the_attached_banner_does_not_claim_a_read_write_mount() {
+        let banner = render_banner(StartupBanner {
+            container_name: "rust-dev",
+            builtin_default: false,
+            image_tag: &ImageTag::new("outrig/session:abc123"),
+            config_banner: "[outrig] config:            none\n",
+            workspace: None,
+            container_pod_name: "existing",
+            per_server_counts: &[],
+            public_names: &[],
+            session_id: "test",
+            attached: true,
+            transport: "stdio",
+        });
+        assert!(
+            banner.contains(concat!(
+                "[outrig] config:            none\n",
+                "[outrig] workspace:         not inspected (attached container)\n",
+                "[outrig] container attached: existing\n",
+            )),
+            "{banner}"
+        );
+        assert!(!banner.contains("(rw)"), "{banner}");
     }
 
     #[test]

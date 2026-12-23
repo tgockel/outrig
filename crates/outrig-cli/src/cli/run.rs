@@ -153,6 +153,7 @@ pub async fn execute(
     let agent_name = setup.session.agent_name.clone();
     let SessionSetup {
         cfg,
+        config_banner,
         image_cfg_name,
         image_tag,
         containers,
@@ -181,6 +182,7 @@ pub async fn execute(
 
     let outcome: Result<i32> = run_inner(RunInnerArgs {
         cfg: Arc::clone(&cfg),
+        config_banner: &config_banner,
         agent_name: agent_name.as_deref(),
         image_cfg_name: &image_cfg_name,
         used_builtin_default,
@@ -215,6 +217,7 @@ struct RunInnerArgs<'a> {
     /// Shared rather than borrowed: the subagent registry keeps a handle so a
     /// launch can re-resolve the agent against another `[models.<name>]`.
     cfg: Arc<Config>,
+    config_banner: &'a str,
     /// `None` for an agentless session; see [`SessionSetupArgs::llm_session`].
     agent_name: Option<&'a str>,
     image_cfg_name: &'a str,
@@ -243,6 +246,7 @@ struct RunInnerArgs<'a> {
 async fn run_inner(args: RunInnerArgs<'_>) -> Result<i32> {
     let RunInnerArgs {
         cfg,
+        config_banner,
         agent_name,
         image_cfg_name,
         used_builtin_default,
@@ -361,6 +365,11 @@ async fn run_inner(args: RunInnerArgs<'_>) -> Result<i32> {
         container_name: image_cfg_name,
         builtin_default: used_builtin_default,
         image_tag,
+        config_banner,
+        workspace: Some((
+            runtime.containers.primary.host_workspace(),
+            runtime.containers.primary.container_workspace(),
+        )),
         container_pod_name: runtime.containers.primary.name(),
         per_server_counts: &per_server_counts,
         all_tools: &agent_tools,
@@ -1063,6 +1072,8 @@ struct StartupBanner<'a> {
     /// The session fell through to outrig's built-in default image-config.
     builtin_default: bool,
     image_tag: &'a ImageTag,
+    config_banner: &'a str,
+    workspace: Option<(&'a Path, &'a Path)>,
     container_pod_name: &'a str,
     per_server_counts: &'a [(String, usize)],
     all_tools: &'a [SessionTool],
@@ -1084,6 +1095,8 @@ fn render_banner(banner: StartupBanner<'_>) -> String {
         builtin_default,
         image_tag,
         container_pod_name,
+        config_banner,
+        workspace,
         per_server_counts,
         all_tools,
         session_id,
@@ -1149,6 +1162,8 @@ fn render_banner(banner: StartupBanner<'_>) -> String {
         crate::builtin_image::banner_image_config_row(container_name, builtin_default)
     );
     let _ = writeln!(buf, "[outrig] image:             {image_tag}");
+    buf.push_str(config_banner);
+    buf.push_str(&super::startup_banner::workspace_row(workspace));
     let _ = writeln!(buf, "[outrig] container started: {container_pod_name}");
     for (name, count) in per_server_counts {
         let plural = if *count == 1 { "tool" } else { "tools" };
@@ -1295,6 +1310,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_banner_names_config_and_workspace_between_image_and_container() {
+        let banner = render_test_banner(&test_resolved_agent(), "rust-dev", false);
+        assert!(banner.contains(concat!(
+            "[outrig] image:             outrig/session:abc123\n",
+            "[outrig] config:            /repo/.agents/outrig/config.toml (+ /home/me/.outrig/config.toml)\n",
+            "[outrig] workspace:         /host/project -> /src (rw)\n",
+            "[outrig] container started: outrig-session-abc123\n",
+        )), "{banner}");
+    }
+
     /// Renders the startup banner for `resolved`, with the image-config named
     /// `container_name` and `builtin_default` saying whether outrig supplied
     /// it. The remaining rows are fixed.
@@ -1309,6 +1335,8 @@ mod tests {
             container_name,
             builtin_default,
             image_tag: &image_tag,
+            config_banner: "[outrig] config:            /repo/.agents/outrig/config.toml (+ /home/me/.outrig/config.toml)\n",
+            workspace: Some((Path::new("/host/project"), Path::new("/src"))),
             container_pod_name: "outrig-session-abc123",
             per_server_counts: &[("fs".to_string(), 3)],
             all_tools: &[],
