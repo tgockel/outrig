@@ -23,6 +23,8 @@ exclude                 = ["public-api.txt", "tests/", "examples/"]
 [features]
 default   = []
 e2e       = []
+# Opt-in backend experiment for #1172; never part of ordinary launch.
+resource-proof = ["dep:fuser"]
 # Test-only; see the `src/lib.rs` module doc.
 internal-test-api = []
 
@@ -31,6 +33,8 @@ name = "outrig"
 path = "src/main.rs"
 
 [dependencies]
+# from_fd lets the supervisor, not a session destructor, own unmount.
+fuser = { workspace = true, optional = true }
 outrig = { path = "../outrig", version = "0.3.0-alpha.1" }
 
 base64            = { workspace = true }

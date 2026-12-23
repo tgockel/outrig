@@ -17,8 +17,9 @@ source change creates a kernel mount or requires a container-side action.
 The first backend is a custom Rust FUSE service. It runs on the host, in the local rootless Podman
 user's mount namespace. Neither `/dev/fuse` nor additional capabilities are passed to a sandbox.
 The daemon serves files; it never executes their contents. There is no external `fuse-overlayfs`
-dependency in the finished feature. The backend proof compares the `fuser` and `fuse3` crates and
-records which one the service uses and why.
+dependency in the finished feature. The opt-in backend proof pins `fuser` 0.23.0 and uses its
+fd-only session, not its mount-owning API; see the [local proof
+record](#local-custom-backend-proof).
 
 The first supported target is local, rootless Linux Podman with `--userns=keep-id`. Resource
 launches against remote Podman, a VM, or rootful Podman fail before container creation with a
@@ -223,9 +224,12 @@ proof confirms it. The daemon must not hold its mounts in a session type that un
 dropped, as `fuser`'s background session does.
 
 `allow_other`, if needed, belongs to this host-side FUSE mount only. Without it the kernel admits
-only a process whose real, effective and saved uid and gid all equal the mount owner's. The keep-id
-user matches. An entrypoint sidecar keeps its image's own `USER` and may not, so the proof tests
-both.
+only a process whose real, effective and saved uid and gid all equal the mount owner's. The final
+keep-id
+user matches, but the OCI runtime may use different credentials while preparing its bind. The local
+proof found that crun refused even the keep-id consumer's startup without `allow_other`. An
+entrypoint
+sidecar also keeps its image's own `USER` and may not match, so the proof tests both.
 
 The supervisor cannot check the mount from where it runs. In the host's mount namespace
 `<session_dir>/resources/<name>` is the empty directory underneath, so a `statfs` or a read there
@@ -452,6 +456,102 @@ and `allow_other` cases with effective mount options recorded, ownership, cache/
 an AppArmor host as above, and enforced SELinux where available. Record exactly when
 `/etc/fuse.conf` needs `user_allow_other`, if it does. Never edit that file automatically. Stop and
 revise this design if the proposed namespace, security, or revocation contract cannot be met.
+
+## Local custom-backend proof
+
+On 2026-12-23, the opt-in [proof runner](../../scripts/resource-proof/README.md) ran a custom daemon
+through OutRig's internal, feature-gated entry point and a real `SessionBuilder` session. This is
+**local evidence, not final acceptance of #1172**. Ordinary launches still have no resource backend.
+
+The host was a Fedora 44 container, kernel `7.0.0-48-generic`, local rootless Podman 5.8.11 and crun
+1.30. The test image was `docker.io/library/python:3.13-alpine`, image ID
+`1acc583eae14dc672aeab2274861c1283ed5a631556b4417169588d4328a7f7a`. The entrypoint MCP sidecar used
+the
+same base with `USER 1234:1234`. AppArmor reported `runc (unconfined)`, with
+`kernel.apparmor_restrict_unprivileged_userns=0`; Podman reported SELinux disabled.
+
+The chosen crate is exactly `fuser` 0.23.0. Unlike its mount-owning session API, `Session::from_fd`
+holds no mount to unmount on drop. The daemon performs `mount(2)` itself, drops all capabilities,
+sets no-new-privileges, and serves the fd. `fuse3` 0.10.0 was considered but its `MountHandle` drops
+by scheduling unmount and has no public fd-only session constructor. The pin and a repeat of this
+proof on upgrades address fuser's rapid 0.x churn; they do not remove its maintenance risk. No
+leaked mount-owning handle is used to suppress a destructor.
+
+Reproduction commands, fixture construction, fault injection and recovery are in the runner's
+README. The core commands after building the fixture images were:
+
+```sh
+cargo build -p outrig-cli --features resource-proof
+python3 scripts/resource-proof/probe.py --run \
+  --outrig "$PWD/target/debug/outrig" --output /tmp/outrig-resource-proof-run
+python3 scripts/resource-proof/faults.py --run \
+  --outrig "$PWD/target/debug/outrig" --output /tmp/outrig-resource-proof-faults
+```
+
+`state.json` records versions, image identities, namespace IDs, actual daemon PID/start time,
+capability sets, UID/GID maps, container inspections, effective mountinfo and results. Each run
+creates fresh names and retains its evidence outside the consumers. Observed:
+
+- Podman's namespace existed before either mount. Both mounts succeeded there, without changing
+  `/etc/fuse.conf`, namespace propagation, or sandbox security. `user_allow_other` was commented
+  out.
+  The daemon had `PATH=/nonexistent` and used no mount helper. `fusermount3` was installed on this
+  host, so this is evidence for the helper-free syscall path, not a run on a host without the
+  binary.
+- Both effective mounts had `ro,nosuid,nodev,noexec,relatime` and FUSE options
+  `ro,user_id=0,group_id=0,default_permissions`. The second mode additionally had `allow_other`.
+  Without it, the daemon-namespace probe read successfully, but crun refused the keep-id session's
+  bind setup with `cannot stat self/fd/...: Permission denied`. Neither consumer's access is claimed
+  proved in that mode. **This runtime needs `allow_other` even before testing the sidecar's user.**
+- With `allow_other`, the keep-id session read successfully as UID/GID 1000:1000 and the entrypoint
+  sidecar as 1234:1234. A file owned by mapped 1:1 still reported policy-pinned 1000:1000 in the
+  primary. Writes failed with `EROFS`; no device or capability was added to either launch.
+- All daemon effective, permitted, inheritable, bounding and ambient capability sets were zero.
+  Reading a mode-000 backing file failed with `EACCES`. No-new-privileges was set.
+- An old direct-I/O descriptor saw a later host edit. An earlier negative lookup did not hide an
+  added entry, and fresh directory iterations reflected addition and revocation. Entry and
+  attribute TTLs were zero; ENOENT replies did not retain negative entries.
+- Shared `mmap` failed with `ENODEV`. A private mapping was made and read before revocation. After
+  marking the source revoked and synchronously invalidating its inodes outside the catalog lock,
+  the mapping was accessed before any further descriptor read or lookup. That child died of
+  `SIGBUS`, verified with `waitpid`, not inferred from a wrapper exit status. The old descriptor
+  subsequently failed with `ESTALE`.
+- A supervisor helper joined the actual daemon's pinned user namespace, then its mount namespace.
+  Its health read returned `ok` while live and `ENOTCONN` when dead. Host `statvfs` and directory
+  listing succeeded on the empty underlying directory in both states and could not tell them apart.
+- Both SIGKILL of the actual daemon via pidfd and EOF on its private supervisor-lifetime channel
+  left a dead mount while Podman still reported the primary running. Cleanup stopped the session
+  and sidecar before unmounting in the owning namespace. The Podman wrapper's PID was not treated
+  as the daemon's identity.
+- Thirty-three injected failures/cancellations (an exception, SIGTERM and SIGKILL at eleven stages)
+  left their cases clean, including a start interrupted before readiness. The session creator
+  requires a version/nonce-checked grant sent only after its identity is durably journaled. The
+  spawn-to-journal test holds the unrecorded creator stopped across supervisor death and successful
+  recovery; resuming it consumes EOF without starting a session. Version-1 journals predate this
+  barrier and are refused by recovery. The runner never unmounts merely because a daemon object
+  was dropped.
+
+### Outstanding prerequisites and supported-host boundary
+
+The local proof does not close the following gates:
+
+- **AppArmor:** run it on Ubuntu 24.04 / Podman 4.9.3 with unprivileged-user-namespace restrictions
+  enforced. The Fedora container's unconfined result is not a substitute. Do not disable AppArmor
+  or change its sysctl to make it pass.
+- **SELinux:** enforcement and mount-label requirements remain untested. Treat enforced SELinux
+  as an unaccepted backend prerequisite until the proof passes with a documented labeling policy;
+  never fall back to disabling enforcement or relabeling source trees.
+- **Helper absence:** the code path needs neither `fusermount3` nor `user_allow_other`, but a host
+  with the helper physically absent has not been exercised here. Record that distinction when
+  claiming a supported host configuration.
+
+The runner requires host Python 3.12+ for namespace and pidfd primitives; that is a test dependency,
+not a new runtime prerequisite for no-resource sessions. The internal daemon entry point is compiled
+only with `outrig-cli/resource-proof`. Library embedders must still explicitly supply a trusted,
+compatible host launcher; the proof uses the same OutRig executable, protocol version 1 and a
+per-session nonce over inherited private pipes. This experiment introduces no public resource API
+or production launcher discovery. The service and recovery work must not assume a wider supported
+host set than these results establish.
 
 ## Implementation boundaries and parent acceptance
 

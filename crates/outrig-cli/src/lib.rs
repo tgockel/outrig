@@ -39,7 +39,14 @@ pub(crate) mod self_tool;
 pub(crate) mod subagent;
 pub(crate) mod term;
 
+#[cfg(feature = "resource-proof")]
+mod resource_proof;
+
 /// Run the `outrig` command-line tool, returning the process exit code.
 pub fn run() -> std::process::ExitCode {
+    #[cfg(feature = "resource-proof")]
+    if let Some(code) = resource_proof::dispatch() {
+        return code;
+    }
     cli::app::run()
 }

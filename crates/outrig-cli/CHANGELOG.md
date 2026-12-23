@@ -39,6 +39,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read and the resolved primary read-write workspace mount (#414). Attached containers explicitly
   report that their mounts have not been inspected.
 
+- An opt-in `resource-proof` build feature and local rootless-Podman probe for the proposed
+  resource backend (#1172). It exercises daemon ownership, revocation, namespace health checks,
+  real-session/entrypoint-sidecar access, and cleanup without enabling resources in ordinary
+  launches. Require durable creator registration and a checked start grant before session startup,
+  so a supervisor killed before journaling cannot leave a creator that overtakes recovery.
+  Restricted AppArmor-host acceptance remains open.
+
 - Slow container starts explain the possible first-run `--userns=keep-id` or inherited-mapping
   layer copy after 30 seconds and report elapsed time every 30 seconds, without adding a timeout.
   Covers primary containers and legacy sidecar startup, including primary-view sidecars; fast
