@@ -24,7 +24,7 @@ fn clean_absolute(path: &Path) -> io::Result<()> {
 
 /// Pin a trusted root. Crossing a filesystem here is an explicit operator grant;
 /// subsequent traversal beneath it forbids every crossing, including bind mounts.
-fn pin(path: &Path) -> io::Result<File> {
+pub(super) fn pin(path: &Path) -> io::Result<File> {
     pin_path(path, true)
 }
 
@@ -83,7 +83,7 @@ fn open(root: &File, path: &Path, directory: bool, beneath: bool) -> io::Result<
     let file = unsafe { File::from_raw_fd(fd as i32) };
     let meta = file.metadata()?;
     if !meta.is_dir() && !meta.is_file() {
-        return Err(denied("resources serve only regular files and directories"));
+        return Err(io::Error::from_raw_os_error(nix::libc::EOPNOTSUPP));
     }
     Ok(file)
 }
@@ -172,6 +172,10 @@ pub struct AdmittedSource {
 }
 
 impl AdmittedSource {
+    pub(super) fn descriptor(&self) -> &File {
+        &self.file
+    }
+
     pub(crate) fn identity(&self) -> io::Result<(u64, u64)> {
         identity(&self.file)
     }
@@ -188,12 +192,35 @@ impl AdmittedSource {
     /// live-file semantics. A serving backend MUST also check catalog generation on each
     /// read; possession of this descriptor is not evidence that a grant is still live.
     pub fn open_relative(&self, path: &Path) -> io::Result<File> {
-        self.protection.check(&self.file)?;
-        let file = open(&self.file, path, false, true)?;
-        self.protection.check(&file)?;
-        // Reopen our own pinned descriptor only after checking its type. Never open
-        // a device or FIFO for I/O merely to learn that it is unsupported.
+        let file = self.inspect_relative(path)?;
+        self.open_inspected(&file)
+    }
+
+    /// Reopen an already inspected object, never its former pathname. Callers retain
+    /// the checked descriptor until this completes, including merged directory layers.
+    pub(super) fn open_inspected(&self, file: &File) -> io::Result<File> {
+        self.check()?;
+        self.protection.check(file)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_dir() && !metadata.is_file() {
+            return Err(io::Error::from_raw_os_error(nix::libc::EOPNOTSUPP));
+        }
         File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    }
+
+    /// Directory listings need type/identity, not permission to read each file's contents.
+    pub(super) fn inspect_relative(&self, path: &Path) -> io::Result<File> {
+        self.inspect_beneath(&self.file, path)
+    }
+
+    /// Internal traversal beneath a retained directory of this source. The caller must
+    /// supply its matching layer pin, not reconstruct an anchor from a saved pathname.
+    pub(super) fn inspect_beneath(&self, directory: &File, path: &Path) -> io::Result<File> {
+        self.check()?;
+        self.protection.check(directory)?;
+        let file = open(directory, path, false, true)?;
+        self.protection.check(&file)?;
+        Ok(file)
     }
 }
 
@@ -260,6 +287,57 @@ impl SourceAdmission {
             class,
             protection: Arc::clone(&self.protection),
         })
+    }
+
+    pub(super) fn check_service_paths(
+        &self,
+        session: &Path,
+        logs: &Path,
+        runtime: &Path,
+    ) -> io::Result<()> {
+        for (pinned, path) in self.protection.0.iter().zip([session, logs, runtime]) {
+            pinned.check()?;
+            if path != pinned.path {
+                return Err(denied(
+                    "resource service protection paths differ from admission",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn audit_file(&self) -> io::Result<(File, File)> {
+        let log = &self.protection.0[1];
+        log.check()?;
+        let parent = File::open(format!("/proc/self/fd/{}", log.file.as_raw_fd()))?;
+        let fd = unsafe {
+            nix::libc::openat(
+                parent.as_raw_fd(),
+                c"resources.jsonl".as_ptr(),
+                nix::libc::O_WRONLY
+                    | nix::libc::O_CREAT
+                    | nix::libc::O_EXCL
+                    | nix::libc::O_NOFOLLOW
+                    | nix::libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((unsafe { File::from_raw_fd(fd) }, parent))
+    }
+
+    /// Only the inherited supervisor channel may supply an already-pinned directory.
+    pub(super) fn receive_source(
+        &self,
+        file: File,
+        class: RequesterClass,
+    ) -> io::Result<AdmittedSource> {
+        if !file.metadata()?.is_dir() {
+            return Err(denied("transferred source is not a directory"));
+        }
+        self.admit(file, class)
     }
 
     /// Agent authority is fixed by this entry point, not a requester field in JSON.
@@ -381,6 +459,33 @@ fn location(file: &File, mounts: &str) -> io::Result<Location> {
         .lines()
         .find_map(|line| line.strip_prefix("mnt_id:").map(str::trim))
         .ok_or_else(|| denied("missing descriptor mount identity"))?;
+    // SCM_RIGHTS preserves the original mount object. In a cloned Podman mount namespace
+    // its mnt_id need not occur in our mountinfo. Translate only the protection observation:
+    // open a local O_PATH alias, prove it is the SAME object, then use its mount coordinates.
+    // The original descriptor remains the sole source authority and serves all contents.
+    let local;
+    let local_info;
+    let id = if mounts
+        .lines()
+        .any(|line| line.split_whitespace().next() == Some(id))
+    {
+        id
+    } else {
+        let name = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
+        local = pin_path(&name, false)?;
+        if identity(&local)? != identity(file)?
+            || name != std::fs::read_link(format!("/proc/self/fd/{fd}"))?
+        {
+            return Err(denied(
+                "transferred resource has no verifiable local protection alias",
+            ));
+        }
+        local_info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", local.as_raw_fd()))?;
+        local_info
+            .lines()
+            .find_map(|line| line.strip_prefix("mnt_id:").map(str::trim))
+            .ok_or_else(|| denied("missing local descriptor mount identity"))?
+    };
     let row = mounts
         .lines()
         .find(|line| line.split_whitespace().next() == Some(id))

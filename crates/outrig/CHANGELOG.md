@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Fix the resource service's musl procfs check, bootstrap cancellation, union directory shadowing,
+  and stale directory handles. Keep source validation and final descriptor closes outside the
+  serving lock, and persist explicitly bounded oversized refusals without disabling a healthy audit.
+
+- Add an explicitly launched, audited read-only resource service with pinned source transfer,
+  bounded union state, generation revocation, and namespace health probes. Ordinary resource
+  launches remain refused pending lifecycle/recovery integration.
+
 - Close resource-admission gaps around protected nested filesystems and owner-supplied MCP
   sidecars. Inspect regular-file mountpoints without admitting them as source roots, reserve
   binding-aware workspace destinations, and stamp relative repository loads with absolute origins.

@@ -458,6 +458,15 @@ both the tag `image::ensure_image` returns -- `LaunchSpec::from_image(tag, ..)` 
 `LaunchSpec::from_config` over a `dockerfile` image block builds the image under the block's name
 instead, which is a second image.
 
+## Explicit resource-service integration
+
+`resources::ResourceManager` is an opt-in host-side seam for an audited, read-only FUSE service.
+It requires a trusted daemon launcher and an explicit cleanup owner; preparation does not authorize
+mounts, and dropping it never unmounts beneath consumers. Ordinary `Outrig` and `SessionBuilder`
+resource launches remain refused until lifecycle/recovery integration lands. See
+[Dynamic read-only resources](https://tgockel.github.io/outrig/concepts/resources.html) for the
+bootstrap contract, budgets, audit failure semantics, and gated kernel tests.
+
 ## Documentation
 
 Full docs render as an mdbook at <https://tgockel.github.io/outrig/>. Source lives in the

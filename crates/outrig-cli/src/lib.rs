@@ -48,5 +48,13 @@ pub fn run() -> std::process::ExitCode {
     if let Some(code) = resource_proof::dispatch() {
         return code;
     }
+    let args: Vec<_> = std::env::args_os().take(4).collect();
+    if args.get(1).is_some_and(|arg| arg == "__resource-daemon") {
+        if args.len() != 3 {
+            eprintln!("invalid internal resource daemon arguments");
+            return std::process::ExitCode::FAILURE;
+        }
+        outrig::resources::run_resource_daemon(args[2].to_str().unwrap_or(""));
+    }
     cli::app::run()
 }

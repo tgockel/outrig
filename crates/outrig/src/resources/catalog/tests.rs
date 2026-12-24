@@ -105,6 +105,7 @@ fn the_grant_limit_includes_revoked_ids_and_never_evicts_them() {
                 generation: SourceGeneration(n),
                 class: RequesterClass::Agent,
                 source: None,
+                identity: (0, n),
             },
         );
     }
@@ -163,4 +164,30 @@ fn unlinking_the_backing_file_and_empty_root_does_not_retarget_or_revoke_an_open
         catalog.source(id, generation).unwrap_err().raw_os_error(),
         Some(nix::libc::ESTALE)
     );
+}
+
+#[test]
+fn prepared_publication_uses_cached_identities_without_filesystem_validation() {
+    let f = Fixture::new();
+    let slot = ResourceSpec::new("docs", "/docs", vec![], f.dir.path()).unwrap();
+    let mut catalog = SourceCatalog::new(&[slot]).unwrap();
+    let first = PreparedSource::new(f.admission.admit_agent(&f.path("allowed")).unwrap()).unwrap();
+    let second =
+        PreparedSource::new(f.admission.admit_human(&f.path("allowed-other")).unwrap()).unwrap();
+    catalog.publish_prepared("docs", &first).unwrap();
+    // Make a repeated protection check fail. Publication is strictly in-memory; reads still
+    // recheck protection and therefore cannot serve a now-invalid source.
+    std::fs::rename(f.path("runtime"), f.path("old-runtime")).unwrap();
+    std::fs::create_dir(f.path("runtime")).unwrap();
+    assert!(second.source.check().is_err());
+    let (id, generation) = catalog.publish_prepared("docs", &second).unwrap();
+    assert!(catalog.source(id, generation).is_err());
+    assert!(
+        catalog
+            .publish_prepared("docs", &first)
+            .unwrap_err()
+            .to_string()
+            .contains("already granted")
+    );
+    assert!(catalog.publish_prepared("absent", &second).is_err());
 }

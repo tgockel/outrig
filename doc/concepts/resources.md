@@ -3,9 +3,11 @@
 TODO: Incomplete
 
 This is the design for [issue #293](https://github.com/tgockel/outrig/issues/293). Configuration
-declarations and engine-free library admission/catalog contracts are implemented (#1173); the
-serving runtime and resource commands are not yet available. Nonempty resources are refused at
-launch, including in `run-new` and the library, until that runtime lands. The implementation is
+declarations, admission/catalog contracts, and an explicitly launched library service are
+implemented. Ordinary launch integration and resource commands are not yet available. Nonempty
+resources are refused at
+launch, including in `run-new` and the library, until lifecycle integration lands. The
+implementation is
 split into GitHub sub-issues; the parent
 closes only when their combined acceptance tests pass. Static
 [workspace mounts](workspace.md) keep their existing behavior.
@@ -135,6 +137,109 @@ frame is at most 16384 bytes, an addition path at most 4096 bytes, and a name at
 future transport must enforce the frame bound before allocation, derive authority from its channel,
 and implement the audit and invalidation boundaries below. The daemon wire format remains private.
 
+### Explicit service seam
+
+`ResourceManager` owns serialized control and the mandatory resource audit. It is not wired into
+ordinary launches. `ResourceLauncher` requires absolute, trusted paths to Podman and an executable
+that dispatches `__resource-daemon NONCE` to `run_resource_daemon` before starting other threads.
+The CLI supplies that private entry point; it is not a container service or a human command.
+
+The caller creates protected state and empty mountpoint directories, then calls `prepare` with a
+`ResourceServiceConfig` and its matching `SourceAdmission`. Preparation authenticates the helper
+and pins its process directory, pidfd, and user/mount namespaces, but authorizes no mounts.
+`identity()` includes the boot ID, process start time, namespace identities, and mountpoints. Retain
+that identity and journal cleanup ownership before calling `start`. `start` authorizes all mounts,
+probes them inside those namespaces, and admits/audits seeds. Do not start consumers until it
+succeeds. A partial start still belongs to that cleanup owner.
+
+The private transport is an inherited `SOCK_SEQPACKET` socket on stdin, with version, random session
+nonce, and monotonic request sequence on every packet. `SCM_RIGHTS` transfers the admitted
+directory;
+serving never replaces it with a pathname lookup. Protection checks may need to verify a local
+`O_PATH` alias of the same object when the transferred descriptor's original mount ID is outside
+the daemon's mount namespace. An unavailable or mismatched alias fails closed; it is never used as
+replacement source authority.
+
+Typed human and agent entry points derive authority from their adapter, not JSON arguments. Agent
+identity is explicitly claimed. Agent views redact all host paths. A source view's `active` is
+unknown after a lost reply, rather than implying either application or refusal. Mutation failures
+carry `NotApplied` or `PossiblyApplied`; neither the caller nor controller replays an uncertain add.
+Subscribe to `subscribe_failures()` for owner notification independently of general event delivery.
+An audit failure freezes both addition and removal. The controller compensates an unrecorded add
+with revocation, disconnecting fail-closed if that revocation cannot be confirmed. Recorded grants
+continue serving when compensation succeeds. A failed removal's effect is never undone.
+
+Control methods are blocking and serialized by `&mut self`; an embedder runs them on its dedicated
+resource-control worker. There is no unbounded controller request queue. The audit has one dedicated
+writer, one queued record, and a five-second persistence budget. Both file and parent directory are
+synced before acknowledgment. A timeout permanently disables that writer even if its blocked I/O
+later finishes. Admission/protection checks use host filesystem syscalls; do not run these blocking
+calls on an async executor thread.
+
+Numeric service limits (OS descriptor/memory limits can refuse earlier):
+
+- 32 slots per daemon; 4096 lifetime grants, including tombstones, across the session.
+- 16384 bytes per private packet, one descriptor per packet; source paths are at most 4096 bytes.
+- 30 seconds for bootstrap/control/reply operations. An active-operation watchdog exits a stalled
+  daemon; an idle channel is not a failure. The bootstrap lease is armed before admission or
+  mounting, and authorization is checked again immediately before each mount. The early monitor
+  drops its own capabilities; the mount thread drops its authority before starting serving workers.
+  A failed controller operation terminates the pinned daemon even if the manager is retained. If
+  exit cannot be confirmed within one second, the failure explicitly retains cleanup ownership.
+  Supervisor disconnect exits without unmounting.
+  A transferred supervisor pidfd also detects death when a forked helper retains a channel copy.
+- One FUSE worker per slot, 16384 live lookup records and 4096 open handles across the daemon.
+  Forgotten records are reclaimed; identities are never reused. Open handles retain pinned objects.
+  Retained nodes share a 65536-layer-reference budget, including forgotten nodes held by open
+  handles.
+- 1 MiB per read. A directory snapshot admits at most 8192 distinct names and 1 MiB of charged name
+  storage, including per-entry overhead; committed directory handles share a 16 MiB budget. At most
+  one additional snapshot per slot is being constructed. Overflow is an error, never truncation.
+- 32768 bytes per audit line, including JSON escaping and its newline. Oversized refusals retain
+  bounded UTF-8 prefixes and name shortened fields in `truncated_fields`, rather than disabling a
+  healthy writer. Diagnostics are shortened before requested paths or attribution. Requester
+  identities are bounded to 256 bytes; diagnostics start with a 4096-character limit.
+- Three seconds for a namespace filesystem probe, including child reaping. A failed probe is not
+  retried, avoiding accumulation of stuck helpers. The probe child closes inherited capabilities
+  before filesystem I/O and uses no shell or container executable.
+
+`shutdown` stops serving and records that mounts remain. Neither it, a dropped manager, nor a dead
+supervisor unmounts anything. The owner must stop consumers, verify exact mount ownership, unmount
+in the owning namespace, and retain recovery evidence on uncertainty. Session/recovery integration
+and human/agent command adapters remain separate work; these seams alone do not enable launches.
+
+The gated `resource_service_e2e` test uses the real service and two keep-id binds, including live
+edits, a sparse large file, negative lookups, fixed ownership/modes, an old descriptor, and a
+private
+mapping faulted before revocation. It retains an owner record and audit under its printed temporary
+directory. A failed test retains evidence instead of recursively deleting a possibly live mount.
+Run it with `cargo test -p outrig-cli --features e2e --test resource_service_e2e -- --nocapture` on
+a
+supported rootless Linux host. `OUTRIG_TEST_PODMAN` selects an absolute Podman executable and
+`OUTRIG_RESOURCE_TEST_IMAGE` selects a trusted image containing Python 3.
+
+The deterministic pending-page regression is a gated, ignored library test with a test-only read
+pause. Build it using `cargo test -p outrig --features e2e --lib --no-run`, then use the printed
+test
+executable:
+
+```sh
+podman unshare /absolute/path/to/test-binary --ignored --nocapture \
+  --exact resources::filesystem::tests::pending_page_read_does_not_deadlock_revocation
+```
+
+It starts a real private-mapping page fault, pauses its admitted read, verifies that invalidation
+waits without holding the catalog lock, then releases the read and requires revocation to finish.
+The pause is absent from production builds. Two separate tests close only the supervisor channel,
+or end its pidfd lease while retaining the channel. Both require serving to stop while the mount
+stays. Run those on the host, not inside `podman unshare`:
+
+```sh
+OUTRIG_RESOURCE_DAEMON_EXE=/absolute/path/to/outrig \
+  /absolute/path/to/test-binary --ignored --nocapture --test-threads=1 \
+  resources::manager::tests::supervisor_
+```
+
 ## Source catalog and filesystem semantics
 
 Each successful addition creates a session-unique source ID, a pinned directory handle, and a
@@ -154,7 +259,10 @@ one source ID atomically. Concurrent operations are serialized by the controller
 iteration carries a revision; if the catalog changes during iteration, return a stale-iteration
 error and let the caller reopen it rather than mix offsets from different catalogs. Host edits
 within a source are live, not snapshots: newly opened files and fresh directory listings see the
-current tree. Reading a file while its owner changes it has ordinary live-file semantics.
+current tree. A retained nonroot directory pins each contributing directory object. Replacing
+one of its saved paths makes that handle stale; traversal also uses the pins so a temporary
+replacement and restoration cannot redirect it. Fresh root lookups still see the current tree.
+Reading a file while its owner changes it has ordinary live-file semantics.
 
 Only regular files and directories are served. Symlinks and special files are not traversed or
 listed; direct lookup of one is refused. There is no xattr, device, socket, FIFO, executable-mode,
