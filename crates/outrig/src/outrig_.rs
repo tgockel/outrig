@@ -159,6 +159,28 @@ pub struct NetworkSpec {
     pub policy: Option<NetworkPolicy>,
 }
 
+impl NetworkSpec {
+    /// The effective attachment policy. Default never initializes interception;
+    /// audit deliberately ignores any saved filter rules.
+    fn attachment_policy(&self) -> Result<Option<NetworkPolicy>> {
+        match self.mode {
+            NetworkMode::Default => Ok(None),
+            NetworkMode::Audit => Ok(Some(NetworkPolicy::allow_all())),
+            NetworkMode::Filter => {
+                let policy = self.policy.clone().ok_or_else(|| {
+                    OutrigError::Configuration(
+                        "network filter mode requires a NetworkPolicy; use \
+                         with_network_filter(policy)"
+                            .into(),
+                    )
+                })?;
+                policy.validate(true).map_err(OutrigError::Configuration)?;
+                Ok(Some(policy))
+            }
+        }
+    }
+}
+
 /// One MCP server hosted by a [`SidecarSpec`] sidecar, in either of the two
 /// transports a sidecar supports.
 ///
@@ -300,7 +322,8 @@ impl SidecarServerSpec {
 ///
 /// The fields mirror `[sidecars.<sc>]`, minus `start` and `on-failure`: a
 /// library caller starts a sidecar by calling [`Outrig::add_sidecar`], and
-/// [`LaunchSpec::with_sidecar`] is abort-only by design.
+/// [`LaunchSpec::with_sidecar`] is abort-only by design. The optional network
+/// override is library-only; TOML sidecars inherit the session policy.
 ///
 /// Config-name image resolution (the `[images.<name>]` lookup the CLI
 /// performs) is out of facade scope: callers who want a built image run
@@ -319,13 +342,18 @@ pub struct SidecarSpec {
     /// Names of session resources visible in this sidecar.
     pub resources: Vec<String>,
     pub security: SecuritySpec,
+    /// None inherits the session policy. Some replaces it for this container,
+    /// including an explicit [`NetworkMode::Default`] to disable interception.
+    /// This override is library-only; TOML sidecars inherit the global policy.
+    /// Boxed to keep the optional override pointer-sized in sidecar placements.
+    pub network: Option<Box<NetworkSpec>>,
     pub servers: BTreeMap<String, SidecarServerSpec>,
 }
 
 impl SidecarSpec {
     /// A sidecar named `name` running `image` (a podman ref used verbatim,
     /// no build or pull): no workspace view, its own filesystem view, no
-    /// mounts, default security, no servers.
+    /// mounts, default security, inherited network policy, no servers.
     pub fn from_image(name: impl Into<String>, image: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -335,8 +363,13 @@ impl SidecarSpec {
             mounts: Vec::new(),
             resources: Vec::new(),
             security: SecuritySpec::default(),
+            network: None,
             servers: BTreeMap::new(),
         }
+    }
+
+    fn effective_network<'a>(&'a self, session: &'a NetworkSpec) -> &'a NetworkSpec {
+        self.network.as_deref().unwrap_or(session)
     }
 
     /// How much of the session workspace the sidecar sees (default: none).
@@ -365,6 +398,23 @@ impl SidecarSpec {
 
     pub fn with_security(mut self, security: SecuritySpec) -> Self {
         self.security = security;
+        self
+    }
+
+    /// Override the session's network mode for this sidecar. Filter mode needs
+    /// a policy supplied by [`Self::with_network_filter`]; it does not borrow
+    /// the session's filter rules. Audit mode allows and records all traffic.
+    pub fn with_network_mode(mut self, mode: NetworkMode) -> Self {
+        self.network.get_or_insert_with(Box::default).mode = mode;
+        self
+    }
+
+    /// Filter this sidecar with its own policy, replacing the session's policy.
+    pub fn with_network_filter(mut self, policy: NetworkPolicy) -> Self {
+        self.network = Some(Box::new(NetworkSpec {
+            mode: NetworkMode::Filter,
+            policy: Some(policy),
+        }));
         self
     }
 
@@ -971,6 +1021,7 @@ fn plan_to_launch_parts(
             mounts,
             resources: sc.resources.clone(),
             security: SecuritySpec::from(&sc.security),
+            network: None,
             servers,
         });
     }
@@ -1299,7 +1350,8 @@ pub struct Outrig {
     tools: Vec<ToolHandle>,
     /// Shared with each [`SidecarHost`] taken from the session, so a sidecar
     /// the session's MCP table starts is intercepted as one this starts is.
-    network: Option<SharedNetwork>,
+    network: SharedNetwork,
+    network_spec: NetworkSpec,
     log_dir: PathBuf,
     /// [`LaunchSpec::mcp_call_timeout_secs`], kept for the servers
     /// [`Outrig::add_sidecar`] connects after launch.
@@ -1371,6 +1423,12 @@ impl Outrig {
                 )?;
             }
         }
+        let primary_policy = spec.network.attachment_policy()?;
+        for sidecar in &spec.sidecars {
+            sidecar
+                .effective_network(&spec.network)
+                .attachment_policy()?;
+        }
         let python = payload::mounts().await?;
 
         let image_tag = match &spec.source {
@@ -1403,34 +1461,10 @@ impl Outrig {
         progress(ContainerStartProgress::Ended);
         let mut container = started?;
 
-        let network = match spec.network.mode {
-            NetworkMode::Default => None,
-            NetworkMode::Audit => Some(
-                NetworkInterceptor::start(&container, &spec.log_dir, container.session_suffix())
-                    .await?,
-            ),
-            NetworkMode::Filter => {
-                let policy = spec.network.policy.clone().ok_or_else(|| {
-                    crate::error::OutrigError::Configuration(
-                        "network filter mode requires a NetworkPolicy; use \
-                         LaunchSpec::with_network_filter(policy)"
-                            .to_string(),
-                    )
-                })?;
-                policy
-                    .validate(true)
-                    .map_err(crate::error::OutrigError::Configuration)?;
-                Some(
-                    NetworkInterceptor::start_with_policy(
-                        &container,
-                        &spec.log_dir,
-                        container.session_suffix(),
-                        policy,
-                    )
-                    .await?,
-                )
-            }
-        };
+        let mut network = SessionNetwork::new(&spec.log_dir, container.session_suffix());
+        if let Some(policy) = primary_policy {
+            network.attach(&container, policy).await?;
+        }
         if intercepting {
             container.release().await?;
         }
@@ -1527,7 +1561,8 @@ impl Outrig {
             container,
             clients,
             tools,
-            network: network.map(|network| Arc::new(tokio::sync::Mutex::new(Some(network)))),
+            network: Arc::new(tokio::sync::Mutex::new(Some(network))),
+            network_spec: spec.network.clone(),
             log_dir: spec.log_dir.clone(),
             mcp_call_timeout_secs: spec.mcp_call_timeout_secs,
         };
@@ -1541,8 +1576,8 @@ impl Outrig {
     }
 
     /// Start a sidecar container mid-session: labels, keep-id, conditional
-    /// user bootstrap, network-interceptor attachment (when the session
-    /// launched with one), and one MCP connection per server in the spec. On
+    /// user bootstrap, network-interceptor attachment (when its effective
+    /// policy needs one), and one MCP connection per server in the spec. On
     /// success the new servers' tools are appended to [`Outrig::tools`] and
     /// returned. On failure everything started by this call is torn down
     /// (clients, interceptor attachment, container) and the session is left
@@ -1633,7 +1668,8 @@ impl Outrig {
             // cached answer.
             pid: self.container.pid().await?,
             log_dir: self.log_dir.clone(),
-            network: self.network.clone(),
+            network: Some(self.network.clone()),
+            network_spec: self.network_spec.clone(),
         })
     }
 
@@ -1747,10 +1783,7 @@ impl Outrig {
         }
         // Taken out of its lock, so a `SidecarHost` the session's MCP table
         // still holds finds nothing left to attach to.
-        let network = match network {
-            Some(network) => network.lock().await.take(),
-            None => None,
-        };
+        let network = network.lock().await.take();
         if let Some(network) = network
             && let Err(e) = network.shutdown().await
         {
@@ -1816,6 +1849,9 @@ fn validate_sidecar_spec<C, S>(
         )));
     }
     check_sidecar_image(&spec.name, &spec.image)?;
+    if let Some(network) = &spec.network {
+        network.attachment_policy()?;
+    }
 
     for (name, server) in &spec.servers {
         if !is_valid_mcp_server_name(name) {
@@ -1884,7 +1920,66 @@ fn validate_sidecar_spec<C, S>(
 /// detach or retire one container, never across a server's handshake. The
 /// shutdown takes it out, whoever else holds the `Arc`: an attach, detach or
 /// retire after that finds nothing to do.
-pub(crate) type SharedNetwork = Arc<tokio::sync::Mutex<Option<NetworkInterceptor>>>;
+pub(crate) type SharedNetwork = Arc<tokio::sync::Mutex<Option<SessionNetwork>>>;
+
+/// Created even for a Default-mode session, but opens no audit file and checks
+/// no tooling until its first intercepted container. The outer shared Option
+/// distinguishes this dormant state from a session that has shut down.
+pub(crate) struct SessionNetwork {
+    interceptor: Option<NetworkInterceptor>,
+    log_dir: PathBuf,
+    session_id: String,
+}
+
+impl SessionNetwork {
+    fn new(log_dir: &Path, session_id: &str) -> Self {
+        Self {
+            interceptor: None,
+            log_dir: log_dir.into(),
+            session_id: session_id.into(),
+        }
+    }
+
+    async fn attach(&mut self, container: &Container, policy: NetworkPolicy) -> Result<()> {
+        if self.interceptor.is_none() {
+            self.interceptor = Some(
+                NetworkInterceptor::new(
+                    &self.log_dir,
+                    &self.session_id,
+                    NetworkPolicy::allow_all(),
+                )
+                .await?,
+            );
+        }
+        self.interceptor
+            .as_mut()
+            .expect("initialized")
+            .attach_with_policy(container, policy)
+            .await
+    }
+
+    async fn detach(&mut self, name: &str) -> Result<()> {
+        if let Some(interceptor) = &mut self.interceptor
+            && interceptor.is_attached(name)
+        {
+            interceptor.detach(name).await?;
+        }
+        Ok(())
+    }
+
+    fn retire_attachment(&mut self, name: &str) {
+        if let Some(interceptor) = &mut self.interceptor {
+            interceptor.retire_attachment(name);
+        }
+    }
+
+    async fn shutdown(self) -> Result<()> {
+        if let Some(interceptor) = self.interceptor {
+            interceptor.shutdown().await?;
+        }
+        Ok(())
+    }
+}
 
 /// What a sidecar needs of the session it joins, held apart from the
 /// [`Outrig`] that launched the session: the facts of the primary a sidecar
@@ -1904,6 +1999,7 @@ pub(crate) struct SidecarHost {
     pid: u32,
     log_dir: PathBuf,
     network: Option<SharedNetwork>,
+    network_spec: NetworkSpec,
 }
 
 impl std::fmt::Debug for SidecarHost {
@@ -1930,6 +2026,7 @@ impl SidecarHost {
             pid: 0,
             log_dir: std::env::temp_dir(),
             network,
+            network_spec: NetworkSpec::default(),
         }
     }
 
@@ -1958,6 +2055,9 @@ impl SidecarHost {
     ) -> Result<Container> {
         // MCP placements also reach this boundary directly, without add_sidecar.
         refuse_sidecar_resources(spec)?;
+        let policy = spec
+            .effective_network(&self.network_spec)
+            .attachment_policy()?;
         let workspace_access = spec.workspace.mount_access();
         if workspace_access.is_some() && self.host_workspace.as_os_str().is_empty() {
             return Err(OutrigError::Configuration(format!(
@@ -1995,6 +2095,9 @@ impl SidecarHost {
                 self.create_entrypoint(spec, server, env, launch, image, container_name)
                     .await?
             }
+            None if policy.is_some() => {
+                Container::start_named_held(&image, launch, container_name, None).await?
+            }
             None => Container::start_named(&image, launch, container_name, None).await?,
         };
 
@@ -2016,20 +2119,42 @@ impl SidecarHost {
         // part-way -- a start cut off at its budget, or cancelled -- leaves the
         // container in `abandoned` for a stop to find.
         let mut held = Unowned::new(container, abandoned);
-        if needs_bootstrap && let Err(e) = held.get_mut().bootstrap_user().await {
-            return Err(unwound(&spec.name, e, Vec::new(), held, SHUTDOWN_GRACE).await);
-        }
-        if let Some(network) = &self.network {
-            let attached = match network.lock().await.as_mut() {
-                Some(network) => network.attach(held.get()).await,
+        let attachment = self.uncommitted(held.get().name());
+        let intercepting = policy.is_some();
+        if let Some(policy) = policy {
+            let attached = match &self.network {
+                Some(network) => match network.lock().await.as_mut() {
+                    Some(network) => network.attach(held.get(), policy).await,
+                    None => Err(OutrigError::Configuration(
+                        "the session's network interceptor has shut down".into(),
+                    )),
+                },
                 None => Err(OutrigError::Configuration(
-                    "the session's network interceptor has shut down".into(),
+                    "the session has no network owner".into(),
                 )),
             };
             if let Err(e) = attached {
                 return Err(unwound(&spec.name, e, Vec::new(), held, SHUTDOWN_GRACE).await);
             }
         }
+        let ready = async {
+            if intercepting && !hosts_entrypoint {
+                held.get_mut().release().await?;
+            }
+            if needs_bootstrap {
+                held.get_mut().bootstrap_user().await?;
+            }
+            Ok::<_, OutrigError>(())
+        }
+        .await;
+        if let Err(e) = ready {
+            let mut residue = Vec::new();
+            if let Err(e) = self.detach(held.get().name()).await {
+                residue.push(e);
+            }
+            return Err(unwound(&spec.name, e, residue, held, SHUTDOWN_GRACE).await);
+        }
+        attachment.disarm();
         Ok(held.into_inner())
     }
 
@@ -2082,7 +2207,9 @@ impl SidecarHost {
 
         let options = ContainerCreateOptions::new(image, launch, container_name)
             .with_resolved_env(env)
-            .with_intercept_dns(self.network.is_some())
+            .with_intercept_dns(
+                spec.effective_network(&self.network_spec).mode != NetworkMode::Default,
+            )
             .with_args(sidecar::entrypoint_create_args(
                 spec.view,
                 &image_entrypoint,
@@ -2675,6 +2802,133 @@ held  = { command = ["held-server"], sidecar = "later" }
         drop(held);
         assert!(abandoned.is_empty(), "handed over, or stopped");
         drop(handed);
+    }
+
+    #[test]
+    fn sidecar_network_overrides_replace_rather_than_merge_the_session_policy() {
+        let session_policy = NetworkPolicy::builder()
+            .allow_host("session.example")
+            .build()
+            .unwrap();
+        let session = NetworkSpec {
+            mode: NetworkMode::Filter,
+            policy: Some(session_policy.clone()),
+        };
+        let sidecar = SidecarSpec::from_image("web", "image");
+        assert_eq!(
+            std::mem::size_of_val(&sidecar.network),
+            std::mem::size_of::<usize>(),
+            "the optional override must not inflate every sidecar placement",
+        );
+        assert!(sidecar.network.is_none());
+        assert_eq!(
+            sidecar
+                .effective_network(&session)
+                .attachment_policy()
+                .unwrap(),
+            Some(session_policy)
+        );
+        assert!(
+            sidecar
+                .effective_network(&NetworkSpec::default())
+                .attachment_policy()
+                .unwrap()
+                .is_none()
+        );
+
+        let own = NetworkPolicy::builder()
+            .allow_host("sidecar.example")
+            .build()
+            .unwrap();
+        let sidecar = sidecar.with_network_filter(own.clone());
+        assert_eq!(
+            sidecar
+                .effective_network(&session)
+                .attachment_policy()
+                .unwrap(),
+            Some(own.clone())
+        );
+        let sidecar = sidecar.with_network_mode(NetworkMode::Audit);
+        assert_eq!(
+            sidecar
+                .effective_network(&session)
+                .attachment_policy()
+                .unwrap(),
+            Some(NetworkPolicy::allow_all())
+        );
+        let sidecar = sidecar.with_network_mode(NetworkMode::Default);
+        assert!(
+            sidecar
+                .effective_network(&session)
+                .attachment_policy()
+                .unwrap()
+                .is_none()
+        );
+        let sidecar = sidecar.with_network_mode(NetworkMode::Filter);
+        assert_eq!(
+            sidecar
+                .effective_network(&session)
+                .attachment_policy()
+                .unwrap(),
+            Some(own)
+        );
+    }
+
+    #[test]
+    fn sidecar_filter_mode_requires_its_own_valid_policy() {
+        let session = NetworkSpec {
+            mode: NetworkMode::Filter,
+            policy: Some(NetworkPolicy::allow_all()),
+        };
+        let sidecar =
+            SidecarSpec::from_image("web", "image").with_network_mode(NetworkMode::Filter);
+        let error = sidecar
+            .effective_network(&session)
+            .attachment_policy()
+            .unwrap_err();
+        assert!(error.to_string().contains("with_network_filter"));
+        assert!(validate_sidecar(&sidecar).is_err());
+        // Even a manually assigned policy must pass filter-mode validation.
+        let sidecar = sidecar.with_network_filter(NetworkPolicy::default());
+        assert!(
+            sidecar
+                .effective_network(&session)
+                .attachment_policy()
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dormant_session_network_needs_no_tools_or_audit_directory() {
+        const CHILD: &str = "OUTRIG_TEST_DORMANT_NETWORK";
+        if std::env::var_os(CHILD).is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let log_dir = dir.path().join("not-created");
+            let mut network = SessionNetwork::new(&log_dir, "dormant");
+            network.detach("default-sidecar").await.unwrap();
+            network.retire_attachment("default-sidecar");
+            network.shutdown().await.unwrap();
+            assert!(!log_dir.exists());
+            return;
+        }
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "outrig_::tests::a_dormant_session_network_needs_no_tools_or_audit_directory",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("PATH", "")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
     }
 
     #[test]
@@ -3331,6 +3585,10 @@ capability-profile = "no-net-raw"
 
         assert_eq!(sidecars.len(), 1);
         let tools = &sidecars[0];
+        assert!(
+            tools.network.is_none(),
+            "TOML sidecars inherit the session policy"
+        );
         assert_eq!(tools.name, "tools");
         assert_eq!(
             tools.image, "mcp-tools",

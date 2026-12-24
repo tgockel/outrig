@@ -4036,6 +4036,7 @@ pub mod outrig::network
 pub struct outrig::network::NetworkInterceptor
 impl outrig::network::NetworkInterceptor
 pub async fn outrig::network::NetworkInterceptor::attach(&mut self, &outrig::container::Container) -> outrig::error::Result<()>
+pub async fn outrig::network::NetworkInterceptor::attach_with_policy(&mut self, &outrig::container::Container, outrig::config::NetworkPolicy) -> outrig::error::Result<()>
 pub async fn outrig::network::NetworkInterceptor::detach(&mut self, &str) -> outrig::error::Result<()>
 pub fn outrig::network::NetworkInterceptor::drop_attachment(&mut self, &str) -> bool
 pub async fn outrig::network::NetworkInterceptor::new(&std::path::Path, &str, outrig::config::NetworkPolicy) -> outrig::error::Result<Self>
@@ -4401,6 +4402,7 @@ pub fn outrig::SecuritySpec::default() -> Self
 #[non_exhaustive] pub struct outrig::SidecarSpec
 pub outrig::SidecarSpec::mounts: alloc::vec::Vec<outrig::MountSpec>
 pub outrig::SidecarSpec::name: alloc::string::String
+pub outrig::SidecarSpec::network: core::option::Option<alloc::boxed::Box<outrig::NetworkSpec>>
 pub outrig::SidecarSpec::resources: alloc::vec::Vec<alloc::string::String>
 pub outrig::SidecarSpec::security: outrig::SecuritySpec
 pub outrig::SidecarSpec::servers: alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::SidecarServerSpec>
@@ -4411,6 +4413,8 @@ pub fn outrig::SidecarSpec::from_image(impl core::convert::Into<alloc::string::S
 pub fn outrig::SidecarSpec::with_entrypoint_server(self, impl core::convert::Into<alloc::string::String>, impl core::iter::traits::collect::IntoIterator<Item = impl core::convert::Into<alloc::string::String>>) -> Self
 pub fn outrig::SidecarSpec::with_mount(self, outrig::MountSpec) -> Self
 pub fn outrig::SidecarSpec::with_mounts(self, impl core::iter::traits::collect::IntoIterator<Item = outrig::MountSpec>) -> Self
+pub fn outrig::SidecarSpec::with_network_filter(self, outrig::config::NetworkPolicy) -> Self
+pub fn outrig::SidecarSpec::with_network_mode(self, outrig::config::NetworkMode) -> Self
 pub fn outrig::SidecarSpec::with_security(self, outrig::SecuritySpec) -> Self
 pub fn outrig::SidecarSpec::with_server(self, impl core::convert::Into<alloc::string::String>, alloc::vec::Vec<alloc::string::String>) -> Self
 pub fn outrig::SidecarSpec::with_server_env(self, impl core::convert::Into<alloc::string::String>, alloc::vec::Vec<alloc::string::String>, alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::EnvValue>) -> Self

@@ -280,6 +280,11 @@ Network interception is disabled by default:
 mode = "default"
 ```
 
+TOML config applies one policy to the primary and every sidecar. Rust library callers can override
+a sidecar's policy; see
+[Embedding](https://tgockel.github.io/outrig/usage/embedding.html#per-sidecar-network-policy).
+No sidecar network table is accepted in TOML, and filter rules remain global-config-only.
+
 Accepted modes:
 
 - `default`: use Podman's configured default networking, do not install the interceptor, and do

@@ -275,3 +275,19 @@ fn call_timeout_secs_round_trips_and_is_elided_when_unset() {
     let without = serde_json::to_string(&McpServerSpec::exec(["cargo-mcp"])).expect("serialize");
     assert!(!without.contains("call-timeout"), "{without}");
 }
+
+/// Per-sidecar rules are library-only, not a way for repository TOML to
+/// bypass the global-only `[network]` policy boundary.
+#[test]
+fn toml_sidecars_cannot_declare_network_overrides() {
+    for policy in [
+        "mode = \"default\"",
+        "allow = [\"*\"]",
+        "deny = [\"10.0.0.0/8\"]",
+    ] {
+        let text =
+            format!("[sidecars.web]\nimage = \"web:latest\"\n[sidecars.web.network]\n{policy}\n");
+        let error = Config::load_from_str(&text).expect_err("unknown network table");
+        assert!(error.to_string().contains("network"), "{error}");
+    }
+}
