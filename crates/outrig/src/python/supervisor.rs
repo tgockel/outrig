@@ -494,36 +494,6 @@ fn journal_group_ids(path: &Path, binding: Pid, binding_running: bool) -> BTreeS
         .collect()
 }
 
-#[cfg(test)]
-mod host_exec_journal_tests {
-    use super::*;
-    use std::os::unix::process::CommandExt;
-
-    #[test]
-    fn dead_binding_does_not_signal_a_reused_group_number() {
-        let mut foreign = std::process::Command::new("sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let pgid = Pid::from_raw(foreign.id() as i32);
-        let (_, start) = process_identity(pgid).unwrap();
-        let journal = tempfile::tempdir().unwrap();
-        let path = journal.path().join("groups");
-        // A previous occupant of this numeric PGID has gone: the current leader has a
-        // different birth tick. The dead binding cannot prove ownership of this group.
-        std::fs::write(&path, format!("{pgid} {}\n", start - 1)).unwrap();
-        assert!(journal_group_ids(&path, Pid::from_raw(1), false).is_empty());
-        assert_eq!(
-            journal_group_ids(&path, Pid::from_raw(1), true),
-            BTreeSet::from([pgid])
-        );
-        assert!(foreign.try_wait().unwrap().is_none());
-        foreign.kill().unwrap();
-        foreign.wait().unwrap();
-    }
-}
-
 /// Process groups of descendants of a frozen binding, including a command's own children.
 /// Unlike the normal group inventory, this is only for the hard-stop fallback of host-exec.
 fn detached_child_groups(binding: Pid) -> BTreeSet<Pid> {
@@ -1004,4 +974,34 @@ fn tail_text(tail: &Mutex<VecDeque<String>>) -> String {
 /// The start of `line`, as a diagnostic quotes it.
 pub(crate) fn quoted(line: &[u8]) -> String {
     String::from_utf8_lossy(&line[..line.len().min(QUOTED)]).into_owned()
+}
+
+#[cfg(test)]
+mod host_exec_journal_tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn dead_binding_does_not_signal_a_reused_group_number() {
+        let mut foreign = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = Pid::from_raw(foreign.id() as i32);
+        let (_, start) = process_identity(pgid).unwrap();
+        let journal = tempfile::tempdir().unwrap();
+        let path = journal.path().join("groups");
+        // A previous occupant of this numeric PGID has gone: the current leader has a
+        // different birth tick. The dead binding cannot prove ownership of this group.
+        std::fs::write(&path, format!("{pgid} {}\n", start - 1)).unwrap();
+        assert!(journal_group_ids(&path, Pid::from_raw(1), false).is_empty());
+        assert_eq!(
+            journal_group_ids(&path, Pid::from_raw(1), true),
+            BTreeSet::from([pgid])
+        );
+        assert!(foreign.try_wait().unwrap().is_none());
+        foreign.kill().unwrap();
+        foreign.wait().unwrap();
+    }
 }
