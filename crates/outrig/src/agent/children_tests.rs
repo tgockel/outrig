@@ -76,6 +76,8 @@ pub(super) struct Tree {
     gathering: JoinHandle<()>,
     /// A subscription held and never read, for [`Watch::Stalled`].
     _stalled: Option<Subscription>,
+    /// Requests already taken off `requests` by [`Tree::requests_of`], which `end` returns first.
+    pulled: Vec<RecordedRequest>,
 }
 
 /// How a test session's events are watched.
@@ -203,6 +205,7 @@ pub(super) async fn tree_of(
         events,
         gathering,
         _stalled: stalled,
+        pulled: Vec::new(),
     }
 }
 
@@ -213,7 +216,27 @@ impl Tree {
         let report = shut_down(self.session).await;
         self.gathering.await.expect("the events were gathered");
         let events = std::mem::take(&mut *self.events.lock().expect("events"));
-        (report, events, mock_http::drain(&mut self.requests))
+        let mut requests = self.pulled;
+        requests.extend(mock_http::drain(&mut self.requests));
+        (report, events, requests)
+    }
+
+    /// Wait until the agent whose system prompt holds `marker` has made `count` requests, failing
+    /// rather than hanging. A round can end on something a child does in its code -- a reply, a
+    /// rejection -- before the child's next model call is made; shutting down then would cut that
+    /// call off, so a test that asserts on it waits here first.
+    pub(super) async fn requests_of(&mut self, marker: &str, count: usize) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                self.pulled.extend(mock_http::drain(&mut self.requests));
+                if of_agent(&self.pulled, marker).len() >= count {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{count} requests from {marker} in time"));
     }
 
     /// Wait until `count` events of `kind` have been published, failing
@@ -556,6 +579,7 @@ async fn the_attempt_limit_rejects_a_work_childs_third_wrong_answer() {
     )
     .await;
     round(&mut tree.session, "go").await;
+    tree.requests_of("ROLE wrong", 2).await;
     let (_, events, requests) = tree.end().await;
     assert_eq!(
         printed(&requests, "p1"),
@@ -821,6 +845,7 @@ async fn a_request_to_an_idle_child_starts_a_round_and_its_reply_settles_it() {
     )
     .await;
     round(&mut tree.session, "go").await;
+    tree.requests_of("ROLE counter", 2).await;
     let (_, _, requests) = tree.end().await;
     let child = of_agent(&requests, "ROLE counter");
     let opening = child[0].body["messages"][0].to_string();
