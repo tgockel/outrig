@@ -1484,9 +1484,7 @@ async fn a_ctrl_c_at_the_prompt_stops_python_an_earlier_one_left_running() {
     // so.
     assert_eq!(status.code(), Some(2), "{status}: {stderr}");
     assert!(
-        stderr.contains(
-            "[outrig] session closed: stopped, but some Python or binding call was cut off"
-        ),
+        stderr.contains("[outrig] session closed: stopped, but some effects have unknown outcomes"),
         "{stderr}"
     );
     assert!(
@@ -2268,9 +2266,7 @@ async fn quit_while_an_execution_ignores_interrupts_exits_2() {
     let (status, _, stderr) = session.exit(false).await;
     assert_eq!(status.code(), Some(2), "{stderr}");
     assert!(
-        stderr.contains(
-            "[outrig] session closed: stopped, but some Python or binding call was cut off"
-        ),
+        stderr.contains("[outrig] session closed: stopped, but some effects have unknown outcomes"),
         "{stderr}"
     );
     assert!(

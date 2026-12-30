@@ -417,7 +417,8 @@ pub fn system_text(body: &serde_json::Value) -> String {
 /// A mock several agents share: each request goes to the responder of the
 /// first route whose marker its system prompt holds -- `""` holds in any --
 /// and is answered on a task of its own, so the requests of agents working at
-/// once overlap. Every request arrives on the returned channel.
+/// once overlap. Every request but a `GET` (the context-window probe, answered
+/// 404 and left out) arrives on the returned channel.
 #[allow(dead_code)]
 pub async fn start_routed_mock_http(
     routes: Vec<(&'static str, Responder)>,
@@ -441,6 +442,12 @@ pub async fn start_routed_mock_http(
                 let Some(recorded) = read_http_request(&mut sock).await else {
                     return;
                 };
+                // The context-window probe: answered 404 on its own, as
+                // `start_mock_http` does, so no route counts it as a call.
+                if recorded.method == "GET" {
+                    answer(sock, CannedResponse::status(404, serde_json::json!({}))).await;
+                    return;
+                }
                 let system = system_text(&recorded.body);
                 let canned = routes
                     .iter()

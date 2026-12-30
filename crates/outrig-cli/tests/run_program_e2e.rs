@@ -188,7 +188,11 @@ async fn the_documented_example_exits_0_after_ctrl_c() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     let state = |record: &serde_json::Value| record["data"]["state"].clone();
-    assert_eq!(state(&records[0]), "starting");
+    // The log opens by naming its producer; the states follow.
+    let mut states = records
+        .iter()
+        .filter(|record| record["type"] == "org.outrig.session.state");
+    assert_eq!(state(states.next().expect("a state")), "starting");
     assert_eq!(state(records.last().unwrap()), "reported");
 }
 
