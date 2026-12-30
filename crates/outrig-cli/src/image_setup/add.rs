@@ -3,8 +3,9 @@
 //! Walks the user through name, base image, toolchains, and MCP servers, then
 //! writes `.agents/outrig/images/<name>/Dockerfile` and appends matching
 //! `[images.<name>]` and `[images.<name>.mcp]` blocks to the repo
-//! `config.toml`. The TOML mutation goes through `toml_edit` so any
-//! surrounding comments and formatting survive. An inline
+//! `config.toml`. Curated MCP servers get shared primary-view sidecar image
+//! configs, plus a wrapper Dockerfile for git. The TOML mutation goes through
+//! `toml_edit` so surrounding comments and formatting survive. An inline
 //! `images = { ... }` can't hold those blocks, so it becomes a standard
 //! `[images]` table first; comments between its entries are not kept.
 //!
@@ -22,9 +23,9 @@ use crate::init::prompt::{self, Field, PromptSource};
 use crate::init::repo as init_repo;
 use crate::paths::{
     WriteMode, ignore_repo_config_locks, image_dir, image_dir_rel, repo_config_path,
-    write_atomic_all_if_unchanged,
+    resolve_global_config, write_atomic_all_if_unchanged,
 };
-use outrig::config::{ConfigValidationError, check_build_image_name};
+use outrig::config::{Config, ConfigValidationError, check_build_image_name};
 use outrig::error::IoPathExt;
 
 /// CLI entry point. Resolves the repo root from `cwd` (walking up, with a
@@ -32,8 +33,8 @@ use outrig::error::IoPathExt;
 /// none is found) before running the interactive image-add flow. One
 /// `PromptSource` is threaded through both halves so the user sees a
 /// single conversation. `global_override` plumbs `--global-config` into
-/// the bootstrap path so the model-section can list models from the
-/// right global config. A bootstrap writes `name` as `default-image`, so
+/// the bootstrap path and the shared-sidecar collision check, so both read
+/// the same global config. A bootstrap writes `name` as `default-image`, so
 /// a fresh repo defaults to the image added here -- `resolve_or_bootstrap`
 /// says whether this call is the one that bootstrapped, rather than a
 /// second, separate walk of `cwd` whose answer a `stat` landing between the
@@ -47,7 +48,16 @@ pub async fn run(
     let mut prompt = prompt::auto();
     let (repo_root, name, bootstraps) =
         init_repo::resolve_or_bootstrap(cwd, global_override, name, &mut prompt).await?;
-    run_inner(&repo_root, name, force, bootstraps, &mut prompt).await
+    run_inner(
+        &repo_root,
+        global_override,
+        name,
+        force,
+        bootstraps,
+        &mut prompt,
+        outrig::container::enter::is_available(),
+    )
+    .await
 }
 
 /// Drives the interactive flow against an arbitrary `PromptSource`.
@@ -58,14 +68,26 @@ pub async fn run(
 /// (Dockerfile path + existing `[images.<name>]` block) runs right after the
 /// name, so neither a config this can't extend nor an accidental re-run
 /// burns through the user's input before bailing. Nothing is written until
-/// every answer is in.
+/// every answer is in. `global_override` selects the same global config as a
+/// session; `None` discovers it from XDG/HOME. It is read after the prompts so
+/// a global name introduced while they were open is not silently shadowed.
 pub async fn run_with(
     repo_root: &Path,
+    global_override: Option<&Path>,
     name_arg: Option<String>,
     force: bool,
     prompt: &mut impl PromptSource,
 ) -> Result<()> {
-    run_inner(repo_root, name_arg, force, false, prompt).await
+    run_inner(
+        repo_root,
+        global_override,
+        name_arg,
+        force,
+        false,
+        prompt,
+        outrig::container::enter::is_available(),
+    )
+    .await
 }
 
 /// [`run_with`] for the image a bootstrap just made the repo config for: the
@@ -73,19 +95,31 @@ pub async fn run_with(
 /// an interrupt before it leaves no config naming an image that isn't there.
 pub async fn run_bootstrapped(
     repo_root: &Path,
+    global_override: Option<&Path>,
     name_arg: Option<String>,
     force: bool,
     prompt: &mut impl PromptSource,
 ) -> Result<()> {
-    run_inner(repo_root, name_arg, force, true, prompt).await
+    run_inner(
+        repo_root,
+        global_override,
+        name_arg,
+        force,
+        true,
+        prompt,
+        outrig::container::enter::is_available(),
+    )
+    .await
 }
 
 async fn run_inner(
     repo_root: &Path,
+    global_override: Option<&Path>,
     name_arg: Option<String>,
     force: bool,
     set_default: bool,
     prompt: &mut impl PromptSource,
+    launcher_available: bool,
 ) -> Result<()> {
     let cfg_path = repo_config_path(repo_root);
     let (mut doc, source) = load_doc(&cfg_path)?;
@@ -104,6 +138,18 @@ async fn run_inner(
         }
         None => ask_name(prompt, repo_root).await?,
     };
+    // These names are shared image-configs, not primary image names. Reserve
+    // both before server prompts or overwrite checks, regardless of the selected MCPs.
+    if McpServer::ALL
+        .iter()
+        .any(|server| server.image_name() == name)
+    {
+        return Err(OutrigError::Configuration(format!(
+            "image name {name:?} is reserved for a curated MCP sidecar; \
+             choose another primary image name (--force does not replace shared sidecars)"
+        ))
+        .into());
+    }
     // The key as the config spells it: quoted when the name holds a `.`.
     let key = Key::new(name.as_str());
 
@@ -140,7 +186,19 @@ async fn run_inner(
     let mcp_indices = prompt.ask_multiselect(&MCP_FIELD, &default_mcps).await?;
     let mcps: Vec<McpServer> = mcp_indices.iter().map(|&i| McpServer::ALL[i]).collect();
 
-    let dockerfile = render::render(base, &toolchains, &mcps);
+    if !launcher_available && !mcps.is_empty() {
+        return Err(OutrigError::Configuration(
+            "curated fs/git sidecars require the embedded outrig-enter launcher, which this build \
+             lacks; use a launcher-enabled OutRig build (install the matching \
+             <arch>-unknown-linux-musl target before building), or select no MCP servers. \
+             No image files or image-config entries were written"
+                .into(),
+        )
+        .into());
+    }
+    check_operator_sidecar_names(global_override, &mcps)?;
+    let sidecar_files = prepare_sidecars(repo_root, images, &mcps)?;
+    let dockerfile = render::render(base, &toolchains);
     insert_image_block(images, &name, &mcps);
     if set_default {
         doc["default-image"] = value(name.as_str());
@@ -150,22 +208,25 @@ async fn run_inner(
     // config never names one that isn't there. Without --force, publication
     // must refuse a Dockerfile created while the prompts were open.
     ignore_repo_config_locks(repo_root)?;
-    write_atomic_all_if_unchanged(
-        &[
-            (
-                &dockerfile_path,
-                &dockerfile,
-                if force {
-                    WriteMode::Replace
-                } else {
-                    WriteMode::CreateOnly
-                },
-            ),
-            (&cfg_path, &doc.to_string(), WriteMode::Replace),
-        ],
-        &cfg_path,
-        source.as_deref(),
-    )?;
+    let config = doc.to_string();
+    let mut writes: Vec<_> = sidecar_files
+        .iter()
+        .map(|(path, contents)| (path.as_path(), contents.as_str(), WriteMode::CreateOnly))
+        .collect();
+    writes.push((
+        &dockerfile_path,
+        &dockerfile,
+        if force {
+            WriteMode::Replace
+        } else {
+            WriteMode::CreateOnly
+        },
+    ));
+    writes.push((&cfg_path, &config, WriteMode::Replace));
+    write_atomic_all_if_unchanged(&writes, &cfg_path, source.as_deref())?;
+    for (path, _) in &sidecar_files {
+        eprintln!("[outrig] wrote {}", display_rel(path, repo_root));
+    }
     eprintln!(
         "[outrig] wrote {}",
         display_rel(&dockerfile_path, repo_root)
@@ -256,9 +317,9 @@ const MCPS: &[(&str, &str)] = &[
 
 const MCP_FIELD: Field = Field {
     name: "MCP servers",
-    description: "Pick zero or more MCP servers to install in the image. The \
-                  Dockerfile installs each server's package and the matching \
-                  [images.<name>.mcp] entry is appended to config.toml.",
+    description: "Pick zero or more primary-view MCP sidecars. Their image-configs and \
+                  matching [images.<name>.mcp] entries are appended to config.toml; \
+                  MCP packages are not installed in the primary image.",
     options: MCPS,
     doc_link: "doc/concepts/mcp-servers.md",
 };
@@ -393,13 +454,134 @@ fn insert_image_block(images: &mut Table, name: &str, mcps: &[McpServer]) {
 }
 
 fn mcp_value(server: McpServer) -> Item {
-    let mut cmd = Array::new();
-    for arg in server.command_args() {
-        cmd.push(*arg);
+    let mut args = Array::new();
+    for arg in server.args() {
+        args.push(*arg);
     }
     let mut full = InlineTable::new();
-    full.insert("command", Value::Array(cmd));
+    full.insert("image", Value::from(server.image_name()));
+    full.insert("view", Value::from("primary"));
+    full.insert("args", Value::Array(args));
     Item::Value(Value::InlineTable(full))
+}
+
+/// A repo image wins over a global one even when their fields look identical.
+/// It can also turn a global server's bare image reference into a repo-config
+/// reference, so inspect consumers as well as definitions and the selected
+/// user image library. Never scaffold over operator authority; global MCP
+/// dependency validation would reject a repo override later.
+fn check_operator_sidecar_names(global_override: Option<&Path>, mcps: &[McpServer]) -> Result<()> {
+    if mcps.is_empty() {
+        return Ok(());
+    }
+    let Some(path) = resolve_global_config(global_override)? else {
+        return Ok(());
+    };
+    let global = Config::load_global(&path)?;
+    let library = crate::image_library::Library::scan(Some(&path));
+    library.report();
+    for &server in McpServer::ALL.iter().filter(|server| mcps.contains(server)) {
+        let name = server.image_name();
+        if let Some(owner) = global_image_owner(&global, name) {
+            return Err(OutrigError::Configuration(format!(
+                "cannot scaffold shared sidecar image {name:?}: global config {} already defines \
+                 or references it in [{owner}]; configure this MCP sidecar manually or deselect it \
+                 (--force does not override global configuration)",
+                path.display()
+            ))
+            .into());
+        }
+        if let Some(project) = library.projects.get(name) {
+            return Err(OutrigError::Configuration(format!(
+                "cannot scaffold shared sidecar image {name:?}: user image library project {} \
+                 already owns this name; configure this MCP sidecar manually or deselect it \
+                 (--force does not override the user image library)",
+                project.dir.join("image.toml").display()
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn global_image_owner(global: &Config, name: &str) -> Option<String> {
+    if global.images.contains_key(name) {
+        return Some(format!("images.{name}"));
+    }
+    // Covers both top-level MCP servers and image-local servers that use a
+    // named global sidecar, as well as sidecars with no current MCP consumer.
+    for (sidecar, spec) in &global.sidecars {
+        if spec.image == name {
+            return Some(format!("sidecars.{sidecar}"));
+        }
+    }
+    for (server, spec) in &global.mcp {
+        if spec.image() == Some(name) {
+            return Some(format!("mcp.{server}"));
+        }
+    }
+    for (image, spec) in &global.images {
+        for (server, mcp) in spec.mcp() {
+            if mcp.image() == Some(name) {
+                return Some(format!("images.{image}.mcp.{server}"));
+            }
+        }
+    }
+    None
+}
+
+/// Shared recipes can be reused, but never overwrite an operator's sidecar
+/// config or wrapper, even with --force (which applies only to the primary).
+fn prepare_sidecars(
+    repo_root: &Path,
+    images: &mut Table,
+    mcps: &[McpServer],
+) -> Result<Vec<(std::path::PathBuf, String)>> {
+    let mut files = Vec::new();
+    for &server in McpServer::ALL.iter().filter(|server| mcps.contains(server)) {
+        let name = server.image_name();
+        let fields = server.image_config();
+        if let Some(existing) = images.get(name) {
+            let matches = existing.as_table_like().is_some_and(|table| {
+                table.len() == fields.len()
+                    && fields.iter().all(|(key, value)| {
+                        table.get(key).and_then(Item::as_str) == Some(value.as_str())
+                    })
+            });
+            if !matches {
+                return Err(OutrigError::Configuration(format!(
+                    "[images.{name}] already exists with a different sidecar recipe; rename it or \
+                     configure the MCP sidecar manually (--force does not replace shared sidecars)"
+                ))
+                .into());
+            }
+        } else {
+            let mut entry = Table::new();
+            for (key, field) in fields {
+                entry.insert(key, value(field));
+            }
+            images.insert(name, Item::Table(entry));
+        }
+        if let Some(contents) = server.dockerfile() {
+            let path = image_dir(repo_root, name).join("Dockerfile");
+            match std::fs::read_to_string(&path) {
+                Ok(existing) if existing == contents => {}
+                Ok(_) => {
+                    return Err(OutrigError::Configuration(format!(
+                        "{} already exists with different contents; move it or configure the MCP \
+                     sidecar manually (--force does not replace shared sidecars)",
+                        path.display()
+                    ))
+                    .into());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    files.push((path, contents.to_owned()));
+                }
+                Err(e) => return Err(e).path_ctx("read", path).map_err(Into::into),
+            }
+        }
+    }
+    Ok(files)
 }
 
 #[cfg(test)]
@@ -409,6 +591,48 @@ mod tests {
     use crate::init::prompt::format_field_help;
 
     use super::*;
+
+    #[tokio::test]
+    async fn missing_launcher_refuses_sidecars_before_writing_but_allows_no_mcps() {
+        use tokio::io::{AsyncWriteExt, BufReader};
+        for (script, succeeds) in [("\n\nfs,git\n", false), ("\n\nnone\n", true)] {
+            let root = tempfile::tempdir().unwrap();
+            let cfg = repo_config_path(root.path());
+            std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+            std::fs::write(&cfg, "# original\n").unwrap();
+            let (input, mut writer) = tokio::io::duplex(1024);
+            writer.write_all(script.as_bytes()).await.unwrap();
+            drop(writer);
+            let mut prompt = prompt::TerminalPrompt::new(BufReader::new(input), tokio::io::sink());
+            let result = run_inner(
+                root.path(),
+                Some(Path::new("/dev/null")),
+                Some("coding".into()),
+                false,
+                false,
+                &mut prompt,
+                false,
+            )
+            .await;
+            if succeeds {
+                result.unwrap();
+                assert!(
+                    image_dir(root.path(), "coding")
+                        .join("Dockerfile")
+                        .is_file()
+                );
+                assert!(!std::fs::read_to_string(&cfg).unwrap().contains("view ="));
+            } else {
+                let err = result.unwrap_err().to_string();
+                assert!(
+                    err.contains("outrig-enter") && err.contains("select no MCP servers"),
+                    "{err}"
+                );
+                assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "# original\n");
+                assert!(!root.path().join(".agents/outrig/images").exists());
+            }
+        }
+    }
 
     #[test]
     fn picker_help_carries_every_blurb() {
@@ -421,12 +645,14 @@ mod tests {
     }
 
     /// What `run_with` appends for `coding` with the default `fs` server.
-    const CODING: &str = "\n[images.coding]\n\
+    const CODING: &str = "\n[images.mcp-filesystem]\n\
+        image-name = \"docker.io/mcp/filesystem:latest\"\n\
+        \n[images.coding]\n\
         dockerfile = \".agents/outrig/images/coding/Dockerfile\"\n\
         context = \".agents/outrig/images/coding\"\n\
         \n\
         [images.coding.mcp]\n\
-        fs = { command = [\"mcp-server-filesystem\", \"/workspace\"] }\n";
+        fs = { image = \"mcp-filesystem\", view = \"primary\", args = [\"/workspace\"] }\n";
 
     /// #186's config with its inline `images` rewritten, `coding` aside.
     const REWRITTEN: &str = "default-image = \"base\"\n\
@@ -437,6 +663,7 @@ mod tests {
     fn add_coding(seed: &str) -> String {
         let mut doc = seed.parse::<DocumentMut>().expect("seed parses");
         let images = images_table(&mut doc, Path::new("config.toml")).expect("images is a table");
+        prepare_sidecars(Path::new("."), images, &[McpServer::Fs]).unwrap();
         insert_image_block(images, "coding", &[McpServer::Fs]);
         doc.to_string()
     }
@@ -545,6 +772,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{seed:?}: {e}\n{text}"));
             let coding = after.images.remove("coding").expect("coding is added");
             assert!(coding.mcp().contains_key("fs"), "{seed:?}:\n{text}");
+            after.images.remove("mcp-filesystem").unwrap();
             assert_eq!(after.images, before.images, "{seed:?}:\n{text}");
         }
     }

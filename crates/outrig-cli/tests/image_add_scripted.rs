@@ -73,6 +73,9 @@ const GLOBAL: &str = "default-model = \"fast\"\n\
 
 #[tokio::test]
 async fn defaults_write_dockerfile_and_config_block() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     seed_repo(tmp.path(), "");
 
@@ -83,7 +86,13 @@ async fn defaults_write_dockerfile_and_config_block() {
 
     timeout(
         TEST_TIMEOUT,
-        run_with(tmp.path(), Some("coding".to_string()), false, &mut prompt),
+        run_with(
+            tmp.path(),
+            Some(Path::new("/dev/null")),
+            Some("coding".to_string()),
+            false,
+            &mut prompt,
+        ),
     )
     .await
     .expect("run_with must not hang")
@@ -95,7 +104,7 @@ async fn defaults_write_dockerfile_and_config_block() {
         dockerfile.starts_with("FROM docker.io/library/debian:bookworm-slim"),
         "unexpected Dockerfile:\n{dockerfile}",
     );
-    assert!(dockerfile.contains("@modelcontextprotocol/server-filesystem"));
+    assert!(!dockerfile.contains("@modelcontextprotocol/server-filesystem"));
     assert!(
         dockerfile
             .trim_end()
@@ -110,7 +119,9 @@ async fn defaults_write_dockerfile_and_config_block() {
     );
     assert!(cfg_text.contains("[images.coding.mcp]"));
     assert!(
-        cfg_text.contains("fs = { command = [\"mcp-server-filesystem\", \"/workspace\"] }"),
+        cfg_text.contains(
+            "fs = { image = \"mcp-filesystem\", view = \"primary\", args = [\"/workspace\"] }"
+        ),
         "{cfg_text}",
     );
 
@@ -131,7 +142,13 @@ async fn refuses_when_dockerfile_already_exists() {
 
     let err = timeout(
         TEST_TIMEOUT,
-        run_with(tmp.path(), Some("coding".to_string()), false, &mut prompt),
+        run_with(
+            tmp.path(),
+            Some(Path::new("/dev/null")),
+            Some("coding".to_string()),
+            false,
+            &mut prompt,
+        ),
     )
     .await
     .expect("run_with must not hang")
@@ -165,7 +182,13 @@ async fn refuses_when_config_block_already_exists() {
 
     let err = timeout(
         TEST_TIMEOUT,
-        run_with(tmp.path(), Some("coding".to_string()), false, &mut prompt),
+        run_with(
+            tmp.path(),
+            Some(Path::new("/dev/null")),
+            Some("coding".to_string()),
+            false,
+            &mut prompt,
+        ),
     )
     .await
     .expect("run_with must not hang")
@@ -180,6 +203,9 @@ async fn refuses_when_config_block_already_exists() {
 
 #[tokio::test]
 async fn force_replaces_both_atomically() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     seed_repo(
         tmp.path(),
@@ -199,7 +225,13 @@ async fn force_replaces_both_atomically() {
 
     timeout(
         TEST_TIMEOUT,
-        run_with(tmp.path(), Some("coding".to_string()), true, &mut prompt),
+        run_with(
+            tmp.path(),
+            Some(Path::new("/dev/null")),
+            Some("coding".to_string()),
+            true,
+            &mut prompt,
+        ),
     )
     .await
     .expect("run_with must not hang")
@@ -242,9 +274,9 @@ async fn add_from(
         let (repo_root, name, bootstraps) =
             resolve_or_bootstrap(cwd, Some(global), name, &mut prompt).await?;
         if bootstraps {
-            run_bootstrapped(&repo_root, name, false, &mut prompt).await
+            run_bootstrapped(&repo_root, Some(global), name, false, &mut prompt).await
         } else {
-            run_with(&repo_root, name, false, &mut prompt).await
+            run_with(&repo_root, Some(global), name, false, &mut prompt).await
         }
     })
     .await
@@ -253,6 +285,9 @@ async fn add_from(
 
 #[tokio::test]
 async fn fallback_yes_bootstraps_repo_config() {
+    if !common::has_enter() {
+        return;
+    }
     // tempdir lands under TMPDIR, outside any outrig-configured tree, so
     // `find_repo_root_from` walks all the way up and returns NoRepoConfig.
     // Use a named subdirectory so the folder-derived default name is
@@ -334,6 +369,9 @@ async fn resolve_or_bootstrap_reports_whether_it_bootstrapped() {
 /// scaffold, and loads beside a global config.
 #[tokio::test]
 async fn fallback_yes_with_a_name_writes_it_as_default_image() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("myproj");
     std::fs::create_dir_all(cwd.join(".git")).unwrap();
@@ -358,6 +396,9 @@ async fn fallback_yes_with_a_name_writes_it_as_default_image() {
 /// pinned to the built-in must not prevent scaffolding another image.
 #[tokio::test]
 async fn bootstrap_accepts_global_agent_pinned_to_builtin_image() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("myproj");
     std::fs::create_dir_all(cwd.join(".git")).unwrap();
@@ -389,6 +430,9 @@ async fn bootstrap_accepts_global_agent_pinned_to_builtin_image() {
 /// uninterrupted bootstrap does.
 #[tokio::test]
 async fn interrupted_bootstrap_selects_image_on_retry() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("myproj");
     std::fs::create_dir_all(cwd.join(".git")).unwrap();
@@ -415,6 +459,9 @@ async fn interrupted_bootstrap_selects_image_on_retry() {
 /// prevent a later forced retry from selecting the image.
 #[tokio::test]
 async fn refused_bootstrap_selects_image_on_forced_retry() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("myproj");
     std::fs::create_dir_all(cwd.join(".git")).unwrap();
@@ -431,9 +478,15 @@ async fn refused_bootstrap_selects_image_on_forced_retry() {
     assert!(!read_config(&cwd).contains("default-image"));
 
     let (mut prompt, _stderr) = scripted_prompt(b"\n\n\n").await;
-    run_with(&cwd, Some("coding".into()), true, &mut prompt)
-        .await
-        .expect("forced retry must succeed");
+    run_with(
+        &cwd,
+        Some(Path::new("/dev/null")),
+        Some("coding".into()),
+        true,
+        &mut prompt,
+    )
+    .await
+    .expect("forced retry must succeed");
     let cfg = Config::load_from_str(&read_config(&cwd)).unwrap();
     assert_eq!(cfg.default_image.as_deref(), Some("coding"));
     assert!(
@@ -446,13 +499,22 @@ async fn refused_bootstrap_selects_image_on_forced_retry() {
 /// Existing images and explicit defaults still keep their image selection.
 #[tokio::test]
 async fn adding_to_configured_repos_does_not_select_a_new_default() {
+    if !common::has_enter() {
+        return;
+    }
     for seed in [STANDARD_SEED, "default-image = \"external\"\n"] {
         let tmp = tempfile::tempdir().unwrap();
         seed_repo(tmp.path(), seed);
         let (mut prompt, _stderr) = scripted_prompt(b"\n\n\n").await;
-        run_with(tmp.path(), Some("coding".into()), false, &mut prompt)
-            .await
-            .unwrap();
+        run_with(
+            tmp.path(),
+            Some(Path::new("/dev/null")),
+            Some("coding".into()),
+            false,
+            &mut prompt,
+        )
+        .await
+        .unwrap();
         let cfg = Config::load_from_str(&read_config(tmp.path())).unwrap();
         assert_eq!(
             cfg.default_image.as_deref(),
@@ -469,6 +531,9 @@ async fn adding_to_configured_repos_does_not_select_a_new_default() {
 /// add` is given, so its `default-image` stays as it was.
 #[tokio::test]
 async fn a_configured_repo_keeps_its_default_image() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     seed_repo(
         tmp.path(),
@@ -476,9 +541,9 @@ async fn a_configured_repo_keeps_its_default_image() {
     );
     let cwd = tmp.path().join("src");
     std::fs::create_dir_all(&cwd).unwrap();
-    // Never written: a repo that has a config doesn't read the global one,
-    // so it doesn't check `--global-config` either (#342).
+    // Curated sidecars now read the global config even in an initialized repo.
     let global = tmp.path().join("global.toml");
+    std::fs::write(&global, "").unwrap();
 
     // Only the image-add prompts: base, toolchains, mcp.
     add_from(&cwd, &global, Some("coding"), b"\n\n\n")
@@ -526,6 +591,9 @@ async fn fallback_default_outside_git_declines() {
 /// even where the default is no.
 #[tokio::test]
 async fn fallback_explicit_yes_outside_git_bootstraps() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("myproj");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -540,6 +608,9 @@ async fn fallback_explicit_yes_outside_git_bootstraps() {
 
 #[tokio::test]
 async fn fallback_default_below_a_git_root_bootstraps() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("repo/sub");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -677,6 +748,9 @@ async fn the_bootstrap_refuses_a_missing_global_config_before_asking() {
 
 #[tokio::test]
 async fn force_preserves_unrelated_blocks_and_comments() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let initial = "# top-level comment\n\
                    default-image = \"coding\"\n\
@@ -700,7 +774,13 @@ async fn force_preserves_unrelated_blocks_and_comments() {
 
     timeout(
         TEST_TIMEOUT,
-        run_with(tmp.path(), Some("coding".to_string()), true, &mut prompt),
+        run_with(
+            tmp.path(),
+            Some(Path::new("/dev/null")),
+            Some("coding".to_string()),
+            true,
+            &mut prompt,
+        ),
     )
     .await
     .expect("run_with must not hang")
@@ -733,13 +813,22 @@ async fn force_preserves_unrelated_blocks_and_comments() {
 /// already written.
 #[tokio::test]
 async fn an_inline_images_is_checked_and_extended() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     seed_repo(tmp.path(), INLINE_SEED);
 
     let (mut prompt, _stderr) = scripted_prompt(b"").await;
     let err = timeout(
         TEST_TIMEOUT,
-        run_with(tmp.path(), Some("base".to_string()), false, &mut prompt),
+        run_with(
+            tmp.path(),
+            Some(Path::new("/dev/null")),
+            Some("base".to_string()),
+            false,
+            &mut prompt,
+        ),
     )
     .await
     .expect("run_with must not hang")
@@ -753,7 +842,13 @@ async fn an_inline_images_is_checked_and_extended() {
     let (mut prompt, _stderr) = scripted_prompt(b"\n\n\n").await;
     timeout(
         TEST_TIMEOUT,
-        run_with(tmp.path(), Some("coding".to_string()), false, &mut prompt),
+        run_with(
+            tmp.path(),
+            Some(Path::new("/dev/null")),
+            Some("coding".to_string()),
+            false,
+            &mut prompt,
+        ),
     )
     .await
     .expect("run_with must not hang")
@@ -765,6 +860,9 @@ async fn an_inline_images_is_checked_and_extended() {
     cfg.validate(None).expect("config must validate");
     let coding = cfg.images.remove("coding").expect("coding is added");
     assert!(coding.mcp().contains_key("fs"), "{text}");
+    cfg.images
+        .remove("mcp-filesystem")
+        .expect("sidecar pull config");
     assert_eq!(
         cfg.images,
         Config::load_from_str(INLINE_SEED).unwrap().images,
@@ -793,10 +891,19 @@ async fn an_images_that_is_not_a_table_is_refused_before_any_prompt() {
         // have failed on EOF instead.
         let (mut prompt, _stderr) = scripted_prompt(b"").await;
 
-        let err = timeout(TEST_TIMEOUT, run_with(tmp.path(), None, true, &mut prompt))
-            .await
-            .expect("run_with must not hang")
-            .expect_err("an images that is not a table must be refused");
+        let err = timeout(
+            TEST_TIMEOUT,
+            run_with(
+                tmp.path(),
+                Some(Path::new("/dev/null")),
+                None,
+                true,
+                &mut prompt,
+            ),
+        )
+        .await
+        .expect("run_with must not hang")
+        .expect_err("an images that is not a table must be refused");
 
         let msg = format!("{err}");
         assert!(
@@ -845,6 +952,9 @@ impl<P: PromptSource> PromptSource for DirectoryOnSelect<'_, P> {
 /// refused at staging, before publishing either the new or forced Dockerfile.
 #[tokio::test]
 async fn a_config_replaced_by_a_directory_leaves_dockerfile_untouched() {
+    if !common::has_enter() {
+        return;
+    }
     for force in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
         seed_repo(tmp.path(), STANDARD_SEED);
@@ -854,11 +964,17 @@ async fn a_config_replaced_by_a_directory_leaves_dockerfile_untouched() {
             std::fs::create_dir_all(dockerfile.parent().unwrap()).unwrap();
             std::fs::write(&dockerfile, "# mine\n").unwrap();
         }
-        let (inner, _stderr) = scripted_prompt(b"\n\n\n").await;
+        let (inner, _stderr) = scripted_prompt(b"\n\nfs,git\n").await;
         let mut prompt = DirectoryOnSelect { inner, path: &cfg };
         let err = timeout(
             TEST_TIMEOUT,
-            run_with(tmp.path(), Some("coding".to_string()), force, &mut prompt),
+            run_with(
+                tmp.path(),
+                Some(Path::new("/dev/null")),
+                Some("coding".to_string()),
+                force,
+                &mut prompt,
+            ),
         )
         .await
         .expect("run_with must not hang")
@@ -873,13 +989,24 @@ async fn a_config_replaced_by_a_directory_leaves_dockerfile_untouched() {
         } else {
             assert!(!dockerfile.exists());
         }
+        assert!(
+            !tmp.path()
+                .join(".agents/outrig/images/mcp-git/Dockerfile")
+                .exists()
+        );
         std::fs::remove_dir(&cfg).unwrap();
         std::fs::write(&cfg, STANDARD_SEED).unwrap();
         if !force {
-            let (mut retry, _stderr) = scripted_prompt(b"\n\n\n").await;
+            let (mut retry, _stderr) = scripted_prompt(b"\n\nfs,git\n").await;
             timeout(
                 TEST_TIMEOUT,
-                run_with(tmp.path(), Some("coding".to_string()), false, &mut retry),
+                run_with(
+                    tmp.path(),
+                    Some(Path::new("/dev/null")),
+                    Some("coding".to_string()),
+                    false,
+                    &mut retry,
+                ),
             )
             .await
             .expect("retry must not hang")
@@ -905,11 +1032,17 @@ async fn add_with_unwritable_config(
     std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o555)).unwrap();
 
     let result = if tempfile::NamedTempFile::new_in(&agents).is_err() {
-        let (mut prompt, _stderr) = scripted_prompt(b"\n\n\n").await;
+        let (mut prompt, _stderr) = scripted_prompt(b"\n\nnone\n").await;
         Some(
             timeout(
                 TEST_TIMEOUT,
-                run_with(root, Some("coding".to_string()), force, &mut prompt),
+                run_with(
+                    root,
+                    Some(Path::new("/dev/null")),
+                    Some("coding".to_string()),
+                    force,
+                    &mut prompt,
+                ),
             )
             .await,
         )
@@ -989,7 +1122,13 @@ async fn a_name_it_cannot_build_is_refused_before_any_prompt() {
             let (mut prompt, _stderr) = scripted_prompt(b"").await;
             let err = timeout(
                 TEST_TIMEOUT,
-                run_with(&root, Some(name.to_string()), force, &mut prompt),
+                run_with(
+                    &root,
+                    Some(Path::new("/dev/null")),
+                    Some(name.to_string()),
+                    force,
+                    &mut prompt,
+                ),
             )
             .await
             .expect("run_with must not hang")
@@ -1014,15 +1153,27 @@ async fn a_name_it_cannot_build_is_refused_before_any_prompt() {
 /// for again, rather than ending the run.
 #[tokio::test]
 async fn a_prompted_name_it_cannot_build_is_asked_again() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     seed_repo(tmp.path(), "");
 
     // Name (refused), name, then base, toolchains, mcp -- all defaults.
     let (mut prompt, _stderr) = scripted_prompt(b"RustDev\nrust-dev\n\n\n\n").await;
-    timeout(TEST_TIMEOUT, run_with(tmp.path(), None, false, &mut prompt))
-        .await
-        .expect("run_with must not hang")
-        .expect("run_with must succeed");
+    timeout(
+        TEST_TIMEOUT,
+        run_with(
+            tmp.path(),
+            Some(Path::new("/dev/null")),
+            None,
+            false,
+            &mut prompt,
+        ),
+    )
+    .await
+    .expect("run_with must not hang")
+    .expect("run_with must succeed");
 
     let images = tmp.path().join(".agents/outrig/images");
     assert_eq!(entries(&images), ["rust-dev"]);
@@ -1038,12 +1189,21 @@ async fn a_prompted_name_it_cannot_build_is_asked_again() {
 /// allowed, and the key holding one is quoted.
 #[tokio::test]
 async fn a_dotted_name_is_written_quoted_and_loads() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     seed_repo(tmp.path(), STANDARD_SEED);
     let (mut prompt, _stderr) = scripted_prompt(b"\n\n\n").await;
     timeout(
         TEST_TIMEOUT,
-        run_with(tmp.path(), Some("rust.dev".to_string()), false, &mut prompt),
+        run_with(
+            tmp.path(),
+            Some(Path::new("/dev/null")),
+            Some("rust.dev".to_string()),
+            false,
+            &mut prompt,
+        ),
     )
     .await
     .expect("run_with must not hang")
@@ -1066,6 +1226,9 @@ async fn a_dotted_name_is_written_quoted_and_loads() {
 /// `default-image` it writes is a name the image can take.
 #[tokio::test]
 async fn the_bootstraps_name_prompt_asks_again() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("myproj");
     std::fs::create_dir_all(cwd.join(".git")).unwrap();
@@ -1158,6 +1321,9 @@ async fn bootstrap_keeps_a_repo_config_created_during_prompts() {
 /// must keep a Dockerfile another writer creates while we ask for answers.
 #[tokio::test]
 async fn dockerfile_created_during_prompts_is_only_replaced_with_force() {
+    if !common::has_enter() {
+        return;
+    }
     use outrig_cli::init::prompt::TerminalPrompt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, duplex};
 
@@ -1177,7 +1343,13 @@ async fn dockerfile_created_during_prompts_is_only_replaced_with_force() {
         };
         let (result, ()) = timeout(TEST_TIMEOUT, async {
             tokio::join!(
-                run_with(tmp.path(), Some("coding".to_string()), force, &mut prompt),
+                run_with(
+                    tmp.path(),
+                    Some(Path::new("/dev/null")),
+                    Some("coding".to_string()),
+                    force,
+                    &mut prompt
+                ),
                 competing_writer
             )
         })
@@ -1219,6 +1391,9 @@ async fn dockerfile_created_during_prompts_is_only_replaced_with_force() {
 /// config over edits made while the wizard is asking for answers.
 #[tokio::test]
 async fn config_changed_during_prompts_keeps_both_files() {
+    if !common::has_enter() {
+        return;
+    }
     use outrig_cli::init::prompt::TerminalPrompt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, duplex};
 
@@ -1249,7 +1424,13 @@ async fn config_changed_during_prompts_keeps_both_files() {
             };
             let (result, ()) = timeout(TEST_TIMEOUT, async {
                 tokio::join!(
-                    run_with(tmp.path(), Some("coding".to_string()), force, &mut prompt),
+                    run_with(
+                        tmp.path(),
+                        Some(Path::new("/dev/null")),
+                        Some("coding".to_string()),
+                        force,
+                        &mut prompt
+                    ),
                     competing_writer
                 )
             })
@@ -1279,6 +1460,215 @@ async fn config_changed_during_prompts_keeps_both_files() {
                 vec!["images"]
             };
             assert_eq!(entries(config.parent().unwrap()), expected);
+        }
+    }
+}
+
+/// Both curated servers live outside the primary; all generated image references
+/// resolve through real pull/build configs, and another primary reuses them.
+#[tokio::test]
+async fn curated_sidecars_are_written_and_reused_without_primary_installs() {
+    if !common::has_enter() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    seed_repo(tmp.path(), "# keep me\n");
+    for (name, force) in [("coding", false), ("planning", false), ("coding", true)] {
+        let (mut prompt, _stderr) = scripted_prompt(b"\nrust\nfs,git\n").await;
+        run_with(
+            tmp.path(),
+            Some(Path::new("/dev/null")),
+            Some(name.into()),
+            force,
+            &mut prompt,
+        )
+        .await
+        .unwrap();
+        let dockerfile = std::fs::read_to_string(
+            tmp.path()
+                .join(format!(".agents/outrig/images/{name}/Dockerfile")),
+        )
+        .unwrap();
+        for unwanted in ["npm", "python3-pip", "mcp-server", "# MCP servers"] {
+            assert!(!dockerfile.contains(unwanted), "{dockerfile}");
+        }
+        let text = read_config(tmp.path());
+        assert!(text.contains("# keep me\n"));
+        let cfg = Config::load_from_str(&text).unwrap();
+        cfg.validate(None).unwrap();
+        let doc: toml::Value = toml::from_str(&text).unwrap();
+        for server in outrig_cli::image_setup::render::McpServer::ALL {
+            let entry = &doc["images"][name]["mcp"][server.as_str()];
+            assert_eq!(entry["image"].as_str(), Some(server.image_name()));
+            assert_eq!(entry["view"].as_str(), Some("primary"));
+            assert!(entry.get("command").is_none());
+            let args: Vec<_> = entry["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(args, server.args());
+            for (key, value) in server.image_config() {
+                assert_eq!(
+                    doc["images"][server.image_name()][key].as_str(),
+                    Some(value.as_str())
+                );
+            }
+        }
+        assert_eq!(text.matches("[images.mcp-filesystem]").count(), 1);
+        assert_eq!(text.matches("[images.mcp-git]").count(), 1);
+    }
+    let wrapper = tmp.path().join(".agents/outrig/images/mcp-git/Dockerfile");
+    assert_eq!(
+        std::fs::read_to_string(wrapper).unwrap(),
+        outrig_cli::image_setup::render::McpServer::Git
+            .dockerfile()
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn conflicting_shared_sidecar_configs_are_not_overwritten_even_with_force() {
+    if !common::has_enter() {
+        return;
+    }
+    for seed in [
+        "[images.mcp-filesystem]\nimage-name = \"my-fs:custom\"\n",
+        "images = { mcp-git = { image-name = \"my-git:custom\" } }\n",
+    ] {
+        for force in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            seed_repo(tmp.path(), seed);
+            let (mut prompt, _stderr) = scripted_prompt(b"\n\nfs,git\n").await;
+            let err = run_with(
+                tmp.path(),
+                Some(Path::new("/dev/null")),
+                Some("coding".into()),
+                force,
+                &mut prompt,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("different sidecar recipe"),
+                "{err}"
+            );
+            assert_eq!(read_config(tmp.path()), seed);
+            assert!(!coding_dockerfile(tmp.path()).exists());
+            assert!(
+                !tmp.path()
+                    .join(".agents/outrig/images/mcp-git/Dockerfile")
+                    .exists()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_custom_git_wrapper_is_not_overwritten_even_with_force() {
+    if !common::has_enter() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    seed_repo(tmp.path(), STANDARD_SEED);
+    let wrapper = tmp.path().join(".agents/outrig/images/mcp-git/Dockerfile");
+    std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+    std::fs::write(&wrapper, "# mine\n").unwrap();
+    let (mut prompt, _stderr) = scripted_prompt(b"\n\ngit\n").await;
+    let err = run_with(
+        tmp.path(),
+        Some(Path::new("/dev/null")),
+        Some("coding".into()),
+        true,
+        &mut prompt,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("different contents"), "{err}");
+    assert_eq!(read_config(tmp.path()), STANDARD_SEED);
+    assert_eq!(std::fs::read_to_string(wrapper).unwrap(), "# mine\n");
+    assert!(!coding_dockerfile(tmp.path()).exists());
+}
+
+/// Curated image names belong to shared sidecars even when the new primary
+/// selects no servers, or selects only the other server.
+#[tokio::test]
+async fn curated_sidecar_names_are_always_reserved_for_primaries() {
+    for name in ["mcp-filesystem", "mcp-git"] {
+        for force in [false, true] {
+            for script in ["\n\nnone\n", "\n\nfs\n", "\n\ngit\n", "\n\nfs,git\n"] {
+                let tmp = tempfile::tempdir().unwrap();
+                seed_repo(tmp.path(), "");
+                let (mut prompt, _stderr) = scripted_prompt(script.as_bytes()).await;
+                let err = run_with(
+                    tmp.path(),
+                    Some(Path::new("/dev/null")),
+                    Some(name.into()),
+                    force,
+                    &mut prompt,
+                )
+                .await
+                .expect_err("shared sidecar names cannot name a primary");
+                assert!(
+                    err.to_string().contains("reserved"),
+                    "{name}, {force}, {script:?}: {err}"
+                );
+                assert_eq!(read_config(tmp.path()), "");
+                assert!(!tmp.path().join(".agents/outrig/images").exists());
+            }
+        }
+    }
+}
+
+/// Reproduce the destructive sequence: generate both sidecars for coding,
+/// then try to force either shared image into a primary without selecting it.
+#[tokio::test]
+async fn force_cannot_replace_an_unselected_shared_sidecar() {
+    if !common::has_enter() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    seed_repo(tmp.path(), "");
+    let (mut prompt, _stderr) = scripted_prompt(b"\n\nfs,git\n").await;
+    run_with(
+        tmp.path(),
+        Some(Path::new("/dev/null")),
+        Some("coding".into()),
+        false,
+        &mut prompt,
+    )
+    .await
+    .unwrap();
+    let original_config = read_config(tmp.path());
+    let original_primary = std::fs::read(coding_dockerfile(tmp.path())).unwrap();
+    let wrapper = tmp.path().join(".agents/outrig/images/mcp-git/Dockerfile");
+    let original_wrapper = std::fs::read(&wrapper).unwrap();
+    for (name, other) in [("mcp-filesystem", "git"), ("mcp-git", "fs")] {
+        for selected in ["none", other] {
+            let script = format!("\n\n{selected}\n");
+            let (mut prompt, _stderr) = scripted_prompt(script.as_bytes()).await;
+            let err = run_with(
+                tmp.path(),
+                Some(Path::new("/dev/null")),
+                Some(name.into()),
+                true,
+                &mut prompt,
+            )
+            .await
+            .expect_err("--force must not replace a shared sidecar");
+            assert!(err.to_string().contains("reserved"), "{err}");
+            assert_eq!(read_config(tmp.path()), original_config);
+            assert_eq!(
+                std::fs::read(coding_dockerfile(tmp.path())).unwrap(),
+                original_primary
+            );
+            assert_eq!(std::fs::read(&wrapper).unwrap(), original_wrapper);
+            assert!(
+                !tmp.path()
+                    .join(".agents/outrig/images/mcp-filesystem")
+                    .exists()
+            );
         }
     }
 }

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Generate primary-view sidecars for `image add`'s curated filesystem and git MCP servers
+  instead of installing their packages/runtimes in the primary image (#288). Reuse matching
+  repo-local sidecar configs and protect conflicting files, global image/MCP dependencies, and
+  user image-library projects even with `--force`. Both `image add` and `init` check the selected
+  global config and its image library before scaffolding sidecars. Refuse selected sidecars before writing when the embedded launcher is
+  unavailable. Design examples and MCP suggestions describe the same recipes; standalone
+  `image init` remains in-image.
+
 - Fix resource daemon bootstrap lifetime checks before admission and between mounts. Failed startup
   cannot resume mounting after controller timeout; earlier mounts still require explicit cleanup.
 

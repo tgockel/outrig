@@ -42,8 +42,8 @@ build = { command = ["cargo-mcp"], env = { CARGO_HOME = "/workspace/.cargo" } }
 ```
 
 `shell-mcp-command` is a placeholder for the shell MCP package you choose and install in the
-image. OutRig supports arbitrary MCP commands; `outrig image add` only renders package recipes
-for the MCP servers it can install without more input.
+image. OutRig supports arbitrary MCP commands; `outrig image add` scaffolds primary-view
+sidecars for its curated `fs` and `git` choices, without installing their packages in the primary.
 
 Each entry is one of:
 

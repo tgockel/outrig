@@ -1,6 +1,6 @@
-//! Pure-function tests for `outrig_cli::image_setup::render::render`. Asserts
-//! invariants on the generated Dockerfile across every (base x toolchain x
-//! mcp) combination, plus determinism + ordering properties.
+//! Pure-function tests for primary and standalone Dockerfile rendering.
+//! Standalone images retain in-image MCP installs; primary images must not
+//! acquire MCP packages or runtimes. Also checks determinism and ordering.
 
 use outrig_cli::image_setup::render::{self, BaseImage, Family, McpServer, Toolchain};
 
@@ -180,7 +180,7 @@ fn matrix_invariants() {
     for base in BaseImage::ALL {
         for toolchains in toolchain_sets {
             for mcps in mcp_sets {
-                let out = render::render(*base, toolchains, mcps);
+                let out = render::render_standalone(*base, toolchains, mcps);
                 assert_invariants(&out, *base, toolchains, mcps);
             }
         }
@@ -189,12 +189,12 @@ fn matrix_invariants() {
 
 #[test]
 fn render_is_deterministic() {
-    let a = render::render(
+    let a = render::render_standalone(
         BaseImage::DebianBookwormSlim,
         &[Toolchain::Rust, Toolchain::Node],
         &[McpServer::Fs],
     );
-    let b = render::render(
+    let b = render::render_standalone(
         BaseImage::DebianBookwormSlim,
         &[Toolchain::Rust, Toolchain::Node],
         &[McpServer::Fs],
@@ -204,12 +204,12 @@ fn render_is_deterministic() {
 
 #[test]
 fn input_order_does_not_affect_output() {
-    let a = render::render(
+    let a = render::render_standalone(
         BaseImage::DebianBookwormSlim,
         &[Toolchain::Node, Toolchain::Rust],
         &[McpServer::Git, McpServer::Fs],
     );
-    let b = render::render(
+    let b = render::render_standalone(
         BaseImage::DebianBookwormSlim,
         &[Toolchain::Rust, Toolchain::Node],
         &[McpServer::Fs, McpServer::Git],
@@ -219,7 +219,7 @@ fn input_order_does_not_affect_output() {
 
 #[test]
 fn none_toolchain_skips_section() {
-    let out = render::render(
+    let out = render::render_standalone(
         BaseImage::DebianBookwormSlim,
         &[Toolchain::None],
         &[McpServer::Fs],
@@ -240,7 +240,7 @@ fn fs_on_debian_base_installs_checked_node_24_runtime() {
         BaseImage::Ubuntu24_04,
         BaseImage::Python3_12Slim,
     ] {
-        let out = render::render(base, &[], &[McpServer::Fs]);
+        let out = render::render_standalone(base, &[], &[McpServer::Fs]);
         let (runtime, mcp) = out
             .split_once("# Node runtime for MCP servers\n")
             .expect("missing Node runtime section");
@@ -262,7 +262,7 @@ fn fs_on_debian_base_installs_checked_node_24_runtime() {
 
 #[test]
 fn fs_with_node_toolchain_does_not_duplicate_nodesource_install() {
-    let out = render::render(
+    let out = render::render_standalone(
         BaseImage::DebianBookwormSlim,
         &[Toolchain::Node],
         &[McpServer::Fs],
@@ -275,7 +275,7 @@ fn fs_with_node_toolchain_does_not_duplicate_nodesource_install() {
 fn fs_on_node_base_skips_runtime_install() {
     // node:24-bookworm-slim ships node + npm already; the MCP block must
     // not redundantly install them.
-    let out = render::render(BaseImage::Node24BookwormSlim, &[], &[McpServer::Fs]);
+    let out = render::render_standalone(BaseImage::Node24BookwormSlim, &[], &[McpServer::Fs]);
     assert!(
         !out.contains("apt-get install -y --no-install-recommends nodejs"),
         "should not redundantly install nodejs on node-base:\n{out}",
@@ -284,7 +284,7 @@ fn fs_on_node_base_skips_runtime_install() {
 
 #[test]
 fn git_on_python_base_skips_runtime_install() {
-    let out = render::render(BaseImage::Python3_12Slim, &[], &[McpServer::Git]);
+    let out = render::render_standalone(BaseImage::Python3_12Slim, &[], &[McpServer::Git]);
     assert!(
         !out.contains("python3-pip"),
         "should not redundantly install python3-pip on python-base:\n{out}",
@@ -294,9 +294,43 @@ fn git_on_python_base_skips_runtime_install() {
 
 #[test]
 fn git_on_alpine_base_uses_apk_pip() {
-    let out = render::render(BaseImage::AlpineLatest, &[], &[McpServer::Git]);
+    let out = render::render_standalone(BaseImage::AlpineLatest, &[], &[McpServer::Git]);
     assert!(
         out.contains("apk add --no-cache python3 py3-pip"),
         "expected apk-based python install on alpine:\n{out}",
+    );
+}
+
+#[test]
+fn primary_images_have_no_mcp_installs_or_extra_runtimes() {
+    for &base in BaseImage::ALL {
+        for toolchains in [&[][..], &[Toolchain::Rust][..]] {
+            let out = render::render(base, toolchains);
+            assert_invariants(&out, base, toolchains, &[]);
+            for unwanted in [
+                "# MCP servers",
+                "npm install",
+                "pip install",
+                "nodejs",
+                "python3-pip",
+                "py3-pip",
+            ] {
+                assert!(!out.contains(unwanted), "{base:?}: {unwanted}: {out}");
+            }
+        }
+    }
+}
+
+#[test]
+fn git_sidecar_matches_the_dogfood_recipe() {
+    assert_eq!(
+        McpServer::Git.dockerfile().unwrap(),
+        include_str!("../../../.agents/outrig/images/mcp-git/Dockerfile")
+    );
+    assert!(
+        McpServer::Git
+            .dockerfile()
+            .unwrap()
+            .contains("ENTRYPOINT [\"/usr/local/bin/python3\", \"/usr/local/bin/mcp-server-git\"]")
     );
 }

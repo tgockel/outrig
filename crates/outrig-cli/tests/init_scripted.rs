@@ -45,6 +45,9 @@ const ALL_DEFAULTS: &[u8] = &[b'\n'; 28];
 
 #[tokio::test]
 async fn fresh_state_writes_global_repo_and_container() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("repo");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -120,6 +123,9 @@ async fn interrupted_before_the_first_image_leaves_no_default_image() {
 /// scaffolded image even though the repo config already exists.
 #[tokio::test]
 async fn interrupted_init_selects_first_image_on_rerun() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("repo");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -146,6 +152,9 @@ async fn interrupted_init_selects_first_image_on_rerun() {
 
 #[tokio::test]
 async fn idempotent_rerun_leaves_files_untouched() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("repo");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -200,6 +209,9 @@ async fn idempotent_rerun_leaves_files_untouched() {
 /// behavior used to.
 #[tokio::test]
 async fn force_rewrites_an_existing_global_config() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("repo");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -246,6 +258,9 @@ async fn force_rewrites_an_existing_global_config() {
 
 #[tokio::test]
 async fn skips_global_phase_when_global_exists() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("repo");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -304,6 +319,9 @@ async fn skips_global_phase_when_global_exists() {
 /// phase writes is one its own next load accepts.
 #[tokio::test]
 async fn the_repo_phase_refuses_a_provider_the_global_config_lacks() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("repo");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -358,6 +376,9 @@ async fn the_repo_phase_refuses_a_provider_the_global_config_lacks() {
 /// would cover the image's root filesystem (#341).
 #[tokio::test]
 async fn the_repo_phase_asks_again_for_a_workspace_path_the_load_would_refuse() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("repo");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -517,6 +538,9 @@ fn global_with_reviewer_image(image: &str) -> String {
 /// agent's `image`, which loads once that block lands.
 #[tokio::test]
 async fn the_repo_phase_takes_a_reference_to_the_image_it_is_about_to_add() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("repo");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -546,6 +570,9 @@ async fn the_repo_phase_takes_a_reference_to_the_image_it_is_about_to_add() {
 /// image-name policy as the runtime loader, without injecting definitions.
 #[tokio::test]
 async fn repo_phase_accepts_global_agent_pinned_to_builtin_image() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("repo");
     std::fs::create_dir_all(&cwd).unwrap();
@@ -687,6 +714,9 @@ async fn repo_config_created_during_prompts_is_kept_even_with_force() {
 
 #[tokio::test]
 async fn generated_lock_is_not_committed_and_a_clone_can_add_an_image() {
+    if !common::has_enter() {
+        return;
+    }
     use std::process::Command;
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
@@ -757,6 +787,7 @@ async fn generated_lock_is_not_committed_and_a_clone_can_add_an_image() {
         TEST_TIMEOUT,
         outrig_cli::image_setup::add::run_with(
             &clone,
+            Some(&global),
             Some("another".to_string()),
             false,
             &mut prompt,
@@ -781,6 +812,9 @@ async fn generated_lock_is_not_committed_and_a_clone_can_add_an_image() {
 
 #[tokio::test]
 async fn read_only_correct_ignore_allows_init_and_image_add() {
+    if !common::has_enter() {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");
@@ -804,6 +838,7 @@ async fn read_only_correct_ignore_allows_init_and_image_add() {
         TEST_TIMEOUT,
         outrig_cli::image_setup::add::run_with(
             &repo,
+            Some(&global),
             Some("another".to_string()),
             false,
             &mut prompt,
@@ -824,6 +859,9 @@ async fn read_only_correct_ignore_allows_init_and_image_add() {
 /// rather than the agent, and leaves the global config's defaults alone.
 #[tokio::test]
 async fn repo_model_can_set_max_tokens() {
+    if !common::has_enter() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("repo");
     std::fs::create_dir_all(&cwd).unwrap();

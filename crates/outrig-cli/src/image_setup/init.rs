@@ -6,9 +6,9 @@
 //! image. It writes three files into a target directory -- `Dockerfile`,
 //! `image.toml`, and (if absent) `README.md` -- and touches nothing else.
 //!
-//! The Dockerfile body is the same one `outrig image add` would render for a
-//! Debian-slim base with the filesystem MCP server. The generated `image.toml`
-//! stays beside the Dockerfile as the authoring source; `outrig image build`
+//! Unlike `image add`'s sidecars, the standalone Dockerfile installs the
+//! filesystem MCP server in its Debian-slim image. The generated `image.toml`
+//! stays beside it as the authoring source; `outrig image build`
 //! validates it and stamps its config into OCI labels.
 
 use std::path::Path;
@@ -130,7 +130,7 @@ fn derive_name(target_dir: &Path) -> Result<String> {
 /// Render the standalone Dockerfile: the curated Debian-slim + filesystem-MCP
 /// body from `render`.
 fn render_dockerfile() -> String {
-    render::render(BaseImage::DebianBookwormSlim, &[], &[McpServer::Fs])
+    render::render_standalone(BaseImage::DebianBookwormSlim, &[], &[McpServer::Fs])
 }
 
 fn render_image_toml(name: &str) -> String {
@@ -337,7 +337,7 @@ mod tests {
 
     #[test]
     fn render_footer_token_is_unique() {
-        let body = render::render(BaseImage::DebianBookwormSlim, &[], &[McpServer::Fs]);
+        let body = render::render_standalone(BaseImage::DebianBookwormSlim, &[], &[McpServer::Fs]);
         assert_eq!(body.matches("WORKDIR /workspace").count(), 1, "{body}");
     }
 

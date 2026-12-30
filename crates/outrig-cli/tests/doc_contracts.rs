@@ -12,7 +12,7 @@
 use std::path::Path;
 
 use outrig::config::Config;
-use outrig_cli::image_setup::render::{self, BaseImage, McpServer, Toolchain};
+use outrig_cli::image_setup::render::{self, BaseImage, Toolchain};
 
 mod common;
 use common::{STARTUP_PHASES, assert_lines_in_order};
@@ -129,7 +129,6 @@ fn the_image_pages_dockerfile_is_what_image_add_writes() {
     let written = render::render(
         BaseImage::DebianBookwormSlim,
         &[Toolchain::Rust, Toolchain::Node],
-        &[McpServer::Fs],
     );
 
     assert_eq!(
@@ -137,5 +136,29 @@ fn the_image_pages_dockerfile_is_what_image_add_writes() {
         written,
         "the Dockerfile {} shows is not the one `outrig image add` writes for its walkthrough",
         page.display()
+    );
+}
+
+/// Standalone labels accept in-image commands, not repo-side sidecar placement.
+/// Keep the documented image.toml both buildable and equal to image init's output.
+#[test]
+fn the_standalone_image_example_parses_and_matches_image_init() {
+    let page = workspace_root().join("doc/usage/image.md");
+    let markdown = std::fs::read_to_string(&page).unwrap();
+    let shown = fenced_block_after(&markdown, "\n## outrig image init\n", "toml");
+    outrig::container::embedded::parse_standalone_image_toml(&shown).unwrap_or_else(|e| {
+        panic!(
+            "the standalone example in {} cannot build: {e}\n{shown}",
+            page.display()
+        )
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    outrig_cli::image_setup::init::run(tmp.path(), Some(Path::new("rust-dev")), false).unwrap();
+    let written = std::fs::read_to_string(tmp.path().join("rust-dev/image.toml")).unwrap();
+    assert_eq!(
+        toml::from_str::<toml::Value>(&shown).unwrap(),
+        toml::from_str::<toml::Value>(&written).unwrap(),
+        "the standalone example must match image init, not image add"
     );
 }

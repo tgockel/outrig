@@ -32,6 +32,9 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// server -- so the e2e cost stays low.
 #[tokio::test]
 async fn generated_alpine_image_builds() {
+    if !common::has_enter() {
+        return;
+    }
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .with_writer(std::io::stderr)
@@ -48,7 +51,13 @@ async fn generated_alpine_image_builds() {
 
     timeout(
         TEST_TIMEOUT,
-        run_with(tmp.path(), Some("coding".to_string()), false, &mut prompt),
+        run_with(
+            tmp.path(),
+            Some(Path::new("/dev/null")),
+            Some("coding".to_string()),
+            false,
+            &mut prompt,
+        ),
     )
     .await
     .expect("run_with must not hang")
@@ -76,7 +85,7 @@ const TOOLCHAIN_BUILD_TIMEOUT: Duration = Duration::from_secs(900);
 /// with each of `expected` in its stdout.
 async fn assert_toolchain_probe(toolchain: Toolchain, probe: &str, expected: &[&str]) {
     let project = tempfile::tempdir().expect("tempdir");
-    let dockerfile = render::render(BaseImage::DebianBookwormSlim, &[toolchain], &[]);
+    let dockerfile = render::render(BaseImage::DebianBookwormSlim, &[toolchain]);
     std::fs::write(project.path().join("Dockerfile"), dockerfile).expect("write Dockerfile");
 
     let tag = timeout(
@@ -199,13 +208,14 @@ async fn generated_node_toolchain_is_nodesources_node() {
     assert_toolchain_probe(Toolchain::Node, NODE_PROBE, &["v24."]).await;
 }
 
-/// A generated Debian image without a Node toolchain must still run the
-/// current filesystem server, not just install it under Debian's Node 18.
+/// A standalone labeled image still carries its server and must run it,
+/// not just install it under Debian's Node 18.
 #[tokio::test]
-async fn generated_debian_fs_server_starts() {
+async fn generated_standalone_fs_server_starts() {
     common::init_tracing();
     let project = tempfile::tempdir().expect("tempdir");
-    let dockerfile = render::render(BaseImage::DebianBookwormSlim, &[], &[McpServer::Fs]);
+    let dockerfile =
+        render::render_standalone(BaseImage::DebianBookwormSlim, &[], &[McpServer::Fs]);
     std::fs::write(project.path().join("Dockerfile"), dockerfile).expect("write Dockerfile");
     let tag = timeout(
         TOOLCHAIN_BUILD_TIMEOUT,
@@ -259,7 +269,7 @@ const KEY_FETCH_FAILS: &str = r#"RUN printf '#!/bin/sh\ncase "$*" in *gpgkey*) e
 #[tokio::test]
 async fn a_node_toolchain_whose_nodesource_setup_failed_does_not_build() {
     common::init_tracing();
-    let dockerfile = render::render(BaseImage::DebianBookwormSlim, &[Toolchain::Node], &[]);
+    let dockerfile = render::render(BaseImage::DebianBookwormSlim, &[Toolchain::Node]);
     let (header, node) = dockerfile
         .split_once("\n# node toolchain\n")
         .expect("a node toolchain section");

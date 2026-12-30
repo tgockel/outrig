@@ -1261,3 +1261,83 @@ async fn network_audit_attaches_interceptor_to_sidecar() {
     );
     wait_until_gone(&[format!("outrig-{sid}"), sidecar]).await;
 }
+
+/// #288: exercise the exact recipes image add writes, including pulling the
+/// named filesystem image and building the interpreter-naming git wrapper.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn image_add_curated_primary_view_sidecars_start_and_serve() {
+    common::init_tracing();
+    if !common::has_enter() {
+        return;
+    }
+    let repo = tempfile::tempdir().unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    let init = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(repo.path())
+        .output()
+        .await
+        .unwrap();
+    assert!(init.status.success(), "git init: {init:?}");
+    std::fs::write(
+        repo.path().join("HELLO.txt"),
+        "hello from the generated workspace\n",
+    )
+    .unwrap();
+    let (mut prompt, _stderr) = common::scripted_prompt(b"\n\nfs,git\n").await;
+    outrig_cli::image_setup::add::run_with(
+        repo.path(),
+        Some(Path::new("/dev/null")),
+        Some("coding".into()),
+        false,
+        &mut prompt,
+    )
+    .await
+    .unwrap();
+
+    let mut run = spawn_mcp(repo.path(), sessions.path(), &[]);
+    let stdin = run.stdin.take().unwrap();
+    let stdout = run.stdout.take().unwrap();
+    // The first run builds/pulls three images and may remap their layers.
+    let work = async {
+        let service = serve_client((), (stdout, stdin)).await.expect("handshake");
+        let names = tool_names(&service.list_tools(Default::default()).await.unwrap());
+        assert!(names.iter().any(|n| n == "fs__list_directory"), "{names:?}");
+        assert!(names.iter().any(|n| n == "git__git_status"), "{names:?}");
+        for (tool, args, expected) in [
+            (
+                "fs__list_directory",
+                serde_json::json!({"path": "/workspace"}),
+                "HELLO.txt",
+            ),
+            (
+                "git__git_status",
+                serde_json::json!({"repo_path": "/workspace"}),
+                "HELLO.txt",
+            ),
+        ] {
+            let result = service
+                .call_tool(
+                    CallToolRequestParams::new(tool)
+                        .with_arguments(args.as_object().unwrap().clone()),
+                )
+                .await
+                .unwrap();
+            assert_ne!(result.is_error, Some(true), "{tool}: {result:?}");
+            assert!(
+                serde_json::to_string(&result).unwrap().contains(expected),
+                "{tool}: {result:?}"
+            );
+        }
+        service.cancel().await.unwrap();
+    };
+    timeout(Duration::from_secs(900), work)
+        .await
+        .expect("generated sidecars must start and serve");
+    let status = timeout(E2E_TIMEOUT, run.child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    run.stderr_task.await.unwrap();
+    assert!(status.success(), "{}", run.stderr_buf.lock().unwrap());
+}

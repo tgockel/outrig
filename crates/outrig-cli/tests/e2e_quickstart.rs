@@ -22,6 +22,8 @@
 
 #![cfg(feature = "e2e")]
 
+mod common;
+
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -74,6 +76,9 @@ async fn quickstart_real_api() {
 }
 
 async fn run_quickstart(backend: Backend) {
+    if !common::has_enter() {
+        return;
+    }
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .with_writer(std::io::stderr)

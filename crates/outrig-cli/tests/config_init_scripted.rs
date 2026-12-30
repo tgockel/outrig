@@ -537,6 +537,9 @@ async fn bare_filename_global_override_works_in_subprocess() {
     use tokio::io::AsyncWriteExt;
 
     for command in [vec!["config", "init"], vec!["init"]] {
+        if command == ["init"] && !common::has_enter() {
+            continue;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().join("repo");
         std::fs::create_dir(&cwd).unwrap();

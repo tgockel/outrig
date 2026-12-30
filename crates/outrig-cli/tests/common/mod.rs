@@ -36,6 +36,18 @@ pub fn init_tracing() {
         .try_init();
 }
 
+/// Scaffolding selected primary-view servers requires an embedded launcher.
+/// Keep these integration tests honest on supported builds without one;
+/// the refusal path has separate coverage rather than an expected success.
+#[allow(dead_code)]
+pub fn has_enter() -> bool {
+    let available = outrig::container::enter::is_available();
+    if !available {
+        eprintln!("skipping launcher-dependent case: this build has no outrig-enter");
+    }
+    available
+}
+
 /// `TerminalPrompt` wired to in-memory `tokio::io::duplex` streams so
 /// tests can replay scripted stdin and inspect stderr.
 #[allow(dead_code)]

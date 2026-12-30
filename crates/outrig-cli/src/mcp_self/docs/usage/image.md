@@ -213,19 +213,29 @@ You can pick more than one. The Dockerfile is a starting point -- edit it freely
 
 ### Known MCP servers
 
-- **`fs`** -- installs `@modelcontextprotocol/server-filesystem` from npm; default
-  `[mcp]` entry: `{ command = ["mcp-server-filesystem", "/workspace"] }`.
-- **`git`** -- installs `mcp-server-git` from PyPI; default `[mcp]` entry:
-  `{ command = ["mcp-server-git", "--repository", "/workspace"] }`.
+- **`fs`** -- a `view = "primary"` sidecar from `docker.io/mcp/filesystem:latest`, with
+  `args = ["/workspace"]`. A shared `[images.mcp-filesystem]` pull config makes OutRig fetch it.
+- **`git`** -- a `view = "primary"` sidecar built from
+  `.agents/outrig/images/mcp-git/Dockerfile`, with `args = ["--repository", "/workspace"]`.
+  The wrapper pins `mcp-server-git` and its MCP SDK and names the Python interpreter in its
+  ENTRYPOINT: `outrig-enter` requires an ELF executable, not a `#!` console script.
+  The server uses the primary image's `git` binary, installed by every curated base template.
 
-`fs` is the default. Add `git` for repo-aware tools, or wire up additional servers by
-editing the `[images.<name>.mcp]` block directly -- see
-[Concepts -> MCP Servers](../concepts/mcp-servers.md).
-A shell MCP server is the usual next tool for coding image-configs; choose a package, install it
-in the Dockerfile, and declare its command in `[images.<name>.mcp]`.
+`fs` is the default. Neither recipe installs MCP packages or their runtimes in the primary
+image. Both see the primary's filesystem, not just a separate workspace mount. Named sidecar
+image-configs are important: a raw registry reference in `image` does not pull it.
 
-> **TODO: Incomplete** -- the list of "known MCP servers" will grow as the ecosystem does.
-> Anything not listed here you install in the Dockerfile by hand.
+These recipes require the embedded `outrig-enter` launcher. Generation checks this build's
+capability and refuses selected sidecars before writing image files or changing the config when
+it is missing. Use a launcher-enabled OutRig build (install the matching
+`<arch>-unknown-linux-musl` Rust target before building) or select no MCP servers. There is no
+automatic fallback to in-image package installs. Existing in-image configurations keep working;
+`image init` still installs its MCP server inside its standalone, labeled image.
+
+Add `git` for repo-aware tools, or wire up additional servers by editing the
+`[images.<name>.mcp]` block directly -- see [Concepts -> MCP Servers](../concepts/mcp-servers.md).
+A shell MCP server is the usual next tool for coding image-configs; choose an image or install
+its package in the primary and declare its command. The curated list is not exhaustive.
 
 ### When templates do not fit
 
@@ -267,9 +277,6 @@ RUN node_major=24 \
     esac \
  && npm --version
 
-# MCP servers
-RUN npm install -g @modelcontextprotocol/server-filesystem
-
 WORKDIR /workspace
 CMD ["sleep", "infinity"]
 ```
@@ -287,8 +294,8 @@ keeps its registry cache in `CARGO_HOME`, and rustup installs any toolchain a pr
 `cargo install` -- extend that `RUN` ahead of its `chmod`; a `RUN` of its own leaves what it adds
 writable by root alone.
 
-The Debian filesystem MCP recipe uses this same Node 24 install even when no `node` toolchain
-is selected: the current npm server requires Node 24, not the distro's Node 18.
+The filesystem MCP runtime stays in its sidecar. Select `node` only when the project needs
+a Node toolchain in the primary image.
 
 The `node` toolchain checks its own result. NodeSource's setup script exits 0 even when one of
 its steps failed, and `apt-get install nodejs` then takes the distro's Node 18, which has no
@@ -299,13 +306,43 @@ the build otherwise.
 Appended to `.agents/outrig/config.toml`:
 
 ```toml
+[images.mcp-filesystem]
+image-name = "docker.io/mcp/filesystem:latest"
+
 [images.hello-outrig-standard]
 dockerfile = ".agents/outrig/images/hello-outrig-standard/Dockerfile"
 context    = ".agents/outrig/images/hello-outrig-standard"
 
   [images.hello-outrig-standard.mcp]
-  fs = { command = ["mcp-server-filesystem", "/workspace"] }
+  fs = { image = "mcp-filesystem", view = "primary", args = ["/workspace"] }
 ```
+
+Selecting `git` also writes its wrapper Dockerfile and adds:
+
+```toml
+[images.mcp-git]
+dockerfile = ".agents/outrig/images/mcp-git/Dockerfile"
+context = ".agents/outrig/images/mcp-git"
+
+[images.hello-outrig-standard.mcp.git]
+image = "mcp-git"
+view = "primary"
+args = ["--repository", "/workspace"]
+```
+
+Repo-local sidecar configs and the git wrapper are reused only when they match the recipe.
+Before writing, `image add` and `init` also read the selected global config (`--global-config`,
+otherwise the XDG/HOME default). A selected shared name defined or used there is refused,
+including a matching-looking recipe: a repo entry would shadow the operator's image or redirect
+a global MCP server, and global MCP dependency validation can reject that ownership change.
+The same check protects usable projects in the selected user's image library, including their
+sidecar defaults. The library is beside the selected global config, even when the default config
+file does not exist; an explicit `--global-config` does not also inspect the default library.
+Configure that sidecar manually or deselect it; `--force` does not bypass these checks.
+A conflicting config or wrapper is refused, even with `--force`, so adding another primary
+cannot change an existing one's servers. Rename the conflicting entry/file or configure the
+sidecar manually. The names `mcp-filesystem` and `mcp-git` are always reserved for shared sidecars,
+regardless of the MCP selection or `--force`; do not use them for the primary.
 
 If your config spells `images` as an inline table, `images = { base = { ... } }`, `image add`
 first rewrites it as a standard `[images]` table holding the same entries, since the new blocks
@@ -329,10 +366,11 @@ error: .agents/outrig/images/hello-outrig-standard/Dockerfile
 With `--force`, the Dockerfile is replaced and the `[images.<name>]` block is rewritten in
 place (preserving surrounding TOML).
 
-Nothing is written until every prompt is answered. Both files are staged before either is
+Nothing is written until every prompt is answered. All files are staged before any is
 published, so a staging failure (including a config path replaced by a directory) leaves the
-Dockerfile untouched. If publishing the config fails after the Dockerfile lands, it may remain
-without a config block; a retry may need `--force` to replace it.
+Dockerfiles untouched. If publishing fails after a Dockerfile lands, that file may remain
+without a config block; a retry may need `--force` to replace the primary Dockerfile. A matching
+sidecar wrapper is reused on retry.
 
 If the repo config changed during the prompts, `image add` aborts before publishing either file,
 even with `--force`. Retry to use the updated config. Outrig config writers coordinate the final

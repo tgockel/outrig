@@ -101,6 +101,13 @@ suggestion list does not name a single maintained package recipe. The Dockerfile
 advisory for the same reason: it warns about common OutRig conventions without rejecting custom
 images.
 
+Curated `fs` and `git` suggestions describe the same primary-view sidecars as `image add`.
+Put their `image`, `view`, and `args` fields in the MCP entry, their `image_config` fields under
+`[images.<image>]`, and write `dockerfile` at that config's Dockerfile path when supplied.
+`launcher_available` reports whether this OutRig build can run those recipes. When false, use
+a launcher-enabled build or select no curated MCP servers; do not install their packages in
+the primary as an automatic fallback. Standalone labeled images are a separate workflow below.
+
 ## Suggested prompt
 
 Ask for the files you want and tell the AI to validate both artifacts before it reports done:

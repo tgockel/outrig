@@ -97,9 +97,10 @@ pub async fn run_with(
             None
         };
         if name.is_some() {
-            image_setup::add::run_bootstrapped(cwd, name, force, prompt).await?;
+            image_setup::add::run_bootstrapped(cwd, Some(&global_path), name, force, prompt)
+                .await?;
         } else {
-            image_setup::add::run_with(cwd, name, force, prompt).await?;
+            image_setup::add::run_with(cwd, Some(&global_path), name, force, prompt).await?;
         }
         first = false;
     }

@@ -1,6 +1,7 @@
-//! Pure Dockerfile assembly for `outrig image add`.
+//! Pure Dockerfile assembly for primary and standalone images.
 //!
-//! `render(base, toolchains, mcps)` stitches a header (per base-family) plus
+//! `render(base, toolchains)` leaves MCP servers in sidecars. Standalone images
+//! use `render_standalone`, which stitches a header (per base-family) plus
 //! per-(toolchain, family) fragments plus an MCP-server install block plus a
 //! universal footer into a single string. No I/O. The fragments are
 //! `include_str!`'d from `templates/`; the MCP install lines are inline
@@ -104,9 +105,9 @@ impl Toolchain {
     }
 }
 
-/// Curated MCP server package recipes rendered by `image add`.
+/// Curated MCP sidecar recipes rendered by `image add`.
 /// Config can still declare any MCP command, including shell servers; this
-/// enum only covers recipes OutRig can install without more user input.
+/// enum only covers recipes OutRig can scaffold without more user input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum McpServer {
     Fs,
@@ -126,19 +127,54 @@ impl McpServer {
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Fs => "Filesystem MCP server (npm @modelcontextprotocol/server-filesystem).",
-            Self::Git => "Git MCP server (PyPI mcp-server-git).",
+            Self::Fs => "Filesystem MCP server (primary-view sidecar: docker.io/mcp/filesystem).",
+            Self::Git => "Git MCP server (primary-view sidecar with a pinned Python wrapper).",
         }
     }
 
-    /// argv of the runtime `command` for this server's
-    /// `[images.<name>.mcp.<server>]` entry. The first element is the
-    /// binary name, the rest are arguments.
-    pub fn command_args(self) -> &'static [&'static str] {
+    /// Named image-config used by the primary-view recipe, not a raw registry ref.
+    pub const fn image_name(self) -> &'static str {
         match self {
-            Self::Fs => &["mcp-server-filesystem", "/workspace"],
-            Self::Git => &["mcp-server-git", "--repository", "/workspace"],
+            Self::Fs => "mcp-filesystem",
+            Self::Git => "mcp-git",
         }
+    }
+
+    pub const fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Fs => &["/workspace"],
+            Self::Git => &["--repository", "/workspace"],
+        }
+    }
+
+    pub const fn registry_image(self) -> Option<&'static str> {
+        match self {
+            Self::Fs => Some("docker.io/mcp/filesystem:latest"),
+            Self::Git => None,
+        }
+    }
+
+    pub const fn dockerfile(self) -> Option<&'static str> {
+        match self {
+            Self::Fs => None,
+            Self::Git => Some(include_str!("templates/mcp-git.dockerfile")),
+        }
+    }
+
+    /// Fields of the shared, pullable/buildable sidecar image-config.
+    pub fn image_config(self) -> std::collections::BTreeMap<&'static str, String> {
+        if let Some(image) = self.registry_image() {
+            return [("image-name", image.to_owned())].into();
+        }
+        let dir = crate::paths::image_dir_rel(self.image_name());
+        [
+            (
+                "dockerfile",
+                dir.join("Dockerfile").to_string_lossy().into_owned(),
+            ),
+            ("context", dir.to_string_lossy().into_owned()),
+        ]
+        .into()
     }
 
     /// `true` if this server is installed via npm (and so needs node + npm
@@ -155,7 +191,7 @@ impl McpServer {
 
     /// The bare `<package-manager> install ...` line for this server. The
     /// caller is responsible for ensuring the package manager is available.
-    pub(crate) fn install_cmd(self) -> &'static str {
+    fn install_cmd(self) -> &'static str {
         match self {
             Self::Fs => "npm install -g @modelcontextprotocol/server-filesystem",
             // `--break-system-packages` lets pip write into the system
@@ -287,7 +323,7 @@ fn push_section(out: &mut String, section: &str) {
 /// output is byte-stable regardless of multi-select input order.
 /// `Toolchain::None` in the toolchain set is treated as "no toolchain
 /// section" (skipped silently).
-pub fn render(base: BaseImage, toolchains: &[Toolchain], mcps: &[McpServer]) -> String {
+pub fn render_standalone(base: BaseImage, toolchains: &[Toolchain], mcps: &[McpServer]) -> String {
     let toolchains: BTreeSet<Toolchain> = toolchains
         .iter()
         .copied()
@@ -321,4 +357,10 @@ pub fn render(base: BaseImage, toolchains: &[Toolchain], mcps: &[McpServer]) -> 
     push_section(&mut out, FOOTER);
 
     out
+}
+
+/// A primary Dockerfile contains only the requested toolchains. MCP runtimes
+/// belong to the sidecar images, irrespective of the primary's base family.
+pub fn render(base: BaseImage, toolchains: &[Toolchain]) -> String {
+    render_standalone(base, toolchains, &[])
 }

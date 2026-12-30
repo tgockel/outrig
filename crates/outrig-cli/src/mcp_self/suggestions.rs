@@ -4,7 +4,7 @@ use crate::image_setup::render::{BaseImage, Family, McpServer};
 
 pub const SUGGESTIONS_NOTE: &str = concat!(
     "suggestions only -- incomplete starting points; ",
-    "pick any base image or MCP server command that fits",
+    "pick any base image or MCP server that fits",
 );
 
 #[derive(Debug, Clone, Serialize)]
@@ -25,9 +25,17 @@ pub struct McpServerSuggestion {
     pub name: &'static str,
     pub description: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub command: Option<&'static [&'static str]>,
+    pub image: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub install: Option<&'static str>,
+    pub view: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args: Option<&'static [&'static str]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_config: Option<std::collections::BTreeMap<&'static str, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dockerfile: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launcher_available: Option<bool>,
     pub curated_recipe: bool,
     pub guidance: &'static str,
     pub host_env: &'static [&'static str],
@@ -55,23 +63,36 @@ pub fn list_mcp_server_suggestions() -> SuggestionList<McpServerSuggestion> {
         .map(|server| McpServerSuggestion {
             name: server.as_str(),
             description: server.description(),
-            command: Some(server.command_args()),
-            install: Some(server.install_cmd()),
+            image: Some(server.image_name()),
+            view: Some("primary"),
+            args: Some(server.args()),
+            image_config: Some(server.image_config()),
+            dockerfile: server.dockerfile(),
+            launcher_available: Some(outrig::container::enter::is_available()),
             curated_recipe: true,
-            guidance: "This is a maintained package recipe used by `outrig image add`; edit \
-                       it freely when the container needs different paths or package versions.",
+            guidance: "This is a primary-view sidecar recipe used by `outrig image add`. \
+                       Put image_config under [images.<image>] and image/view/args under \
+                       [images.<primary>.mcp.<name>]; write dockerfile when supplied. \
+                       The named image-config makes OutRig pull or build the sidecar. \
+                       Requires the embedded outrig-enter launcher: if launcher_available is false, \
+                       use a launcher-enabled build or select no MCP servers. Keep MCP packages out \
+                       of the primary image (which must provide git for the git server).",
             host_env: &[],
         })
         .collect();
     items.push(McpServerSuggestion {
         name: "shell",
         description: "Shell execution MCP server for running commands inside the OutRig container.",
-        command: None,
-        install: None,
+        image: None,
+        view: None,
+        args: None,
+        image_config: None,
+        dockerfile: None,
+        launcher_available: None,
         curated_recipe: false,
         guidance: "OutRig supports arbitrary MCP server commands. Coding containers usually need \
-                   shell execution; choose and install a real shell MCP package, then declare its \
-                   command in `[images.<name>.mcp]`.",
+                   shell execution; choose a server image or install a real shell MCP package, then \
+                   declare it in `[images.<name>.mcp]`.",
         host_env: &[],
     });
     SuggestionList {
@@ -98,19 +119,27 @@ mod tests {
     }
 
     #[test]
-    fn mcp_suggestions_include_command_and_install() {
+    fn curated_suggestions_are_complete_sidecar_recipes() {
         let suggestions = list_mcp_server_suggestions();
-        let fs = suggestions
-            .items
-            .iter()
-            .find(|suggestion| suggestion.name == "fs")
-            .expect("fs suggestion");
-        assert_eq!(fs.command.expect("fs command")[0], "mcp-server-filesystem");
-        assert!(
-            fs.install
-                .expect("fs install")
-                .contains("@modelcontextprotocol/server-filesystem")
-        );
+        for server in McpServer::ALL {
+            let recipe = suggestions
+                .items
+                .iter()
+                .find(|item| item.name == server.as_str())
+                .unwrap();
+            assert_eq!(recipe.image, Some(server.image_name()));
+            assert_eq!(recipe.view, Some("primary"));
+            assert_eq!(recipe.args, Some(server.args()));
+            assert_eq!(recipe.image_config, Some(server.image_config()));
+            assert_eq!(recipe.dockerfile, server.dockerfile());
+            assert_eq!(
+                recipe.launcher_available,
+                Some(outrig::container::enter::is_available())
+            );
+            let json = serde_json::to_value(recipe).unwrap();
+            assert!(json.get("install").is_none());
+            assert!(json.get("command").is_none());
+        }
     }
 
     #[test]

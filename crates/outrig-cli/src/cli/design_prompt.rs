@@ -75,14 +75,14 @@ pub(crate) fn render_prompt() -> String {
     out.push_str(
         "\n\
          OutRig runs LLM agents with MCP servers inside podman containers. \
-         Produce a Dockerfile and a matching `.agents/outrig/config.toml` \
-         `[images.<name>]` block. Respect these rules:\n\
+         Produce a primary Dockerfile, any required sidecar Dockerfiles, and matching \
+         `.agents/outrig/config.toml` `[images.<name>]` blocks. Respect these rules:\n\
          \n\
-         - End with `CMD [\"sleep\", \"infinity\"]` by convention. OutRig appends that \
+         - End the primary Dockerfile with `CMD [\"sleep\", \"infinity\"]` by convention. OutRig appends that \
          same command itself and overrides the image's `CMD`, so the `CMD` is not what \
          keeps the container alive.\n\
-         - Do not set an `ENTRYPOINT`. podman appends trailing arguments to an exec-form \
-         `ENTRYPOINT` rather than replacing it, so OutRig's `sleep infinity` would arrive \
+         - Do not set an `ENTRYPOINT` on the primary image. podman appends trailing arguments \
+         to an exec-form `ENTRYPOINT` rather than replacing it, so OutRig's `sleep infinity` would arrive \
          as arguments to it.\n\
          - Do not add a Dockerfile `USER`; OutRig maps the host UID/GID at runtime.\n\
          - Install tools under a shared prefix such as `/usr/local`, not in root's `0700` \
@@ -92,7 +92,11 @@ pub(crate) fn render_prompt() -> String {
          - Download a prebuilt binary for the architecture the image builds on, chosen at \
          build time (for example from `uname -m`), not a fixed `amd64`; OutRig builds for \
          its engine's own architecture, x86-64 or AArch64.\n\
-         - Install every MCP server binary in the image or ensure it is on `PATH`.\n\
+         - Use named image-configs for curated fs/git primary-view sidecars, not MCP \
+         package installs in the primary. A raw registry ref in `image` does not pull.\n\
+         - Sidecar ENTRYPOINT programs must be ELF binaries; for a Python console script, \
+         name its interpreter explicitly as the git wrapper below does. The primary must \
+         provide git for the git server's subprocesses.\n\
          - Prefer `/workspace` as the mounted repo path unless the request says otherwise.\n\
          - Return exact file paths and complete file contents.\n\
          - Check the proposed Dockerfile and TOML against the documentation below.\n\
@@ -100,6 +104,7 @@ pub(crate) fn render_prompt() -> String {
          Read the bundled OutRig documentation and examples before designing.\n",
     );
 
+    append_launcher_status(&mut out, outrig::container::enter::is_available());
     append_bundled_docs(&mut out);
 
     out.push_str("## Worked Examples\n\n");
@@ -108,7 +113,15 @@ pub(crate) fn render_prompt() -> String {
     out.push_str(NODE_EXAMPLE.trim());
     out.push_str("\n\n");
     out.push_str(MULTI_MCP_EXAMPLE.trim());
-    out.push('\n');
+    out.push_str(
+        "\n\n`.agents/outrig/images/mcp-git/Dockerfile` (shared git sidecar):\n\n```Dockerfile\n",
+    );
+    out.push_str(
+        crate::image_setup::render::McpServer::Git
+            .dockerfile()
+            .unwrap(),
+    );
+    out.push_str("```\n");
     out
 }
 
@@ -162,6 +175,20 @@ pub(crate) fn render_standalone_prompt() -> String {
     out
 }
 
+fn append_launcher_status(out: &mut String, available: bool) {
+    if available {
+        out.push_str(
+            "\nThis OutRig build includes outrig-enter for the primary-view sidecars below.\n",
+        );
+    } else {
+        out.push_str(
+            "\nWARNING: this OutRig build has no embedded outrig-enter launcher. \
+                      The primary-view sidecar examples below require a build with that helper; \
+                      do not generate a config that this build cannot start.\n",
+        );
+    }
+}
+
 fn append_bundled_docs(out: &mut String) {
     out.push_str("\n## Bundled OutRig Docs\n\n");
     for doc in docs::DOCS {
@@ -210,12 +237,12 @@ args = ["mcp", "self"]
 const RUST_EXAMPLE: &str = r#"
 ### Worked example: Rust container
 
-User request: Rust development with filesystem and shell tools.
+User request: Rust development with filesystem tools.
 
 ```Dockerfile
 FROM docker.io/library/debian:bookworm-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl git build-essential nodejs npm \
+ && apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
  && rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
@@ -224,19 +251,20 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
        | sh -s -- -y --no-modify-path --default-toolchain stable \
                   --profile minimal --component rustfmt,clippy \
  && chmod -R a+w "$RUSTUP_HOME" "$CARGO_HOME"
-RUN npm install -g @modelcontextprotocol/server-filesystem mcp-server-commands
 WORKDIR /workspace
 CMD ["sleep", "infinity"]
 ```
 
 ```toml
+[images.mcp-filesystem]
+image-name = "docker.io/mcp/filesystem:latest"
+
 [images.rust-dev]
 dockerfile = ".agents/outrig/images/rust-dev/Dockerfile"
 context = ".agents/outrig/images/rust-dev"
 
   [images.rust-dev.mcp]
-  fs = { command = ["mcp-server-filesystem", "/workspace"] }
-  shell = ["mcp-server-commands"]
+  fs = { image = "mcp-filesystem", view = "primary", args = ["/workspace"] }
 ```
 "#;
 
@@ -250,47 +278,52 @@ FROM docker.io/library/node:24-bookworm-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git \
  && rm -rf /var/lib/apt/lists/*
-RUN npm install -g @modelcontextprotocol/server-filesystem
 WORKDIR /workspace
 CMD ["sleep", "infinity"]
 ```
 
 ```toml
+[images.mcp-filesystem]
+image-name = "docker.io/mcp/filesystem:latest"
+
 [images.node-dev]
 dockerfile = ".agents/outrig/images/node-dev/Dockerfile"
 context = ".agents/outrig/images/node-dev"
 
   [images.node-dev.mcp]
-  fs = { command = ["mcp-server-filesystem", "/workspace"] }
+  fs = { image = "mcp-filesystem", view = "primary", args = ["/workspace"] }
 ```
 "#;
 
 const MULTI_MCP_EXAMPLE: &str = r#"
 ### Worked example: Multi-MCP container
 
-User request: Filesystem, git, and a project-specific build MCP.
+User request: Filesystem and git MCP servers.
 
 ```Dockerfile
-FROM docker.io/library/python:3.12-slim
+FROM docker.io/library/debian:bookworm-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git nodejs npm \
+ && apt-get install -y --no-install-recommends git \
  && rm -rf /var/lib/apt/lists/*
-RUN npm install -g @modelcontextprotocol/server-filesystem
-RUN pip install --break-system-packages mcp-server-git
-RUN pip install --break-system-packages project-build-mcp
 WORKDIR /workspace
 CMD ["sleep", "infinity"]
 ```
 
 ```toml
+[images.mcp-filesystem]
+image-name = "docker.io/mcp/filesystem:latest"
+
+[images.mcp-git]
+dockerfile = ".agents/outrig/images/mcp-git/Dockerfile"
+context = ".agents/outrig/images/mcp-git"
+
 [images.tools]
 dockerfile = ".agents/outrig/images/tools/Dockerfile"
 context = ".agents/outrig/images/tools"
 
   [images.tools.mcp]
-  fs = { command = ["mcp-server-filesystem", "/workspace"] }
-  git = { command = ["mcp-server-git", "--repository", "/workspace"] }
-  build = { command = ["project-build-mcp"], env = { CARGO_HOME = "/workspace/.cargo" } }
+  fs = { image = "mcp-filesystem", view = "primary", args = ["/workspace"] }
+  git = { image = "mcp-git", view = "primary", args = ["--repository", "/workspace"] }
 ```
 "#;
 
@@ -422,6 +455,40 @@ mod tests {
                 "{name} does not carry the rust fragment verbatim:\n{fragment}"
             );
         }
+    }
+
+    #[test]
+    fn repo_examples_use_named_primary_view_sidecars() {
+        for example in [RUST_EXAMPLE, NODE_EXAMPLE, MULTI_MCP_EXAMPLE] {
+            assert!(example.contains("image-name = \"docker.io/mcp/filesystem:latest\""));
+            assert!(example.contains("fs = { image = \"mcp-filesystem\", view = \"primary\""));
+            assert!(!example.contains("npm install"));
+            assert!(!example.contains("pip install"));
+            let toml = example
+                .split("```toml\n")
+                .nth(1)
+                .unwrap()
+                .split("```")
+                .next()
+                .unwrap();
+            let config = outrig::config::Config::load_from_str(toml).unwrap();
+            config.validate(None).unwrap();
+        }
+        assert!(
+            render_prompt().contains(
+                crate::image_setup::render::McpServer::Git
+                    .dockerfile()
+                    .unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn design_prompt_reports_a_missing_launcher() {
+        let mut out = String::new();
+        append_launcher_status(&mut out, false);
+        assert!(out.contains("WARNING"));
+        assert!(out.contains("no embedded outrig-enter"));
     }
 
     #[test]
