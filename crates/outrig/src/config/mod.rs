@@ -745,7 +745,14 @@ impl Config {
     fn read_repo(repo_root: &Path) -> Result<Self> {
         // Capture the origin before reading, as read_resolved does for explicit
         // files. Every stamped path must keep its meaning after a cwd change.
-        let repo_root = std::path::absolute(repo_root).path_ctx("resolve", repo_root)?;
+        // Walking up from a relative directory ends at the empty path, which
+        // names the current directory but which `absolute` refuses.
+        let origin = if repo_root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            repo_root
+        };
+        let repo_root = std::path::absolute(origin).path_ctx("resolve", repo_root)?;
         let repo_path = crate::repo::repo_config_path(&repo_root);
         let repo_text = match fs::read_to_string(&repo_path) {
             Ok(text) => text,

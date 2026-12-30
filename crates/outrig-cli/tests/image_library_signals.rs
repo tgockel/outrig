@@ -188,6 +188,8 @@ case "$1 $2" in
   'run '*) touch "$STATE/running"; echo '{cid}'; exit 0 ;;
   'inspect '*) echo '{cid} {iid}'; exit 0 ;;
   'image inspect')
+    # The idle launch reads the image id and entrypoint before it runs.
+    case "$*" in *'"Id"'*) echo '{{"Id":"{iid}","Entrypoint":null}}'; exit 0 ;; esac
     if [ -e "$STATE/running" ]; then
       touch "$STATE/validation"
       while [ ! -e "$STATE/release" ]; do sleep 0.01; done

@@ -3092,6 +3092,12 @@ case "$1" in
   run|create|init) expected=starting ;;
   inspect) expected=ended ;;
   rm|stop|ps) exit 0 ;;
+  # Reading the image's entrypoint and id is not engine start work: it
+  # happens before `starting`, and only describes the image.
+  image)
+    [ "$2" = inspect ] || { echo "$1 $2" > "$root/violation"; exit 42; }
+    printf '{"Id":"%064d","Entrypoint":null}\n' 0
+    exit 0 ;;
   *) echo "$1" > "$root/violation"; exit 42 ;;
 esac
 printf '%s\n' "$1" >> "$root/calls"
