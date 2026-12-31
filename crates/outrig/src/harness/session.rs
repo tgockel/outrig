@@ -97,6 +97,7 @@ pub struct Session {
     resume_construct_gate: tokio::sync::Mutex<()>,
     resume_context: Option<super::resume::Prepared>,
     storage: Option<Arc<dyn super::Storage>>,
+    mount_captures: Vec<super::mount_capture::Registration>,
     cadence: Option<super::SaveCadence>,
     cadence_rounds: u64,
     cadence_since: tokio::time::Instant,
@@ -418,6 +419,7 @@ impl Session {
             resume_construct_gate: tokio::sync::Mutex::new(()),
             resume_context: None,
             storage: None,
+            mount_captures: Vec::new(),
             cadence: None,
             cadence_rounds: 0,
             cadence_since: tokio::time::Instant::now(),
@@ -539,6 +541,14 @@ impl Session {
 
     pub(crate) fn with_cadence(mut self, cadence: Option<super::SaveCadence>) -> Self {
         self.cadence = cadence;
+        self
+    }
+
+    pub(crate) fn with_mount_captures(
+        mut self,
+        captures: Vec<super::mount_capture::Registration>,
+    ) -> Self {
+        self.mount_captures = captures;
         self
     }
 
@@ -1931,6 +1941,7 @@ impl Session {
             constructed: _,
             selections,
             storage: _,
+            mount_captures: _,
             cadence: _,
             cadence_rounds: _,
             cadence_since: _,

@@ -799,8 +799,17 @@ impl Selections {
         Ok(encoded)
     }
 
-    /// Revalidate the pinned mount and resolve beneath it without following any symlink.
-    pub(crate) fn open_selected(&self, selected: &DesignatedPath) -> Result<File, String> {
+    /// Route from the launch mappings only. A live path may be temporarily absent until
+    /// its writer is held; planning must not open it or observe its current identity.
+    pub(crate) fn selected_mount(
+        &self,
+        selected: &DesignatedPath,
+    ) -> Result<(PathBuf, PathBuf), String> {
+        let mount = self.selected_source(selected)?;
+        Ok((mount.container.clone(), mount.host.clone()))
+    }
+
+    fn selected_source(&self, selected: &DesignatedPath) -> Result<&MountedSource, String> {
         if self.mounts.iter().any(|mount| {
             mount.container != selected.path && mount.container.starts_with(&selected.path)
         }) {
@@ -809,21 +818,43 @@ impl Selections {
                 selected.path.display()
             ));
         }
-        let mapped = self.host_path(&selected.path, true)?;
-        if mapped != selected.host_path {
+        if self.host_path(&selected.path, false)? != selected.host_path {
             return Err("selected host mapping changed".into());
         }
-        let mount = self
-            .mounts
+        self.mounts
             .iter()
             .find(|mount| selected.path.starts_with(&mount.container))
-            .ok_or_else(|| "selected path is outside every mount".to_string())?;
+            .ok_or_else(|| "selected path is outside every mount".to_string())
+    }
+
+    /// Revalidate the pinned mount and resolve beneath it without following any symlink.
+    pub(crate) fn open_selected(&self, selected: &DesignatedPath) -> Result<File, String> {
+        let mount = self.selected_source(selected)?;
+        mount.verify()?;
         let root = mount.pinned.as_ref().map_err(Clone::clone)?;
         let relative = selected
             .path
             .strip_prefix(&mount.container)
             .map_err(|e| e.to_string())?;
         super::cut::open_beneath(root, relative)
+    }
+
+    /// A completed snapshot no longer depends on its live selected roots. Check the mounted
+    /// source and container mount instead, against their launch identity and the original view.
+    pub(crate) fn verify_capture_mount(
+        &self,
+        container: &Path,
+        view: &crate::python::process_view::VerifiedView,
+    ) -> Result<(), String> {
+        let mount = self
+            .mounts
+            .iter()
+            .find(|mount| mount.container == container)
+            .ok_or("capture mount is no longer declared")?;
+        mount.verify()?;
+        let pinned = mount.pinned.as_ref().map_err(Clone::clone)?;
+        view.check(container, &pinned.metadata().map_err(|e| e.to_string())?)?;
+        view.verify()
     }
 
     fn host_path(&self, path: &Path, verify: bool) -> Result<PathBuf, String> {

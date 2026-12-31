@@ -22,7 +22,7 @@ impl Adapter {
             waiting: Mutex::default(),
         })
     }
-    pub(super) fn answer(&self, line: Value) {
+    pub(super) fn answer(&self, mut line: Value) {
         if let Some(call) = line["call"].as_u64()
             && let Some(waiter) = self
                 .waiting
@@ -32,7 +32,7 @@ impl Adapter {
         {
             let answer = match line["error"].as_str() {
                 Some(why) => Err(why.to_string()),
-                None => Ok(line["value"].clone()),
+                None => Ok(line["value"].take()),
             };
             let _ = waiter.send(answer);
         }
@@ -49,6 +49,15 @@ impl Adapter {
             // worst-case compact read reply before invoking the owner's stage method.
             check_package_size(package, (1 << 28) - (64 << 10))?;
         }
+        self.request(
+            json!({"t": "storage.call", "method": method, "identity": identity,
+            "package": package, "checkpoint": checkpoint}),
+        )
+        .await
+    }
+
+    /// Storage and mount capture share session routing and a unique callback id space.
+    pub(super) async fn request(&self, mut frame: Value) -> Result<Value, String> {
         let call = self.next.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, rx) = oneshot::channel();
         self.waiting
@@ -70,15 +79,14 @@ impl Adapter {
         // this call (deadline, cancellation, close) may abandon the wait, not a partial
         // write on the shared owner stream.
         let out = self.out.clone();
-        let frame = json!({"t": "storage.call", "session": self.handle, "call": call,
-            "method": method, "identity": identity, "package": package,
-            "checkpoint": checkpoint});
+        frame["session"] = json!(self.handle);
+        frame["call"] = json!(call);
         let writer = tokio::spawn(async move { out.send(frame).await });
         if !matches!(writer.await, Ok(true)) {
-            return Err("the owner connection ended during the storage call".into());
+            return Err("the owner connection ended during the owner callback".into());
         }
         tokio::select! {
-            _ = self.out.gone().cancelled() => Err("the owner connection ended during the storage call".into()),
+            _ = self.out.gone().cancelled() => Err("the owner connection ended during the owner callback".into()),
             answer = rx => answer.map_err(|e| e.to_string())?,
         }
     }

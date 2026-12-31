@@ -4465,3 +4465,290 @@ async fn host_program_events_default_to_embedder_and_can_request_operator() {
         assert!(records.iter().all(|r| r["data"].get("redacted").is_none()));
     }
 }
+
+#[tokio::test]
+async fn python_mount_capture_owns_bytes_records_guarantees_and_fails_closed() {
+    let bed = Bed::new();
+    let directory = bed.dir.to_str().unwrap();
+    bed.write("mount-capture.py", &format!(r#"
+        import asyncio, json, outrig, wait, time
+        from pathlib import Path
+        root = Path({directory:?})
+        tree = root / 'selected'
+        calls = 0
+        mode = 'ok'
+        async def capture(request):
+            global calls
+            calls += 1
+            assert request.mount == str(root)
+            assert request.host == str(root)
+            assert request.paths == (str(tree),)
+            assert request.deadline > time.monotonic()
+            if mode == 'error': raise RuntimeError('snapshot unavailable')
+            if mode == 'cancel': raise asyncio.CancelledError()
+            if mode == 'invalid': return {{str(tree): b'not a directory', str(tree / 'file'): b'bad'}}
+            if mode == 'extra': return {{str(tree): None, str(root / 'unselected'): b'extra'}}
+            answer = {{str(tree): None, str(tree / 'empty'): None,
+                       str(tree / 'file'): (tree / 'file').read_bytes()}}
+            # The writer continues after its atomic snapshot point. Never reread these bytes.
+            (tree / 'file').write_bytes(b'after snapshot')
+            return answer
+        class Store:
+            def __init__(self): self.packages = {{}}
+            def stage(self, identity, package): self.packages[identity] = package
+            def read(self, identity): return self.packages.get(identity)
+        async def main():
+            global mode
+            store = Store()
+            guarantee = outrig.SnapshotGuarantee('test atomic snapshot', [
+                outrig.SnapshotWriter('primary'), outrig.SnapshotWriter('external', 'owner writer')])
+            adapter = outrig.MountCapture(root, guarantee, capture)
+            async with outrig.Session(storage=store, mounts=[outrig.Mount(root, 'read-write')],
+                                      cwd=root, mount_captures=[adapter]) as session:
+                wait.raise_flag('entered')
+                await wait.flag('selection-ready')
+                saved = await session.save(prepare=False)
+                assert saved['status'] == 'staged', saved
+                assert calls == 1, calls
+                package = await session.read_package(saved['identity'])
+                assert package.files[str(tree / 'file')] == b'\x00\xffsnapshot'
+                assert (tree / 'file').read_bytes() == b'after snapshot'
+                record = package.manifest['mount_captures'][0]
+                assert record['mount'] == str(root)
+                assert record['guarantee']['writers'][0] == 'primary'
+                assert not package.manifest['uncontrolled']
+                assert not any('interpreter' in q for q in package.manifest['quiesced'])
+                for mode in ('error', 'cancel', 'invalid', 'extra'):
+                    failed = await session.save(prepare=False, allow_degraded=True)
+                    assert not failed['staged'], (mode, failed)
+                    assert len(store.packages) == 1, (mode, store.packages)
+                mode = 'ok'
+                saved = await session.save(prepare=False)
+                assert saved['status'] == 'staged', saved
+                print(json.dumps(['captured', calls]))
+        asyncio.run(main())
+    "#));
+    let program = bed
+        .start(
+            "mount-capture.py",
+            bed.config("", false),
+            bed.sessions(),
+            |p| p,
+        )
+        .await;
+    bed.raised("entered").await;
+    let worker = interpreter(&program, 1).for_agent(crate::python::host::PRIMARY);
+    crate::python::testing::within(worker.open(crate::python::host::PRIMARY))
+        .await
+        .unwrap();
+    let tree = bed.dir.join("selected");
+    let mut execution = worker.submit(&format!(
+        "from pathlib import Path\ntree = Path({tree:?})\ntree.mkdir()\n(tree / 'empty').mkdir()\n(tree / 'file').write_bytes(b'\\x00\\xffsnapshot')\nruntime.continuation.designate(paths=[str(tree)])"
+    )).unwrap();
+    let outcome = crate::python::testing::within(execution.outcome()).await;
+    assert!(
+        matches!(outcome, crate::python::host::Outcome::Ok(_)),
+        "{outcome:?}"
+    );
+    bed.raise("selection-ready");
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(ran.json()[0], serde_json::json!(["captured", 6]));
+}
+
+#[tokio::test]
+async fn python_mount_capture_timeout_ignores_late_reply_and_refuses_overlapping_callbacks() {
+    let bed = Bed::new();
+    let directory = bed.dir.to_str().unwrap();
+    bed.write(
+        "mount-timeout.py",
+        &format!(
+            r#"
+        import asyncio, json, outrig, wait
+        from pathlib import Path
+        root = Path({directory:?})
+        class Store:
+            def __init__(self): self.packages = {{}}
+            def stage(self, identity, package): self.packages[identity] = package
+            def read(self, identity): return self.packages.get(identity)
+        async def main():
+            store = Store()
+            release = asyncio.Event()
+            returned = asyncio.Event()
+            started = asyncio.Event()
+            async def capture(request):
+                started.set()
+                await release.wait()
+                returned.set()
+                return {{request.paths[0]: b'snapshot'}}
+            adapter = outrig.MountCapture(root, outrig.SnapshotGuarantee('test snapshot',
+                [outrig.SnapshotWriter('primary')]), capture)
+            async with outrig.Session(storage=store, mounts=[outrig.Mount(root, 'read-write')],
+                                      cwd=root, mount_captures=[adapter]) as session:
+                wait.raise_flag('entered')
+                await wait.flag('selection-ready')
+                failed = await session.save(prepare=False, deadline=1)
+                assert started.is_set(), failed
+                assert not failed['staged'], failed
+                overlap = await session.save(prepare=False)
+                assert not overlap['staged'], overlap
+                assert any('still running' in why for why in overlap['blockers']), overlap
+                release.set()
+                await returned.wait()
+                assert not store.packages, store.packages
+                saved = await session.save(prepare=False)
+                assert saved['status'] == 'staged', saved
+                assert len(store.packages) == 1
+                print(json.dumps('late capture discarded'))
+        asyncio.run(main())
+    "#
+        ),
+    );
+    let program = bed
+        .start(
+            "mount-timeout.py",
+            bed.config("", false),
+            bed.sessions(),
+            |p| p,
+        )
+        .await;
+    bed.raised("entered").await;
+    let worker = interpreter(&program, 1).for_agent(crate::python::host::PRIMARY);
+    crate::python::testing::within(worker.open(crate::python::host::PRIMARY))
+        .await
+        .unwrap();
+    let file = bed.dir.join("selected");
+    std::fs::write(&file, b"live").unwrap();
+    let mut execution = worker
+        .submit(&format!("runtime.continuation.designate(paths=[{file:?}])"))
+        .unwrap();
+    assert!(matches!(
+        crate::python::testing::within(execution.outcome()).await,
+        crate::python::host::Outcome::Ok(_)
+    ));
+    bed.raise("selection-ready");
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(ran.json()[0], "late capture discarded");
+}
+
+#[tokio::test]
+async fn python_mount_capture_transports_sixty_five_mebibytes_as_base64_off_the_owner_loop() {
+    let bed = Bed::new();
+    let directory = bed.dir.to_str().unwrap();
+    bed.write(
+        "large-capture.py",
+        &format!(
+            r#"
+        import asyncio, json, outrig, wait, threading
+        from pathlib import Path
+        import outrig._host as host
+        root = Path({directory:?})
+        owner_thread = threading.get_ident()
+        original_wire = host._snapshot_wire
+        encoded = False
+        def checked_wire(*args, **kwargs):
+            global encoded
+            assert threading.get_ident() != owner_thread, 'encoding ran on the owner loop'
+            value = original_wire(*args, **kwargs)
+            assert all(isinstance(v, str) for v in value.values()), 'byte arrays on the wire'
+            encoded = True
+            return value
+        host._snapshot_wire = checked_wire
+        def capture(request):
+            assert threading.get_ident() != owner_thread
+            return {{path: Path(path).read_bytes() for path in request.paths}}
+        class Store:
+            def __init__(self): self.packages = {{}}
+            def stage(self, identity, package):
+                contents = next(iter(package.files.values()))
+                assert len(contents) == 65 * 1024 * 1024
+                assert contents == b'\xff' * len(contents)
+                self.packages[identity] = package
+            def read(self, identity): return self.packages.get(identity)
+        async def main():
+            store = Store()
+            adapter = outrig.MountCapture(root, outrig.SnapshotGuarantee('coherent test snapshot',
+                [outrig.SnapshotWriter('primary')]), capture)
+            async with outrig.Session(storage=store, mounts=[outrig.Mount(root, 'read-write')],
+                                      cwd=root, mount_captures=[adapter]) as session:
+                wait.raise_flag('entered')
+                await wait.flag('selection-ready')
+                saved = await session.save(prepare=False, deadline=60)
+                assert saved['status'] == 'staged', saved
+                assert encoded
+                package = await session.read_package(saved['identity'])
+                assert package.files == store.packages[saved['identity']].files
+                print(json.dumps(['base64 round-trip', len(next(iter(package.files.values())))]))
+        asyncio.run(main())
+    "#
+        ),
+    );
+    let program = bed
+        .start(
+            "large-capture.py",
+            bed.config("", false),
+            bed.sessions(),
+            |p| p,
+        )
+        .await;
+    bed.raised("entered").await;
+    let worker = interpreter(&program, 1).for_agent(crate::python::host::PRIMARY);
+    crate::python::testing::within(worker.open(crate::python::host::PRIMARY))
+        .await
+        .unwrap();
+    let file = bed.dir.join("binary.bin");
+    let mut execution = worker.submit(&format!("from pathlib import Path\nPath({file:?}).write_bytes(b'\\xff' * (65 * 1024 * 1024))\nruntime.continuation.designate(paths=[{file:?}])")).unwrap();
+    let outcome = crate::python::testing::within(execution.outcome()).await;
+    assert!(
+        matches!(outcome, crate::python::host::Outcome::Ok(_)),
+        "{outcome:?}"
+    );
+    bed.raise("selection-ready");
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(
+        ran.json()[0],
+        serde_json::json!(["base64 round-trip", 65 * 1024 * 1024])
+    );
+}
+
+#[tokio::test]
+async fn python_mount_capture_base64_preflight_checks_exact_reply_size_and_byte_budget() {
+    let bed = Bed::new();
+    bed.write(
+        "capture-limits.py",
+        r#"
+        import base64, json
+        from outrig._host import _snapshot_wire
+        snapshot = {'/empty': b'', '/dir': None, '/é"\\\nfile': b'\x00\xff'}
+        wire = _snapshot_wire(snapshot, 2)
+        assert wire['/empty'] == '' and wire['/dir'] is None
+        assert base64.b64decode(wire['/é"\\\nfile'], validate=True) == b'\x00\xff'
+        frame = {'t': 'mount_capture.reply', 'session': 2**64-1, 'call': 2**64-1, 'value': wire}
+        size = len(json.dumps(frame, ensure_ascii=False, separators=(',', ':')).encode())
+        assert _snapshot_wire(snapshot, 2, limit=size) == wire
+        for args, kwargs, reason in [
+            ((snapshot, 2), {'limit': size - 1}, 'transport limit'),
+            ((snapshot, 1), {}, 'byte budget'),
+            (({}, 0), {'limit': 1}, 'transport limit'),
+            (({f'/{n}': None for n in range(10_001)}, 0), {}, 'entry bound'),
+        ]:
+            try: _snapshot_wire(*args, **kwargs)
+            except ValueError as error: assert reason in str(error), str(error)
+            else: raise AssertionError('accepted invalid snapshot')
+        print(json.dumps('capture limits checked'))
+    "#,
+    );
+    let program = bed
+        .start(
+            "capture-limits.py",
+            bed.config("", false),
+            bed.sessions(),
+            |p| p,
+        )
+        .await;
+    let ran = bed.finish(program).await;
+    assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
+    assert_eq!(ran.json()[0], "capture limits checked");
+}

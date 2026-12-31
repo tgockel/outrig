@@ -151,6 +151,8 @@ struct Start {
     mcp_identity: BTreeMap<String, String>,
     #[serde(default)]
     storage: bool,
+    #[serde(default)]
+    mount_captures: Vec<super::capture::Registration>,
     resume: Option<super::session::ResumeRequest>,
 }
 
@@ -225,6 +227,7 @@ pub(crate) async fn serve(
                             mcp_policy: start.mcp_policy,
                             mcp_identity: start.mcp_identity,
                             storage: start.storage,
+                            mount_captures: start.mount_captures,
                             resume: start.resume,
                         };
                         started.spawn(session::run(
@@ -255,7 +258,7 @@ pub(crate) async fn serve(
                     out.refuse(id, why).await;
                 }
             }
-            Some("storage.reply") => {
+            Some("storage.reply" | "mount_capture.reply") => {
                 let _ = route(
                     &sessions,
                     &request,

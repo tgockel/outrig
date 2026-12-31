@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Keep owned mount snapshots valid after covered writers delete or replace selected roots, while
+  retaining mounted-source and container-view checks. Route direct selections without opening
+  them before writer holds, index snapshot validation and honor cancellation during hashing, and
+  transport Python capture bytes as bounded base64 off the owner loops (#770).
+
+- Add Rust and Python owner capture adapters per mount, with explicit snapshot guarantees and
+  exact writer coverage. Save/sleep capture each selected mount once, validate owned snapshot
+  trees, and record guarantees separately from quiescence. Uncovered writers and unfinished
+  calls retain their existing refusal/degradation rules (#770).
+
 - End accepted work rounds before assigning queued submissions, without a trailing model request.
   Attribute persistent-call and skill-invocation usage at attempt dispatch and wait for in-flight
   usage before publishing their final totals. Refresh the generated Python API reference (#687).

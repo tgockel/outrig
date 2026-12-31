@@ -76,10 +76,15 @@ pub(crate) mod continuation;
 pub(crate) mod cut;
 mod error;
 mod execution_hold;
+mod mount_capture;
 pub use cut::{
     CapturedFile, Checkpoint, CutStatus, Manifest, Package, PreparationEffects, PublicationHandle,
     PublicationOutcome, PublishAnswer, SaveCadence, SaveCancellation, SaveOptions, SaveOutcome,
     Storage, StorageFuture, WriteAttempt,
+};
+pub use mount_capture::{
+    MountCapture, MountCaptureRecord, MountCaptureRequest, SnapshotEntry, SnapshotGuarantee,
+    SnapshotWriter,
 };
 pub mod event;
 pub mod history;

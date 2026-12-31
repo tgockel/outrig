@@ -2996,6 +2996,16 @@ pub outrig::harness::SleepPreparation::NotStaged::cut: outrig::harness::SaveOutc
 pub outrig::harness::SleepPreparation::Paused
 pub outrig::harness::SleepPreparation::Paused::cut: outrig::harness::SaveOutcome
 pub outrig::harness::SleepPreparation::Paused::publication: outrig::harness::PublicationOutcome
+#[non_exhaustive] pub enum outrig::harness::SnapshotEntry
+pub outrig::harness::SnapshotEntry::Directory
+pub outrig::harness::SnapshotEntry::File(alloc::vec::Vec<u8>)
+#[non_exhaustive] pub enum outrig::harness::SnapshotWriter
+pub outrig::harness::SnapshotWriter::Bindings
+pub outrig::harness::SnapshotWriter::External(alloc::string::String)
+pub outrig::harness::SnapshotWriter::LiveObject(alloc::string::String)
+pub outrig::harness::SnapshotWriter::McpService(alloc::string::String)
+pub outrig::harness::SnapshotWriter::Primary
+pub outrig::harness::SnapshotWriter::Service(alloc::string::String)
 #[non_exhaustive] pub enum outrig::harness::Step
 pub outrig::harness::Step::Bindings
 pub outrig::harness::Step::Container
@@ -3356,6 +3366,7 @@ pub outrig::harness::Manifest::designation: outrig::harness::Designation
 pub outrig::harness::Manifest::dispositions: alloc::vec::Vec<serde_json::value::Value>
 pub outrig::harness::Manifest::files: alloc::vec::Vec<outrig::harness::CapturedFile>
 pub outrig::harness::Manifest::identity: alloc::string::String
+pub outrig::harness::Manifest::mount_captures: alloc::vec::Vec<outrig::harness::MountCaptureRecord>
 pub outrig::harness::Manifest::obligations: serde_json::value::Value
 pub outrig::harness::Manifest::quiesced: alloc::vec::Vec<alloc::string::String>
 pub outrig::harness::Manifest::sequence: u64
@@ -3445,6 +3456,15 @@ pub outrig::harness::ModelRequests::limit: core::option::Option<u32>
 pub outrig::harness::ModelRequests::spent: u32
 pub outrig::harness::ModelRequests::warned: alloc::vec::Vec<u32>
 pub outrig::harness::ModelRequests::warnings: alloc::vec::Vec<u32>
+#[non_exhaustive] pub struct outrig::harness::MountCaptureRecord
+pub outrig::harness::MountCaptureRecord::guarantee: outrig::harness::SnapshotGuarantee
+pub outrig::harness::MountCaptureRecord::mount: std::path::PathBuf
+#[non_exhaustive] pub struct outrig::harness::MountCaptureRequest
+pub outrig::harness::MountCaptureRequest::deadline: std::time::Instant
+pub outrig::harness::MountCaptureRequest::host: std::path::PathBuf
+pub outrig::harness::MountCaptureRequest::max_bytes: u64
+pub outrig::harness::MountCaptureRequest::mount: std::path::PathBuf
+pub outrig::harness::MountCaptureRequest::paths: alloc::vec::Vec<std::path::PathBuf>
 #[non_exhaustive] pub struct outrig::harness::OpenWait
 pub outrig::harness::OpenWait::agent: outrig::harness::event::Subject
 pub outrig::harness::OpenWait::execid: outrig::harness::event::ExecId
@@ -3824,6 +3844,7 @@ pub fn outrig::harness::SessionBuilder::history(self, outrig::harness::history::
 pub fn outrig::harness::SessionBuilder::mcp(self, impl core::convert::Into<alloc::string::String>, outrig::harness::McpServiceSpec) -> Self
 pub fn outrig::harness::SessionBuilder::mcp_identity<K, V>(self, impl core::iter::traits::collect::IntoIterator<Item = (K, V)>) -> Self where K: core::convert::Into<alloc::string::String>, V: core::convert::Into<alloc::string::String>
 pub fn outrig::harness::SessionBuilder::mcp_policy(self, outrig::harness::McpPolicy) -> Self
+pub fn outrig::harness::SessionBuilder::mount_capture(self, impl core::convert::Into<std::path::PathBuf>, outrig::harness::SnapshotGuarantee, alloc::rcs::arc::Arc<dyn outrig::harness::MountCapture>) -> Self
 pub fn outrig::harness::SessionBuilder::new(outrig::config::Config, core::option::Option<&str>, core::option::Option<&str>) -> Self
 pub fn outrig::harness::SessionBuilder::no_primary(self) -> Self
 pub fn outrig::harness::SessionBuilder::progress(self, impl core::ops::function::FnMut(outrig::harness::Progress) + core::marker::Send + 'static) -> Self
@@ -3877,6 +3898,11 @@ pub outrig::harness::SkillFile::path: alloc::string::String
 pub outrig::harness::SkillFile::version: alloc::string::String
 impl outrig::harness::SkillFile
 pub fn outrig::harness::SkillFile::new(impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
+#[non_exhaustive] pub struct outrig::harness::SnapshotGuarantee
+pub outrig::harness::SnapshotGuarantee::description: alloc::string::String
+pub outrig::harness::SnapshotGuarantee::writers: alloc::vec::Vec<outrig::harness::SnapshotWriter>
+impl outrig::harness::SnapshotGuarantee
+pub fn outrig::harness::SnapshotGuarantee::new(impl core::convert::Into<alloc::string::String>, alloc::vec::Vec<outrig::harness::SnapshotWriter>) -> Self
 #[non_exhaustive] pub struct outrig::harness::Status
 pub outrig::harness::Status::last: core::option::Option<outrig::harness::RoundFacts>
 pub outrig::harness::Status::seq: u64
@@ -3941,6 +3967,8 @@ pub fn outrig::harness::QuestionBackend::resolve_withdrawal(&self, outrig::harne
 pub fn outrig::harness::QuestionBackend::send(&self, outrig::harness::Outbound) -> outrig::harness::BackendFuture<'_, outrig::harness::SendAnswer>
 pub fn outrig::harness::QuestionBackend::settled(&self, outrig::harness::Settled) -> outrig::harness::BackendFuture<'_, core::io::error::Result<()>>
 pub fn outrig::harness::QuestionBackend::withdrawn(&self, outrig::harness::Withdrawal) -> outrig::harness::BackendFuture<'_, core::io::error::Result<outrig::harness::WithdrawAnswer>>
+pub trait outrig::harness::MountCapture: core::marker::Send + core::marker::Sync
+pub fn outrig::harness::MountCapture::capture(&self, outrig::harness::MountCaptureRequest) -> outrig::harness::StorageFuture<'_, alloc::collections::btree::map::BTreeMap<std::path::PathBuf, outrig::harness::SnapshotEntry>>
 pub trait outrig::harness::Secrets: core::marker::Send + core::marker::Sync
 pub fn outrig::harness::Secrets::resolve(&self, &str) -> core::result::Result<alloc::string::String, outrig::config::ApiKeyError>
 impl outrig::config::Secrets for outrig::config::EnvSecrets

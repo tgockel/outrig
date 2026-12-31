@@ -99,6 +99,7 @@ pub struct SessionBuilder {
     resume: Option<(super::ResumeSource, super::Reconciliation)>,
     resume_options: super::ResumeOptions,
     storage: Option<Arc<dyn super::Storage>>,
+    mount_captures: Vec<super::mount_capture::Registration>,
     cadence: Option<super::SaveCadence>,
     config: Config,
     agent: Option<String>,
@@ -194,6 +195,7 @@ impl SessionBuilder {
             config,
             task: None,
             storage: None,
+            mount_captures: Vec::new(),
             resume: None,
             resume_options: super::ResumeOptions::default(),
             cadence: None,
@@ -312,6 +314,24 @@ impl SessionBuilder {
     /// The standing designation is reused without a new model preparation round.
     pub fn save_cadence(mut self, cadence: super::SaveCadence) -> Self {
         self.cadence = Some(cadence);
+        self
+    }
+
+    /// Capture designated trees on this exact container mount through an owner adapter.
+    /// Duplicate or undeclared destinations and empty guarantees are refused at startup.
+    /// A nested mount needs its own registration; coverage never inherits from an ancestor.
+    pub fn mount_capture(
+        mut self,
+        mount: impl Into<PathBuf>,
+        guarantee: super::SnapshotGuarantee,
+        adapter: Arc<dyn super::MountCapture>,
+    ) -> Self {
+        self.mount_captures
+            .push(super::mount_capture::Registration {
+                mount: mount.into(),
+                guarantee,
+                adapter,
+            });
         self
     }
 
@@ -1055,6 +1075,12 @@ impl SessionBuilder {
                 )
             }))
             .collect();
+        if let Err(error) =
+            super::mount_capture::validate_registrations(&self.mount_captures, &selection_mounts)
+        {
+            bindings.stop_after_failed_start().await;
+            return Err(start_error(OutrigError::Configuration(error)));
+        }
         if let Some(resume) = &mut resume {
             if let Err(error) = check_restore_mounts(&resume.package, &spec) {
                 bindings.stop_after_failed_start().await;
@@ -1197,6 +1223,7 @@ impl SessionBuilder {
             setup,
         )
         .with_storage(self.storage.take())
+        .with_mount_captures(std::mem::take(&mut self.mount_captures))
         .with_cadence(self.cadence.take());
         #[cfg(test)]
         let session = session.failing(self.fail_stop.take());
@@ -1474,6 +1501,8 @@ impl SessionBuilder {
             .transpose()
             .map_err(|error| start_error(error.into()))?;
         let mounts: Vec<_> = workspace.iter().map(|p| (p.clone(), p.clone())).collect();
+        super::mount_capture::validate_registrations(&self.mount_captures, &mounts)
+            .map_err(|e| start_error(OutrigError::Configuration(e)))?;
         if let Some(resume) = &mut resume {
             resume.files = super::restore_files::restore(
                 &resume.package,
@@ -1543,6 +1572,7 @@ impl SessionBuilder {
             setup,
         )
         .with_storage(self.storage.take())
+        .with_mount_captures(std::mem::take(&mut self.mount_captures))
         .with_cadence(self.cadence.take())
         .failing(self.fail_stop.take());
         let wait = self.import_wait();
@@ -2168,6 +2198,7 @@ mod resume_mount_tests {
             }],
             unsupported: vec![],
             quiesced: vec![],
+            mount_captures: Vec::new(),
             uncontrolled: vec![],
             obligations: serde_json::json!({}),
             dispositions: vec![],

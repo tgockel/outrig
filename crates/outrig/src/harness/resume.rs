@@ -833,6 +833,7 @@ mod tests {
                 files: vec![],
                 unsupported: vec![],
                 quiesced: vec![],
+                mount_captures: Vec::new(),
                 uncontrolled: vec![],
                 obligations: json!({}),
                 dispositions: vec![],

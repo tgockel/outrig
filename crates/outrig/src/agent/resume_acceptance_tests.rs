@@ -48,6 +48,7 @@ fn package(root: &str, continuation: serde_json::Value) -> Package {
             files: vec![],
             unsupported: vec![],
             quiesced: vec![],
+            mount_captures: Vec::new(),
             uncontrolled: vec![],
             obligations: json!({}),
             dispositions: vec![],

@@ -177,7 +177,7 @@ class _Connection:
         # Python holds as lone surrogates -- raises `UnicodeEncodeError`, and a float JSON has no
         # form for, or a line longer than the engine reads, `ValueError`.
         line = json.dumps({"t": kind, **fields}, ensure_ascii=False, allow_nan=False,
-                          separators=(",", ":") if kind == "storage.reply" else None).encode()
+                          separators=(",", ":") if kind in ("storage.reply", "mount_capture.reply") else None).encode()
         if len(line) > LINE_MAX:
             raise ValueError(
                 f"a {kind} request of {len(line)} bytes is longer than the {LINE_MAX} the engine "
@@ -1158,6 +1158,110 @@ def _resume_request(resume, reconciliation, storage):
                                 ensure_ascii=False, allow_nan=False))
 
 
+@dataclasses.dataclass(frozen=True)
+class SnapshotWriter:
+    """A writer covered by a mount's snapshot guarantee, not a claim it was stopped.
+
+    `kind` is `primary` (interpreter tasks, threads and descendants), `bindings` (the hosted
+    process and descendants), or `service`, `mcp_service`, `live_object`, `external` with an
+    exact registered `name`. `external` records an owner-known writer for audit. Coverage never
+    settles unfinished calls or external effects. No wildcard or prefix matching is performed.
+    """
+
+    kind: str
+    name: str | None = None
+
+    def __post_init__(self):
+        if self.kind in ("primary", "bindings"):
+            if self.name is not None:
+                raise ValueError(f"{self.kind} has no name")
+        elif self.kind in ("service", "mcp_service", "live_object", "external"):
+            if not isinstance(self.name, str) or not self.name.strip():
+                raise ValueError(f"{self.kind} requires a nonempty name")
+        else:
+            raise ValueError(f"unknown snapshot writer kind {self.kind!r}")
+
+    def _wire(self):
+        return self.kind if self.name is None else {self.kind: self.name}
+
+
+@dataclasses.dataclass(frozen=True)
+class SnapshotGuarantee:
+    """The owner's explicit promise for one mount, recorded in the saved manifest.
+
+    Each capture must return a complete, coherent snapshot of the requested trees, taken during
+    that invocation and including writes completed before it began, even while `writers` run.
+    This is stronger than crash consistency or two equal reads. `description` names the mechanism
+    and scope; `writers` contains `SnapshotWriter` entries. OutRig validates paths and bounds, not
+    the truth of this trusted owner assertion. The guarantee is mount-local, not a transaction
+    across mounts, and never suppresses unfinished calls or uncertain effects.
+    """
+
+    description: str
+    writers: tuple[SnapshotWriter, ...] = ()
+
+    def __post_init__(self):
+        if not isinstance(self.description, str) or not self.description.strip():
+            raise ValueError("a snapshot guarantee needs a nonempty description")
+        writers = tuple(self.writers)
+        if any(not isinstance(writer, SnapshotWriter) for writer in writers):
+            raise TypeError("writers must contain SnapshotWriter entries")
+        object.__setattr__(self, "writers", writers)
+
+    def _wire(self):
+        return {"description": self.description, "writers": [writer._wire() for writer in self.writers]}
+
+
+@dataclasses.dataclass(frozen=True)
+class MountCaptureRequest:
+    """One mount-local capture, after admission pauses and known calls drain.
+
+    `mount` is the exact container destination; `host` is its pinned host source. `paths` lists
+    selected absolute container paths. Return a mapping of paths to `bytes` for regular files
+    or `None` for directories, including every selected root and all its descendants. Do not
+    return undesignated paths, symlinks or special files. `max_bytes` bounds total file bytes;
+    the engine also limits the package to 10,000 entries and absolute path depth 128.
+    `deadline` is a local `time.monotonic()` deadline. A late answer cannot publish a save.
+    """
+
+    mount: str
+    host: str
+    paths: tuple[str, ...]
+    max_bytes: int
+    deadline: float
+
+
+@dataclasses.dataclass(frozen=True)
+class MountCapture:
+    """Register an owner capture callback for one exact container mount destination.
+
+    Pass entries in `Session(mount_captures=[...])`. `mount` must be a declared mount destination;
+    nested mounts need their own registrations. `guarantee` is a `SnapshotGuarantee` and
+    `capture(request)` returns the mapping described by `MountCaptureRequest`, once per cut.
+    Synchronous callbacks run in a worker thread; an awaitable result is awaited on the owner's
+    loop. The callback must not depend on an agent or a service held by the cut.
+
+    Errors, invalid output and timeouts fail closed, even for a degraded save. Timeout abandons
+    the answer, not the callback: it may finish later and must clean up its resources. Another
+    capture on this mount is refused until it ends. Supply new registrations on resume; saved
+    guarantees do not confer coverage on a later cut.
+    """
+
+    mount: str
+    guarantee: SnapshotGuarantee
+    capture: object
+
+    def __post_init__(self):
+        mount = os.fspath(self.mount)
+        if not isinstance(mount, str) or not os.path.isabs(mount) or os.path.normpath(mount) != mount:
+            raise ValueError("capture mount must be a normalized absolute container path")
+        if not isinstance(self.guarantee, SnapshotGuarantee):
+            raise TypeError("guarantee must be a SnapshotGuarantee")
+        if not callable(self.capture):
+            raise TypeError("capture must be callable")
+        object.__setattr__(self, "mount", mount)
+
+
 class Session:
     """A session this program owns, with no primary agent: a container, the interpreter in it,
     and the configuration's bindings, which the engine that runs this program starts and stops.
@@ -1242,6 +1346,10 @@ class Session:
 
     `inject` gives its agents an object this program holds.
 
+    `mount_captures` contains `MountCapture` registrations for exact container mount destinations.
+    Each supplies a callback and an explicit `SnapshotGuarantee`; see those types for the capture
+    contract. Captured writer coverage does not settle calls or confer authority on resume.
+
     `id` is the engine's id for the session once entered, which names its container and its
     directory under the session root, and `None` before.
     """
@@ -1257,6 +1365,7 @@ class Session:
         mcp_policy=None,
         mcp_identity=None,
         storage=None,
+        mount_captures=(),
         resume=None,
         reconciliation=None,
         task=None,
@@ -1287,6 +1396,14 @@ class Session:
         if storage is not None and not all(callable(getattr(storage, method, None)) for method in ("stage", "read")):
             raise TypeError("storage must provide stage(identity, package) and read(identity)")
         self._storage = storage
+        self._mount_captures = {}
+        self._capturing_mounts = set()
+        for adapter in mount_captures:
+            if not isinstance(adapter, MountCapture):
+                raise TypeError("mount_captures must contain MountCapture entries")
+            if adapter.mount in self._mount_captures:
+                raise ValueError(f"duplicate capture adapter for {adapter.mount}")
+            self._mount_captures[adapter.mount] = adapter
         self._resume = _resume_request(resume, reconciliation, storage)
         if application is not None and not isinstance(application, Application):
             raise TypeError(f"application takes an outrig.Application or None, not {application!r}")
@@ -1362,6 +1479,8 @@ class Session:
                 mcp_policy=self._mcp_policy,
                 mcp_identity=self._mcp_identity,
                 storage=self._storage is not None,
+                mount_captures=[{"mount": a.mount, "guarantee": a.guarantee._wire()}
+                                for a in self._mount_captures.values()],
                 resume=self._resume,
             )
         except BaseException:
@@ -2208,10 +2327,11 @@ def _pushed(message):
     connection's thread. A request's end is taken here, where a `cancel()` the loop is in waits for
     it; the rest is handed to the loop the instance was constructed on, since handling it may run
     the program's code."""
-    if message["t"] == "storage.call":
+    if message["t"] in ("storage.call", "mount_capture.call"):
         session = _storage_sessions.get(message["session"])
         if session is not None:
-            asyncio.run_coroutine_threadsafe(_storage_call(session, message), session._storage_loop)
+            callback = _storage_call if message["t"] == "storage.call" else _mount_capture_call
+            asyncio.run_coroutine_threadsafe(callback(session, message), session._storage_loop)
         return
     if "ask" in message:
         request = _asks.get(message["ask"])
@@ -2383,14 +2503,82 @@ class _Package:
         return thaw(self._value)
 
 
+async def _mount_capture_call(session, message):
+    mount = message["request"]["mount"]
+    entered = False
+    try:
+        if mount in session._capturing_mounts:
+            raise RuntimeError(f"previous capture for {mount} is still running")
+        session._capturing_mounts.add(mount)
+        entered = True
+        wire = message["request"]
+        request = MountCaptureRequest(mount, wire["host"], tuple(wire["paths"]),
+                                      wire["max_bytes"], time.monotonic() + wire["timeout"])
+        callback = session._mount_captures[mount].capture
+        value = await asyncio.to_thread(callback, request)
+        if inspect.isawaitable(value):
+            value = await value
+        # Encoding and sending a large snapshot must not monopolize the owner's loop.
+        await asyncio.to_thread(_send_mount_snapshot, session, message, value, request.max_bytes)
+    except asyncio.CancelledError:
+        _storage_error_reply(session, message, "the capture callback cancelled itself")
+    except Exception as error:
+        _storage_error_reply(session, message, error)
+    finally:
+        if entered:
+            session._capturing_mounts.discard(mount)
+
+
+def _send_mount_snapshot(session, message, snapshot, max_bytes):
+    value = _snapshot_wire(snapshot, max_bytes)
+    _connection.tell("mount_capture.reply", session=session._handle, call=message["call"], value=value)
+
+
+def _snapshot_wire(snapshot, max_bytes, limit=LINE_MAX):
+    if not isinstance(snapshot, Mapping):
+        raise TypeError("capture must return a mapping of paths to bytes or None")
+    if len(snapshot) > 10_000:
+        raise ValueError("adapter snapshot exceeds capture entry bound")
+    # Count the exact compact reply encoding with worst-case routing ids before allocating
+    # base64 strings. The connection also checks the actual line before sending any bytes.
+    envelope = {"t": "mount_capture.reply", "session": 2**64-1, "call": 2**64-1, "value": {}}
+    size = len(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode())
+    if size > limit:
+        raise ValueError("adapter snapshot exceeds the owner reply transport limit")
+    result = {}
+    remaining = max_bytes
+    for path, value in snapshot.items():
+        path = os.fspath(path)
+        if not isinstance(path, str):
+            raise TypeError("snapshot paths must be strings")
+        if path in result:
+            raise ValueError(f"duplicate snapshot path {path}")
+        if value is not None:
+            if not isinstance(value, bytes):
+                raise TypeError("snapshot entries must be bytes or None")
+            remaining -= len(value)
+            if remaining < 0:
+                raise ValueError("adapter snapshot exceeds capture byte budget")
+            value_size = 2 + 4 * ((len(value) + 2) // 3)
+        else:
+            value_size = 4  # null denotes a directory; an empty string is an empty file.
+        size += len(json.dumps(path, ensure_ascii=False).encode()) + 1 + value_size + bool(result)
+        if size > limit:
+            raise ValueError("adapter snapshot exceeds the owner reply transport limit")
+        result[path] = None if value is None else base64.b64encode(value).decode("ascii")
+    return result
+
+
+
 def _storage_error_reply(session, message, error):
-    fallback = "the storage callback failed (its error could not be encoded)"
+    kind = "mount_capture.reply" if message["t"] == "mount_capture.call" else "storage.reply"
+    fallback = "the owner callback failed (its error could not be encoded)"
     try:
         text = str(error).encode("utf-8", "backslashreplace").decode("utf-8")
         text = text[:65536]
-        _connection.tell("storage.reply", session=session._handle, call=message["call"], error=text)
+        _connection.tell(kind, session=session._handle, call=message["call"], error=text)
     except Exception:
-        _connection.tell("storage.reply", session=session._handle, call=message["call"], error=fallback)
+        _connection.tell(kind, session=session._handle, call=message["call"], error=fallback)
 
 
 async def _storage_call(session, message):

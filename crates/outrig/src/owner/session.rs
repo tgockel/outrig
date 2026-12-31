@@ -93,6 +93,7 @@ pub(crate) struct Request {
     /// The program's identity headers, for the URL services it declares.
     pub(crate) mcp_identity: BTreeMap<String, String>,
     pub(crate) storage: bool,
+    pub(crate) mount_captures: Vec<super::capture::Registration>,
     pub(crate) resume: Option<ResumeRequest>,
 }
 
@@ -503,6 +504,7 @@ pub(crate) async fn run(
         mcp_policy,
         mcp_identity,
         storage: has_storage,
+        mount_captures,
         resume,
     } = request;
     let prepared = prepare(
@@ -562,6 +564,13 @@ pub(crate) async fn run(
     }
     builder = builder.mcp_identity(mcp_identity);
     let storage = super::storage::Adapter::new(handle, out.clone());
+    for registration in mount_captures {
+        builder = builder.mount_capture(
+            registration.mount,
+            registration.guarantee,
+            Arc::new(super::capture::Adapter(Arc::clone(&storage))),
+        );
+    }
     if has_storage {
         builder = builder.storage(storage.clone());
     }

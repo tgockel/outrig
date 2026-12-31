@@ -3066,6 +3066,7 @@ async fn resumed_late_root_refreshes_live_binding_names_before_its_notice() {
         files: vec![],
         unsupported: vec![],
         quiesced: vec![],
+        mount_captures: Vec::new(),
         uncontrolled: vec![],
         obligations: json!({"bindings": ["live-repo", "still-missing"]}),
         dispositions: vec![],

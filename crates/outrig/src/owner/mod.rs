@@ -56,6 +56,7 @@
 
 #![warn(missing_docs)]
 
+mod capture;
 mod connection;
 mod program;
 mod session;

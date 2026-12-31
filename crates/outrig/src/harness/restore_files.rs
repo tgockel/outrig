@@ -474,6 +474,7 @@ mod tests {
                 files: entries,
                 unsupported: vec![],
                 quiesced: vec![],
+                mount_captures: Vec::new(),
                 uncontrolled: vec![],
                 obligations: serde_json::json!({}),
                 dispositions: vec![],

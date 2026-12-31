@@ -467,7 +467,11 @@ pub struct Manifest {
     pub unsupported: Vec<String>,
     /// Writers whose hold/quiescence was established.
     pub quiesced: Vec<String>,
-    /// Known writers whose quiescence was not proven.
+    /// Successful owner-adapter snapshots; these writers were covered, not quiesced.
+    /// Omitted when empty to preserve the serialization and digests of older packages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mount_captures: Vec<super::MountCaptureRecord>,
+    /// Known writers whose quiescence or snapshot coverage was not proven.
     pub uncontrolled: Vec<String>,
     /// Application and named facilities/services/channels the owner must supply on restore.
     pub obligations: Value,

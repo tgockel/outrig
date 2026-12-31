@@ -2656,3 +2656,129 @@ async fn a_host_interpreter_hold_does_not_cover_a_primary_mcp_command() {
     );
     stop(session).await;
 }
+
+#[tokio::test]
+async fn mount_capture_covers_a_sidecar_writer_without_freezing_or_rereading_it() {
+    use super::{
+        CutStatus, MountCapture, MountCaptureRequest, SnapshotEntry, SnapshotGuarantee,
+        SnapshotWriter, Storage, StorageFuture,
+    };
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
+    struct Snapshot {
+        lock: Arc<std::sync::Mutex<()>>,
+        writes: Arc<AtomicUsize>,
+    }
+    impl MountCapture for Snapshot {
+        fn capture(
+            &self,
+            request: MountCaptureRequest,
+        ) -> StorageFuture<'_, BTreeMap<PathBuf, SnapshotEntry>> {
+            Box::pin(async move {
+                let (bytes, before) = {
+                    let _guard = self.lock.lock().unwrap();
+                    (
+                        std::fs::read(&request.paths[0]).unwrap(),
+                        self.writes.load(Ordering::SeqCst),
+                    )
+                };
+                // The writer must keep running during capture. A placement freeze deadlocks
+                // this adapter until the save deadline, and makes this test fail.
+                while self.writes.load(Ordering::SeqCst) == before {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok(BTreeMap::from([(
+                    request.paths[0].clone(),
+                    SnapshotEntry::File(bytes),
+                )]))
+            })
+        }
+    }
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("selected");
+    std::fs::write(&file, b"start").unwrap();
+    let fakes = Fakes::default();
+    let fake = fakes.of("mcp-writer");
+    fake.fail_freeze("writer cannot be frozen");
+    let store = Arc::new(super::cut::MemoryStorage::default());
+    let lock = Arc::new(std::sync::Mutex::new(()));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let adapter = Arc::new(Snapshot {
+        lock: lock.clone(),
+        writes: writes.clone(),
+    });
+    let declared = sidecar(&[]).with_mount(crate::MountSpec::new(
+        workspace.path(),
+        "/data",
+        crate::config::MountAccess::ReadWrite,
+    ));
+    let (session, _events) = placed(
+        &fakes,
+        builder()
+            .host_workspace(workspace.path())
+            .host_no_children()
+            .storage(store.clone())
+            .mcp("writer", McpServiceSpec::sidecar(declared))
+            .mount_capture(
+                workspace.path(),
+                SnapshotGuarantee::new(
+                    "snapshot under the writer's shared mutex",
+                    vec![SnapshotWriter::McpService("writer".into())],
+                ),
+                adapter,
+            ),
+    )
+    .await;
+    output(
+        &session,
+        &format!("runtime.continuation.designate(paths=[{file:?}])"),
+    )
+    .await;
+    let stop_writing = CancellationToken::new();
+    let writer = {
+        let stop = stop_writing.clone();
+        let fake = fake.clone();
+        let file = file.clone();
+        tokio::spawn(async move {
+            use std::io::Write;
+            while !stop.is_cancelled() {
+                if !fake.frozen.load(Ordering::SeqCst) {
+                    let _guard = lock.lock().unwrap();
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&file)
+                        .unwrap()
+                        .write_all(b"x")
+                        .unwrap();
+                    writes.fetch_add(1, Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    let cut = within(session.save(super::SaveOptions {
+        preparation: None,
+        ..Default::default()
+    }))
+    .await;
+    stop_writing.cancel();
+    within(writer).await.unwrap();
+    assert_eq!(cut.status, CutStatus::Staged, "{cut:?}");
+    assert_eq!(fake.freezes(), 0);
+    assert_eq!(fake.thaws(), 0);
+    let package = store
+        .read(cut.identity.as_ref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(package.file(&file).unwrap().len() < std::fs::read(&file).unwrap().len());
+    assert_eq!(package.manifest().mount_captures.len(), 1);
+    assert!(
+        !package
+            .manifest()
+            .quiesced
+            .iter()
+            .any(|s| s.contains("writer"))
+    );
+    stop(session).await;
+}

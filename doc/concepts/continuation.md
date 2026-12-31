@@ -51,6 +51,79 @@ is why **the world may be ahead of the save**: on resume the owner supplies newe
 agent checks them before acting. Neither an event nor a round's closing text proves publication,
 remote completion or rollback.
 
+## Per-mount capture adapters
+
+By default, a cut reads designated files from their pinned host mounts and requires writer holds
+or explicit degradation. An owner can instead supply a capture adapter for an exact **container
+mount destination**. A nested mount needs its own adapter; a registration for its parent does not
+cover it. Unselected mounts do not invoke adapters or contribute guarantees to the package.
+
+Rust owners use `SessionBuilder::mount_capture(mount, guarantee, Arc<dyn MountCapture>)`. The
+adapter receives a `MountCaptureRequest` and returns a map of absolute container paths to
+`SnapshotEntry::File(Vec<u8>)` or `SnapshotEntry::Directory`. Python owners use:
+
+```python
+async def capture(request):
+    # Use your storage system's coherent snapshot operation here, not a live tree copy.
+    # Return all requested trees, including directory entries and empty directories.
+    return await snapshot_backend.capture(request.paths, deadline=request.deadline)
+
+adapter = outrig.MountCapture(
+    "/data",
+    outrig.SnapshotGuarantee(
+        "Coherent volume snapshot including all previously completed writes",
+        [outrig.SnapshotWriter("mcp_service", "indexer")],
+    ),
+    capture,
+)
+# Pass mount_captures=[adapter] when creating the Session that mounts /data.
+```
+
+Python callbacks return a mapping of absolute container paths to `bytes` for regular files or
+`None` for directories. Synchronous callbacks run in a worker thread; awaitable results run on the
+owner's loop. In both APIs the adapter runs **once per selected mount per cut**, after admission
+pauses and known calls drain. It must not need an agent or service that the cut holds.
+
+`SnapshotGuarantee` is an explicit, trusted owner assertion: each invocation returns one complete,
+coherent snapshot of the requested trees, taken during that invocation and including writes
+completed before it began, even while its named writers run. Crash consistency, a cached earlier
+snapshot, and two equal reads are not sufficient. This is a mount-local guarantee, not an atomic
+transaction across multiple mounts. OutRig validates the output, not the snapshot mechanism.
+
+Coverage names `primary` (interpreter tasks, native threads and descendants), `bindings` (the
+hosted process and descendants), or an exact `service`, `mcp_service`, or `live_object` name.
+`external` names an owner-known writer for audit; it does not suppress an engine-observed writer
+with a different identity. In Rust these are `SnapshotWriter` variants. Because host aliases can
+hide filesystem overlap, a writer is exempt from its ordinary hold only when **every selected
+mount** has an adapter guaranteeing coverage of that writer. A mount still read directly or a
+missing guarantee keeps the existing refusal/degradation behavior. Shared MCP placements may
+still be held for another uncovered service.
+
+The engine computes digests and original host mappings from the returned owned bytes. It checks
+selected-root presence, directory structure, mount identities, the container view, and the normal
+aggregate byte, entry and depth bounds. Planning only routes mount mappings; it does not open live
+roots before writer holds. An adapter's selected roots are checked before its invocation. Afterward,
+the engine rechecks the mounted source and the original container view, not the live roots: a
+covered writer may have deleted them or replaced them with symlinks after the snapshot. Replacing
+the mounted source or changing the container's mount view still refuses the cut.
+
+It never follows a snapshot staging path. Directly captured mounts retain their two-read barrier;
+adapter snapshots are not reread from the live backing store. Validation indexes selected roots
+and checks cancellation and the deadline between entries and file-hash chunks. Python callback
+file bytes travel as base64, with decoded-byte and reply-size limits; encoding and decoding run
+off the owner loops. Callbacks still return `bytes` and `None`, not encoded strings.
+Adapter errors, invalid output and timeouts refuse capture without falling back to live reads,
+even with `allow_degraded`. Dropping a Rust callback future abandons it; the implementation must
+clean up its resources. A Python callback may finish after timeout, but its late answer cannot
+stage a package, and another capture on that mount is refused until it finishes.
+
+The manifest's `mount_captures` records the successful mounts and their declared guarantees,
+separately from `quiesced` and `uncontrolled`. Old packages omit this optional field. Coverage
+never settles unfinished calls, uncertain effects, requests or channel bookkeeping. On resume the
+owner supplies adapters afresh: a saved guarantee is historical evidence, not authority for a
+later cut. Restoration still writes ordinary selected files; adapters do not add device or
+external-effect restoration.
+
 ## Formats and compatibility
 
 The package manifest currently has version **1**. Its conversations use OutRig's own

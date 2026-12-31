@@ -758,6 +758,26 @@ impl Session {
                 }
             }
             let designation = self.selections.snapshot();
+            let capture_plan = {
+                let selections = self.selections.clone();
+                let designation = designation.clone();
+                let registrations = self.mount_captures.clone();
+                capture_worker(
+                    Arc::clone(holds.serial.as_ref().expect("save owns serialization")),
+                    move |_| {
+                        crate::harness::mount_capture::CapturePlan::new(
+                            &selections,
+                            &designation,
+                            &registrations,
+                            options.max_bytes,
+                            end.into_std(),
+                        )
+                    },
+                )
+                .await?
+            };
+            use crate::harness::SnapshotWriter;
+            let primary_covered = capture_plan.covers(&SnapshotWriter::Primary);
             let mut quiesced = Vec::new();
             let mut primary_commands = Vec::new();
             if !designation.paths.is_empty() {
@@ -771,7 +791,11 @@ impl Session {
                     self.services
                         .briefs()
                         .into_iter()
-                        .filter(|brief| !mcp_names.contains(&brief.name))
+                        .filter(|brief| {
+                            !mcp_names.contains(&brief.name)
+                                && !capture_plan
+                                    .covers(&SnapshotWriter::Service(brief.name.clone()))
+                        })
                         .map(|brief| {
                             format!("service {}: background writers unproven", brief.name)
                         }),
@@ -786,7 +810,9 @@ impl Session {
                         // Conservatively quiesce every placement with writable host mounts.
                         McpWrites::Paths(paths) => !paths.is_empty(),
                     };
-                    if !overlaps {
+                    if !overlaps
+                        || capture_plan.covers(&SnapshotWriter::McpService(writer.service.clone()))
+                    {
                         continue;
                     }
                     if holds.cuts.iter().any(|cut| cut.covers(&writer.service)) {
@@ -819,7 +845,9 @@ impl Session {
                         }
                     }
                 }
-                if let Some(pid) = self.bindings.pid() {
+                if let Some(pid) = self.bindings.pid()
+                    && !capture_plan.covers(&SnapshotWriter::Bindings)
+                {
                     // Holding RPC dispatch does not quiesce a library's background threads or
                     // subprocesses. The process itself therefore remains an unproven writer.
                     uncontrolled.push(format!(
@@ -840,9 +868,15 @@ impl Session {
                 // A live object shares its owner's process. Holding its dispatch does not
                 // prove that other owner threads cannot write the selected mount.
                 uncontrolled.extend(
-                    self.bindings.live_objects().into_iter().map(|name| {
-                        format!("live object {name}: owner background writers unproven")
-                    }),
+                    self.bindings
+                        .live_objects()
+                        .into_iter()
+                        .filter(|name| {
+                            !capture_plan.covers(&SnapshotWriter::LiveObject(name.clone()))
+                        })
+                        .map(|name| {
+                            format!("live object {name}: owner background writers unproven")
+                        }),
                 );
             }
             let mut blockers = {
@@ -1000,7 +1034,9 @@ impl Session {
                 (hook.0)();
             }
             let mut primary_frozen = false;
-            if !designation.paths.is_empty() {
+            // A covered interpreter can still share its cgroup with an uncovered MCP command.
+            // That command's hold obligation remains, just like siblings in a shared sidecar.
+            if !designation.paths.is_empty() && (!primary_covered || !primary_commands.is_empty()) {
                 use crate::harness::execution_hold::ExecutionHold;
                 if let Some(container) = &self.container {
                     let control = container
@@ -1034,7 +1070,7 @@ impl Session {
                 &mut quiesced,
                 &mut uncontrolled,
             );
-            if !designation.paths.is_empty() {
+            if !designation.paths.is_empty() && !primary_covered {
                 if let Some(process) = self.interpreter.process_view() {
                     match tokio::task::spawn_blocking(move || process.native_writers()).await {
                         Ok(Ok(native)) => writer_names.extend(native),
@@ -1046,11 +1082,31 @@ impl Session {
                     writer_names.push("stopped native thread inventory unavailable".into());
                 }
             }
+            if primary_covered {
+                // The loop is still held for bookkeeping; filesystem writer observations are
+                // covered by every selected mount's guarantee, not reported as stopped.
+                writer_names.clear();
+            }
             self.lifecycle.held();
+            let mut adapted = self
+                .capture_mounts(
+                    &capture_plan,
+                    &designation,
+                    options.max_bytes,
+                    Arc::clone(holds.serial.as_ref().expect("save owns serialization")),
+                    end.into_std(),
+                )
+                .await?;
+            let remaining = options.max_bytes
+                - adapted
+                    .files
+                    .values()
+                    .map(|bytes| bytes.len() as u64)
+                    .sum::<u64>();
             let before = self
                 .capture_selected(
-                    designation.clone(),
-                    options.max_bytes,
+                    capture_plan.direct.clone(),
+                    remaining,
                     Arc::clone(holds.serial.as_ref().expect("save owns serialization")),
                     end.into_std(),
                 )
@@ -1062,15 +1118,21 @@ impl Session {
                     .clamp(Duration::from_millis(10), Duration::from_secs(1)),
             )
             .await;
-            let captured = self
+            let mut captured = self
                 .capture_selected(
-                    designation.clone(),
-                    options.max_bytes,
+                    capture_plan.direct.clone(),
+                    remaining,
                     Arc::clone(holds.serial.as_ref().expect("save owns serialization")),
                     end.into_std(),
                 )
                 .await?;
             uncontrolled.extend(changed_entries(&before, &captured.entries));
+            if captured.entries.len() + adapted.entries.len() > 10_000 {
+                return Err(vec!["selected set exceeds capture entry bound".into()]);
+            }
+            captured.entries.append(&mut adapted.entries);
+            captured.entries.sort_by(|a, b| a.path.cmp(&b.path));
+            captured.files.append(&mut adapted.files);
             uncontrolled.extend(writer_names);
             uncontrolled.sort();
             uncontrolled.dedup();
@@ -1126,6 +1188,9 @@ impl Session {
                         .bindings
                         .live_objects()
                         .into_iter()
+                        .filter(|name| {
+                            !capture_plan.covers(&SnapshotWriter::LiveObject(name.clone()))
+                        })
                         .map(|name| {
                             format!("live object {name}: owner background writers unproven")
                         })
@@ -1258,6 +1323,14 @@ impl Session {
                 files: captured.entries,
                 unsupported: Vec::new(),
                 quiesced,
+                mount_captures: capture_plan
+                    .adapted
+                    .iter()
+                    .map(|(registration, _)| crate::harness::MountCaptureRecord {
+                        mount: registration.mount.clone(),
+                        guarantee: registration.guarantee.clone(),
+                    })
+                    .collect(),
                 uncontrolled: uncontrolled.clone(),
                 obligations,
                 dispositions,
@@ -1465,6 +1538,117 @@ impl Session {
             pending.push(task);
         }
         (outcome, sleep_holds)
+    }
+
+    async fn capture_mounts(
+        &self,
+        plan: &crate::harness::mount_capture::CapturePlan,
+        designation: &crate::harness::Designation,
+        max_bytes: u64,
+        serial: Arc<tokio::sync::OwnedMutexGuard<()>>,
+        end: std::time::Instant,
+    ) -> Result<crate::harness::cut::Capture, Vec<String>> {
+        let mut captured = crate::harness::cut::Capture::default();
+        let mut remaining = max_bytes;
+        for (registration, request) in &plan.adapted {
+            let mut request = request.clone();
+            request.max_bytes = remaining;
+            let roots: std::collections::BTreeSet<_> = request.paths.iter().collect();
+            let selected = designation
+                .paths
+                .iter()
+                .filter(|path| roots.contains(&path.path))
+                .cloned()
+                .collect();
+            let view = self
+                .prepare_capture_mount(request.mount.clone(), selected, Arc::clone(&serial), end)
+                .await?;
+            let snapshot = registration
+                .adapter
+                .capture(request.clone())
+                .await
+                .map_err(|why| {
+                    vec![format!(
+                        "capture adapter for {}: {why}",
+                        request.mount.display()
+                    )]
+                })?;
+            let selections = self.selections.clone();
+            let mut mount = capture_worker(Arc::clone(&serial), move |cancelled| {
+                if cancelled.load(std::sync::atomic::Ordering::Acquire)
+                    || std::time::Instant::now() >= end
+                {
+                    return Err("capture cancelled or deadline expired".into());
+                }
+                // The writer may have removed or replaced selected roots after the snapshot.
+                // Retain the pre-capture view and check the mount, never those live roots.
+                selections.verify_capture_mount(&request.mount, &view)?;
+                crate::harness::mount_capture::validate_snapshot(&request, snapshot, &|| {
+                    cancelled.load(std::sync::atomic::Ordering::Acquire)
+                })
+                .map_err(|why| format!("capture adapter for {}: {why}", request.mount.display()))
+            })
+            .await?;
+            remaining -= mount
+                .files
+                .values()
+                .map(|bytes| bytes.len() as u64)
+                .sum::<u64>();
+            if captured.entries.len() + mount.entries.len() > 10_000 {
+                return Err(vec!["selected set exceeds capture entry bound".into()]);
+            }
+            captured.entries.append(&mut mount.entries);
+            captured.files.append(&mut mount.files);
+        }
+        Ok(captured)
+    }
+
+    /// A trusted adapter changes where bytes come from, not what the agent designated or
+    /// which mounted source it selected. Keep launch identity and kernel-view checks intact.
+    async fn prepare_capture_mount(
+        &self,
+        mount: PathBuf,
+        selected_paths: Vec<crate::harness::DesignatedPath>,
+        serial: Arc<tokio::sync::OwnedMutexGuard<()>>,
+        end: std::time::Instant,
+    ) -> Result<crate::python::process_view::VerifiedView, Vec<String>> {
+        let selections = self.selections.clone();
+        let process = self.interpreter.process_view().ok_or_else(|| {
+            vec!["cannot verify the interpreter process outside Python".to_string()]
+        })?;
+        capture_worker(serial, move |cancelled| {
+            let view = crate::python::process_view::VerifiedView::read(process.process.clone())?;
+            selections.verify_capture_mount(&mount, &view)?;
+            for selected in selected_paths {
+                if cancelled.load(std::sync::atomic::Ordering::Acquire)
+                    || std::time::Instant::now() >= end
+                {
+                    return Err("capture cancelled or deadline expired".into());
+                }
+                if view
+                    .mounts
+                    .iter()
+                    .any(|mount| mount != &selected.path && mount.starts_with(&selected.path))
+                {
+                    return Err(format!(
+                        "selected path {} spans a nested container mount",
+                        selected.path.display()
+                    ));
+                }
+                let file = selections.open_selected(&selected)?;
+                let metadata = file.metadata().map_err(|e| e.to_string())?;
+                if !metadata.is_file() && !metadata.is_dir() {
+                    return Err(format!(
+                        "{} is not a regular file or directory",
+                        selected.path.display()
+                    ));
+                }
+                view.check(&selected.path, &metadata)?;
+            }
+            view.verify()?;
+            Ok(view)
+        })
+        .await
     }
 
     async fn capture_selected(
@@ -2972,6 +3156,60 @@ mod writer_inventory_tests {
 #[cfg(test)]
 mod capture_resource_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_mount_capture_validation_releases_serialization_for_the_next_cut() {
+        use crate::harness::{MountCaptureRequest, SnapshotEntry};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mutex = Arc::new(tokio::sync::Mutex::new(()));
+        let serial = Arc::new(Arc::clone(&mutex).lock_owned().await);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let ready = started.clone();
+        let observed = Arc::new(AtomicBool::new(false));
+        let checked = observed.clone();
+        let task = tokio::spawn(capture_worker(serial, move |cancelled| {
+            let request = MountCaptureRequest {
+                mount: "/mnt".into(),
+                host: "/host".into(),
+                paths: vec!["/mnt/file".into()],
+                max_bytes: 4 << 20,
+                deadline: std::time::Instant::now() + Duration::from_secs(10),
+            };
+            let snapshot = std::collections::BTreeMap::from([(
+                PathBuf::from("/mnt/file"),
+                SnapshotEntry::File(vec![255; 4 << 20]),
+            )]);
+            let checks = std::cell::Cell::new(0);
+            let result =
+                crate::harness::mount_capture::validate_snapshot(&request, snapshot, &|| {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 16 {
+                        // Pause at a hash checkpoint so the caller can abandon this worker.
+                        started.notify_one();
+                        while !cancelled.load(Ordering::Acquire)
+                            && std::time::Instant::now() < request.deadline
+                        {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                    cancelled.load(Ordering::Acquire)
+                });
+            checked.store(
+                result.as_ref().is_err_and(|why| why.contains("cancelled")),
+                Ordering::Release,
+            );
+            result
+        }));
+        tokio::time::timeout(Duration::from_secs(2), ready.notified())
+            .await
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let _next_cut = tokio::time::timeout(Duration::from_secs(2), mutex.lock())
+            .await
+            .unwrap();
+        assert!(observed.load(Ordering::Acquire));
+    }
 
     #[tokio::test]
     async fn abandoned_capture_keeps_serialization_until_the_worker_exits() {

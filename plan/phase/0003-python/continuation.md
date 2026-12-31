@@ -423,6 +423,17 @@ files. For each writer that can:
   a task from it, and no inspection of a running interpreter can rule that out (`security.md`,
   "The threat model"). The barrier's length is the task's fork.
 
+**Owner mount snapshots (#770).** Rust and Python owners can register a capture adapter for an
+exact declared mount destination. Its explicit guarantee covers named writers only on that mount;
+a writer skips its ordinary filesystem hold only if every selected mount covers it. A callback
+returns a complete, coherent, mount-local snapshot taken during that invocation, including writes
+completed before it began. It runs once per cut; it never supplies a cached earlier snapshot.
+The package records successful guarantees separately from quiescence. Direct mounts retain the
+barrier; failed adapters refuse rather than fall back. Unfinished calls and uncertain effects
+are never covered by a filesystem guarantee. See
+[Per-mount capture adapters](../../../doc/concepts/continuation.md#per-mount-capture-adapters)
+for the owner interfaces, validation and cancellation contract.
+
 **Capture and packaging.** After the barrier the cut exports each saved agent's history ("The
 format"), reads each designated file from the host mount into a staging area, encodes each
 designated datum, writes the manifest, and hands the package to the storage adapter as **staged**.

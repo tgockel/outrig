@@ -183,8 +183,8 @@ programs](../usage/host-programs.md#sessions).
 ```python
 class Session:
     def __init__(self, *, mounts=(), cwd=None, grace=None, application=None, mcp=(),
-                 mcp_policy=None, mcp_identity=None, storage=None, resume=None, reconciliation=None,
-                 task=None, audience='embedder'): ...
+                 mcp_policy=None, mcp_identity=None, storage=None, mount_captures=(), resume=None,
+                 reconciliation=None, task=None, audience='embedder'): ...
 ```
 
 A session this program owns, with no primary agent: a container, the interpreter in it,
@@ -269,6 +269,10 @@ session is shut down and `shutdown_report` set. One while the exit waits is rais
 shutdown is done.
 
 `inject` gives its agents an object this program holds.
+
+`mount_captures` contains `MountCapture` registrations for exact container mount destinations.
+Each supplies a callback and an explicit `SnapshotGuarantee`; see those types for the capture
+contract. Captured writer coverage does not settle calls or confer authority on resume.
 
 `id` is the engine's id for the session once entered, which names its container and its
 directory under the session root, and `None` before.
@@ -462,6 +466,84 @@ same file on both sides: one a live object returns names the file agent code ope
 
 `host_path` is the directory, a str or path made absolute against the working directory when
 the `Mount` is made. `access` is `"read-only"`, the default, or `"read-write"`.
+
+### `outrig.MountCapture`
+
+```python
+@dataclasses.dataclass(frozen=True)
+class MountCapture:
+    mount: str
+    guarantee: SnapshotGuarantee
+    capture: object
+```
+
+Register an owner capture callback for one exact container mount destination.
+
+Pass entries in `Session(mount_captures=[...])`. `mount` must be a declared mount destination;
+nested mounts need their own registrations. `guarantee` is a `SnapshotGuarantee` and
+`capture(request)` returns the mapping described by `MountCaptureRequest`, once per cut.
+Synchronous callbacks run in a worker thread; an awaitable result is awaited on the owner's
+loop. The callback must not depend on an agent or a service held by the cut.
+
+Errors, invalid output and timeouts fail closed, even for a degraded save. Timeout abandons
+the answer, not the callback: it may finish later and must clean up its resources. Another
+capture on this mount is refused until it ends. Supply new registrations on resume; saved
+guarantees do not confer coverage on a later cut.
+
+### `outrig.MountCaptureRequest`
+
+```python
+@dataclasses.dataclass(frozen=True)
+class MountCaptureRequest:
+    mount: str
+    host: str
+    paths: tuple[str, ...]
+    max_bytes: int
+    deadline: float
+```
+
+One mount-local capture, after admission pauses and known calls drain.
+
+`mount` is the exact container destination; `host` is its pinned host source. `paths` lists
+selected absolute container paths. Return a mapping of paths to `bytes` for regular files
+or `None` for directories, including every selected root and all its descendants. Do not
+return undesignated paths, symlinks or special files. `max_bytes` bounds total file bytes;
+the engine also limits the package to 10,000 entries and absolute path depth 128.
+`deadline` is a local `time.monotonic()` deadline. A late answer cannot publish a save.
+
+### `outrig.SnapshotGuarantee`
+
+```python
+@dataclasses.dataclass(frozen=True)
+class SnapshotGuarantee:
+    description: str
+    writers: tuple[SnapshotWriter, ...] = ()
+```
+
+The owner's explicit promise for one mount, recorded in the saved manifest.
+
+Each capture must return a complete, coherent snapshot of the requested trees, taken during
+that invocation and including writes completed before it began, even while `writers` run.
+This is stronger than crash consistency or two equal reads. `description` names the mechanism
+and scope; `writers` contains `SnapshotWriter` entries. OutRig validates paths and bounds, not
+the truth of this trusted owner assertion. The guarantee is mount-local, not a transaction
+across mounts, and never suppresses unfinished calls or uncertain effects.
+
+### `outrig.SnapshotWriter`
+
+```python
+@dataclasses.dataclass(frozen=True)
+class SnapshotWriter:
+    kind: str
+    name: str | None = None
+```
+
+A writer covered by a mount's snapshot guarantee, not a claim it was stopped.
+
+`kind` is `primary` (interpreter tasks, threads and descendants), `bindings` (the hosted
+process and descendants), or `service`, `mcp_service`, `live_object`, `external` with an
+exact registered `name`. `external` records an owner-known writer for audit. Coverage never
+settles unfinished calls or external effects. No wildcard or prefix matching is performed.
 
 ### `outrig.Application`
 
