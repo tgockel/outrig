@@ -1658,13 +1658,15 @@ async fn default_container(
             )
         })?;
     let id = crate::container::mint_session_id();
-    let log_dir = config
-        .session_root
-        .clone()
-        .unwrap_or_else(|| std::env::temp_dir().join("outrig-sessions"))
-        .join(&id)
-        .join("logs");
-    tokio::fs::create_dir_all(&log_dir)
+    let root = match &config.session_root {
+        Some(root) => root.clone(),
+        None => crate::fallback_session_root()?,
+    };
+    let log_dir = root.join(&id).join("logs");
+    tokio::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&log_dir)
         .await
         .path_ctx("create directory", &log_dir)?;
     let ContainerSpec { spec, .. } =

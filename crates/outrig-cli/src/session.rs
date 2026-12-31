@@ -21,6 +21,7 @@
 //! before removing anything. See [`claim_owner`] for why that is a lock on
 //! the directory and not a file in it.
 
+use std::os::unix::fs::DirBuilderExt as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -384,7 +385,7 @@ impl SessionStore {
                 // would take the directory or follow the link, and the write
                 // below would replace the record there (#382).
                 let dir = self.symlink_path(sid);
-                match fs::create_dir(&dir) {
+                match fs::DirBuilder::new().mode(0o700).create(&dir) {
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                         return Err(CliError::SessionIdTaken(dir));
                     }
@@ -508,7 +509,7 @@ impl SessionStore {
             entry = self.symlink_path(&sid);
             let (claimed, op) = match target {
                 Some(target) => (std::os::unix::fs::symlink(target, &entry), "symlink"),
-                None => (fs::create_dir(&entry), "create directory"),
+                None => (fs::DirBuilder::new().mode(0o700).create(&entry), "create directory"),
             };
             match claimed {
                 Ok(()) => return Ok(sid),
@@ -1015,13 +1016,23 @@ pub fn resolve_session_root(flag: Option<&Path>, cfg: &Config, default: &Path) -
     default.to_path_buf()
 }
 
+/// Resolve the launch root, checking the temporary fallback only when it is used.
+/// An explicit root must not depend on the safety or availability of an unused fallback.
+pub(crate) fn resolve_session_root_or_default(flag: Option<&Path>, cfg: &Config) -> Result<PathBuf> {
+    match flag.or(cfg.session_root.as_deref()) {
+        Some(root) => Ok(root.to_path_buf()),
+        None => Ok(default_session_root(true)?),
+    }
+}
+
 /// Same cascade as [`resolve_session_root`], for the session commands (`ls`,
 /// `logs`, `discard`, `clean`), which may run outside any repo. `session-root`
 /// is global-only, so the global config is the only file consulted, and the
 /// answer is the same from every directory. Read with
 /// [`Config::load_global`], which resolves the key beside the file and skips
 /// validation (only this key matters here); a missing default file, or no
-/// default location to look in, falls through to the XDG default.
+/// default location to look in, falls through to the XDG default. A temporary fallback
+/// is checked when present, but never created by these commands.
 /// `global_override` is `--global-config` as given, resolved only without
 /// `flag`: given the flag, the global config is neither read nor checked.
 ///
@@ -1035,7 +1046,10 @@ pub fn resolve_session_root_for_cli(
         return Ok(p.to_path_buf());
     }
     let global = resolve_global_config(global_override)?;
-    Ok(session_root_from_global(global.as_deref())?.unwrap_or_else(default_session_root))
+    match session_root_from_global(global.as_deref())? {
+        Some(root) => Ok(root),
+        None => Ok(default_session_root(false)?),
+    }
 }
 
 /// `session-root` as the global config at `path` declares it, or `None` for

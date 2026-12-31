@@ -60,11 +60,11 @@ use crate::cli::signals::{EndSignal, Signals, session_ending_line};
 use crate::error::{CliError, OutrigError, Result};
 use crate::cli::eprint_best_effort;
 use crate::paths::{
-    PinnedMount, RepoConfig, default_session_root, pin_default_workspace,
+    PinnedMount, RepoConfig, pin_default_workspace,
     pin_repo_declared_mounts, recheck_pinned_mounts, refuse_mount_field_separators,
     refuse_workspace_field_separator, warn_if_global_config_is_hard_linked,
 };
-use crate::session::{self, Session, SessionId, SessionLock, SessionStore, resolve_session_root};
+use crate::session::{self, Session, SessionId, SessionLock, SessionStore, resolve_session_root_or_default};
 
 use self::converse::{Conversed, Frontend, Interrupts};
 use self::output::{Failures, Output};
@@ -261,11 +261,7 @@ pub async fn execute(
         ))
     })?;
 
-    let store = SessionStore::new(resolve_session_root(
-        session_root_flag,
-        &cfg,
-        &default_session_root(),
-    ));
+    let store = SessionStore::new(resolve_session_root_or_default(session_root_flag, &cfg)?);
     // Installed before anything a signal could orphan exists, as `run`'s
     // setup installs them: from here SIGINT, SIGTERM and SIGHUP are never at
     // their default disposition, so none of them can kill outrig with a

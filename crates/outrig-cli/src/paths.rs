@@ -1658,11 +1658,20 @@ pub(crate) fn builtin_image_dir(name: &str) -> PathBuf {
         .join(name)
 }
 
-pub(crate) fn default_session_root() -> PathBuf {
-    if let Some(dirs) = ProjectDirs::from("", "", "outrig") {
-        return dirs.data_dir().join("sessions");
+/// Look up the default root; only launch paths ask to create an absent temporary fallback.
+pub(crate) fn default_session_root(create: bool) -> Result<PathBuf> {
+    default_session_root_with(ProjectDirs::from("", "", "outrig"), create)
+}
+
+fn default_session_root_with(dirs: Option<ProjectDirs>, create: bool) -> Result<PathBuf> {
+    if let Some(dirs) = dirs {
+        return Ok(dirs.data_dir().join("sessions"));
     }
-    std::env::temp_dir().join("outrig-sessions")
+    if create {
+        outrig::fallback_session_root()
+    } else {
+        outrig::locate_fallback_session_root()
+    }
 }
 
 /// Where the global config is, unchecked: `init` and `config init` write it
@@ -1747,6 +1756,119 @@ mod tests {
     use std::fs;
 
     use tempfile::tempdir;
+
+    /// Exercise the no-data-directory branch without changing HOME or relying on the
+    /// machine's passwd entry. TMPDIR is changed only in an isolated subprocess.
+    #[test]
+    fn session_commands_leave_a_missing_fallback_absent() {
+        use std::os::unix::process::CommandExt as _;
+
+        if std::env::var_os("OUTRIG_MISSING_SESSION_ROOT_TEST").is_some() {
+            let root =
+                default_session_root_with(None, false).expect("lookup needs no write access");
+            assert_eq!(root, std::env::temp_dir().join("outrig-sessions"));
+            assert!(!root.exists());
+            assert!(
+                default_session_root_with(None, true).is_err(),
+                "launch must still create"
+            );
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use crate::cli::{clean, ls};
+                    use crate::session::SessionStore;
+                    use clap::Parser as _;
+                    use std::collections::BTreeSet;
+                    use std::time::{Duration, SystemTime};
+
+                    let store = SessionStore::new(root.clone());
+                    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+                    assert_eq!(
+                        ls::execute_with(&mut stdout, &mut stderr, &store)
+                            .await
+                            .unwrap(),
+                        0
+                    );
+                    assert!(stdout.is_empty());
+                    assert!(String::from_utf8_lossy(&stderr).contains("no sessions"));
+
+                    let args =
+                        clean::CleanArgs::parse_from(["clean", "--yes", "--older-than", "1s"]);
+                    let orphan = clean::LabeledContainer {
+                        name: "outrig-orphan".into(),
+                        session_label: "absent-session".into(),
+                        sidecar_label: None,
+                        running: false,
+                        created: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
+                    };
+                    let mut removed = Vec::new();
+                    let exit = clean::execute_with(
+                        &mut stderr,
+                        &b""[..],
+                        &store,
+                        &args,
+                        SystemTime::now(),
+                        BTreeSet::new(),
+                        vec![orphan],
+                        Vec::new(),
+                        |names| {
+                            removed = names;
+                            std::future::ready(Ok(Vec::new()))
+                        },
+                        |_| std::future::ready(Ok(())),
+                        || std::future::ready(Ok(BTreeSet::new())),
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(exit, 0);
+                    assert_eq!(removed, ["outrig-orphan"]);
+                });
+            assert!(!root.exists(), "neither command creates the fallback");
+            return;
+        }
+
+        let temp = tempdir().unwrap();
+        // Copy the test executable so a root-run test can drop uid even if the
+        // checkout itself is under a directory only root can traverse.
+        let executable = temp.path().join("session-root-test");
+        fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let mut command = std::process::Command::new(&executable);
+        command
+            .current_dir(temp.path())
+            .args([
+                "--exact",
+                "paths::tests::session_commands_leave_a_missing_fallback_absent",
+            ])
+            .env("OUTRIG_MISSING_SESSION_ROOT_TEST", "1")
+            .env("TMPDIR", temp.path());
+        if nix::unistd::geteuid().is_root() {
+            command.uid(65534).gid(65534);
+        }
+        // Another test's fork may briefly inherit the copy's writable descriptor.
+        let mut attempts = 0;
+        let output = loop {
+            match command.output() {
+                Err(e) if e.kind() == ErrorKind::ExecutableFileBusy && attempts < 100 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                output => break output,
+            }
+        };
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let output = output.unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!temp.path().join("outrig-sessions").exists());
+    }
 
     fn write_repo_config(root: &Path) -> PathBuf {
         let agents = root.join(".agents").join("outrig");

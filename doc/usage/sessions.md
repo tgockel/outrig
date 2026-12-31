@@ -15,6 +15,20 @@ Sessions live under a **session root** directory. Resolution order:
 3. `<XDG_DATA_HOME>/outrig/sessions/` (default; typically
    `~/.local/share/outrig/sessions/`).
 
+If no data directory is available, the CLI falls back to `outrig-sessions` in the system's
+temporary directory (normally `/tmp`). Library sessions with no `session-root` use this same
+fallback. Outrig creates it with mode `0700` and refuses an existing symlink, non-directory,
+foreign-owned directory, or directory writable by group or others. It never repairs an unsafe
+root: choose a private `session-root`, or have the existing directory's owner move it aside.
+Only launches create a missing fallback root. Session commands (`ls`, `logs`, `discard`, and
+`clean`) check an existing root but leave an absent one absent, so listing and orphan cleanup
+need no write access to the temporary directory.
+The temporary directory itself must be trusted; do not point `TMPDIR` at another user's directory.
+Explicit roots and session directories must also be in a location other users cannot replace.
+
+Event and network logs must be regular files owned by the current effective user; symlinks,
+FIFOs, and devices are refused. Event logs are restricted to mode `0600` before recording.
+
 Set `session-root` once in `~/.outrig/config.toml` to keep sessions somewhere persistent like
 `/var/lib/outrig/sessions/`:
 

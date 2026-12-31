@@ -4490,6 +4490,8 @@ pub fn outrig::WorkspaceSpec::new(impl core::convert::Into<std::path::PathBuf>, 
 pub const outrig::PUBLIC_DOC_BASE_URL: &str
 pub const outrig::RESERVED_SERVER: &str
 pub fn outrig::assign_tool_names(&[(&str, &str)], &[&str]) -> alloc::vec::Vec<core::option::Option<alloc::string::String>>
+pub fn outrig::fallback_session_root() -> outrig::error::Result<std::path::PathBuf>
 pub fn outrig::load_project(&std::path::Path, core::option::Option<&std::path::Path>) -> outrig::error::Result<(outrig::config::Config, std::path::PathBuf)>
+pub fn outrig::locate_fallback_session_root() -> outrig::error::Result<std::path::PathBuf>
 pub fn outrig::resolve_mcp_env(&str, alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::EnvValue>, &alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::EnvValue>) -> outrig::error::Result<alloc::collections::btree::map::BTreeMap<alloc::string::String, outrig::config::ResolvedEnvValue>>
 pub fn outrig::sanitize_tool_name(&str, &str) -> alloc::string::String

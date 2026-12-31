@@ -1143,19 +1143,23 @@ fn prepare(
 /// A new session's id and its `logs` directory, `<session-root>/<id>/logs`, the session's
 /// directory created by this call alone: an id another session took first is minted again.
 fn session_dir(config: &Config) -> Result<(String, PathBuf), String> {
-    let root = config
-        .session_root
-        .clone()
-        .unwrap_or_else(|| std::env::temp_dir().join("outrig-sessions"));
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let root = match &config.session_root {
+        Some(root) => root.clone(),
+        None => crate::fallback_session_root().map_err(|e| e.to_string())?,
+    };
     std::fs::create_dir_all(&root)
         .map_err(|e| format!("cannot create the session root {}: {e}", root.display()))?;
     for _ in 0..ID_ATTEMPTS {
         let id = crate::container::mint_session_id();
         let dir = root.join(&id);
-        match std::fs::create_dir(&dir) {
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => {
                 let logs = dir.join("logs");
-                std::fs::create_dir(&logs)
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&logs)
                     .map_err(|e| format!("cannot create {}: {e}", logs.display()))?;
                 return Ok((id, logs));
             }

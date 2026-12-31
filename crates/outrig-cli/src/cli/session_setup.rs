@@ -42,7 +42,7 @@ use crate::cli::watcher::{LABEL_INSTANCE, SessionWatcher, SidecarRef};
 use crate::error::{CliError, OutrigError, Result};
 use crate::llm;
 use crate::paths::{
-    PinnedMount, RepoConfig, default_session_root, pin_default_workspace,
+    PinnedMount, RepoConfig, pin_default_workspace,
     pin_repo_declared_mounts, pinned_mounts_for_sidecar, warn_if_global_config_is_hard_linked,
     recheck_pinned_mounts, refuse_mount_field_separators, refuse_workspace_field_separator,
     repo_config_path,
@@ -456,7 +456,7 @@ pub async fn setup(args: SessionSetupArgs<'_>) -> Result<SessionSetup> {
     }
 
     let session_root =
-        session::resolve_session_root(args.session_root_flag, &cfg, &default_session_root());
+        session::resolve_session_root_or_default(args.session_root_flag, &cfg)?;
     let store = SessionStore::new(session_root.clone());
     let attach = match args.attach_target {
         Some(target) if args.llm_session => {

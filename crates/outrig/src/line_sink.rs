@@ -16,13 +16,14 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use std::io::Write as _;
 
+use nix::libc;
 use tokio::fs::OpenOptions;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -174,7 +175,8 @@ impl<K: Ord + Clone + Send + 'static> LineSink<K> {
     /// `perm`, when given, is the file's mode: set as it is created and again
     /// on the open file, so neither the umask nor an earlier file's mode
     /// decides who can read it. `queue` is how many records may wait for the
-    /// writer.
+    /// writer. Only a regular file owned by the effective uid is accepted; a final symlink
+    /// is never followed. The caller must place the log under trusted parent directories.
     pub(crate) async fn open(
         path: &Path,
         perm: Option<u32>,
@@ -187,7 +189,14 @@ impl<K: Ord + Clone + Send + 'static> LineSink<K> {
                 .path_ctx("create directory", parent)?;
         }
         let mut options = OpenOptions::new();
-        options.create(true).append(true);
+        // NONBLOCK keeps a FIFO from hanging the open, even when nobody has its read end.
+        // Validate the descriptor, not an earlier pathname lookup: a replacement between
+        // checking and opening must not turn into an unchecked writer.
+        options
+            .create(true)
+            .append(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+
         if let Some(perm) = perm {
             options.mode(perm);
         }
@@ -205,44 +214,34 @@ impl<K: Ord + Clone + Send + 'static> LineSink<K> {
         // the non-blocking form is the point, since the answer wanted here is
         // "someone already has this" rather than a wait.
         //
-        // Only for a regular file, which is the only thing that truncation
-        // means anything for. A caller who points this at a device or a pipe
-        // has no rollback to protect and no exclusivity to lose -- and the
-        // tests that need every write to fail point it at `/dev/full`, whose
-        // one inode every one of them would otherwise queue behind.
-        //
-        // The exemption is for a file positively known not to be regular. A
-        // `stat` that *failed* says nothing, and taking the exemption on it
-        // would pair a truncating writer with no lock, which is the one
-        // combination this exists to prevent.
-        if claims_exclusively(file.metadata().await).path_ctx("stat", path)? {
-            // The typed `fcntl::Flock` that replaces this takes *ownership*
-            // of the file and unlocks on drop, and the writer goes on
-            // appending through a `std::fs::File` converted from this one --
-            // so the lock has to outlive the call that takes it, which is
-            // what the raw form does.
-            #[allow(deprecated)]
-            nix::fcntl::flock(
-                std::os::fd::AsRawFd::as_raw_fd(&file),
-                nix::fcntl::FlockArg::LockExclusiveNonblock,
-            )
-            .map_err(|e| {
-                OutrigError::Configuration(format!(
-                    "the {} log {} is already owned by another {} ({e}); one writer owns \
-                     it, because the rollback that keeps it a sequence of whole records \
-                     truncates the file",
-                    labels.what,
-                    path.display(),
-                    labels.claimant,
-                ))
-            })?;
-            // Again on the open file, under the lock: `mode` applies only to a
-            // file this open created, and the umask narrows even that.
-            if let Some(perm) = perm {
-                file.set_permissions(std::fs::Permissions::from_mode(perm))
-                    .await
-                    .path_ctx("set permissions on", path)?;
-            }
+        let metadata = file.metadata().await.path_ctx("stat", path)?;
+        validate_log(&metadata, path, nix::unistd::geteuid().as_raw())?;
+        // The typed `fcntl::Flock` that replaces this takes *ownership*
+        // of the file and unlocks on drop, and the writer goes on
+        // appending through a `std::fs::File` converted from this one --
+        // so the lock has to outlive the call that takes it, which is
+        // what the raw form does.
+        #[allow(deprecated)]
+        nix::fcntl::flock(
+            std::os::fd::AsRawFd::as_raw_fd(&file),
+            nix::fcntl::FlockArg::LockExclusiveNonblock,
+        )
+        .map_err(|e| {
+            OutrigError::Configuration(format!(
+                "the {} log {} is already owned by another {} ({e}); one writer owns \
+                 it, because the rollback that keeps it a sequence of whole records \
+                 truncates the file",
+                labels.what,
+                path.display(),
+                labels.claimant,
+            ))
+        })?;
+        // Again on the open file, under the lock: `mode` applies only to a
+        // file this open created, and the umask narrows even that.
+        if let Some(perm) = perm {
+            file.set_permissions(std::fs::Permissions::from_mode(perm))
+                .await
+                .path_ctx("set permissions on", path)?;
         }
 
         // Handed to the writer as a `std::fs::File`. The writer does each
@@ -251,7 +250,10 @@ impl<K: Ord + Clone + Send + 'static> LineSink<K> {
         // afterward; `into_std` waits out the work above rather than
         // detaching it to a task this function does not control.
         let file = file.into_std().await;
+        Ok(Self::start_writer(file, queue, labels))
+    }
 
+    fn start_writer(file: std::fs::File, queue: usize, labels: &'static Labels) -> Self {
         let (records, queued) = mpsc::channel(queue);
         let mut sink = Self::over(records, None, labels);
         // The writer owns the file and is the only thing that touches it, so
@@ -259,7 +261,17 @@ impl<K: Ord + Clone + Send + 'static> LineSink<K> {
         // last sink handle drops.
         let writer = tokio::spawn(write_lines(file, queued, sink.clone_parts()));
         sink.writer = Arc::new(Mutex::new(Some(writer)));
-        Ok(sink)
+        sink
+    }
+
+    /// A real write failure without making production log opening accept devices.
+    #[cfg(test)]
+    pub(crate) fn failing(labels: &'static Labels) -> Self {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("open /dev/full");
+        Self::start_writer(file, QUEUE, labels)
     }
 
     /// A sink queuing to `records`, whose writer is `writer`, holding nothing
@@ -592,16 +604,25 @@ impl<K: Ord + Clone + Send + 'static> LineSink<K> {
     }
 }
 
-/// Whether this file is one the writer has to claim exclusively.
-///
-/// Only a regular file: truncation is what the claim protects, and truncation
-/// means nothing for a device or a pipe -- the tests that need every write to
-/// fail point at `/dev/full`, whose single inode they would otherwise queue
-/// on. A `stat` that *failed* is neither answer: taking the exemption on it
-/// would pair a truncating writer with no lock, which is the one combination
-/// the lock exists to prevent, so it is an error rather than a default.
-pub(crate) fn claims_exclusively(opened: io::Result<std::fs::Metadata>) -> io::Result<bool> {
-    opened.map(|f| f.is_file())
+/// Check the opened inode before locking, changing permissions, or starting its writer.
+fn validate_log(metadata: &std::fs::Metadata, path: &Path, uid: u32) -> Result<()> {
+    let reason = if !metadata.is_file() {
+        Some("it is not a regular file".to_string())
+    } else if metadata.uid() != uid {
+        Some(format!(
+            "it is owned by uid {}, not current uid {uid}",
+            metadata.uid()
+        ))
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        return Err(OutrigError::Configuration(format!(
+            "unsafe log {}: {reason}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// The one thing that writes a sink's file.

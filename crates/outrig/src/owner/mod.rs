@@ -135,7 +135,7 @@ impl HostProgram {
     /// A session runs in the image `default-image` names, ensured as `outrig run-new` ensures
     /// one, and records its events in `<session-root>/<id>/logs/events.jsonl` when `[events] mode
     /// = "record"`; with no `session-root`, under `outrig-sessions` in the system's temporary
-    /// directory.
+    /// directory, checked by [`crate::fallback_session_root`] before a session starts.
     pub fn new(config: Config, script: impl Into<PathBuf>) -> Self {
         Self {
             config,

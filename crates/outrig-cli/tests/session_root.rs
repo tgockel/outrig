@@ -422,3 +422,26 @@ async fn a_root_that_cannot_be_read_is_refused_rather_than_guessed() {
         "no sweep ran in the root the file names",
     );
 }
+
+/// #639: an older safe root may be traversable by other users; the newly allocated
+/// session itself must still be private, for both legacy and run-new allocation.
+#[test]
+fn allocated_session_directories_are_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(tmp.path().to_path_buf());
+    let legacy = SessionId("20261231T100000-aaaaaaaa".into());
+    store
+        .create(&legacy, None, &mut sample_session(&legacy))
+        .unwrap();
+    let new = store
+        .claim_id(|| SessionId("20261231T100001-bbbbbbbb".into()), None)
+        .unwrap();
+    for sid in [legacy, new] {
+        let mode = fs::metadata(tmp.path().join(sid.as_str()))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+}

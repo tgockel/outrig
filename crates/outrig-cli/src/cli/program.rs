@@ -28,8 +28,8 @@ use crate::builtin_image;
 use crate::cli::eprint_best_effort;
 use crate::cli::report::render_left_open;
 use crate::error::{OutrigError, Result};
-use crate::paths::{RepoConfig, default_session_root, refuse_repo_declared_mounts};
-use crate::session::resolve_session_root;
+use crate::paths::{RepoConfig, refuse_repo_declared_mounts};
+use crate::session::resolve_session_root_or_default;
 
 /// Run the program `program` names -- its script, then its arguments -- to its end, stop what it
 /// left open, and return the status to exit with: the program's, or 128 plus the signal that ended
@@ -54,11 +54,7 @@ pub async fn execute(
     // workspace outrig would pick itself is not asked about: a program's session mounts neither
     // it nor the configuration's mounts, and the view does not show an undeclared one.
     refuse_repo_declared_mounts(&cfg, &repo.root, global_cfg_path)?;
-    cfg.session_root = Some(resolve_session_root(
-        session_root,
-        &cfg,
-        &default_session_root(),
-    ));
+    cfg.session_root = Some(resolve_session_root_or_default(session_root, &cfg)?);
     // As `run-new` falls back to it: a program's sessions run in outrig's built-in default when
     // `default-image` names nothing.
     let chosen = cfg.default_image.clone();

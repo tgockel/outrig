@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use super::*;
 
 static LABELS: Labels = Labels {
@@ -19,27 +17,86 @@ fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).expect("stat").permissions().mode() & 0o777
 }
 
-/// A `stat` that failed is not an answer, and must not be read as one.
-/// Treating it like a device -- which is what "not a regular file" would
-/// mean -- spawns a writer that truncates with nothing claiming the file,
-/// which is the pairing the claim exists to prevent.
+/// Checks concern the inode we opened, including its owner, not just its pathname.
 #[test]
-fn a_file_this_cannot_identify_is_not_taken_for_a_device() {
+fn a_log_must_be_a_regular_file_owned_by_the_current_user() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("log.jsonl");
     std::fs::write(&path, b"").expect("create");
+    let metadata = std::fs::metadata(&path).unwrap();
+    let uid = nix::unistd::geteuid().as_raw();
+    validate_log(&metadata, &path, uid).unwrap();
+    let error = validate_log(&metadata, &path, uid.wrapping_add(1))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("owned by uid"), "{error}");
+    let error = validate_log(&std::fs::metadata(dir.path()).unwrap(), dir.path(), uid)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not a regular file"), "{error}");
+}
 
+#[tokio::test]
+async fn a_symlink_is_refused_without_touching_its_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    std::fs::write(&target, b"keep").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let path = dir.path().join("events.jsonl");
+    std::os::unix::fs::symlink(&target, &path).unwrap();
     assert!(
-        claims_exclusively(std::fs::metadata(&path)).expect("a readable file"),
-        "a regular file is claimed"
+        LineSink::<()>::open(&path, Some(0o600), QUEUE, &LABELS)
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    assert_eq!(mode(&target), 0o644);
+    std::fs::remove_file(&target).unwrap();
+    assert!(
+        LineSink::<()>::open(&path, Some(0o600), QUEUE, &LABELS)
+            .await
+            .is_err()
     );
     assert!(
-        !claims_exclusively(std::fs::metadata("/dev/full")).expect("a readable device"),
-        "and a device is not: there is no truncation to protect"
+        !target.exists(),
+        "a dangling link must not create its target"
     );
+}
+
+#[tokio::test]
+async fn a_fifo_is_refused_without_a_reader_and_with_one() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    nix::unistd::mkfifo(
+        &path,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
+    for reader in [false, true] {
+        let _reader = reader.then(|| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+                .unwrap()
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            LineSink::<()>::open(&path, Some(0o600), QUEUE, &LABELS),
+        )
+        .await
+        .expect("opening a FIFO must not wait for a reader");
+        assert!(result.is_err(), "no writer may be started for a FIFO");
+    }
+}
+
+#[tokio::test]
+async fn a_device_is_not_a_log() {
     assert!(
-        claims_exclusively(Err(io::Error::from(io::ErrorKind::PermissionDenied))).is_err(),
-        "and a file this could not identify is neither"
+        LineSink::<()>::open(Path::new("/dev/full"), Some(0o600), QUEUE, &LABELS)
+            .await
+            .is_err()
     );
 }
 
@@ -70,11 +127,6 @@ async fn a_file_gets_the_mode_it_was_opened_with() {
         0o644,
         "and none asked for changes nothing"
     );
-
-    // A device is not a file anything narrows: changing `/dev/full` would
-    // take privileges this does not have, and is not this sink's to do.
-    let mut sink = open(&PathBuf::from("/dev/full"), Some(0o600)).await;
-    sink.close().await;
 }
 
 /// The words a refusal uses are the caller's: a second writer is told whose
@@ -125,7 +177,7 @@ async fn a_record_is_in_the_file_once_it_is_answered() {
 /// it, and once the rollback cannot be proved, what that did to the file.
 #[tokio::test]
 async fn a_loss_is_its_owners_with_its_cause_and_its_integrity() {
-    let sink = open(&PathBuf::from("/dev/full"), None).await;
+    let sink = LineSink::failing(&LABELS);
     sink.write("a", b"{}\n".to_vec()).await.expect("answered");
     sink.write("a", b"{}\n".to_vec()).await.expect("answered");
     sink.write("b", b"{}\n".to_vec()).await.expect("answered");

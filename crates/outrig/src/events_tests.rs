@@ -2191,6 +2191,42 @@ async fn ids_are_the_files_order_whoever_emits() {
     assert_eq!(ids, (1..=1600).collect::<Vec<_>>());
 }
 
+/// #639: the public recording path must use the sink's checked open, not follow a
+/// planted symlink or start a writer for a FIFO (even with its read end open).
+#[tokio::test]
+async fn recording_refuses_symlinks_and_fifos() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(EVENTS_LOG);
+    let target = dir.path().join("target");
+    std::fs::write(&target, b"").unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    assert!(
+        StreamBuilder::default()
+            .record(dir.path(), TEST_SOURCE.into())
+            .await
+            .is_err()
+    );
+    assert!(std::fs::read(&target).unwrap().is_empty());
+    std::fs::remove_file(&path).unwrap();
+    nix::unistd::mkfifo(
+        &path,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
+    let _reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open(&path)
+        .unwrap();
+    let error = StreamBuilder::default()
+        .record(dir.path(), TEST_SOURCE.into())
+        .await
+        .expect_err("a FIFO is not a recording")
+        .to_string();
+    assert!(error.contains("not a regular file"), "{error}");
+}
+
 /// A log that already holds a recording is refused, and kept: a second
 /// recording in it would repeat the first's `source` and ids, and a reader
 /// that deduplicates by them would drop it. Empty, it is taken.

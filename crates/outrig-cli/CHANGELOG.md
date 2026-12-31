@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Leave an absent temporary fallback root absent for session commands. Keep `ls` and orphan
+  cleanup working when the temporary directory is not writable, while still refusing unsafe
+  existing roots and requiring root creation for launches (#639).
+
+- Check the temporary session-root fallback before use, without consulting it when an explicit
+  root is selected. Allocate session directories with mode `0700` (#639).
+
 - Generate primary-view sidecars for `image add`'s curated filesystem and git MCP servers
   instead of installing their packages/runtimes in the primary image (#288). Reuse matching
   repo-local sidecar configs and protect conflicting files, global image/MCP dependencies, and

@@ -7,11 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Add checked, non-creating lookup of the temporary session root so callers can inspect an
+  absent store without write access to its parent (#639).
+
 - Reject dataclass names that would overwrite `runtime` or `asyncio` in a child, as well as
   keywords, dunder names, and invalid identifiers. Submissions, request channels, and agent
   declarations report the offending class before sending anything (#664). Prefix generated request
   class names beginning with `__` with `Agent`, retaining collision checks so private agent classes
   remain usable.
+
+- Refuse unsafe temporary session roots and symlinked, non-regular, or foreign-owned event
+  and network logs. Create fallback roots and allocated session directories privately; never
+  repair a foreign-owned or group/other-writable fallback (#639).
 
 - Fix the resource service's musl procfs check, bootstrap cancellation, union directory shadowing,
   and stale directory handles. Keep source validation and final descriptor closes outside the

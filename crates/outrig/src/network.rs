@@ -1827,6 +1827,16 @@ impl AuditSink {
         })
     }
 
+    #[cfg(test)]
+    fn failing(session_id: String) -> Self {
+        Self {
+            sink: LineSink::failing(&AUDIT_LABELS),
+            session_id,
+            container: String::new(),
+            generation: 0,
+        }
+    }
+
     /// A handle for one attachment, keyed by a generation nothing else can
     /// reuse, whose records are stamped with `container`.
     ///
@@ -5451,9 +5461,7 @@ nft() {{
         // `/dev/full` opens like any file and fails every write with ENOSPC,
         // which is the shape of the audit file's storage filling up after the
         // sink was opened.
-        let sink = AuditSink::open(PathBuf::from("/dev/full"), "sid-1".to_string())
-            .await
-            .expect("open sink");
+        let sink = AuditSink::failing("sid-1".to_string());
         let container = sink.for_container("outrig-a");
 
         write_audit(&container, audit_event()).await;
@@ -5697,9 +5705,7 @@ nft() {{
     /// the second says whether the file can still be trusted.
     #[tokio::test]
     async fn an_audit_loss_carries_both_its_cause_and_its_integrity() {
-        let sink = AuditSink::open(PathBuf::from("/dev/full"), "sid-1".to_string())
-            .await
-            .expect("open sink");
+        let sink = AuditSink::failing("sid-1".to_string());
         let container = sink.for_attachment("outrig-a", 1);
 
         write_audit(&container, audit_event()).await;
@@ -5726,9 +5732,7 @@ nft() {{
     /// the shared file when this owner has another record refused.
     #[tokio::test]
     async fn a_poisoned_writer_adds_integrity_to_an_owners_prior_loss() {
-        let sink = AuditSink::open(PathBuf::from("/dev/full"), "sid-1".to_string())
-            .await
-            .expect("open sink");
+        let sink = AuditSink::failing("sid-1".to_string());
         let a = sink.for_attachment("outrig-a", 1);
         let b = sink.for_attachment("outrig-b", 2);
 
@@ -5995,9 +5999,7 @@ nft() {{
     /// or the concrete loss is never reported at all.
     #[tokio::test]
     async fn losses_left_by_a_timed_out_drain_are_swept_at_shutdown() {
-        let sink = AuditSink::open(PathBuf::from("/dev/full"), "sid-1".to_string())
-            .await
-            .expect("open sink");
+        let sink = AuditSink::failing("sid-1".to_string());
         write_audit(&sink.for_attachment("outrig-a", 1), audit_event()).await;
         write_audit(&sink.for_attachment("outrig-b", 2), audit_event()).await;
 
@@ -6017,9 +6019,7 @@ nft() {{
     /// attachment of that name is reading.
     #[tokio::test]
     async fn an_audit_loss_belongs_to_the_attachment_that_incurred_it() {
-        let sink = AuditSink::open(PathBuf::from("/dev/full"), "sid-1".to_string())
-            .await
-            .expect("open sink");
+        let sink = AuditSink::failing("sid-1".to_string());
 
         // The same container name, attached twice.
         let first = sink.for_attachment("outrig-a", 1);
@@ -6066,9 +6066,7 @@ nft() {{
     /// it lasts and hands teardown an error as long as the outage.
     #[tokio::test]
     async fn a_sink_that_keeps_failing_retains_a_bounded_amount() {
-        let sink = AuditSink::open(PathBuf::from("/dev/full"), "sid-1".to_string())
-            .await
-            .expect("open sink");
+        let sink = AuditSink::failing("sid-1".to_string());
         let container = sink.for_container("outrig-a");
 
         for _ in 0..10_000 {

@@ -57,6 +57,7 @@ mod process;
 mod python;
 mod repo;
 pub mod resources;
+mod session_root;
 mod supervise;
 mod tool_name;
 
@@ -82,6 +83,7 @@ pub use outrig_::{
     SidecarServerSpec, SidecarSpec, ToolHandle, WorkspaceSpec,
 };
 pub use process::Transcript;
+pub use session_root::{fallback_session_root, locate_fallback_session_root};
 pub use supervise::Abandonable;
 pub use tool_name::{RESERVED_SERVER, assign_tool_names, sanitize as sanitize_tool_name};
 
