@@ -186,6 +186,13 @@ SECTIONS = [
         ],
     ),
     (
+        "`outrig.code`",
+        "Code navigation works both in a kernel and in a host program, on that program's files.",
+        "code.py",
+        ["outrig.code.lines", "outrig.code.grep", "outrig.code.block", "outrig.code.symbols",
+         "outrig.code.Span", "outrig.code.Match", "outrig.code.Symbol", "outrig.code.LIMIT"],
+    ),
+    (
         "`outrig.schema`",
         "The types an agent class's requests and replies carry are ones `outrig.schema` takes. Its "
         "docstring, which `help(outrig.schema)` shows, says which.",
@@ -329,7 +336,7 @@ def render():
     for title, intro, file, names in SECTIONS:
         tree = parse(file)
         blocks += [f"## {title}", fill(intro)]
-        if file in ("__init__.py", "schema.py"):
+        if file in ("__init__.py", "schema.py", "code.py"):
             blocks.append(ast.get_docstring(tree) or fail(f"{file} has no docstring"))
         defs = defined(tree)
         for name in names:

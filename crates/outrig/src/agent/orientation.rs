@@ -361,7 +361,9 @@ fn rest(workspace: Option<&Path>, view: View<'_>, window: Window, begins: &str) 
          adds pure-Python packages, which import at once. Nothing compiled loads here, so numpy and other packages with compiled parts \
          do not import however they are installed; `runtime.python` says what can run here and \
          where such code can run instead. Programs the container's image provides are reachable \
-         through `subprocess`. `help(x)` describes anything, and `help(runtime)` describes what \
+         through `subprocess`. `outrig.code` prints files and search results bounded and \
+         line-numbered -- `lines`, `grep`, `block`, `symbols`; `help(outrig.code)` has the rest. \
+         `help(x)` describes anything, and `help(runtime)` describes what \
          OutRig gives you. `runtime.continuation` designates files and data for saves and sleeps.",
     );
     match view {
@@ -1953,6 +1955,11 @@ mod tests {
             instance(&channels, Some(("Reviewer", &[]))),
         ] {
             let text = preamble(&brief, &[]);
+            assert!(
+                text.contains("`outrig.code` prints files and search results bounded and line-numbered \
+                               -- `lines`, `grep`, `block`, `symbols`; `help(outrig.code)` has the rest."),
+                "{text}"
+            );
             let request = matches!(brief, ChildBrief::Request(_) | ChildBrief::Instance { .. });
             let waiting = if request {
                 "For work you started, ending your round is not waiting"
