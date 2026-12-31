@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Record per-step elapsed times in `continuation.resumed` and report their sum in the session
+  assessment as `last_restoration`. Fresh sessions have no measurement (#771).
+
 - Keep owned mount snapshots valid after covered writers delete or replace selected roots, while
   retaining mounted-source and container-view checks. Route direct selections without opening
   them before writer holds, index snapshot validation and honor cancellation during hashing, and

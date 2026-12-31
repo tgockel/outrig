@@ -1733,6 +1733,7 @@ pub outrig::harness::event::Payload::ContinuationPublished::acknowledged: bool
 pub outrig::harness::event::Payload::ContinuationPublished::checkpoint: outrig::harness::Checkpoint
 #[non_exhaustive] pub outrig::harness::event::Payload::ContinuationResumed
 pub outrig::harness::event::Payload::ContinuationResumed::outcome: outrig::harness::ResumeOutcome
+pub outrig::harness::event::Payload::ContinuationResumed::step_durations: alloc::collections::btree::map::BTreeMap<&'static str, core::time::Duration>
 #[non_exhaustive] pub outrig::harness::event::Payload::ContinuationStorage
 pub outrig::harness::event::Payload::ContinuationStorage::identity: alloc::string::String
 pub outrig::harness::event::Payload::ContinuationStorage::method: alloc::string::String
@@ -3099,6 +3100,7 @@ pub outrig::harness::Assessment::cadence: outrig::harness::Fact<serde_json::valu
 pub outrig::harness::Assessment::child_requests: alloc::vec::Vec<outrig::harness::ChildRequest>
 pub outrig::harness::Assessment::designation: outrig::harness::Fact<serde_json::value::Value>
 pub outrig::harness::Assessment::hosted: alloc::vec::Vec<outrig::harness::HostedInFlight>
+pub outrig::harness::Assessment::last_restoration: core::option::Option<core::time::Duration>
 pub outrig::harness::Assessment::last_save: outrig::harness::Fact<serde_json::value::Value>
 pub outrig::harness::Assessment::live_objects: alloc::vec::Vec<alloc::string::String>
 pub outrig::harness::Assessment::loops: alloc::vec::Vec<outrig::harness::LoopTasks>

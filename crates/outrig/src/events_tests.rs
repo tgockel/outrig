@@ -1693,6 +1693,7 @@ fn each_event_has_exactly_its_data_fields() {
         ),
         (
             Payload::ContinuationResumed {
+                step_durations: Default::default(),
                 outcome: crate::harness::ResumeOutcome {
                     identity: text("cut"),
                     checkpoint: None,
@@ -1707,7 +1708,7 @@ fn each_event_has_exactly_its_data_fields() {
                 },
             },
             "continuation.resumed",
-            &["outcome"],
+            &["outcome", "step_durations"],
         ),
         (
             Payload::ContinuationPublished {

@@ -553,6 +553,8 @@ without another preparation round, and publish through the same adapter as `/sav
 triggered by a long-running round may be delayed while its cut waits for unfinished execution;
 the assessment's `cadence` fact names its last attempt, whether it was delayed and its publication
 outcome. `last_save` names the latest adapter-acknowledged checkpoint, not a staged package.
+`last_restoration` is the sum of this session's measured resume steps (`{secs, nanos}`), or `null`
+if it did not resume. It excludes later root construction and model rounds; it is not a forecast.
 Between rounds no model call is started solely to meet a timer; the time trigger is checked at the
 next completed round. The repo's keys override the global keys individually.
 

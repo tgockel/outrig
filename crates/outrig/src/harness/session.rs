@@ -91,6 +91,7 @@ impl Producer {
 pub struct Session {
     id: String,
     resumed: std::sync::Mutex<Option<super::ResumeOutcome>>,
+    restore_steps: std::collections::BTreeMap<&'static str, Duration>,
     /// The resumed root's history and reset notice, retained until construction succeeds.
     pending_resume: std::sync::Mutex<Option<(Option<Conversation>, String)>>,
     /// Serialize attempts only while the resumed root has not been constructed.
@@ -414,6 +415,7 @@ impl Session {
         }));
         Self {
             id,
+            restore_steps: Default::default(),
             resumed: std::sync::Mutex::new(None),
             pending_resume: std::sync::Mutex::new(None),
             resume_construct_gate: tokio::sync::Mutex::new(()),
@@ -463,6 +465,7 @@ impl Session {
         restored: serde_json::Map<String, serde_json::Value>,
         manifest: serde_json::Value,
         history: Option<Conversation>,
+        clock: &mut super::resume::ResumeClock,
     ) -> Result<(), SessionError> {
         let saved = &manifest["saved"]["obligations"];
         let high = ["user_messages", "accepted_results"]
@@ -480,7 +483,9 @@ impl Session {
             .pending_resume
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some((history, outcome.notice.clone()));
+        self.restore_steps = clock.finish_install();
         self.lifecycle.events().emit(Payload::ContinuationResumed {
+            step_durations: self.restore_steps.clone(),
             outcome: outcome.clone(),
         });
         *self.resumed.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
@@ -1105,6 +1110,7 @@ impl Session {
                     outcome.notice = notice.clone();
                     outcome.alias_fallback = fallback;
                     self.lifecycle.events().emit(Payload::ContinuationResumed {
+                        step_durations: self.restore_steps.clone(),
                         outcome: outcome.clone(),
                     });
                 }
@@ -1395,6 +1401,8 @@ impl Session {
             bindings_group,
             loops,
             designation: Fact::Present(serde_json::json!(self.selections.snapshot())),
+            last_restoration: (!self.restore_steps.is_empty())
+                .then(|| self.restore_steps.values().sum()),
             last_save: match self
                 .last_save
                 .lock()
@@ -1922,6 +1930,7 @@ impl Session {
         let Self {
             id: _,
             resumed: _,
+            restore_steps: _,
             pending_resume: _,
             resume_construct_gate: _,
             resume_context: _,

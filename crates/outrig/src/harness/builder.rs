@@ -1082,6 +1082,7 @@ impl SessionBuilder {
             return Err(start_error(OutrigError::Configuration(error)));
         }
         if let Some(resume) = &mut resume {
+            resume.clock.finish_step("prepare_workspace");
             if let Err(error) = check_restore_mounts(&resume.package, &spec) {
                 bindings.stop_after_failed_start().await;
                 return Err(start_error(OutrigError::Configuration(error)));
@@ -1102,8 +1103,9 @@ impl SessionBuilder {
             }
         }
         let selections = super::continuation::Selections::new(selection_mounts);
-        if let Some(resume) = &resume {
+        if let Some(resume) = &mut resume {
             selections.restore_designation(&resume.package.manifest().designation);
+            resume.clock.finish_step("restore_workspace");
         }
         spec.packages = package_mounts(&bindings, application.as_ref());
 
@@ -1504,6 +1506,7 @@ impl SessionBuilder {
         super::mount_capture::validate_registrations(&self.mount_captures, &mounts)
             .map_err(|e| start_error(OutrigError::Configuration(e)))?;
         if let Some(resume) = &mut resume {
+            resume.clock.finish_step("prepare_workspace");
             resume.files = super::restore_files::restore(
                 &resume.package,
                 &mounts,
@@ -1513,8 +1516,9 @@ impl SessionBuilder {
             *writes.lock().unwrap_or_else(|e| e.into_inner()) = resume.files.written.clone();
         }
         let selections = super::continuation::Selections::new(mounts);
-        if let Some(resume) = &resume {
+        if let Some(resume) = &mut resume {
             selections.restore_designation(&resume.package.manifest().designation);
+            resume.clock.finish_step("restore_workspace");
         }
         let application = self.prepare_application().await.map_err(start_error)?;
         let mut bindings = self
@@ -1736,7 +1740,8 @@ async fn assemble(
         session.abandon().await;
         return Err(SessionError::Start(Failure(e.into())));
     }
-    if let Some(resume) = resume {
+    if let Some(mut resume) = resume {
+        resume.clock.finish_step("start_session");
         let outcome = resume.outcome(&session.resume_obligations(), resolved.as_deref());
         let manifest = resume.runtime_manifest(&outcome);
         if let Err(e) = session.restore_channels(&resume.positions) {
@@ -1744,8 +1749,10 @@ async fn assemble(
             return Err(start_error(OutrigError::Configuration(e)));
         }
         let pending_history = resolved.is_none().then(|| resume.history.clone());
+        let data = resume.data();
+        resume.clock.finish_step("reconcile");
         if let Err(e) = session
-            .install_resume(outcome, resume.data(), manifest, pending_history)
+            .install_resume(outcome, data, manifest, pending_history, &mut resume.clock)
             .await
         {
             session.abandon().await;

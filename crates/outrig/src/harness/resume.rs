@@ -153,7 +153,38 @@ pub struct ResumeOutcome {
     pub notice_omitted: usize,
 }
 
+/// Consecutive, non-overlapping intervals from package load through kernel installation.
+pub(crate) struct ResumeClock {
+    since: std::time::Instant,
+    steps: std::collections::BTreeMap<&'static str, std::time::Duration>,
+}
+
+impl Default for ResumeClock {
+    fn default() -> Self {
+        Self {
+            since: std::time::Instant::now(),
+            steps: Default::default(),
+        }
+    }
+}
+
+impl ResumeClock {
+    pub(crate) fn finish_step(&mut self, step: &'static str) {
+        let now = std::time::Instant::now();
+        self.steps.insert(step, now - self.since);
+        self.since = now;
+    }
+
+    pub(crate) fn finish_install(
+        &mut self,
+    ) -> std::collections::BTreeMap<&'static str, std::time::Duration> {
+        self.finish_step("install");
+        std::mem::take(&mut self.steps)
+    }
+}
+
 pub(crate) struct Prepared {
+    pub(crate) clock: ResumeClock,
     pub(crate) package: Package,
     pub(crate) checkpoint: Option<Checkpoint>,
     pub(crate) history: Conversation,
@@ -170,6 +201,7 @@ pub(crate) async fn load(
     options: &ResumeOptions,
     primary: bool,
 ) -> Result<Prepared, String> {
+    let mut clock = ResumeClock::default();
     let (package, checkpoint) = match source {
         ResumeSource::Package(package) => {
             let checkpoint =
@@ -329,7 +361,9 @@ pub(crate) async fn load(
         }
     }
     let root_id = root_id.clone();
+    clock.finish_step("load");
     Ok(Prepared {
+        clock,
         package,
         checkpoint,
         history,

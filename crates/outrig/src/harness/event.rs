@@ -1071,6 +1071,8 @@ pub enum Payload {
     /// A new session restored a checkpoint; no saved execution was replayed.
     #[non_exhaustive]
     ContinuationResumed {
+        /// Elapsed time per restore phase, unchanged by late root metadata updates.
+        step_durations: std::collections::BTreeMap<&'static str, std::time::Duration>,
         /// Restoration outcome, including named restored/omitted/lost state and bounded notice.
         outcome: super::ResumeOutcome,
     },

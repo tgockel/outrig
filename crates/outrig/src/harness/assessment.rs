@@ -185,6 +185,8 @@ pub struct Assessment {
     pub designation: Fact<Value>,
     /// The latest acknowledged save, if any.
     pub last_save: Fact<Value>,
+    /// Time from checkpoint load through installation in this session; absent on a fresh start.
+    pub last_restoration: Option<Duration>,
     /// Last cadence attempt, including delay or failed publication; unavailable when disabled.
     pub cadence: Fact<Value>,
     /// The model's advice, if requested; not a verified fact.
@@ -243,6 +245,7 @@ impl Assessment {
             "live_objects": self.live_objects,
             "designation": fact(&self.designation),
             "last_save": fact(&self.last_save),
+            "last_restoration": self.last_restoration,
             "cadence": fact(&self.cadence),
             "hosted": self.hosted.iter().map(|call| json!({"id": call.id.get(),
                 "agent": call.agent, "binding": call.binding, "live": call.live,

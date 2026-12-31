@@ -2647,6 +2647,7 @@ class Storage:
 async def main():
     store = Storage()
     async with outrig.Session(storage=store) as session:
+        assert (await session.assess())['last_restoration'] is None
         async with ProjectReader():
             outcome = await session.save(prepare=False)
             assert outcome['status'] == 'staged', outcome
@@ -2658,12 +2659,14 @@ async def main():
     for source in (package, package.to_dict(), outcome['checkpoint']):
         adapter = store if source is outcome['checkpoint'] else None
         async with outrig.Session(storage=adapter, resume=source, reconciliation=facts) as resumed:
+            measured = (await resumed.assess())['last_restoration']
+            print(json.dumps(measured), flush=True)
             assert resumed.resumed is not None
             async with ProjectReader() as reader:
+                assert (await resumed.assess())['last_restoration'] == measured
                 seen = json.loads(await reader.explain('inspect resumed history'))
                 assert seen[:len(expected)] == expected, (seen, expected)
                 assert len(seen) > len(expected)
-    print(json.dumps('resumed'), flush=True)
 asyncio.run(main())
 "#
     );
@@ -2690,8 +2693,25 @@ asyncio.run(main())
     .await;
     let (ran, records, requests) = run.finish().await;
     assert_eq!(ran.exit.code(), 0, "{}", ran.stderr);
-    assert_eq!(ran.json(), [json!("resumed")]);
-    assert!(of_kind(&records, "continuation.resumed").len() >= 3);
+    let totals = ran.json();
+    assert_eq!(totals.len(), 3);
+    let events = of_kind(&records, "continuation.resumed");
+    assert!(events.len() >= 3);
+    for event in events {
+        let steps = &event["step_durations"];
+        let total: std::time::Duration = [
+            "load",
+            "prepare_workspace",
+            "restore_workspace",
+            "start_session",
+            "reconcile",
+            "install",
+        ]
+        .iter()
+        .map(|step| serde_json::from_value::<std::time::Duration>(steps[*step].clone()).unwrap())
+        .sum();
+        assert!(totals.contains(&json!(total)), "{event}");
+    }
     assert_eq!(of_kind(&records, "history.imported").len(), 3);
     let request_text =
         serde_json::to_string(&requests.iter().map(|r| &r.body).collect::<Vec<_>>()).unwrap();

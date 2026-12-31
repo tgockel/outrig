@@ -368,6 +368,7 @@ catalog! {
         outcome: Embedder,
     } []
     ContinuationResumed {
+        step_durations: Embedder,
         outcome: Embedder,
     } []
     ContinuationPublished {

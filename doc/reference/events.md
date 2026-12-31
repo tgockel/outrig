@@ -809,6 +809,10 @@ likewise local to that server's startup, not ledger attempts.
   `kept` conflicting paths, `lost` names and `changed` identities. Each list's length is its count.
   `notice` is the bounded first-round opening; `notice_omitted` counts entries left out of it.
   `alias_fallback` names a saved alias member replaced by the head. No saved execution is replayed.
+  `step_durations` records consecutive elapsed times (`{secs, nanos}`) for loading the package,
+  preparing the workspace, restoring files and designations, starting the fresh session,
+  reconciling its state and channels, and installing the continuation in the interpreter
+  (`load`, `prepare_workspace`, `restore_workspace`, `start_session`, `reconcile`, `install`).
   An owner-constructed root can emit an updated outcome when its model choice and freshly injected
   facilities become known; this is the same checkpoint and interpreter, not another restore.
 - `continuation.published` -- `checkpoint` identifies the staged package by session, cut sequence,

@@ -2846,6 +2846,7 @@ print('restored root checked')
                 .clone(),
             json!({"fixture": "full manifest"}),
             Some(conversation),
+            &mut Default::default(),
         ),
     )
     .await
@@ -3001,10 +3002,13 @@ async fn cancelling_a_resumed_construction_closes_admission_instead_of_losing_th
         notice: "[outrig] new interpreter; resume fixture".into(),
         notice_omitted: 0,
     };
-    within(
-        tree.session
-            .install_resume(outcome, Default::default(), json!({}), None),
-    )
+    within(tree.session.install_resume(
+        outcome,
+        Default::default(),
+        json!({}),
+        None,
+        &mut Default::default(),
+    ))
     .await
     .unwrap();
     let flags = tempfile::tempdir().unwrap();
@@ -3147,10 +3151,13 @@ async fn resumed_late_root_announces_fresh_inbox_even_when_first_reply_is_only_t
         notice: "[outrig] new interpreter; fresh-inbox reset".into(),
         notice_omitted: 0,
     };
-    within(
-        tree.session
-            .install_resume(outcome, Default::default(), json!({}), None),
-    )
+    within(tree.session.install_resume(
+        outcome,
+        Default::default(),
+        json!({}),
+        None,
+        &mut Default::default(),
+    ))
     .await
     .unwrap();
     let channel = tree.session.channel("inbox").unwrap();
