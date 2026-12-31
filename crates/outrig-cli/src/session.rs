@@ -1002,20 +1002,6 @@ pub fn owner_is_live(dir: &Path) -> bool {
     }
 }
 
-/// Cascade: CLI flag > config's `session-root` > caller-supplied default.
-/// The default itself is computed once at the call site (see
-/// `default_session_root`); passing it in keeps this function pure
-/// and unit-testable without env-var manipulation.
-pub fn resolve_session_root(flag: Option<&Path>, cfg: &Config, default: &Path) -> PathBuf {
-    if let Some(p) = flag {
-        return p.to_path_buf();
-    }
-    if let Some(p) = cfg.session_root.as_deref() {
-        return p.to_path_buf();
-    }
-    default.to_path_buf()
-}
-
 /// Resolve the launch root, checking the temporary fallback only when it is used.
 /// An explicit root must not depend on the safety or availability of an unused fallback.
 pub(crate) fn resolve_session_root_or_default(flag: Option<&Path>, cfg: &Config) -> Result<PathBuf> {
@@ -1025,10 +1011,10 @@ pub(crate) fn resolve_session_root_or_default(flag: Option<&Path>, cfg: &Config)
     }
 }
 
-/// Same cascade as [`resolve_session_root`], for the session commands (`ls`,
-/// `logs`, `discard`, `clean`), which may run outside any repo. `session-root`
-/// is global-only, so the global config is the only file consulted, and the
-/// answer is the same from every directory. Read with
+/// Resolve the root for session commands (`ls`, `logs`, `discard`, `clean`):
+/// CLI flag > global config's `session-root` > default. These commands may run
+/// outside any repo. `session-root` is global-only, so the global config is
+/// the only file consulted, and the answer is the same from every directory. Read with
 /// [`Config::load_global`], which resolves the key beside the file and skips
 /// validation (only this key matters here); a missing default file, or no
 /// default location to look in, falls through to the XDG default. A temporary fallback
