@@ -7,9 +7,26 @@ use std::sync::{Arc, Mutex};
 
 use outrig::harness::{Checkpoint, Package, PublishAnswer, Storage, StorageFuture};
 
+use super::super::checkpoints::{self, Manifest, Publication};
+
 /// Makes a directory's entries durable: a name created in a directory survives a crash, on
 /// every filesystem, only once that directory itself is synced.
 type SyncDir = dyn Fn(&Path) -> std::io::Result<()> + Send + Sync;
+
+/// Separate from the durability operations: inspection failures are diagnostics only.
+/// Tests can fail an update after the core adapter has acknowledged publication.
+type WriteInspection = dyn Fn(&Manifest, &Path) -> Result<(), String>;
+
+fn inspect_best_effort<T>(directory: &Path, result: Result<T, String>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::warn!(target: "outrig", path = %directory.join("manifest.json").display(),
+                %error, "checkpoint inspection metadata unavailable; storage outcome is unchanged");
+            None
+        }
+    }
+}
 
 fn fsync_dir(dir: &Path) -> std::io::Result<()> {
     File::open(dir)?.sync_all()
@@ -122,7 +139,13 @@ fn latest(root: &Path) -> Result<Option<Checkpoint>, String> {
     }
 }
 
-fn stage(root: &Path, id: &str, package: &Package, sync_dir: &SyncDir) -> Result<(), String> {
+fn stage(
+    root: &Path,
+    id: &str,
+    package: &Package,
+    sync_dir: &SyncDir,
+    write_inspection: &WriteInspection,
+) -> Result<(), String> {
     valid_identity(id)?;
     if package.manifest().identity != id {
         return Err("staged package identity differs from its key".into());
@@ -146,6 +169,10 @@ fn stage(root: &Path, id: &str, package: &Package, sync_dir: &SyncDir) -> Result
     serde_json::to_writer(&mut writer, package).map_err(|e| e.to_string())?;
     writer.flush().map_err(|e| e.to_string())?;
     writer.get_ref().sync_all().map_err(|e| e.to_string())?;
+    inspect_best_effort(
+        temp.path(),
+        Manifest::staged(id).and_then(|manifest| write_inspection(&manifest, temp.path())),
+    );
     fs::rename(temp.path(), &final_path).map_err(|e| e.to_string())?;
     sync_dir(&staging).map_err(|e| e.to_string())?;
     Ok(())
@@ -224,6 +251,104 @@ fn publish(root: &Path, checkpoint: &Checkpoint, package: &Package, sync_dir: &S
     Ok(PublishAnswer::Acknowledged)
 }
 
+/// Locate metadata independently of the immutable package: publication may have renamed
+/// it before failing. Never overwrite another checkpoint's inspection record.
+fn inspection_directory(root: &Path, checkpoint: &Checkpoint) -> PathBuf {
+    let published = root.join(checkpoint.sequence.to_string());
+    if published.exists() {
+        published
+    } else {
+        root.join("staging").join(identity(checkpoint))
+    }
+}
+
+fn publish_recorded(
+    root: &Path,
+    checkpoint: &Checkpoint,
+    package: &Package,
+    sync_dir: &SyncDir,
+    write_inspection: &WriteInspection,
+) -> Result<PublishAnswer, String> {
+    valid_identity(&identity(checkpoint))?;
+    // Leave the adapter's existing refusals in charge of invalid/missing packages. There
+    // is no truthful record to update in those cases.
+    let directory = inspection_directory(root, checkpoint);
+    if !directory.exists()
+        || package.manifest().identity != identity(checkpoint)
+        || Checkpoint::for_package(
+            checkpoint.session.clone(),
+            checkpoint.sequence,
+            checkpoint.resumed_from.clone(),
+            package,
+        ) != *checkpoint
+    {
+        return publish(root, checkpoint, package, sync_dir);
+    }
+    let manifest = inspect_best_effort(&directory, inspection_manifest(&directory, checkpoint));
+    let mut manifest = manifest.filter(|manifest|
+        // Once committed, a refused retry of an older sequence cannot undo that fact.
+        !matches!(manifest.publication, Publication::Committed));
+    if let Some(manifest) = &mut manifest {
+        manifest.checkpoint = Some(checkpoint.clone());
+        manifest.publication = Publication::Uncertain {
+            cause: "publication started; no outcome recorded".into(),
+        };
+        inspect_best_effort(&directory, write_inspection(manifest, &directory));
+    }
+    // Inspection neither authorizes publication nor changes the core storage answer.
+    let answer = publish(root, checkpoint, package, sync_dir);
+    if let Some(manifest) = &mut manifest {
+        manifest.publication = match &answer {
+            Ok(PublishAnswer::Acknowledged) => Publication::Committed,
+            Ok(PublishAnswer::Refused) => Publication::Failed {
+                cause: "publication refused".into(),
+            },
+            Ok(PublishAnswer::Failed { cause }) => Publication::Failed {
+                cause: cause.clone(),
+            },
+            Err(cause) => Publication::Uncertain {
+                cause: cause.clone(),
+            },
+            Ok(_) => Publication::Uncertain {
+                cause: "unrecognized publication answer".into(),
+            },
+        };
+        let directory = inspection_directory(root, checkpoint);
+        inspect_best_effort(&directory, write_inspection(manifest, &directory));
+    }
+    answer
+}
+
+/// Damage remains available to the listing commands to diagnose. Do not replace it with
+/// invented timestamps, and never overwrite a record belonging to another checkpoint.
+fn inspection_manifest(directory: &Path, checkpoint: &Checkpoint) -> Result<Manifest, String> {
+    let manifest = checkpoints::read(directory, checkpoint.sequence, None)?;
+    if manifest.identity != identity(checkpoint) {
+        return Err("inspection manifest belongs to another checkpoint".into());
+    }
+    Ok(manifest)
+}
+
+fn acknowledged_recorded(
+    root: &Path,
+    checkpoint: &Checkpoint,
+    sync_dir: &SyncDir,
+    write_inspection: &WriteInspection,
+) -> Result<bool, String> {
+    if !acknowledged(root, checkpoint, sync_dir)? {
+        return Ok(false);
+    }
+    let directory = root.join(checkpoint.sequence.to_string());
+    if let Some(mut manifest) =
+        inspect_best_effort(&directory, inspection_manifest(&directory, checkpoint))
+    {
+        manifest.checkpoint = Some(checkpoint.clone());
+        manifest.publication = Publication::Committed;
+        inspect_best_effort(&directory, write_inspection(&manifest, &directory));
+    }
+    Ok(true)
+}
+
 impl Storage for DirectoryStorage {
     fn stage<'a>(&'a self, id: &'a str, package: Package) -> StorageFuture<'a, ()> {
         if self.exposed_to_agent {
@@ -233,8 +358,10 @@ impl Storage for DirectoryStorage {
         let id = id.to_string();
         let sync_dir = Arc::clone(&self.sync_dir);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || stage(&root, &id, &package, &*sync_dir))
-                .await.map_err(|e| e.to_string())?
+            tokio::task::spawn_blocking(move || {
+                stage(&root, &id, &package, &*sync_dir, &Manifest::write)
+            })
+            .await.map_err(|e| e.to_string())?
         })
     }
     fn read<'a>(&'a self, id: &'a str) -> StorageFuture<'a, Option<Package>> {
@@ -265,16 +392,20 @@ impl Storage for DirectoryStorage {
         let sync_dir = Arc::clone(&self.sync_dir);
         Box::pin(async move { tokio::task::spawn_blocking(move || {
             let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            publish(&root, &checkpoint, &package, &*sync_dir)
+            publish_recorded(&root, &checkpoint, &package, &*sync_dir, &Manifest::write)
         }).await.map_err(|e| e.to_string())? })
     }
     fn acknowledged<'a>(&'a self, checkpoint: &'a Checkpoint) -> StorageFuture<'a, bool> {
         let root = self.root.clone();
         let checkpoint = checkpoint.clone();
         let sync_dir = Arc::clone(&self.sync_dir);
+        let lock = Arc::clone(&self.publishing);
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || acknowledged(&root, &checkpoint, &*sync_dir))
-                .await.map_err(|e| e.to_string())?
+            tokio::task::spawn_blocking(move || {
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                acknowledged_recorded(&root, &checkpoint, &*sync_dir, &Manifest::write)
+            })
+            .await.map_err(|e| e.to_string())?
         })
     }
 }
@@ -291,6 +422,180 @@ mod tests {
                 "dispositions": [], "uncertainty": []},
             "histories": {}, "files": {}
         })).unwrap()
+    }
+
+    fn resumable_package(id: &str) -> Package {
+        let mut value = serde_json::to_value(package(id)).unwrap();
+        value["histories"] = serde_json::json!({"primary": {
+            "format": "outrig.conversation", "version": 1, "turns": []
+        }});
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn with_inspection_log<T>(action: impl FnOnce() -> T) -> (T, String) {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, action);
+        (result, fs::read_to_string(log.path()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn damaged_inspection_cannot_block_publication_acknowledgement_or_resume() {
+        for unreadable in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let storage = DirectoryStorage::new(temp.path());
+            let saved = resumable_package("session-1");
+            let checkpoint = Checkpoint::for_package("session".into(), 1, None, &saved);
+            storage.stage("session-1", saved.clone()).await.unwrap();
+            let staged = temp.path().join("continuation/staging/session-1");
+            let bytes = fs::read(staged.join("package.json")).unwrap();
+            let inspection = staged.join("manifest.json");
+            if unreadable {
+                // A directory is unreadable as JSON even with the container's DAC bypass.
+                fs::remove_file(&inspection).unwrap();
+                fs::create_dir(&inspection).unwrap();
+            } else {
+                fs::write(&inspection, "{damaged").unwrap();
+            }
+            assert_eq!(
+                storage.publish(&checkpoint, saved).await.unwrap(),
+                PublishAnswer::Acknowledged
+            );
+            assert!(storage.acknowledged(&checkpoint).await.unwrap());
+            assert_eq!(
+                latest(&temp.path().join("continuation")).unwrap(),
+                Some(checkpoint.clone())
+            );
+            let published = temp.path().join("continuation/1");
+            assert_eq!(fs::read(published.join("package.json")).unwrap(), bytes);
+            assert_eq!(resume_package(&published).unwrap().0, checkpoint);
+            // The auxiliary damage remains visible; no timestamp or outcome is invented.
+            let error = checkpoints::select(temp.path(), 1, None).unwrap_err();
+            assert!(error.contains("manifest.json"), "{error}");
+        }
+    }
+
+    #[test]
+    fn inspection_write_failure_after_commit_preserves_both_acknowledgements_and_warns() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("continuation");
+        let saved = resumable_package("session-1");
+        let checkpoint = Checkpoint::for_package("session".into(), 1, None, &saved);
+        stage(&root, "session-1", &saved, &fsync_dir, &Manifest::write).unwrap();
+        let expected = checkpoint.clone();
+        let store_root = root.clone();
+        let fail_after_commit = move |manifest: &Manifest, directory: &Path| {
+            if matches!(manifest.publication, Publication::Committed) {
+                // Inject the failure only after verifying the durable core answer.
+                assert!(acknowledged(&store_root, &expected, &fsync_dir).unwrap());
+                return Err("injected committed inspection write failure".into());
+            }
+            manifest.write(directory)
+        };
+        let (_, warnings) = with_inspection_log(|| {
+            assert_eq!(
+                publish_recorded(&root, &checkpoint, &saved, &fsync_dir, &fail_after_commit)
+                    .unwrap(),
+                PublishAnswer::Acknowledged
+            );
+            assert!(
+                acknowledged_recorded(&root, &checkpoint, &fsync_dir, &fail_after_commit).unwrap()
+            );
+        });
+        assert_eq!(
+            warnings
+                .matches("injected committed inspection write failure")
+                .count(),
+            2
+        );
+        assert!(
+            warnings.contains(&root.join("1/manifest.json").display().to_string()),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("storage outcome is unchanged"),
+            "{warnings}"
+        );
+        // A stale inspection observation is not a downgrade of the durable checkpoint.
+        assert!(matches!(
+            checkpoints::select(temp.path(), 1, None).unwrap().publication,
+            Publication::Uncertain { .. }
+        ));
+        assert_eq!(resume_package(&root.join("1")).unwrap().0, checkpoint);
+    }
+
+    #[test]
+    fn inspection_writes_are_optional_for_staging_and_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("continuation");
+        let saved = resumable_package("session-1");
+        let checkpoint = Checkpoint::for_package("session".into(), 1, None, &saved);
+        let fail = |_: &Manifest, _: &Path| Err("injected inspection write failure".into());
+        let (_, warnings) = with_inspection_log(|| {
+            stage(&root, "session-1", &saved, &fsync_dir, &fail).unwrap();
+            assert_eq!(
+                publish_recorded(&root, &checkpoint, &saved, &fsync_dir, &fail).unwrap(),
+                PublishAnswer::Acknowledged
+            );
+            assert!(acknowledged_recorded(&root, &checkpoint, &fsync_dir, &fail).unwrap());
+            let newer = package("session-2");
+            let second = Checkpoint::for_package("session".into(), 2, None, &newer);
+            stage(&root, "session-2", &newer, &fsync_dir, &fail).unwrap();
+            assert_eq!(
+                publish_recorded(&root, &second, &newer, &fsync_dir, &fail).unwrap(),
+                PublishAnswer::Acknowledged
+            );
+            assert_eq!(
+                publish_recorded(&root, &checkpoint, &saved, &fsync_dir, &fail).unwrap(),
+                PublishAnswer::Refused
+            );
+        });
+        assert!(
+            warnings.contains("injected inspection write failure"),
+            "{warnings}"
+        );
+        assert_eq!(resume_package(&root.join("1")).unwrap().0, checkpoint);
+        assert!(!root.join("1/manifest.json").exists());
+        assert!(matches!(
+            checkpoints::select(temp.path(), 1, None).unwrap().publication,
+            Publication::Unknown
+        ));
+    }
+
+    #[test]
+    fn inspection_failure_does_not_mask_a_core_storage_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("continuation");
+        let saved = package("session-1");
+        let checkpoint = Checkpoint::for_package("session".into(), 1, None, &saved);
+        stage(&root, "session-1", &saved, &fsync_dir, &Manifest::write).unwrap();
+        let session = temp.path().to_path_buf();
+        let sync = move |directory: &Path| {
+            if directory == session {
+                Err(std::io::Error::other("injected core sync failure"))
+            } else {
+                fsync_dir(directory)
+            }
+        };
+        let fail = |_: &Manifest, _: &Path| Err("injected inspection write failure".into());
+        let (_, warnings) = with_inspection_log(|| {
+            assert_eq!(
+                publish_recorded(&root, &checkpoint, &saved, &sync, &fail).unwrap_err(),
+                "injected core sync failure"
+            );
+            assert_eq!(
+                acknowledged_recorded(&root, &checkpoint, &sync, &fail).unwrap_err(),
+                "injected core sync failure"
+            );
+        });
+        assert!(
+            warnings.contains("injected inspection write failure"),
+            "{warnings}"
+        );
     }
 
     /// Records each directory an adapter syncs, and fails the sync of `failing` while set.
@@ -358,6 +663,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inspection_never_writes_through_an_invalid_checkpoint_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let session = outside.path().join("escape").display().to_string();
+        let id = format!("{session}-1");
+        let directory = PathBuf::from(&id);
+        fs::create_dir(&directory).unwrap();
+        let saved = package(&id);
+        let checkpoint = Checkpoint::for_package(session, 1, None, &saved);
+        let manifest = Manifest::staged(&id).unwrap();
+        manifest.write(&directory).unwrap();
+        let before = fs::read(directory.join("manifest.json")).unwrap();
+        let storage = DirectoryStorage::new(root.path());
+        assert!(
+            storage.publish(&checkpoint, saved).await.unwrap_err().contains("safe directory name")
+        );
+        assert_eq!(fs::read(directory.join("manifest.json")).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn inspection_tracks_staging_commit_and_refused_publication_without_payloads() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = DirectoryStorage::new(temp.path());
+        let first = package("session-1");
+        let second = package("session-2");
+        let a = Checkpoint::for_package("session".into(), 1, None, &first);
+        let b = Checkpoint::for_package("session".into(), 2, None, &second);
+        storage.stage("session-1", first.clone()).await.unwrap();
+        let staged = checkpoints::select(temp.path(), 1, None).unwrap();
+        assert!(staged.created_at.is_some());
+        assert!(matches!(staged.publication, Publication::Staged));
+        storage.stage("session-2", second.clone()).await.unwrap();
+        storage.publish(&b, second).await.unwrap();
+        assert_eq!(
+            storage.publish(&a, first).await.unwrap(),
+            PublishAnswer::Refused
+        );
+        let failed = checkpoints::select(temp.path(), 1, None).unwrap();
+        assert!(matches!(failed.publication, Publication::Failed { .. }));
+        assert_eq!(failed.created_at, staged.created_at);
+        assert_eq!(failed.checkpoint, Some(a));
+        let committed = checkpoints::select(temp.path(), 2, None).unwrap();
+        assert!(matches!(committed.publication, Publication::Committed));
+        assert_eq!(committed.checkpoint, Some(b));
+        let json = serde_json::to_value(committed).unwrap();
+        assert!(json.get("histories").is_none());
+        assert!(json.get("files").is_none());
+        assert!(
+            temp.path()
+                .join("continuation/staging/session-1/package.json")
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn inspection_records_uncertainty_then_a_query_resolves_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let syncs = Arc::new(Syncs::default());
+        let storage = syncs.storage(temp.path());
+        let first = package("session-1");
+        let checkpoint = Checkpoint::for_package("session".into(), 1, None, &first);
+        storage.stage("session-1", first.clone()).await.unwrap();
+        *syncs.failing.lock().unwrap() = Some(temp.path().to_path_buf());
+        assert!(storage.publish(&checkpoint, first).await.is_err());
+        let uncertain = checkpoints::select(temp.path(), 1, None).unwrap();
+        assert!(matches!(
+            uncertain.publication,
+            Publication::Uncertain { .. }
+        ));
+        syncs.failing.lock().unwrap().take();
+        assert!(storage.acknowledged(&checkpoint).await.unwrap());
+        let committed = checkpoints::select(temp.path(), 1, None).unwrap();
+        assert!(matches!(committed.publication, Publication::Committed));
+        assert_eq!(committed.created_at, uncertain.created_at);
+    }
+
+    #[tokio::test]
     async fn writable_session_directory_refuses_preservation() {
         let temp = tempfile::tempdir().unwrap();
         let storage = DirectoryStorage::new(temp.path()).exposed_to_agent(true);
@@ -384,6 +766,10 @@ mod tests {
         assert_eq!(storage.publish(&a, first.clone()).await.unwrap(), PublishAnswer::Acknowledged);
         assert_eq!(storage.publish(&b, second).await.unwrap(), PublishAnswer::Acknowledged);
         assert_eq!(storage.publish(&a, first).await.unwrap(), PublishAnswer::Refused);
+        assert!(matches!(
+            checkpoints::select(temp.path(), 1, None).unwrap().publication,
+            Publication::Committed
+        ));
         assert!(storage.acknowledged(&a).await.unwrap());
         assert!(storage.acknowledged(&b).await.unwrap());
         assert_eq!(latest(&temp.path().join("continuation")).unwrap(), Some(b));

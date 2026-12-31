@@ -14,6 +14,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Check the temporary session-root fallback before use, without consulting it when an explicit
   root is selected. Allocate session directories with mode `0700` (#639).
 
+- List each session's checkpoints in `outrig ls` and `outrig logs`, with numeric sequence,
+  staging time, and recorded publication outcome (#768). `logs --checkpoint <sequence>` prints
+  the inspection manifest without saved files or conversations. New directory checkpoints keep
+  these facts in a separate manifest; older checkpoints show unknown unrecorded facts. Damaged
+  manifests are reported without hiding other checkpoints or sessions. Inspection read/write
+  failures warn without changing staging, publication, acknowledgement, or recovery outcomes.
+  Reject records whose ids differ from their store entry names before discovering checkpoints.
+  Require checkpoints to name the known owning session, rejecting foreign copies in listings
+  and selection while preserving record-free `--session-dir` inspection.
+  Select the known owner's exact staged directory without reading same-sequence siblings.
+  Enforce record-to-entry ID matching on exact lookup as well as listing.
+
 - Generate primary-view sidecars for `image add`'s curated filesystem and git MCP servers
   instead of installing their packages/runtimes in the primary image (#288). Reuse matching
   repo-local sidecar configs and protect conflicting files, global image/MCP dependencies, and

@@ -84,6 +84,18 @@ where
     let now = SystemTime::now();
     let table = render_table(&listing.sessions, now);
     stdout.write_all(table.as_bytes()).await?;
+    for session in &listing.sessions {
+        // list() checked each id against its enumerated entry name, so a copied or
+        // damaged record cannot redirect this read to another session or outside the root.
+        super::checkpoints::render(
+            stdout,
+            stderr,
+            &store.symlink_path(&session.id),
+            &format!("Checkpoints for {}:", session.id),
+            Some(session.id.as_str()),
+        )
+        .await?;
+    }
     Ok(0)
 }
 

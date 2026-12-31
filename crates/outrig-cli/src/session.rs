@@ -179,7 +179,8 @@ pub struct SkippedSession {
     /// name, not `outrig-<sid>`, so only this says what to check for running.
     pub recorded_container: Option<String>,
     /// Why the record could not be read: a [`CliError::SessionRecord`] for a
-    /// record that does not parse, an I/O error for one that could not be read.
+    /// record that does not parse, an I/O error for one that could not be read,
+    /// or a configuration error when its recorded id differs from the store entry.
     pub error: CliError,
 }
 
@@ -589,6 +590,9 @@ impl SessionStore {
                 }
                 let target = fs::read_link(&path).ok()?;
                 let resolved = path.parent().map_or_else(|| target.clone(), |p| p.join(&target));
+                // Only a valid indexed link covers its target. A foreign alias must
+                // not hide the correctly named entry before it is itself rejected.
+                read_session_entry(&resolved.join(SESSION_JSON), &entry.file_name()).ok()?;
                 fs::canonicalize(&resolved).ok()
             })
             .collect();
@@ -603,7 +607,11 @@ impl SessionStore {
                 // Covered by a link elsewhere under the root; see above.
                 continue;
             }
-            match read_session_json(&resolved.join(SESSION_JSON)) {
+            // The record supplies display data, not the path of another store entry.
+            // In particular, ls may join this id back to the root to inspect checkpoints.
+            // Validate against the enumerated name, not a symlink target's basename.
+            let record = read_session_entry(&resolved.join(SESSION_JSON), &entry.file_name());
+            match record {
                 Ok(mut session) => {
                     session.link_target = link_target;
                     out.sessions.push(session);
@@ -641,12 +649,19 @@ impl SessionStore {
     }
 
     /// Resolve `<root>/<id>` (symlink-aware), return `(actual_dir, Session)`
-    /// with `link_target` set when applicable.
+    /// with `link_target` set when applicable. Require a single entry name and a
+    /// matching record id, just as listing does; use `get_by_path` for a directory.
     pub fn get_by_id(&self, id: &SessionId) -> Result<(PathBuf, Session)> {
+        let name = std::ffi::OsStr::new(id.as_str());
+        if Path::new(name).file_name() != Some(name) {
+            return Err(OutrigError::Configuration(format!(
+                "session id {:?} is not a store entry name", id.as_str()
+            )).into());
+        }
         let entry = self.root.join(&id.0);
         let (resolved, link_target) = resolve_entry(&entry)?
             .ok_or_else(|| OutrigError::Configuration(format!("session {id} not found")))?;
-        let mut session = read_session_json(&resolved.join(SESSION_JSON))?;
+        let mut session = read_session_entry(&resolved.join(SESSION_JSON), name)?;
         session.link_target = link_target;
         Ok((resolved, session))
     }
@@ -1134,6 +1149,22 @@ fn salvage_container_name(bytes: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+/// An indexed record belongs to the entry through which it was reached. Share this
+/// check between enumeration and exact lookup; a link target's basename is not the id.
+fn read_session_entry(path: &Path, entry: &std::ffi::OsStr) -> Result<Session> {
+    let session = read_session_json(path)?;
+    if std::ffi::OsStr::new(session.id.as_str()) != entry {
+        return Err(OutrigError::Configuration(format!(
+            "session record {} has id {:?}, which does not match store entry {:?}",
+            path.display(),
+            session.id.as_str(),
+            entry
+        ))
+        .into());
+    }
+    Ok(session)
 }
 
 fn read_session_json(path: &Path) -> Result<Session> {

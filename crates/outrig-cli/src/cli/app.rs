@@ -98,9 +98,9 @@ enum Cmd {
     },
     /// Manage image-configs.
     Image(ImageArgs),
-    /// List sessions newest-first under the session root.
+    /// List sessions newest-first and their checkpoints under the session root.
     Ls(LsArgs),
-    /// Print or follow a session's MCP-server stderr.
+    /// List logs and checkpoints, print a checkpoint manifest, or print/follow MCP stderr.
     Logs(LogsArgs),
     /// Delete a session's on-disk record.
     Discard(DiscardArgs),

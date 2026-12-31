@@ -1943,3 +1943,31 @@ fn explicit_dir_containing_a_dangling_root_alias_is_refused_before_writing() {
         assert!(!root.exists(), "refusal creates no root");
     }
 }
+
+#[test]
+fn exact_lookup_requires_a_single_store_entry_name() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("sessions");
+    std::fs::create_dir(&root).unwrap();
+    let store = SessionStore::new(root.clone());
+    for name in [
+        "../outside".to_string(),
+        scratch.path().join("absolute").display().to_string(),
+        "".into(),
+        ".".into(),
+        "..".into(),
+        "nested/entry".into(),
+        "entry/".into(),
+    ] {
+        let id = SessionId(name);
+        let directory = root.join(id.as_str());
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("session.json"),
+            serde_json::to_vec(&sample_session(&id)).unwrap(),
+        )
+        .unwrap();
+        let error = store.get_by_id(&id).unwrap_err().to_string();
+        assert!(error.contains("not a store entry name"), "{error}");
+    }
+}

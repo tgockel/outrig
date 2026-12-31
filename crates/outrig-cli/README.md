@@ -53,6 +53,7 @@ outrig image add          # scaffold a new image config in the repo
 outrig image init|build   # create / build a standalone image project
 outrig image inspect      # read an image's OCI labels without starting it
 outrig ls|logs|discard|clean   # inspect and prune sessions
+outrig logs <sid> --checkpoint 1  # inspect a checkpoint, without its saved payload
 ```
 
 `run-new --resume` starts a new interpreter from a published checkpoint directory. It restores

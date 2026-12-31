@@ -65,6 +65,7 @@ random hex digits -- sortable, unambiguous across concurrent runs):
     │   ├── latest.json           # adapter-acknowledged checkpoint pointer
     │   └── 1/                    # one published sequence (older sequences remain)
     │       ├── checkpoint.json   # identity and digest
+    │       ├── manifest.json     # inspection: sequence, staging time, publication outcome
     │       └── package.json      # history, designated bytes/data and obligations
     └── logs/
         ├── container.log         # buildah/podman transcripts when --verbose is set
@@ -161,6 +162,35 @@ ID                         STARTED              DURATION  IMAGE      EXIT
 20260430T091203-44d2ca73   2026-04-30 09:12:03  6m02s     planning   1
 ```
 
+When a session has checkpoints, a section after the session table lists them in numeric sequence
+order, including retained staged packages:
+
+```text
+Checkpoints for 20260501T141907-9b1c42f3:
+  SEQUENCE  TIME (UTC)            PUBLICATION
+  1         2026-05-01 14:19:20   committed
+  2         2026-05-01 14:19:40   uncertain
+```
+
+The sequence is the checkpoint's order within its session, not the event-stream position at the
+cut. Time is when the directory adapter staged the package, recorded in `manifest.json`, not a
+file modification time. Publication is the adapter's last recorded observation: `staged`,
+`committed`, `failed`, or `uncertain`. Inspection updates are best-effort: an unreadable or
+unwritable inspection record produces a warning but never prevents staging, publication,
+acknowledgement, or resume. The storage outcome comes from the package, checkpoint identity,
+and durable pointer, not from the inspection record.
+
+When writable, the manifest records `uncertain` before publication starts and its outcome
+afterward. A crash or failed inspection update can leave the record missing, damaged, or stale,
+including `staged` or `uncertain` after a checkpoint was committed. Listing neither retries
+publication nor queries acknowledgement, and does not infer success from a directory rename or
+`latest.json`. A later successful acknowledgement query attempts to record `committed`; a refused
+retry of a checkpoint already recorded as committed does not undo its earlier publication.
+
+Older adapters wrote no inspection manifest. Those checkpoints still appear, with `unknown`
+time and publication outcome. Reading them does not rewrite their files. A damaged or unsupported
+manifest is reported on stderr and skipped without hiding its session or other checkpoints.
+
 `EXIT` is the outrig process exit code, not the agent's "did it succeed" signal -- there's no
 formal way for the agent to declare success or failure. A non-zero exit usually means an LLM API
 error or a container failure. `130`, `143`, and `129` mean a SIGINT, SIGTERM, or SIGHUP ended the
@@ -180,6 +210,12 @@ An entry that can't be read -- a truncated write, or a schema outrig no longer u
 [outrig] skipping 20260430T091203-44d2ca73: session.json at ...: missing field `image_tag`
 ```
 
+A record whose id does not match its store entry name is also skipped and reported. A copied or
+damaged record cannot redirect checkpoint discovery to another session or outside the root.
+For a symlinked session, the id is checked against the link's name, not its target's basename.
+Exact session-id lookup rejects the same mismatch instead of trusting a copied record's owner.
+A session id names one store entry; use `--session-dir` to name a filesystem path.
+
 If nothing in the root parsed, the notice says `no readable sessions (N skipped)` rather
 than `no sessions`, so an unreadable store isn't mistaken for an empty one. Either way the
 exit status is 0 -- skipping applies to reading and parsing a `session.json`, which is
@@ -196,6 +232,43 @@ $ outrig ls --session-root /var/lib/outrig/sessions
 ```
 
 ## `outrig logs`
+
+With no server argument, list the session's log files and checkpoints. Checkpoints are listed even
+when the session has no `logs/` directory. To inspect one checkpoint instead:
+
+```sh
+outrig logs 20260501T141907 --checkpoint 2
+outrig logs --session-dir /tmp/my-debug-run --checkpoint 2
+```
+
+`--checkpoint <sequence>` prints the inspection manifest as JSON: format version, identity,
+checkpoint sequence, staging time (`created_at`, UTC), publication status and any failure cause,
+and the full checkpoint identity when recorded. It does **not** print `package.json`, captured
+file contents, copied data, or conversation bodies. For older checkpoints it reports unknown
+facts as `created_at: null` and `publication: {"status": "unknown"}`. This is inspection metadata,
+not the immutable cut manifest inside `package.json`, and not an input to `run-new --resume`.
+
+The selector accepts a nonnegative integer and cannot be combined with a server name or
+`--follow`. It uses the same unambiguous session-id substring lookup as log selection, or
+`--session-dir` to bypass lookup. A retained package under `continuation/staging/` is inspectable
+by its checkpoint sequence too. Missing, unreadable, or unsupported selected manifests fail
+with a diagnostic naming the checkpoint or file; unrelated damaged checkpoints do not block
+inspection of a readable one.
+
+When the owning session is known, the manifest identity and any embedded checkpoint must name
+that session, not just the requested sequence. This applies to staged and older checkpoints too:
+copying another session's checkpoint into this directory does not make it this session's save.
+Listings warn and skip foreign checkpoints; selecting one is an error. A resumed checkpoint's
+ancestors may still name other sessions.
+For a known owner, staged selection opens only `staging/<owner>-<sequence>`: foreign or damaged
+siblings with the same sequence cannot block that checkpoint. Without an owner record, multiple
+staged checkpoints with the requested sequence remain an ambiguity error.
+
+`--session-dir` also checks the id in `session.json` when that record exists. A directory without
+a record remains inspectable, without guessing its owner from the directory name. An existing
+record whose id cannot be read is not treated as absent: checkpoint selection fails, while a log
+listing still shows ordinary files and warns that it skipped checkpoints. Reading one server's
+stderr does not require the owner record.
 
 Print one server's captured stderr by session id:
 

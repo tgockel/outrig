@@ -1,9 +1,10 @@
 //! `outrig logs` -- print or `tail -F` an MCP server's captured stderr.
 //!
-//! Three modes:
-//! - `outrig logs <sid>` (no server) -- list available log files with sizes.
+//! Modes:
+//! - `outrig logs <sid>` (no server) -- list available log files and checkpoints.
 //! - `outrig logs <sid> <server>` -- cat that server's `.stderr` file.
 //! - `outrig logs <sid> <server> --follow` -- polling tail.
+//! - `outrig logs <sid> --checkpoint <sequence>` -- print its inspection manifest.
 //!
 //! `--session-dir <path>` substitutes for `<sid>` when the user already knows
 //! the on-disk path (avoids the id lookup). The two are mutually exclusive
@@ -36,11 +37,14 @@ const LOG_SUFFIX: &str = ".stderr";
 pub struct LogsArgs {
     /// Session id (substring match if unambiguous).
     pub session: Option<String>,
-    /// MCP server name (omit to list available logs).
+    /// MCP server name (omit to list available logs and checkpoints).
     pub server: Option<String>,
     /// Tail the file; continue reading as new lines arrive.
     #[arg(short = 'f', long = "follow")]
     pub follow: bool,
+    /// Print a checkpoint's inspection manifest, not its saved files or conversations.
+    #[arg(long, value_name = "SEQUENCE", conflicts_with_all = ["server", "follow"])]
+    pub checkpoint: Option<u64>,
     /// Read directly from this session dir, skipping the id lookup.
     #[arg(long = "session-dir", value_name = "PATH")]
     pub session_dir: Option<PathBuf>,
@@ -51,17 +55,25 @@ pub async fn execute(
     session_root_flag: Option<&Path>,
     global_override: Option<&Path>,
 ) -> Result<i32> {
-    let logs_dir = resolve_logs_dir(args, session_root_flag, global_override)?;
+    let (logs_dir, mut owner) = resolve_logs_target(args, session_root_flag, global_override)?;
+    if owner.is_none() && args.checkpoint.is_some() {
+        owner = checkpoint_owner(&logs_dir)?;
+    }
     let mut stdout = tokio::io::stdout();
     let mut stderr = tokio::io::stderr();
-    let result = execute_with(
-        &mut stdout,
-        &mut stderr,
-        &logs_dir,
-        args.server.as_deref(),
-        args.follow,
-    )
-    .await;
+    let result = if let Some(sequence) = args.checkpoint {
+        inspect_checkpoint(&mut stdout, &logs_dir, sequence, owner.as_deref()).await
+    } else {
+        execute_for_session(
+            &mut stdout,
+            &mut stderr,
+            &logs_dir,
+            args.server.as_deref(),
+            args.follow,
+            owner.as_deref(),
+        )
+        .await
+    };
     // `list_logs`'s header and "(none)" line go to stderr with no flush of
     // their own, and the dumping paths below it already flush stdout as they
     // go -- but the runtime drops right after this future resolves either
@@ -73,6 +85,8 @@ pub async fn execute(
     result
 }
 
+/// Exercise directory-based logs without CLI stdio or session-id lookup.
+#[cfg(feature = "internal-test-api")]
 pub async fn execute_with<W, E>(
     stdout: &mut W,
     stderr: &mut E,
@@ -84,9 +98,51 @@ where
     W: AsyncWrite + Unpin,
     E: AsyncWrite + Unpin,
 {
+    execute_for_session(stdout, stderr, logs_dir, server, follow, None).await
+}
+
+async fn execute_for_session<W, E>(
+    stdout: &mut W,
+    stderr: &mut E,
+    logs_dir: &Path,
+    server: Option<&str>,
+    follow: bool,
+    owner: Option<&str>,
+) -> Result<i32>
+where
+    W: AsyncWrite + Unpin,
+    E: AsyncWrite + Unpin,
+{
     match server {
         None => {
             list_logs(stdout, stderr, logs_dir).await?;
+            if let Some(session_dir) = logs_dir.parent() {
+                let inferred_owner = if owner.is_none() {
+                    match checkpoint_owner(logs_dir) {
+                        Ok(owner) => owner,
+                        Err(error) => {
+                            // A damaged owner record must not authorize unowned inspection,
+                            // but it need not hide the ordinary log files listed above.
+                            stderr
+                                .write_all(
+                                    format!("[outrig] skipping checkpoints: {error}\n").as_bytes(),
+                                )
+                                .await?;
+                            return Ok(0);
+                        }
+                    }
+                } else {
+                    None
+                };
+                super::checkpoints::render(
+                    stdout,
+                    stderr,
+                    session_dir,
+                    "Checkpoints:",
+                    owner.or(inferred_owner.as_deref()),
+                )
+                .await?;
+            }
             Ok(0)
         }
         Some(s) => {
@@ -100,13 +156,31 @@ where
     }
 }
 
-fn resolve_logs_dir(
+async fn inspect_checkpoint<W: AsyncWrite + Unpin>(
+    stdout: &mut W,
+    logs_dir: &Path,
+    sequence: u64,
+    owner: Option<&str>,
+) -> Result<i32> {
+    let session_dir = logs_dir
+        .parent()
+        .expect("resolved logs directory has a parent");
+    let manifest = super::checkpoints::select(session_dir, sequence, owner)
+        .map_err(OutrigError::Configuration)?;
+    let mut bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| OutrigError::Configuration(e.to_string()))?;
+    bytes.push(b'\n');
+    stdout.write_all(&bytes).await?;
+    Ok(0)
+}
+
+fn resolve_logs_target(
     args: &LogsArgs,
     session_root_flag: Option<&Path>,
     global_override: Option<&Path>,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Option<String>)> {
     if let Some(dir) = args.session_dir.as_deref() {
-        return Ok(dir.join(session::LOGS_DIR));
+        return Ok((dir.join(session::LOGS_DIR), None));
     }
     let Some(query) = args.session.as_deref() else {
         return Err(OutrigError::Configuration(
@@ -116,8 +190,37 @@ fn resolve_logs_dir(
     };
     let root = session::resolve_session_root_for_cli(session_root_flag, global_override)?;
     let store = SessionStore::new(root);
-    let (dir, _) = super::resolve_session_arg(&store, query)?;
-    Ok(dir.join(session::LOGS_DIR))
+    let (dir, session) = super::resolve_session_arg(&store, query)?;
+    Ok((dir.join(session::LOGS_DIR), Some(session.id.0)))
+}
+
+/// Explicit directories need not have a session record. When one exists, its id is
+/// still the checkpoint owner: bypassing store lookup must not bypass attribution.
+/// Read only the id so inspection does not depend on unrelated record fields. A
+/// malformed existing record is an error, not permission to ignore ownership.
+fn checkpoint_owner(logs_dir: &Path) -> Result<Option<String>> {
+    #[derive(serde::Deserialize)]
+    struct Owner {
+        id: String,
+    }
+
+    let directory = logs_dir.parent().unwrap_or(Path::new(""));
+    let path = directory.join("session.json");
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).path_ctx("stat", &path).map_err(Into::into),
+    }
+    let bytes = std::fs::read(&path).path_ctx("read", &path)?;
+    serde_json::from_slice::<Owner>(&bytes)
+        .map(|owner| Some(owner.id))
+        .map_err(|error| {
+            OutrigError::Configuration(format!(
+                "cannot read checkpoint owner from {}: {error}",
+                path.display()
+            ))
+            .into()
+        })
 }
 
 async fn list_logs<W, E>(stdout: &mut W, stderr: &mut E, logs_dir: &Path) -> Result<()>
