@@ -1,5 +1,5 @@
-//! Declared functions end to end: `@outrig.agent` in an agent's code, each
-//! call a fresh child whose rounds run against the mock provider, on the
+//! Declared functions end to end: `@outrig.agent` in an agent's code, using a fresh child per
+//! call or an explicitly resident child, whose rounds run against the mock provider on the
 //! host's interpreter. The interpreter's own half -- the declaration's checks,
 //! the handle before the child exists, the notices -- is `interpreter_tests`'.
 //!
@@ -844,4 +844,523 @@ async fn the_validator_runs_once_per_attempt() {
         primary(&requests).len() >= 2,
         "the primary's call and the result after"
     );
+}
+
+/// A persistent child's new opening may share a user message with the previous tool result.
+/// Do not mistake that merged message for a trailing call of the previous round.
+fn persistent_serving(source: &str) -> super::mock_http::Responder {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = Arc::new(AtomicUsize::new(0));
+    let source = py(source);
+    Arc::new(move |request| {
+        let response = if super::children_tests::after_result(request)
+            && !opening(request).contains("[outrig]")
+        {
+            text_reply("ended")
+        } else {
+            let id = next.fetch_add(1, Ordering::SeqCst);
+            super::mock_http::submit(&format!("resident-{id}"), &source)
+        };
+        Box::pin(async move { response })
+    })
+}
+
+/// A declaration owns one resident per calling agent, not one per call. Its normal submission
+/// queue serializes even gather; the namespace and all five history rounds survive until release.
+#[tokio::test]
+async fn five_persistent_calls_share_one_child_and_keep_their_history() {
+    let mut tree = tree(
+        "OUTRIG_TEST_PERSISTENT_FIVE",
+        "children-max = 1",
+        vec![
+            (
+                "ROLE resident",
+                persistent_serving("seen = globals().get('seen', []) + [n]\nawait runtime.complete(seen)"),
+            ),
+            (
+                "",
+                primary_waits(
+                    r#"
+                @outrig.agent(persistent=True, model="fast")
+                async def remember(n: int) -> list[int]:
+                    "ROLE resident: remember the arguments in order"
+                await remember.release()
+                async with remember as same:
+                    print(same is remember)
+                    print(await asyncio.gather(*(remember(n) for n in range(5))))
+                    import __main__
+                    await until(lambda: len({t.round for t in __main__._kernels['c1'].history.turns}) == 5)
+                    print(sorted({t.round for t in __main__._kernels['c1'].history.turns}))
+                await remember.release()
+            "#,
+                ),
+            ),
+        ],
+    )
+    .await;
+    round(&mut tree.session, "go").await;
+    let (_, events, requests) = tree.end().await;
+    assert_eq!(
+        printed(&requests, "p1"),
+        "True\n[[0], [0, 1], [0, 1, 2], [0, 1, 2, 3], [0, 1, 2, 3, 4]]\n[1, 2, 3, 4, 5]\n"
+    );
+    assert_eq!(kind(&events, "agent.spawned", None).len(), 1);
+    assert_eq!(
+        kind(&events, "agent.request.sent", Some("agent/c1")).len(),
+        5
+    );
+    assert_eq!(
+        kind(&events, "agent.call.started", Some("agent/c1")).len(),
+        5
+    );
+    assert_eq!(kind(&events, "agent.call.ended", Some("agent/c1")).len(), 5);
+    assert_eq!(kind(&events, "agent.released", None).len(), 1);
+    let child = of_agent(&requests, "ROLE resident");
+    assert_eq!(child.len(), 5, "one model request per accepted submission");
+    for request in child {
+        let prompt = system_text(&request.body);
+        assert!(
+            prompt.contains("keeping your namespace and history"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("rebinding every argument"), "{prompt}");
+        assert_eq!(prompt.matches("ROLE resident").count(), 1);
+    }
+}
+
+/// Releasing frees capacity and the next call explicitly starts a fresh context. An idle
+/// resident is never evicted to accommodate another declaration.
+#[tokio::test]
+async fn persistent_release_frees_capacity_and_the_next_call_starts_fresh() {
+    let mut tree = tree(
+        "OUTRIG_TEST_PERSISTENT_RELEASE",
+        "children-max = 1",
+        vec![
+            (
+                "ROLE resident",
+                persistent_serving(
+                    "count = globals().get('count', 0) + 1\nawait runtime.complete(count)",
+                ),
+            ),
+            (
+                "",
+                primary_waits(
+                    r#"
+                @outrig.agent(persistent=True)
+                async def count() -> int:
+                    "ROLE resident: count calls"
+                @outrig.agent
+                async def other() -> int:
+                    "ROLE resident: another declaration"
+                print(await count())
+                try:
+                    await other()
+                except outrig.AgentLimitReached:
+                    print('resident kept')
+                print(await count())
+                await asyncio.gather(count.release(), count.release())
+                print(await other())
+                print(await count())
+                await count.release()
+            "#,
+                ),
+            ),
+        ],
+    )
+    .await;
+    round(&mut tree.session, "go").await;
+    let (_, events, requests) = tree.end().await;
+    assert_eq!(printed(&requests, "p1"), "1\nresident kept\n2\n1\n1\n");
+    assert_eq!(kind(&events, "agent.spawned", None).len(), 3);
+    assert_eq!(kind(&events, "agent.released", None).len(), 3);
+    let ended = kind(&events, "agent.call.ended", Some("agent/c1"));
+    assert_eq!(ended.len(), 2);
+    assert_eq!(
+        data(ended[0])["usage"],
+        data(ended[1])["usage"],
+        "each call reports its own spend, not the cumulative resident total"
+    );
+}
+
+/// Request-local failures, including the caller's validator, do not dispose of the resident.
+#[tokio::test]
+async fn persistent_calls_survive_rejection_failure_and_validator_exceptions() {
+    let mut tree = tree(
+        "OUTRIG_TEST_PERSISTENT_FAILURES",
+        "",
+        vec![
+            (
+                "ROLE resident",
+                persistent_serving(
+                    r#"
+                import outrig
+                count = globals().get('count', 0) + 1
+                if n == 0:
+                    await runtime.fail('cannot do it')
+                elif n == 1:
+                    for _ in range(3):
+                        try:
+                            await runtime.complete('wrong type')
+                        except outrig.schema.DecodeError:
+                            pass
+                else:
+                    await runtime.complete(count)
+            "#,
+                ),
+            ),
+            (
+                "",
+                primary_waits(
+                    r#"
+                def check(result, *, n):
+                    if n == 2:
+                        raise ValueError('validator broke')
+                    return []
+                @outrig.agent(persistent=True, validate=check)
+                async def count(n: int) -> int:
+                    "ROLE resident: count calls"
+                for n in range(4):
+                    try:
+                        print(await count(n))
+                    except Exception as e:
+                        print(type(e).__name__)
+                await count.release()
+            "#,
+                ),
+            ),
+        ],
+    )
+    .await;
+    round(&mut tree.session, "go").await;
+    let (_, events, requests) = tree.end().await;
+    assert_eq!(
+        printed(&requests, "p1"),
+        "AgentRequestFailed\nCompletionRejected\nValueError\n4\n"
+    );
+    assert_eq!(kind(&events, "agent.spawned", None).len(), 1);
+    assert_eq!(
+        kind(&events, "agent.request.sent", Some("agent/c1")).len(),
+        4
+    );
+    assert_eq!(kind(&events, "agent.released", None).len(), 1);
+}
+
+/// Cancelling one queued or running submission leaves its neighbors and the resident intact.
+/// A cancelled waiter is only a waiter; requests-max still bounds admission on the shared child.
+#[tokio::test]
+async fn persistent_cancellation_and_request_limits_do_not_replace_the_child() {
+    let started = Flag::new();
+    let resume = Flag::new();
+    let mut tree = tree(
+        "OUTRIG_TEST_PERSISTENT_CANCEL",
+        "requests-max = 2",
+        vec![
+            (
+                "ROLE resident",
+                persistent_serving(&format!(
+                    r#"
+                import os
+                if n == 0:
+                    open({started}, 'w').close()
+                    while not os.path.exists({resume}):
+                        await asyncio.sleep(0.01)
+                await runtime.complete(n)
+            "#,
+                    started = started.py(),
+                    resume = resume.py()
+                )),
+            ),
+            (
+                "",
+                primary_waits(&format!(
+                    r#"
+                @outrig.agent(persistent=True)
+                async def f(n: int) -> int:
+                    "ROLE resident: answer n"
+                early = f(-1)
+                early.cancel()
+                try:
+                    await early
+                except outrig.RequestCancelled:
+                    print('before launch')
+                running = f(0)
+                await until(lambda: os.path.exists({started}))
+                queued = f(1)
+                try:
+                    await f(2)
+                except outrig.AgentLimitReached:
+                    print('queue full')
+                waiter = asyncio.ensure_future(running)
+                await asyncio.sleep(0)
+                waiter.cancel()
+                try:
+                    await waiter
+                except asyncio.CancelledError:
+                    print('waiter only', running.done())
+                queued.cancel()
+                running.cancel()
+                open({resume}, 'w').close()
+                for h in (running, queued):
+                    try:
+                        await h
+                    except outrig.RequestCancelled:
+                        print('cancelled')
+                print(await f(3))
+                await f.release()
+            "#,
+                    started = started.py(),
+                    resume = resume.py()
+                )),
+            ),
+        ],
+    )
+    .await;
+    round(&mut tree.session, "go").await;
+    let (_, events, requests) = tree.end().await;
+    assert_eq!(
+        printed(&requests, "p1"),
+        "before launch\nqueue full\nwaiter only False\ncancelled\ncancelled\n3\n"
+    );
+    assert_eq!(kind(&events, "agent.spawned", None).len(), 1);
+    assert_eq!(
+        kind(&events, "agent.request.sent", Some("agent/c1")).len(),
+        3
+    );
+    assert_eq!(kind(&events, "agent.released", None).len(), 1);
+}
+
+/// An unawaited handle still runs. No explicit release is necessary for session close to end
+/// the resident kernel; one declaration's failures do not interfere with that backstop.
+#[tokio::test]
+async fn a_persistent_child_is_closed_with_its_session() {
+    let mut tree = tree(
+        "OUTRIG_TEST_PERSISTENT_CLOSE",
+        "",
+        vec![
+            (
+                "ROLE resident",
+                persistent_serving("await runtime.complete(n)"),
+            ),
+            (
+                "",
+                primary_waits(
+                    r#"
+                @outrig.agent(persistent=True)
+                async def f(n: int) -> int:
+                    "ROLE resident: answer n"
+                h = f(7)
+                await until(h.done)
+                print(h.result())
+            "#,
+                ),
+            ),
+        ],
+    )
+    .await;
+    round(&mut tree.session, "go").await;
+    let (report, events, requests) = tree.end().await;
+    assert_eq!(printed(&requests, "p1"), "7\n");
+    assert_eq!(kind(&events, "agent.spawned", None).len(), 1);
+    // The session shutdown report is exercised by Tree::end; there was no per-call release.
+    assert!(
+        kind(&events, "agent.released", None).is_empty(),
+        "{report:?}"
+    );
+}
+
+/// Python's import cache shares the declaration object, but each calling kernel has its own
+/// child, queue and release. Releasing one parent's function never releases the other's.
+#[tokio::test]
+async fn a_shared_persistent_declaration_has_one_child_per_calling_kernel() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("resident_skill.py"),
+        r#"
+import outrig
+@outrig.agent(persistent=True)
+async def count() -> int:
+    "ROLE resident: count calls"
+"#,
+    )
+    .expect("write module");
+    let mut tree = tree(
+        "OUTRIG_TEST_PERSISTENT_KERNELS",
+        "",
+        vec![
+            (
+                "ROLE resident",
+                persistent_serving(
+                    "count = globals().get('count', 0) + 1\nawait runtime.complete(count)",
+                ),
+            ),
+            (
+                "ROLE caller",
+                persistent_serving(&format!(
+                    r#"
+                import sys
+                sys.path.insert(0, {dir})
+                from resident_skill import count
+                async with count:
+                    values = [await count(), await count()]
+                await runtime.complete(values)
+            "#,
+                    dir = literal(dir.path())
+                )),
+            ),
+            (
+                "",
+                primary_waits(
+                    r#"
+                @outrig.agent
+                async def caller() -> list[int]:
+                    "ROLE caller: use the shared declaration"
+                print(await asyncio.gather(caller(), caller()))
+            "#,
+                ),
+            ),
+        ],
+    )
+    .await;
+    round(&mut tree.session, "go").await;
+    let (_, events, requests) = tree.end().await;
+    assert_eq!(printed(&requests, "p1"), "[[1, 2], [1, 2]]\n");
+    assert_eq!(kind(&events, "agent.spawned", None).len(), 4);
+    assert_eq!(kind(&events, "agent.released", None).len(), 4);
+}
+
+/// The explicit API and the decorator share the same queue. Completion ends the current round
+/// before any later input is assigned, with no trailing model request against the old bindings.
+#[tokio::test]
+async fn queued_explicit_submissions_make_one_model_request_each() {
+    let mut tree = tree(
+        "OUTRIG_TEST_QUEUED_WORK_ROUNDS",
+        "",
+        vec![
+            (
+                "ROLE queued",
+                persistent_serving("await runtime.complete(n)"),
+            ),
+            (
+                "",
+                primary_waits(
+                    r#"
+                child = await runtime.spawn('queued', prompt='ROLE queued: answer n')
+                hs = [child.submit({'n': n}, result=int) for n in range(5)]
+                print(await asyncio.gather(*hs))
+                await runtime.release([child])
+            "#,
+                ),
+            ),
+        ],
+    )
+    .await;
+    round(&mut tree.session, "go").await;
+    let (_, events, requests) = tree.end().await;
+    assert_eq!(printed(&requests, "p1"), "[0, 1, 2, 3, 4]\n");
+    assert_eq!(of_agent(&requests, "ROLE queued").len(), 5);
+    let sent = kind(&events, "agent.request.sent", Some("agent/c1"));
+    let rounds = kind(&events, "model.round.completed", Some("agent/c1"));
+    assert_eq!(rounds.len(), 5);
+    for (sent, round) in sent.iter().zip(rounds) {
+        assert_eq!(
+            data(round)["stopped"],
+            json!({"kind": "accepted", "submission": data(sent)["request"]})
+        );
+    }
+}
+
+/// Cancellation can settle the handle before the provider returns usage. The event must wait
+/// for that already-sent attempt, both with a resident and with the default release-on-settlement.
+#[tokio::test]
+async fn cancelled_typed_calls_include_in_flight_model_usage() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for persistent in [false, true] {
+        let arrived = Flag::new();
+        let resume = Flag::new();
+        let first = Arc::new(AtomicBool::new(true));
+        let rest = persistent_serving("await runtime.complete(n)");
+        let arrived_file = arrived.path().to_path_buf();
+        let resume_file = resume.path().to_path_buf();
+        let responder: super::mock_http::Responder = Arc::new(move |request| {
+            if first.swap(false, Ordering::SeqCst) {
+                std::fs::write(&arrived_file, "").expect("provider arrived");
+                let resume = resume_file.clone();
+                Box::pin(async move {
+                    crate::python::testing::until("release the provider reply", || resume.exists())
+                        .await;
+                    text_reply("the cancelled request's late answer")
+                })
+            } else {
+                rest(request)
+            }
+        });
+        let mut tree = tree(
+            "OUTRIG_TEST_CANCELLED_TYPED_USAGE",
+            "",
+            vec![
+                ("ROLE late", responder),
+                (
+                    "",
+                    primary_waits(&format!(
+                        r#"
+                    @outrig.agent(persistent={persistent})
+                    async def f(n: int) -> int:
+                        'ROLE late: answer n'
+                    h = f(1)
+                    await until(lambda: os.path.exists({arrived}))
+                    print(h.cancel())
+                    try:
+                        await h
+                    except outrig.RequestCancelled:
+                        print('cancelled')
+                    print(await f(2))
+                    if {persistent}:
+                        await f.release()
+                "#,
+                        persistent = if persistent { "True" } else { "False" },
+                        arrived = arrived.py(),
+                    )),
+                ),
+            ],
+        )
+        .await;
+        let seen = Arc::clone(&tree.events);
+        tokio::join!(round(&mut tree.session, "go"), async {
+            crate::python::testing::until("the host recorded cancellation", || {
+                kind(&seen.lock().expect("events"), "agent.request.ended", None)
+                    .iter()
+                    .any(|event| data(event)["outcome"] == "cancelled")
+            })
+            .await;
+            resume.raise();
+        });
+        let (_, events, requests) = tree.end().await;
+        assert_eq!(printed(&requests, "p1"), "True\ncancelled\n2\n");
+        let ended = kind(&events, "agent.call.ended", None);
+        assert_eq!(ended.len(), 2);
+        for event in ended {
+            assert_eq!(
+                data(event)["usage"]["total_tokens"],
+                19,
+                "persistent={persistent}: {:?}",
+                data(event)
+            );
+        }
+        let cancelled = position(&events, "agent.request.ended", |event| {
+            data(event)["outcome"] == "cancelled"
+        })[0];
+        let billed = position(&events, "model.attempt", |event| {
+            event
+                .subject
+                .as_ref()
+                .is_some_and(|s| s.as_str() == "agent/c1")
+        })[0];
+        let reported = position(&events, "agent.call.ended", |event| {
+            data(event)["outcome"] == "cancelled"
+        })[0];
+        assert!(
+            cancelled < billed && billed < reported,
+            "the cancelled attempt's usage arrives later"
+        );
+    }
 }

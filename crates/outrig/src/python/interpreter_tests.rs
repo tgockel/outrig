@@ -10500,3 +10500,107 @@ for request, boundary in enumerate(('before', 'after'), 95000):
         "{notices:?}"
     );
 }
+
+#[test]
+fn persistent_function_options_and_introspection_are_checked() {
+    let mut k = Interpreter::start();
+    let source = py(r#"
+        import inspect, outrig
+        for option in (1, 2, None, 'yes'):
+            try:
+                outrig.agent(persistent=option)
+            except TypeError:
+                print('not a bool')
+        try:
+            class A(outrig.Agent):
+                'An agent'
+                @outrig.agent(persistent=True)
+                async def f(self, n: int) -> int:
+                    'A method'
+        except TypeError as e:
+            print('not agent-class methods' in str(e))
+        @outrig.agent(persistent=True)
+        async def f(n: int = 3) -> int:
+            'A function'
+        print(inspect.signature(f), inspect.iscoroutinefunction(f), f.__name__)
+        print('resident child' in f.__doc__, 'body is never run' in f.__doc__)
+        await f.release()
+        async with f as same:
+            print(same is f)
+    "#);
+    assert_eq!(
+        k.output(1, &source),
+        "not a bool\nnot a bool\nnot a bool\nnot a bool\nTrue\n(n: int = 3) -> int False f\nTrue True\nTrue\n"
+    );
+}
+
+/// Release includes a launch still waiting on the host. Cancelling a release waiter never
+/// abandons the release, and admission stays closed until that release is acknowledged.
+#[test]
+fn persistent_release_during_launch_is_shared_and_shielded() {
+    let mut k = Interpreter::start();
+    k.output(
+        1,
+        &ADD.replace("@outrig.agent", "@outrig.agent(persistent=True)"),
+    );
+    let (_, asked) = k.calling(2, "h = add([1])");
+    let (said, notices) = k.noted(
+        PRIMARY,
+        3,
+        &py(r#"
+        releasing = asyncio.create_task(add.release())
+        await asyncio.sleep(0)
+        releasing.cancel()
+        try:
+            await releasing
+        except asyncio.CancelledError:
+            print('wait cancelled')
+        try:
+            await add([2])
+        except outrig.AgentReleased:
+            print('admission closed')
+    "#),
+    );
+    assert_eq!(said, "wait cancelled\nadmission closed\n");
+    assert!(
+        notices.is_empty(),
+        "still waiting on the spawn: {notices:?}"
+    );
+    k.opened(json!({
+        "t": "open", "agent": "c1", "main": false,
+        "child": {"kind": "work", "spawn": asked["id"], "requests_max": 4},
+    }));
+    k.send(json!({
+        "t": "spawned", "agent": PRIMARY, "id": asked["id"], "child": "c1", "requests_max": 4,
+    }));
+    let (before, release) = k.until("agent.release", Vec::new());
+    assert!(
+        before.iter().all(|line| line["t"] != "agent.request"),
+        "{before:?}"
+    );
+    assert_eq!(release["children"], json!(["c1"]));
+    k.send(json!({"t": "end", "agent": "c1", "id": 900}));
+    k.until("ended", Vec::new());
+    k.send(json!({"t": "child", "agent": PRIMARY, "id": 0, "child": "c1", "state": "released"}));
+    k.send(json!({"t": "released", "agent": PRIMARY, "id": release["id"], "error": null}));
+    let (said, notices) = k.noted(
+        PRIMARY,
+        4,
+        &py(r#"
+        await add.release()
+        try:
+            await h
+        except outrig.AgentReleased:
+            print('released')
+        print(len(__import__('__main__')._kernels['primary'].resident_functions))
+    "#),
+    );
+    assert_eq!(said, "released\n0\n");
+    assert!(
+        notices
+            .iter()
+            .all(|line| line["t"] != "agent.spawn" && line["t"] != "agent.request")
+    );
+    let (_, fresh) = k.calling(5, "new = add([3])");
+    assert_eq!(fresh["name"], "add");
+}

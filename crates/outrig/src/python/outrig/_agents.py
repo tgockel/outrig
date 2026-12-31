@@ -81,7 +81,10 @@ SECTIONS_MAX = 32 * 1024
 # keeps of the instance: the interpreter's from the calling kernel, or, bound by `outrig._host`, a
 # program's on the host. `_resolve(kind, name)` is what the calling execution's kernel holds for a
 # facility, and raises outside every execution; on the host it stays `None`.
+# `_release_function(declaration)` releases that calling kernel's persistent function child;
+# like `_call`, it is absent on the host.
 _call = None
+_release_function = None
 _launch = None
 _resolve = None
 _submitted_source = None
@@ -758,24 +761,25 @@ class Declaration:
     digest: object  # SHA-256 hex digest of the source that declared `fn`, or None
     signature: str  # the call as the child is told it: `name(p: T, ...) -> R`
     result_type: str  # the result's type as named, without its `doc()` text: `R`
+    persistent: bool = False
 
     @property
     def name(self):
         return f"{self.module}.{self.qualname}"
 
 
-def agent(fn=None, *, validate=None, model=None):
+def agent(fn=None, *, validate=None, model=None, persistent=False):
     """Declare `fn`, an `async def`, as work for a child agent: `@outrig.agent`, or
-    `@outrig.agent(validate=..., model=...)`.
+    `@outrig.agent(validate=..., model=..., persistent=True)`.
 
     Its parameters are the child's inputs, its docstring the child's instructions, and its return
     annotation the result's type; each type is one `outrig.schema` takes. The body is never run.
     Calling the declaration checks each argument against its parameter's type and copies it,
-    sends the work to a new child agent, and returns the handle at once: `await` it for the
-    result, checked against the return type. The child is released once the call settles,
-    awaited or not. Only agent code, in an agent's kernel, can call a declaration: called
-    anywhere else, a host program included, it raises `RuntimeError`. A host program gives a
-    child work through an `outrig.Agent` subclass instead.
+    sends the work to a child agent, and returns the handle at once: `await` it for the
+    result, checked against the return type. By default each call gets a fresh child, released
+    once the call settles, awaited or not. Only agent code, in an agent's kernel, can call a
+    declaration: called anywhere else, a host program included, it raises `RuntimeError`.
+    A host program gives a child work through an `outrig.Agent` subclass instead.
 
     `validate(result, **arguments)` runs on each answer the child gives, with the arguments as
     they were at the call, and returns a list of problems, empty to accept; the child corrects
@@ -787,16 +791,26 @@ def agent(fn=None, *, validate=None, model=None):
     configured ones. What a declaration cannot take -- a missing docstring, an unannotated
     parameter, a type outside the subset -- raises `TypeError` at decoration, naming the function.
 
+    With `persistent=True`, calls from one agent share one child, launched on the first call.
+    Submissions run in order, keeping the child's namespace and history. A failed or cancelled
+    call does not release it. `await fn.release()` releases it (and ends outstanding calls);
+    the next call starts a fresh lifetime. `async with fn:` releases on exit. The session always
+    releases it; there is no idle eviction. Only a bool is accepted, not a pool size.
+
     On a method of an `outrig.Agent` subclass it marks a request channel instead, and takes
-    neither keyword: see `help(outrig.Agent)`.
+    no options: see `help(outrig.Agent)`.
     """
+    if type(persistent) is not bool:
+        raise TypeError("persistent is a bool, not a pool size")
     if fn is None:
-        return functools.partial(agent, validate=validate, model=model)
+        return functools.partial(agent, validate=validate, model=model, persistent=persistent)
     owner = fn.__qualname__.rpartition(".")[0] if type(fn) is types.FunctionType else ""
     if owner and not owner.endswith("<locals>"):
         # Defined in a class body: the class reads the mark as it is made.
+        if persistent:
+            raise TypeError("persistent is for agent functions, not agent-class methods")
         return _Marked(fn, validate, model)
-    declaration = _declare(fn, validate, model)
+    declaration = dataclasses.replace(_declare(fn, validate, model), persistent=persistent)
     signature = inspect.signature(fn)
 
     @functools.wraps(fn)
@@ -821,7 +835,38 @@ def agent(fn=None, *, validate=None, model=None):
 
     wrapper.__doc__ = f"{declaration.doc}\n\n{_CALL_NOTE}"
     wrapper.__outrig_agent__ = declaration
-    return wrapper
+    return _PersistentFunction(wrapper) if persistent else wrapper
+
+
+class _PersistentFunction:
+    """A callable declaration with an explicitly managed, per-calling-agent lifetime."""
+
+    def __init__(self, wrapper):
+        functools.update_wrapper(self, wrapper)
+        self._wrapper = wrapper
+        self.__doc__ = (self.__outrig_agent__.doc + "\n\n"
+                        "A call returns its handle at once and queues work on this agent's one "
+                        "resident child. The body is never run. await fn.release() releases the "
+                        "child; async with fn releases on exit. The next call starts fresh.")
+
+    def __call__(self, *args, **kwargs):
+        return self._wrapper(*args, **kwargs)
+
+    async def release(self):
+        """Release this calling agent's child and outstanding calls; safe to repeat.
+
+        Calls during release fail with AgentReleased. Cancelling this wait does not stop release.
+        After release returns the next call starts a new child. Release before any call is a no-op.
+        """
+        if _release_function is None:
+            raise RuntimeError("a persistent function's release runs in an agent's kernel")
+        await _release_function(self.__outrig_agent__)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.release()
 
 
 def _declare(fn, validate, model):

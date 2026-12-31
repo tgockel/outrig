@@ -2391,11 +2391,14 @@ async fn a_cancel_ends_the_submission_not_the_child() {
     let child = of_agent(&requests, "ROLE busy");
     assert_eq!(
         child.len(),
-        4,
-        "a round for the cancelled submission and one for the next"
+        3,
+        "the cancelled round can speak; the accepted round ends without a model request"
     );
     assert_eq!(tool_result(child[1], "c1"), "RequestCancelled\n");
-    assert_eq!(tool_result(child[3], "c2"), "RequestEnded\n");
+    assert_eq!(
+        exec_outputs(&events, "agent/c1"),
+        ["RequestCancelled\n", "RequestEnded\n"]
+    );
     assert!(
         child
             .iter()
@@ -3019,19 +3022,20 @@ async fn releasing_a_child_frees_its_queued_place() {
     assert_eq!(order[..3], ["", "ROLE hold", "ROLE third"], "{order:?}");
 }
 
-/// A work child's round ends on the accepted submission only when nothing
-/// else waits: with a second submission queued, the round carries on past the
-/// first, whose completion ends nothing, and the second gets a round that
-/// ends on its own acceptance.
+/// A work child's round ends on its own accepted submission even when another waits. Each
+/// queued submission starts a new round with rebound inputs, without a trailing model request.
 #[tokio::test]
-async fn a_work_child_with_a_second_submission_queued_keeps_its_round() {
+async fn a_work_child_with_a_second_submission_queued_ends_its_round() {
     let mut tree = tree(
         "OUTRIG_TEST_CHILD_SECOND_SUBMISSION",
         "",
         vec![
             (
                 "ROLE adder",
-                serving("await runtime.complete(Total(total=sum(xs)))"),
+                scripted(vec![
+                    submit("s0", "await runtime.complete(Total(total=sum(xs)))"),
+                    submit("s1", "await runtime.complete(Total(total=sum(xs)))"),
+                ]),
             ),
             (
                 "",
@@ -3056,12 +3060,16 @@ async fn a_work_child_with_a_second_submission_queued_keeps_its_round() {
         .map(|event| data(event)["stopped"].clone())
         .collect();
     assert_eq!(stopped.len(), 2, "{stopped:?}");
-    assert_eq!(stopped[0], Value::Null, "the first round was not cut");
+    assert_eq!(
+        stopped[0]["kind"], "accepted",
+        "the first round ends on acceptance"
+    );
+    assert_ne!(stopped[0]["submission"], stopped[1]["submission"]);
     assert_eq!(stopped[1]["kind"], "accepted", "{stopped:?}");
     assert_eq!(
         of_agent(&requests, "ROLE adder").len(),
-        3,
-        "the first round spoke after completing; the second did not"
+        2,
+        "neither round speaks after completing"
     );
 }
 
@@ -3653,7 +3661,7 @@ async fn a_round_that_runs_ends_the_count_of_failed_rounds() {
 }
 
 /// A round that fails after its code ran is not opened again, since what the
-/// code did stands: here it completed the first submission, and the call
+/// code did stands: here it failed the first submission, and the call
 /// after failed. Once the wait has passed, the next round opens on what is
 /// open then -- the second submission, queued meanwhile -- and the first is
 /// never given again.
@@ -3667,7 +3675,7 @@ async fn a_round_that_fails_after_its_code_ran_opens_on_what_is_open_then() {
             (
                 "ROLE flaky",
                 scripted(vec![
-                    submit("c1", &complete),
+                    submit("c1", "await runtime.fail('cannot complete the first')"),
                     mock_http::failure(500),
                     submit("c2", &complete),
                     text_reply("ended"),
@@ -3680,7 +3688,11 @@ async fn a_round_that_fails_after_its_code_ran_opens_on_what_is_open_then() {
                     child = await runtime.spawn('f', prompt='ROLE flaky')
                     first = child.submit({'xs': [1, 2]}, result=Total)
                     second = child.submit({'xs': [3, 4]}, result=Total)
-                    print((await first).total, (await second).total)
+                    try:
+                        await first
+                    except outrig.AgentRequestFailed:
+                        print('failed')
+                    print((await second).total)
                     "#,
                 ),
             ),
@@ -3689,7 +3701,7 @@ async fn a_round_that_fails_after_its_code_ran_opens_on_what_is_open_then() {
     .await;
     round(&mut tree.session, "go").await;
     let (_, events, requests) = tree.end().await;
-    assert_eq!(printed(&requests, "p1"), "3 7\n");
+    assert_eq!(printed(&requests, "p1"), "failed\n7\n");
     let child = of_agent(&requests, "ROLE flaky");
     assert_eq!(
         child.len(),

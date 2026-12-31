@@ -2768,6 +2768,7 @@ def _load_outrig(directory):
 
     outrig._kernel.install(_calling)
     outrig._agents._call = _call
+    outrig._agents._release_function = _release_function
     outrig._agents._launch = _attach
     outrig._agents._submitted_source = _submitted_source
     outrig._agents._kind_of = lambda name: (
@@ -5832,7 +5833,7 @@ class Runtime:
                 "model_requests": model_requests}
         if call is not None:
             d = call.declaration
-            line["call"] = {"signature": d.signature,
+            line["call"] = {"signature": d.signature, "persistent": d.persistent,
                             "result": {"type": d.result_type,
                                        "schema": d.schema.text()}}
         _refuse_long(line, "spawn",
@@ -7205,6 +7206,8 @@ def _submit(child, kernel, inputs, result, attempts, call=None):
                  attempts, None if call is None else call.id)
     notice = {"t": "agent.request", "agent": kernel.agent, "request": work.id, "child": child.id,
               "channel": None, "attempts": attempts, "manifest": manifest,
+              "invocations": ([] if _skills is None else _skills._current())
+              if call is None else call.invocations,
               "result": {"type": _schema._describe(result) if call is None
                          else call.declaration.result_type,
                          "schema": declared.text() if call is None else None},
@@ -7255,15 +7258,17 @@ class _Progress(Endpoint):
 class _Call(_Work):
     """A typed call, `@outrig.agent`'s: the request its handle reads from the call on, before any
     child exists. Its id is its submission's; the submission is `work` once the child exists, and
-    the call ends -- its future settles -- once the child has been released, so a caller awaiting
-    it finds the child's place free."""
+    a nonpersistent call's future settles once its child has been released, so a caller awaiting
+    it finds the child's place free. A persistent call leaves its shared child resident."""
 
     def __init__(self, declaration, arguments, sender):
         super().__init__(None, sender, "submission", None, None, declaration.schema, 3)
         self.declaration = declaration
         self.arguments = arguments
         self.invocation = _invocation()
+        self.invocations = [] if _skills is None else _skills._current()
         self.progress = _Progress(sender.agent, None, self.id)
+        self.resident = None  # a persistent declaration's shared lifetime, if any
         self.work = None  # the submission, once made
         self.task = None
 
@@ -7280,7 +7285,7 @@ class _Call(_Work):
 
     def end(self, reason, *, value=None, error=None, **said):
         """Record how the call ended, which its handle reads at once; the future is the task's to
-        settle, once the child is released. Whether this ended it. Any thread."""
+        settle, after release for a nonpersistent call. Whether this ended it. Any thread."""
         cached = (None, None)
         if reason is None:
             cached = (self.work._cut_result if self.work is not None and
@@ -7336,8 +7341,11 @@ class _Call(_Work):
             if self.state in _ENDED:
                 return  # cancelled before this started: nothing is sent
             try:
-                child = await kernel.runtime._spawn(
-                    d.fn.__name__[:64], d.doc, d.model, inputs=None, requests=None, call=self)
+                if self.resident is None:
+                    child = await kernel.runtime._spawn(
+                        d.fn.__name__[:64], d.doc, d.model, inputs=None, requests=None, call=self)
+                else:
+                    child = await self.resident.get(self)
             except Exception as e:
                 self.end(_REFUSED.get(type(e).__name__, "failed"), error=e)
                 return
@@ -7361,7 +7369,8 @@ class _Call(_Work):
                 reason, value, error = self.reason, self.value, self.error
             else:
                 reason, value, error = work.reason, work.value, work.error
-            if reason not in ("released", "closed") and _closing is None:
+            if (self.resident is None and reason not in ("released", "closed")
+                    and _closing is None):
                 with contextlib.suppress(Exception):
                     await kernel.runtime.release([child])
             said = None
@@ -7375,6 +7384,73 @@ class _Call(_Work):
         finally:
             self.end("cancelled", error=_agents.RequestCancelled(f"{self} was cancelled"))
             self._settle()
+            if self.resident is not None:
+                with _works_lock:
+                    self.resident.calls.discard(self)
+
+
+class _ResidentFunction:
+    """One declaration's lifetime in one kernel. Spawn/release tasks run on its loop; membership
+    and admission share `_works_lock` with calls made from worker threads."""
+
+    def __init__(self, declaration, kernel):
+        self.declaration = declaration  # keep the identity key alive
+        self.kernel = kernel
+        self.calls = set()
+        self.spawn = None
+        self.closing = None
+
+    async def get(self, call):
+        if self.closing is not None:
+            raise _agents.AgentReleased("the persistent function is being released")
+        if self.spawn is None:
+            d = self.declaration
+            self.spawn = asyncio.create_task(self.kernel.runtime._spawn(
+                d.fn.__name__[:64], d.doc, d.model, inputs=None, requests=None, call=call))
+        spawn = self.spawn
+        try:
+            return await asyncio.shield(spawn)
+        except Exception:
+            # A refused launch created no child. A later call may retry, e.g. after capacity frees.
+            if self.spawn is spawn:
+                self.spawn = None
+            raise
+
+    async def close(self):
+        with _works_lock:
+            calls = list(self.calls)
+        for call in calls:
+            if call.work is None or call.work.state not in _ENDED:
+                call.end("released", error=_agents.AgentReleased(
+                    "the persistent function was released"))
+        child = None
+        if self.spawn is not None:
+            try:
+                child = await asyncio.shield(self.spawn)
+            except Exception:
+                pass  # launch was refused: there is nothing to release
+        try:
+            if child is not None and child.status != "released" and _closing is None:
+                await self.kernel.runtime.release([child])
+        except Exception:
+            # A failed release must not orphan the resident or implicitly start a fresh context.
+            # Keep it attached, allowing an explicit release to retry.
+            self.closing = None
+            raise
+        with _works_lock:
+            self.kernel.resident_functions.pop(id(self.declaration), None)
+
+
+async def _release_function(declaration):
+    kernel = _sending_kernel("a persistent function's release")
+    with _works_lock:
+        resident = kernel.resident_functions.get(id(declaration))
+        if resident is None:
+            return
+        if resident.closing is None:
+            resident.closing = kernel.loop.create_task(resident.close())
+        closing = resident.closing
+    await asyncio.shield(closing)
 
 
 def _call(declaration, arguments):
@@ -7387,6 +7463,13 @@ def _call(declaration, arguments):
     # the caller does to them before the call's task sends them.
     call = _Call(declaration, copy.deepcopy(arguments), kernel)
     with _works_lock:
+        if declaration.persistent:
+            resident = kernel.resident_functions.get(id(declaration))
+            if resident is None:
+                resident = _ResidentFunction(declaration, kernel)
+                kernel.resident_functions[id(declaration)] = resident
+            call.resident = resident
+            resident.calls.add(call)
         _launching[call.id] = call
     try:
         kernel.loop.call_soon_threadsafe(call.start, contextvars.copy_context())
@@ -7394,6 +7477,8 @@ def _call(declaration, arguments):
         # The kernel's loop has closed with it: nothing will run the call.
         with _works_lock:
             _launching.pop(call.id, None)
+            if call.resident is not None:
+                call.resident.calls.discard(call)
         raise
     return _agents.Handle(call)
 
@@ -8098,6 +8183,7 @@ class Kernel:
         self.ended = False
         # What this kernel's code waits on the host to answer, by the id it asked under.
         self.asks = {}
+        self.resident_functions = {}  # declaration identity -> _ResidentFunction; _works_lock
         self.loop = _Loop()
         self.loop.set_exception_handler(_attributed_exception)
         # Accepted but uncollected answers outlive discarded handles. Values contain only

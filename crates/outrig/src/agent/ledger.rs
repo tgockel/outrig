@@ -47,7 +47,7 @@ use super::selection::Pin;
 use crate::events::Events;
 use crate::harness::FailureClass;
 use crate::harness::event::{
-    AgentRequestId, AttemptId, CallId, ModelAttempt, Payload, Usage, UsageRefusal,
+    AgentRequestId, AttemptId, CallId, InvocationId, ModelAttempt, Payload, Usage, UsageRefusal,
 };
 
 /// What a provider reported, or `None` when it reported nothing. rig leaves a
@@ -86,6 +86,7 @@ struct Inner {
     calls: AtomicU64,
     attempts: AtomicU64,
     book: Mutex<Book>,
+    accounting: Mutex<Accounting>,
     /// How many model requests the session may have in flight at once, every
     /// agent's together, and its places for them: a request holds one from
     /// just before it is sent until its attempt has been recorded with what it
@@ -98,6 +99,26 @@ struct Inner {
     /// Whether the budget is spent: set once, as the attempts recorded reach
     /// it.
     out: AtomicBool,
+}
+
+/// Attribution is captured when a request is sent, not when its response is recorded. A
+/// resident child can change submission/skill context while an earlier request is still in flight.
+#[derive(Clone, Default)]
+pub(crate) struct Attribution {
+    pub(crate) submission: Option<u64>,
+    pub(crate) invocations: Vec<InvocationId>,
+}
+
+#[derive(Default)]
+struct Accounting {
+    submissions: BTreeMap<u64, Vec<AttemptId>>,
+    invocations: BTreeMap<InvocationId, Vec<AttemptId>>,
+    waiting: Vec<WaitingUsage>,
+}
+
+struct WaitingUsage {
+    attempts: Vec<AttemptId>,
+    report: Box<dyn FnOnce(Option<Usage>) + Send>,
 }
 
 /// The fold every total is derived from: each attempt once, by its id.
@@ -301,6 +322,106 @@ impl Ledger {
         self.book().total(attempts)
     }
 
+    fn attribute(&self, attempt: AttemptId, origin: Attribution) {
+        let mut accounting = self
+            .inner
+            .accounting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(submission) = origin.submission {
+            accounting
+                .submissions
+                .entry(submission)
+                .or_default()
+                .push(attempt);
+        }
+        for invocation in origin.invocations {
+            accounting
+                .invocations
+                .entry(invocation)
+                .or_default()
+                .push(attempt);
+        }
+    }
+
+    pub(crate) fn for_submission(&self, submission: u64) -> Vec<AttemptId> {
+        self.inner
+            .accounting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .submissions
+            .get(&submission)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn for_invocation(&self, invocation: InvocationId) -> Vec<AttemptId> {
+        self.inner
+            .accounting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .invocations
+            .get(&invocation)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Publish a fixed set of attempts' usage once every in-flight member has settled, including
+    /// on cancellation. No detached task: the last attempt's record delivers the waiting report.
+    pub(crate) fn when_settled(
+        &self,
+        attempts: Vec<AttemptId>,
+        report: impl FnOnce(Option<Usage>) + Send + 'static,
+    ) {
+        let mut accounting = self
+            .inner
+            .accounting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let book = self.book();
+        if attempts.iter().all(|id| book.attempts.contains_key(id)) {
+            let usage = book.total(&attempts);
+            drop(book);
+            drop(accounting);
+            report(usage);
+        } else {
+            accounting.waiting.push(WaitingUsage {
+                attempts,
+                report: Box::new(report),
+            });
+        }
+    }
+
+    fn publish_settled(&self) {
+        let ready = {
+            let mut accounting = self
+                .inner
+                .accounting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let book = self.book();
+            let mut ready = Vec::new();
+            let mut waiting = Vec::new();
+            for report in std::mem::take(&mut accounting.waiting) {
+                if report
+                    .attempts
+                    .iter()
+                    .all(|id| book.attempts.contains_key(id))
+                {
+                    let usage = book.total(&report.attempts);
+                    ready.push((report.report, usage));
+                } else {
+                    waiting.push(report);
+                }
+            }
+            accounting.waiting = waiting;
+            ready
+        };
+        for (report, usage) in ready {
+            report(usage);
+        }
+    }
+
     pub(crate) fn usage_of(&self, attempt: AttemptId) -> Option<Usage> {
         self.book().usage_of(attempt)
     }
@@ -386,6 +507,7 @@ pub(crate) struct CallSlot {
 #[derive(Default)]
 struct SlotState {
     call: Option<InFlight>,
+    attribution: Attribution,
     /// The attempts the round in progress has made, failed ones included: its
     /// members, which its total is the sum over.
     round: Vec<AttemptId>,
@@ -581,6 +703,17 @@ impl CallSlot {
         state.open.or(state.last)
     }
 
+    pub(crate) fn attribution(&self) -> Attribution {
+        self.state().attribution.clone()
+    }
+
+    pub(crate) fn attribute(&self, submission: Option<u64>, invocations: Vec<InvocationId>) {
+        self.state().attribution = Attribution {
+            submission,
+            invocations,
+        };
+    }
+
     /// Every attempt the agent has made, in every round so far.
     pub(crate) fn attempts(&self) -> Vec<AttemptId> {
         self.state().attempts.clone()
@@ -742,15 +875,17 @@ impl CallSlot {
     /// it fails or is dropped unanswered. `None` outside a call -- a client
     /// rig built for itself, or a test's -- where nothing is recorded.
     pub(crate) fn sending(&self) -> Option<Pending> {
-        let (call, settings) = {
+        let (call, settings, attempt) = {
             let state = self.state();
             let call = state.call.as_ref()?;
-            (call.call, Arc::clone(&call.settings))
+            let attempt = self.ledger.mint_attempt();
+            self.ledger.attribute(attempt, state.attribution.clone());
+            (call.call, Arc::clone(&call.settings), attempt)
         };
         Some(Pending {
             slot: self.clone(),
             call,
-            attempt: self.ledger.mint_attempt(),
+            attempt,
             settings,
             done: false,
         })
@@ -825,6 +960,7 @@ impl CallSlot {
             }
             link = parent.parent.as_deref();
         }
+        self.ledger.publish_settled();
     }
 }
 
@@ -1357,5 +1493,67 @@ mod tests {
         );
         slot.begin_call();
         assert_eq!(slot.last_recorded(), None);
+    }
+
+    #[test]
+    fn attribution_is_fixed_at_send_and_reports_wait_for_in_flight_usage() {
+        let slot = CallSlot::default();
+        let first = InvocationId::new(1);
+        let second = InvocationId::new(2);
+        slot.attribute(Some(10), vec![first]);
+        slot.begin_call();
+        slot.candidate(
+            &Budget::with_room("sonnet", 100_000).identified(MODEL),
+            Some(4096),
+        );
+        let pending = slot.sending().expect("request started");
+        let attempts = slot.ledger().for_submission(10);
+        assert_eq!(attempts, vec![pending.attempt]);
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let out = Arc::clone(&reported);
+        slot.ledger().when_settled(attempts.clone(), move |usage| {
+            out.lock().unwrap().push(usage)
+        });
+        assert!(
+            reported.lock().unwrap().is_empty(),
+            "not a premature null total"
+        );
+        slot.attribute(Some(20), vec![second]);
+        pending.answered(None).arrived(&bytes(serde_json::json!({
+            "usage": {"input_tokens": 5, "output_tokens": 2}
+        })));
+        slot.awaiting()
+            .settle(&unusable_outcome())
+            .expect("recorded");
+        assert_eq!(*reported.lock().unwrap(), vec![Some(plain(5, 2))]);
+        assert_eq!(slot.ledger().for_invocation(first), attempts);
+        assert!(slot.ledger().for_invocation(second).is_empty());
+        let next = spend_through(&slot, plain(8, 1));
+        assert_eq!(slot.ledger().for_submission(20), vec![next]);
+        assert_eq!(
+            slot.ledger().total(&slot.ledger().for_invocation(first)),
+            Some(plain(5, 2))
+        );
+        assert_eq!(
+            slot.ledger().total(&slot.ledger().for_invocation(second)),
+            Some(plain(8, 1))
+        );
+        assert_eq!(reported.lock().unwrap().len(), 1, "report only once");
+    }
+
+    #[test]
+    fn dropped_attempts_finish_waiting_usage_reports_without_inventing_usage() {
+        let slot = CallSlot::default();
+        slot.attribute(Some(10), vec![]);
+        slot.begin_call();
+        let pending = slot.sending().unwrap();
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let out = Arc::clone(&reported);
+        slot.ledger()
+            .when_settled(slot.ledger().for_submission(10), move |usage| {
+                out.lock().unwrap().push(usage);
+            });
+        drop(pending);
+        assert_eq!(*reported.lock().unwrap(), vec![None]);
     }
 }

@@ -55,7 +55,7 @@ use crate::harness::channels::{Channels, Rounds};
 use crate::harness::event::{
     AgentInstanceId, AgentRequestId, ChannelBrief, ChildKind, ContributionBrief, FacilityBrief,
     FacilityKind, InputBrief, InstanceRelease, InvocationEnd, InvocationId, ParamsBy, Payload,
-    RequestEnd, ServiceKind, Subject, Usage,
+    RequestEnd, ServiceKind, Subject,
 };
 use crate::harness::history::{AgentRecord, Conversation, ImportError};
 use crate::harness::lifecycle::Lifecycle;
@@ -243,8 +243,8 @@ struct Node {
     /// The children it launched, in order.
     children: Vec<String>,
     child: Option<ChildNode>,
-    /// The skill invocations its launch was made inside, innermost first:
-    /// what it and every agent below it spend is each one's.
+    /// The skill ancestry inherited at launch. Persistent functions instead choose their
+    /// context per submission, so their first caller does not own the resident's lifetime spend.
     invocations: Vec<InvocationId>,
 }
 
@@ -284,6 +284,8 @@ struct ChildNode {
     delivered: BTreeMap<String, u64>,
     /// The round running now, if one is.
     round: Option<u32>,
+    /// The submission this round opened on, never a later queued request or a question.
+    round_submission: Option<u64>,
     /// A host-opened consultation/preparation does not count as a request attempt.
     advisory: bool,
     /// The agent class instance it serves, if it serves one: for a root
@@ -351,6 +353,8 @@ struct Record {
     rounds: Vec<u32>,
     /// What a submission's round opens with.
     submission: Option<Submission>,
+    /// The caller's invocation ancestry plus its inherited skill context, captured at submission.
+    invocations: Vec<InvocationId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1811,7 +1815,7 @@ impl Inner {
             _ => ChildKind::Work,
         };
         let name = line["name"].as_str().unwrap_or_default().to_string();
-        let invocations = line["invocations"]
+        let mut invocations: Vec<InvocationId> = line["invocations"]
             .as_array()
             .map(|ids| {
                 ids.iter()
@@ -1876,6 +1880,14 @@ impl Inner {
             // The round of the parent's it is launched in, whose tree what it
             // spends is added to.
             let lineage = (node.slot.clone(), node.slot.current_round());
+            if line["call"]["persistent"].as_bool() == Some(true) {
+                // A resident is owned by its successive submissions, not its first caller's skill.
+                invocations.clear();
+            } else {
+                invocations.extend(node.slot.attribution().invocations);
+                invocations.sort();
+                invocations.dedup();
+            }
             // Where the parent's calls start now, which the child starts from
             // on the same alias, however the parent's calls move while it is
             // made.
@@ -1907,6 +1919,7 @@ impl Inner {
                         wake: Arc::new(Notify::new()),
                         delivered: BTreeMap::new(),
                         round: None,
+                        round_submission: None,
                         advisory: false,
                         instance: line["instance"]["id"].as_u64(),
                         status: watch::Sender::new(launched),
@@ -2118,6 +2131,7 @@ impl Inner {
         let call = &line["call"];
         let brief = match kind {
             ChildKind::Work if call.is_object() => ChildBrief::Call {
+                persistent: call["persistent"].as_bool().unwrap_or(false),
                 signature: call["signature"].as_str().unwrap_or_default(),
                 result_type: call["result"]["type"].as_str().unwrap_or_default(),
                 schema: call["result"]["schema"].as_str().unwrap_or_default(),
@@ -2233,6 +2247,7 @@ impl Inner {
                 .publish_plans(node.pending_plan_projection.as_deref())
                 .map_err(|error| Refused::new("other", error))?;
             node.pending_plan_projection = None;
+            slot.attribute(None, node.invocations.clone());
             node.slot = slot;
             node.history = Some(agent.history.clone());
             let Some(child) = node.child.as_mut() else {
@@ -2418,6 +2433,22 @@ impl Inner {
                 chain,
             });
         }
+        let mut invocations = self
+            .state()
+            .agents
+            .get(sender)
+            .map(|node| node.slot.attribution().invocations)
+            .unwrap_or_default();
+        invocations.extend(
+            line["invocations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_u64)
+                .map(InvocationId::new),
+        );
+        invocations.sort();
+        invocations.dedup();
         let early = self.state().record(
             id,
             Record {
@@ -2433,6 +2464,7 @@ impl Inner {
                 attempts: 0,
                 rounds: Vec::new(),
                 submission,
+                invocations,
             },
         );
         // An external channel's request names its sender as the backend gave it.
@@ -2506,26 +2538,27 @@ impl Inner {
             });
     }
 
-    /// The call ended and its child was released: how it ended, what every
-    /// model request the child made used, and what it was accepted with.
+    /// The call ended: its outcome, its own submission's model spend (not earlier calls on a
+    /// resident child), and what it was accepted with.
     fn call_ended(&self, line: &Value) {
         let Some(id) = line["request"].as_u64() else {
             return;
         };
         let child = text(&line["child"]);
-        let attempts = self
-            .state()
-            .agents
-            .get(&child)
-            .map(|node| node.slot.attempts())
-            .unwrap_or_default();
-        self.events_of(&child).emit(Payload::AgentCallEnded {
-            request: AgentRequestId::new(id),
-            outcome: RequestEnd::named(line["outcome"].as_str().unwrap_or_default()),
-            usage: self.ledger.total(&attempts),
-            invocation: line["invocation"].as_u64().map(InvocationId::new),
-            value: line["value"].as_str().map(str::to_string),
-        });
+        let events = self.events_of(&child);
+        let outcome = RequestEnd::named(line["outcome"].as_str().unwrap_or_default());
+        let invocation = line["invocation"].as_u64().map(InvocationId::new);
+        let value = line["value"].as_str().map(str::to_string);
+        self.ledger
+            .when_settled(self.ledger.for_submission(id), move |usage| {
+                events.emit(Payload::AgentCallEnded {
+                    request: AgentRequestId::new(id),
+                    outcome,
+                    usage,
+                    invocation,
+                    value,
+                });
+            });
     }
 
     /// What an agent class's instance says of itself, `kind`: it was collected,
@@ -2633,39 +2666,20 @@ impl Inner {
             .as_f64()
             .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
             .unwrap_or_default();
-        self.events_of(agent)
-            .emit(Payload::SkillInvocationFinished {
-                invocation,
-                outcome,
-                duration,
-                result: line["result"].as_str().map(str::to_string),
-                exception: line["exception"].as_str().map(str::to_string),
-                usage: self.spent_inside(invocation),
+        let events = self.events_of(agent);
+        let result = line["result"].as_str().map(str::to_string);
+        let exception = line["exception"].as_str().map(str::to_string);
+        self.ledger
+            .when_settled(self.ledger.for_invocation(invocation), move |usage| {
+                events.emit(Payload::SkillInvocationFinished {
+                    invocation,
+                    outcome,
+                    duration,
+                    result,
+                    exception,
+                    usage,
+                });
             });
-    }
-
-    /// What every child launched inside `invocation` has spent, and every
-    /// agent below them, each attempt once: a child keeps its node, and its
-    /// slot every attempt it made, once it is released.
-    fn spent_inside(&self, invocation: InvocationId) -> Option<Usage> {
-        let attempts = {
-            let state = self.state();
-            let mut attempts = Vec::new();
-            let mut todo: Vec<&str> = state
-                .agents
-                .iter()
-                .filter(|(_, node)| node.invocations.contains(&invocation))
-                .map(|(id, _)| id.as_str())
-                .collect();
-            while let Some(id) = todo.pop() {
-                if let Some(node) = state.agents.get(id) {
-                    attempts.extend(node.slot.attempts());
-                    todo.extend(node.children.iter().map(String::as_str));
-                }
-            }
-            attempts
-        };
-        self.ledger.total(&attempts)
     }
 
     fn received(&self, line: &Value) {
@@ -2676,10 +2690,19 @@ impl Inner {
         let Some(record) = state.requests.get_mut(&id) else {
             return;
         };
+        let starts = matches!(record.state, Req::Queued) && record.submission.is_some();
         if matches!(record.state, Req::Queued | Req::Unread) {
             record.state = Req::Received(Instant::now());
         }
         let child = record.child.clone();
+        let invocations = record.invocations.clone();
+        if starts && let Some(node) = state.agents.get(&child) {
+            let mut invocations = invocations;
+            invocations.extend(node.invocations.iter().copied());
+            invocations.sort();
+            invocations.dedup();
+            node.slot.attribute(Some(id), invocations);
+        }
         let round = state.child(&child).and_then(|node| node.round);
         if let Some(node) = state.child(&child) {
             node.wake.notify_one();
@@ -2750,6 +2773,12 @@ impl Inner {
             }
             record.state = Req::Ended(outcome);
             let ended = (record.child.clone(), record.attempts, record.rounds.clone());
+            if let Some(node) = state.agents.get(&ended.0)
+                && node.slot.attribution().submission == Some(id)
+            {
+                // Attempts already sent keep their origin even if their response arrives later.
+                node.slot.attribute(None, node.invocations.clone());
+            }
             let asker = state.questions.get_mut(&id).map(|q| {
                 q.ended = true;
                 q.sender.clone()
@@ -2871,30 +2900,26 @@ impl Inner {
         self.state().summary(child, kind)
     }
 
-    /// Why `child`'s round has nothing left to do, if it has none: a work
-    /// child's last submission was accepted and no other waits, or the child
-    /// was released. The round ends before its next model call, which
-    /// would only speak after the work. The acceptance is named first: a typed
-    /// call releases its child as the answer is accepted, and what the round
-    /// records is that it was done. A request child is quiet only once
-    /// released: what it holds open is what its channels' requests come to,
-    /// and it answers them as it chooses.
+    /// End the accepted submission's round before assigning another, even with queued work.
+    /// Questions and advisory rounds have no submission; an earlier acceptance cannot end them.
     fn quiet(&self, child: &str, kind: ChildKind) -> Option<RoundStop> {
         let state = self.state();
-        if kind == ChildKind::Work && state.summary(child, kind).is_empty() {
-            // The latest, so an older acceptance does not vouch for a
-            // submission that was rejected or cancelled after it.
-            if let Some((id, record)) = state
+        if kind == ChildKind::Work
+            && let Some(id) = state.child(child).and_then(|node| node.round_submission)
+            && state
                 .requests
-                .iter()
-                .rev()
-                .find(|(_, r)| r.child == child && r.channel.is_none())
-                && record.state == Req::Ended(RequestEnd::Accepted)
-            {
-                return Some(RoundStop::Accepted { submission: *id });
-            }
+                .get(&id)
+                .is_some_and(|record| record.state == Req::Ended(RequestEnd::Accepted))
+        {
+            return Some(RoundStop::Accepted { submission: id });
         }
         state.released(child).then_some(RoundStop::Released)
+    }
+
+    pub(crate) fn round_submission(&self, child: &str, submission: Option<u64>) {
+        if let Some(node) = self.state().child_mut(child) {
+            node.round_submission = submission;
+        }
     }
 
     /// Whether `child` was released: its runner has no round to open.
@@ -3127,6 +3152,7 @@ impl Inner {
             return;
         };
         child.round = None;
+        child.round_submission = None;
         child.advisory = false;
         if let Some(facts) = facts.filter(|_| rooted) {
             child.status.send_modify(|snapshot| snapshot.keep(facts));
@@ -4114,6 +4140,7 @@ mod tests {
             wake: Arc::new(Notify::new()),
             delivered: BTreeMap::new(),
             round: None,
+            round_submission: None,
             advisory: false,
             instance: None,
             status: watch::Sender::new(Snapshot::launching(0)),
@@ -4137,6 +4164,7 @@ mod tests {
             attempts: 0,
             rounds: Vec::new(),
             submission: None,
+            invocations: Vec::new(),
         }
     }
 

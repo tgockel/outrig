@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- End accepted work rounds before assigning queued submissions, without a trailing model request.
+  Attribute persistent-call and skill-invocation usage at attempt dispatch and wait for in-flight
+  usage before publishing their final totals. Refresh the generated Python API reference (#687).
+
+- Add `@outrig.agent(persistent=True)` for calls that reuse one child, its namespace, and history.
+  Calls serialize on the existing submission queue; `await fn.release()` or `async with fn`
+  releases the child explicitly, while failed or cancelled calls leave it resident (#687).
+
 - Add checked, non-creating lookup of the temporary session root so callers can inspect an
   absent store without write access to its parent (#639).
 

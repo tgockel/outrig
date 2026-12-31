@@ -226,8 +226,8 @@ pub enum RoundStop {
         /// Its limit.
         limit: u32,
     },
-    /// A work child's submission was accepted and nothing else waits, so the call that would
-    /// only speak after the work was not sent.
+    /// This round's work submission was accepted, so no further model call was sent for it.
+    /// Any queued submission starts a new round with its own inputs.
     #[non_exhaustive]
     Accepted {
         /// The submission.

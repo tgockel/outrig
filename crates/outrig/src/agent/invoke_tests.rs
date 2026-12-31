@@ -1490,3 +1490,106 @@ async fn calls_made_inside_an_invocation_carry_its_id() {
         "the typed call the entry made"
     );
 }
+
+/// A reused worker's launch must not own later invocations' spend. Keep one invocation open
+/// while another finishes, and include a nested invocation and a worker's freshly spawned leaf.
+#[tokio::test]
+async fn persistent_submissions_charge_their_own_skill_invocation_stack() {
+    let dir = skills(&[
+        (
+            "resident",
+            &[(
+                "skill.py",
+                r#"
+            import asyncio, outrig
+            answered = asyncio.Event()
+            release = asyncio.Event()
+            @outrig.agent(persistent=True)
+            async def worker(n: int) -> int:
+                'ROLE resident skill: use a leaf to answer n'
+            async def main(n: int = 1, hold: bool = False):
+                value = await worker(n)
+                if hold:
+                    answered.set()
+                    await release.wait()
+                return value
+        "#,
+            )],
+        ),
+        (
+            "outer",
+            &[(
+                "skill.py",
+                r#"
+            import outrig
+            async def main():
+                return await outrig.skills.invoke('resident', params=outrig.skills.params('resident')(n=5))
+        "#,
+            )],
+        ),
+    ]);
+    let (mut tree, _approvals) = session(
+        "OUTRIG_TEST_RESIDENT_INVOCATION_STACK",
+        &dir,
+        false,
+        vec![
+            (
+                "ROLE resident skill",
+                Arc::new(|_| {
+                    Box::pin(async {
+                        submit(
+                            "resident",
+                            &py(r#"
+                    import outrig
+                    @outrig.agent
+                    async def leaf(n: int) -> int:
+                        'ROLE leaf skill: return n'
+                    await runtime.complete(await leaf(n))
+                "#),
+                        )
+                    })
+                }),
+            ),
+            ("ROLE leaf skill", serving("await runtime.complete(n)")),
+            (
+                "",
+                super::children_tests::primary_waits(
+                    r#"
+                import outrig_skills.resident.skill as skill
+                P = outrig.skills.params('resident')
+                print(await outrig.skills.invoke('resident', params=P(n=1)))
+                print(await outrig.skills.invoke('resident', params=P(n=2)))
+                first = outrig.skills.invoke('resident', params=P(n=3, hold=True))
+                await skill.answered.wait()
+                print(await outrig.skills.invoke('resident', params=P(n=4)))
+                skill.release.set()
+                print(await first)
+                print(await outrig.skills.invoke('outer', params=outrig.skills.params('outer')()))
+                await skill.worker.release()
+            "#,
+                ),
+            ),
+        ],
+    )
+    .await;
+    round(&mut tree.session, "go").await;
+    let (_, events, requests) = tree.end().await;
+    assert_eq!(printed(&requests, "p1"), "1\n2\n4\n3\n5\n");
+    let finished = kind(&events, "skill.invocation.finished", None);
+    assert_eq!(
+        finished.len(),
+        6,
+        "five invocations and the nested one's outer"
+    );
+    for event in finished {
+        assert_eq!(
+            data(event)["usage"]["total_tokens"],
+            38,
+            "one worker and one leaf: {:?}",
+            data(event)
+        );
+    }
+    assert_eq!(of_agent(&requests, "ROLE resident skill").len(), 5);
+    assert_eq!(of_agent(&requests, "ROLE leaf skill").len(), 5);
+    assert_eq!(kind(&events, "agent.spawned", None).len(), 6);
+}

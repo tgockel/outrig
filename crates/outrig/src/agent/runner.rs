@@ -67,9 +67,9 @@
 //! says to the registry as it moves, with what each round that ended said
 //! (`stopped`, `round_ended`), for the child's owner to read.
 //!
-//! A round also ends once the child holds nothing: before the model call that
-//! would follow a work child's accepted submission, when no other waits, so a
-//! round is not spent speaking after the work. A release ends the runner. The
+//! A work round also ends when its own submission is accepted, even with more work queued.
+//! The next submission starts a new round after its inputs are rebound; no model request is
+//! spent speaking after the completed work. A release ends the runner. The
 //! round in flight is given until its next model call to end, and is dropped
 //! only if a model call keeps it past `RELEASE_WAIT`.
 //!
@@ -467,6 +467,7 @@ pub(crate) async fn run(
             },
         };
         let requests = opening_requests(orienting.is_some(), opened_on, &live);
+        children.round_submission(&id, opened_on);
         drop(children);
         let mut failures = 0;
         let ended = loop {

@@ -2,7 +2,7 @@
 
 `@outrig.agent` declares a piece of model-driven work as an `async def`. Its parameters are the
 inputs, its docstring is the instructions, and its return annotation is the type of the result.
-Calling it sends the work to a fresh child agent and returns a handle; awaiting the handle gives a
+Calling it sends the work to a child agent and returns a handle; awaiting the handle gives a
 result checked against that type, so ordinary Python can fan such calls out, gather them, and
 combine what they return -- usually from a skill (`skills.md`).
 
@@ -17,8 +17,9 @@ counting an attempt, and two session-wide limits were added ("Placement and limi
 settled `CompletionRejected` instead of staying open, and on 2026-10-26 (`0003-37`) one whose child
 ends its rounds without completing after a warning is cancelled instead ("Validation and
 repair"). This page is the
-function form, one fresh child per call; a host program as the declaring side -- types declared
-in a script, replies decoded there -- is "Declared on the host" (`0003-35`).
+function form, one fresh child per call by default, or one resident with `persistent=True` (#687).
+A host program as the declaring side -- types declared in a script, replies decoded there -- is
+"Declared on the host" (`0003-35`).
 
 ## The declaration
 
@@ -299,21 +300,21 @@ bounded: each problem's JSON path, what is wrong, and the expected shape. The ch
 value and calls `complete` again. Nothing it ran before is run again -- its earlier executions,
 hosted calls and model turns stand, and only the final answer is redone.
 
-**A child whose round ends without a completion that passed is asked once more, then warned, and
-a third such round cancels the call.** The host opens a round only when a child's queue state has
-changed since the last round it opened on that state -- the state at the last nudge is the
-baseline, and an announcement during a round moves it nowhere -- and a round that leaves the state
-as it was is followed by a warning, and then a cancel: one rule for every child that
-`agent-classes.md` states in full ("The child's rounds"). For a work child that state is its one
-submission: the submission's round opened on new work, and a round that ends without completing
-leaves it unanswered, which differs, so one round opens asking for the result by the submission's
-id. If that round ends without a completion that passed too, nothing has changed since it opened,
-and the warning round opens: it names the submission, `runtime.complete`, `runtime.fail` and
-`runtime.wait`, and says that ending the round with the submission open cancels it. When that one
-ends so too, the call settles with `RequestCancelled`, whose message says the child ended its rounds
-without completing it, and its child is released. Decided on 2026-10-26 (`0003-37`), replacing a
-`CompletionRejected` after two rounds, which on 2026-10-05 had replaced a call left open with its
-child resident until the caller ended it. A child that cannot complete the call ends it with `await
+**A child whose round ends without a completion that passed is asked once more, then warned, and a
+third such round cancels the call.** The host opens a round only when a child's queue state has
+changed since the last round it opened on that state -- the state at the last nudge is the baseline,
+and an announcement during a round moves it nowhere -- and a round that leaves the state as it was
+is followed by a warning, and then a cancel: one rule for every child that `agent-classes.md` states
+in full ("The child's rounds"). For a work child that state is its one submission: the submission's
+round opened on new work, and a round that ends without completing leaves it unanswered, which
+differs, so one round opens asking for the result by the submission's id. If that round ends without
+a completion that passed too, nothing has changed since it opened, and the warning round opens: it
+names the submission, `runtime.complete`, `runtime.fail` and `runtime.wait`, and says that ending
+the round with the submission open cancels it. When that one ends so too, the call settles with
+`RequestCancelled`, whose message says the child ended its rounds without completing it, and a
+nonpersistent child is released. Decided on 2026-10-26 (`0003-37`), replacing a `CompletionRejected`
+after two rounds, which on 2026-10-05 had replaced a call left open with its child resident until
+the caller ended it. A child that cannot complete the call ends it with `await
 runtime.fail(message)`, and the call settles with `AgentRequestFailed` carrying the message. Only a
 completion that failed a check counts toward the per-request attempt limit, 3 by default
 (`work.md`); past it the call settles with `CompletionRejected` carrying the last value submitted
@@ -336,30 +337,103 @@ result = await analyze_code(section)      # the same, on one line
 **`analyze_code(section)` sends the work at once and returns the handle.** There is one call form.
 The handle is `work.md`'s: `await h` gives the result or raises the failure, and re-awaiting gives
 the same answer; `h.done()`, `h.result()` and `h.status` answer without waiting; `h.cancel()`
-cancels the call and releases its child, while cancelling a waiter does not; `h.progress` is a
+cancels the call (and releases a nonpersistent child), while cancelling a waiter does not;
+`h.progress` is a
 one-way endpoint yielding `Delivery` envelopes of what the child reports as progress; and
 `h.future` is the shielded view `asyncio.wait` takes. `runtime.wait` accepts the handle directly,
 and `asyncio.gather` accepts it as it accepts any awaitable, so `await analyze_code(section)`
 still reads as one line and a `gather` over calls needs nothing else.
 
-**The wrapper is not a coroutine function.** `inspect.iscoroutinefunction(analyze_code)` is
-`False`, and `help(analyze_code)` states that a call returns a handle. A call nobody awaits still
-runs: the child does its work, the result settles in the handle, and the child is released when
-the call settles, awaited or not. A handle collected before it settled is recorded as an event and
-not cancelled (`work.md`), and cancelling a bare `await analyze_code(section)` cancels only the
+**The wrapper is not a coroutine function.** `inspect.iscoroutinefunction(analyze_code)` is `False`,
+and `help(analyze_code)` states that a call returns a handle. A nonpersistent call nobody awaits
+still runs: the child does its work, the result settles in the handle, and the child is released
+when the call settles, awaited or not. A handle collected before it settled is recorded as an event
+and not cancelled (`work.md`), and cancelling a bare `await analyze_code(section)` cancels only the
 waiter; in both cases the work runs on to settlement, and the child is released then. Code that
-wants an interrupted workflow to stop its children keeps the handles and cancels them
-("A workflow").
+wants an interrupted workflow to stop its children keeps the handles and cancels them ("A
+workflow").
 
-**Each call gets a new child, which is released when the call's result settles** -- accepted,
-rejected, cancelled, out of budget, or ended by the session closing (`lifecycle.md`). Underneath, a
-call is `work.md`'s explicit API: spawn a child, submit one piece of work, and release the child
-when the work settles. Releasing it closes the child's subtree the way a session close does: its own
-children are released, its running execution is interrupted, and its forwarded hosted calls finish,
-or are reported `unknown` if their binding dies (`lifecycle.md`, "Releasing a child"). An agent that
-wants one child to take several submissions in turn, keeping its namespace and history between them,
-uses that API directly; one that wants a child to answer many typed requests declares an agent class
-(`agent-classes.md`).
+**By default each call gets a new child, released when its result settles** -- accepted,
+rejected, cancelled, out of budget, or ended by the session closing (`lifecycle.md`). Underneath,
+a call is `work.md`'s explicit API: spawn, submit, release. Releasing closes the child's subtree,
+interrupts its execution, and lets forwarded hosted calls finish or report `unknown` if their
+binding dies. The opt-in below amends the original fresh-child-only decision (#687).
+
+### Persistent functions
+
+```python
+@outrig.agent(persistent=True, model="fast")
+async def city_fact(city: str) -> str:
+    """Give one short, verified fact about the city bound as `city`."""
+
+async with city_fact:
+    facts = await asyncio.gather(*(city_fact(city) for city in cities))
+# One child answered every call, in order, and is now released.
+```
+
+**Identity and lifetime.** One decorated declaration object owns one resident work child per
+calling agent's kernel, created lazily on its first valid call. Imported declarations shared by
+several kernels do not share children, parents, loops, or model choices. Redecorating makes a new
+declaration, even with the same name. Within a lifetime, the child's id and name stay fixed.
+`persistent` takes exactly a bool; integer pool sizes are refused. `False` preserves the default.
+The option is for functions, not agent-class methods, whose instance already owns its child.
+Host programs still use agent classes; persistent function calls run only in agent kernels.
+
+`await city_fact.release()` ends outstanding calls with `AgentReleased`, releases the child and
+its descendants, and waits for release to finish. It is a no-op before launch or after release;
+concurrent releases share one operation. Cancelling a release waiter does not cancel release.
+Calls made while release is underway fail with `AgentReleased`. After release returns, the next
+call may launch a fresh child with a new id and no old context. A release during launch waits for
+that launch and releases the child if it succeeds; it never leaves an unheld child behind.
+`async with city_fact as fn:` returns the declaration without launching; its exit awaits release,
+even on an exception. Scopes are not independent leases: overlapping or nested scopes share the
+same lifetime, and the first exit releases it for all of them.
+
+The parent/session's close always releases its residents. There is no idle timeout, automatic
+capacity eviction, or GC-triggered release: the kernel holds the lifetime until explicit release
+or close, even if the wrapper is dropped. An idle resident counts against `children-max`; another
+launch past the limit fails, never silently discarding the resident's context. A refused launch
+creates no lifetime's child and a later call can retry. An externally released or terminated
+child is not silently replaced: explicitly release the declaration before starting fresh.
+
+**Concurrency.** Calls return the ordinary handle immediately and submit to the same work-child
+queue, in call order. `asyncio.gather` therefore serializes this declaration's work; different
+declarations can run concurrently. The child holds at most `requests-max` unsettled submissions;
+an excess call fails with `AgentLimitReached`, rather than waiting in an unbounded extra queue.
+Cancelling a waiter does not cancel a call. `handle.cancel()` cancels only that submission, even
+while launch is pending; it does not discard the shared child or cancel neighboring submissions.
+Argument validation and copying still happen at the call, and each call has its own progress,
+validator inputs, attempt count, result, and events. `model=` stays a declaration option, resolved
+at launch as before; it is not a per-call option and does not change a resident's model.
+
+**Briefing and context.** The function's docstring, signature, and result schema are in one
+preamble, installed at spawn, not appended again for each call. It says the child answers many
+calls, one submission at a time. Each opening names its submission and binds every argument,
+including defaults, over the previous argument bindings. Other variables and all history turns
+remain. The child is told to answer only the current submission, stop the round after completion,
+and let the runtime start the next round rather than waiting for more work in Python. An accepted
+submission ends its round even with more work queued: the next model request belongs to the next
+submission, after its arguments have been rebound. Ordinary
+history-window selection still applies: retaining history does not promise every old turn will
+fit in every model request, nor does it guarantee provider prompt-cache hits.
+
+**Failures.** Rejection, intentional failure, cancellation, and a validator exception end the
+individual call, not the child. There is no rollback of the namespace or history on failure; the
+next call sees whatever the previous one left. Session budget and model-request limits still
+apply and are not reset between calls. A child that cannot run more work is not replaced to evade
+those limits. Explicit release, parent release, and session close end the whole lifetime.
+
+**Relation to agent classes.** This is reuse of the existing work-child submission queue, not
+sugar for a one-method request child. It preserves function handles, progress, `validate=`, and
+submission rounds with rebound arguments. Agent classes retain their constructor, `self`, named
+request channels, and explicit instance identity; use them when those features are needed. No
+pool, idle eviction policy, or new scheduler is introduced.
+
+**Verification.** Five calls, including a gather, must record one `agent.spawned`, five
+`agent.request.sent` under one child subject, and one `agent.released` at explicit release. The
+child's `runtime.history.turns` must contain all five rounds. Regression coverage also checks
+fresh-child defaults, argument rebinding, failure/cancellation without replacement, release during
+launch, capacity pressure, and starting fresh after release.
 
 ## Placement and limits
 
@@ -575,7 +649,10 @@ request family that every submission and channel request shares (`work.md`):
 - `agent.request.invalid` -- the problems and the attempt's number;
 - `agent.request.cancelled` -- `h.cancel()` ended it;
 - `agent.request.ended` -- the outcome, and the rounds the request spanned;
-- `agent.call.ended` -- the outcome, and the usage attributed to the child;
+- `agent.call.ended` -- the outcome and usage of attempts sent for this submission, not the
+  cumulative total of earlier persistent calls. An in-flight attempt delays the event until it
+  settles, even when the handle has already ended. Attempts carry their submission's invocation
+  stack from dispatch; reuse does not charge later skill invocations to the first one;
 - the child's own model events, and its progress deliveries observed as every message between
   agents is (`observability.md`).
 
@@ -596,7 +673,7 @@ the choice on the declaration, the call site, or a pool. A reused child keeps it
 namespace and saves a spawn, but its one execution slot makes concurrent calls queue or fail,
 earlier sections affect how it reads later ones, and a failure can leave state the next call
 inherits. A fresh child per call makes `gather` correct by construction and keeps a failure within
-one call. Reuse stays available through the explicit API (`work.md`).
+one call. Reuse remains opt-in: through `persistent=True` above or the explicit API (`work.md`).
 
 **Rejected: completing through a model tool.** The child would call a `complete` tool with the
 result as its arguments, as a 0.2.x subagent calls `outrig__set_result`. The result could then be

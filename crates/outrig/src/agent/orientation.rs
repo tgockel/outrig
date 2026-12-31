@@ -381,8 +381,9 @@ fn rest(workspace: Option<&Path>, view: View<'_>, window: Window, begins: &str) 
 /// them.
 pub(crate) enum ChildBrief<'a> {
     Work,
-    /// The one child of one typed call, which is that call.
+    /// A typed function's child, fresh per call or resident across submissions.
     Call {
+        persistent: bool,
         signature: &'a str,
         result_type: &'a str,
         schema: &'a str,
@@ -442,11 +443,21 @@ pub(crate) fn child_preamble(
 ) -> String {
     let mut text = String::from(ACT);
     let root = matches!(brief, ChildBrief::Instance { root: true, .. });
-    if let ChildBrief::Call { signature, .. } = brief {
+    if let ChildBrief::Call {
+        signature,
+        persistent,
+        ..
+    } = brief
+    {
+        let role = if *persistent {
+            "you answer its calls, one submission at a time, keeping your namespace and history"
+        } else {
+            "you are that call"
+        };
         let _ = write!(
             text,
-            "You are a child agent: another agent's code called `{signature}`, and you are that \
-             call. The function's docstring is your instructions, indented below:\n\n{}\n\n",
+            "You are a child agent: another agent's code called `{signature}`, and {role}. \
+             The function's docstring is your instructions, indented below:\n\n{}\n\n",
             indented(prompt.trim())
         );
     } else {
@@ -530,16 +541,24 @@ pub(crate) fn child_preamble(
         ChildBrief::Call {
             result_type,
             schema,
+            persistent,
             ..
         } => {
+            let after = if *persistent {
+                "Stop this round after completion. Later calls arrive as new submissions, each \
+                 rebinding every argument; other variables and earlier rounds remain. Answer only \
+                 the current submission. Do not wait for the next one in Python."
+            } else {
+                "Nothing more is asked of you."
+            };
             let _ = write!(
                 text,
                 "Your round opens on the call's submission, naming it and binding each argument as \
                  a variable of its parameter's name. Complete it with `await \
                  runtime.complete(value)`, `value` a `{result_type}` -- bound under that name, \
                  with every dataclass it uses -- or its JSON form:\n\n{}\n\n\
-                 It returns once the value is accepted, which ends the call; nothing more is \
-                 asked of you. One that is not accepted raises what is wrong, each problem with \
+                 It returns once the value is accepted, which ends the call. {after} \
+                 One that is not accepted raises what is wrong, each problem with \
                  its path, so correct it and complete again. A call you cannot complete you end \
                  with `await runtime.fail(message)`, saying why. {NOT_WAITING} A round that ends \
                  with the submission open is followed by up to two more, the last warning that \
@@ -548,7 +567,7 @@ pub(crate) fn child_preamble(
                  got, and settles nothing.\n\n{WAIT}",
                 indented(schema)
             );
-            "on the call's submission, and up to twice more while rounds leave it open"
+            "on each call's submission, and up to twice more while rounds leave it open"
         }
         ChildBrief::Work => {
             let _ = write!(
@@ -1506,6 +1525,7 @@ mod tests {
     fn a_call_child_is_briefed_as_the_call() {
         let text = preamble(
             &ChildBrief::Call {
+                persistent: false,
                 signature: "city_fact(country: str) -> Fact",
                 result_type: "Fact",
                 schema: "{\n  \"type\": \"object\"\n}",
@@ -1920,6 +1940,7 @@ mod tests {
             reply: "{}".into(),
         }];
         let call = ChildBrief::Call {
+            persistent: false,
             signature: "f() -> Fact",
             result_type: "Fact",
             schema: "{}",

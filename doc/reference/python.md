@@ -1588,20 +1588,20 @@ has.
 ### `outrig.agent`
 
 ```python
-def agent(fn=None, *, validate=None, model=None): ...
+def agent(fn=None, *, validate=None, model=None, persistent=False): ...
 ```
 
 Declare `fn`, an `async def`, as work for a child agent: `@outrig.agent`, or
-`@outrig.agent(validate=..., model=...)`.
+`@outrig.agent(validate=..., model=..., persistent=True)`.
 
 Its parameters are the child's inputs, its docstring the child's instructions, and its return
 annotation the result's type; each type is one `outrig.schema` takes. The body is never run.
 Calling the declaration checks each argument against its parameter's type and copies it,
-sends the work to a new child agent, and returns the handle at once: `await` it for the
-result, checked against the return type. The child is released once the call settles,
-awaited or not. Only agent code, in an agent's kernel, can call a declaration: called
-anywhere else, a host program included, it raises `RuntimeError`. A host program gives a
-child work through an `outrig.Agent` subclass instead.
+sends the work to a child agent, and returns the handle at once: `await` it for the
+result, checked against the return type. By default each call gets a fresh child, released
+once the call settles, awaited or not. Only agent code, in an agent's kernel, can call a
+declaration: called anywhere else, a host program included, it raises `RuntimeError`.
+A host program gives a child work through an `outrig.Agent` subclass instead.
 
 `validate(result, **arguments)` runs on each answer the child gives, with the arguments as
 they were at the call, and returns a list of problems, empty to accept; the child corrects
@@ -1613,8 +1613,14 @@ A name that is not configured ends the call, and the handle raises `ValueError` 
 configured ones. What a declaration cannot take -- a missing docstring, an unannotated
 parameter, a type outside the subset -- raises `TypeError` at decoration, naming the function.
 
+With `persistent=True`, calls from one agent share one child, launched on the first call.
+Submissions run in order, keeping the child's namespace and history. A failed or cancelled
+call does not release it. `await fn.release()` releases it (and ends outstanding calls);
+the next call starts a fresh lifetime. `async with fn:` releases on exit. The session always
+releases it; there is no idle eviction. Only a bool is accepted, not a pool size.
+
 On a method of an `outrig.Agent` subclass it marks a request channel instead, and takes
-neither keyword: see `help(outrig.Agent)`.
+no options: see `help(outrig.Agent)`.
 
 ### `Handle`
 

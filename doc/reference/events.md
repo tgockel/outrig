@@ -627,10 +627,11 @@ three times for one call before the rejection ends it.
 - `skill.invocation.finished` -- the entry ended: `invocation`; `outcome`, `returned`, `raised`, or
   `cancelled`; `duration`, seconds from the call; `result`, the qualified name of the type of what
   it returned, and `exception`, of what it raised, each `null` otherwise; and `usage`, what the
-  model requests of every child made inside the invocation used -- its parser, the typed calls
-  its code made, and every agent below them -- or `null` when none reported any. A child made
-  inside an invocation made inside another counts toward both. What a child spends after this is
-  in the rounds' totals and not here.
+  attempts sent in the invocation's context used -- its parser, submissions to fresh or resident
+  children, and descendants launched under those submissions -- or `null` when none reported any.
+  A nested invocation's attempts count toward both it and its enclosing invocations, once each.
+  An attempt already in flight when the entry ends delays this event until its usage settles;
+  attempts sent after the entry ended are not added retroactively to this report.
 - `agent.started` -- `model`, `python` (the interpreter's version), `container`, `tool_call_max`,
   and `tool_result_max`. A child's is recorded as it is launched.
 - `agent.stopped` -- no fields. The agent stopped: recorded as its session's shutdown stops the
@@ -857,10 +858,11 @@ reported when it gave none. Where a provider reported nothing, the usage is `nul
     `tool_call_max` (with `max`), `token_budget` (`budget`), `no_room` (`reason`, each model tried
     and why its window had no room for the call), or `model_request_limit` (`spent` and `limit`,
     the agent's count and its limit). A child's round also ends before a model call that could
-    only speak after its work is done: `accepted` (`submission`), a work child's last submission
-    was accepted and nothing else waits, or `released`. A typed call's child says the first, since
-    its call releases it as the answer is accepted. A round the limit stopped is completed, not
-    failed: no request was sent past the limit, and every result of its last turn is kept.
+    only speak after its work is done: `accepted` (`submission`), this round's submission was
+    accepted, even with more work queued; or `released`. Queued submissions start new rounds with
+    their own inputs. Acceptance takes precedence when a typed call releases its child as the
+    answer is accepted. A round the limit stopped is completed, not failed: no request was sent
+    past the limit, and every result of its last turn is kept.
   - `usage`: the round's tokens: the sum over its attempts, or `null` when none reported any.
   - `calls`: each call's `{index, model, call_id, attempt_id, usage}`, `index` counted from 0.
     `model` is the `[models.<name>]` row that answered it, which for an alias is not always the
@@ -995,13 +997,14 @@ between a child's failed rounds is in that read and has no event of its own.
   invocation the call was made inside, or `null`. The parse `outrig.skills.invoke` makes is such a
   call, declared in the skill's entry module as `parse_params`. A call whose launch was refused,
   by a limit say, has no child and records neither event; its handle raises the refusal.
-- `agent.call.ended` -- the call ended and its child, the subject, was released: `request`;
-  `outcome`, as `agent.request.ended` says it; `usage`, the sum over every model request the
-  child made, or `null` when none reported any; `invocation`, as on `agent.call.started`; and
-  `value`, a preview of the result it was accepted with, cut to 1,024 characters, or `null` when it
-  was not accepted or the session's events are not observed. It follows the `agent.released` that
-  ended the child, except at the session's close, which ends every call `closed` at once and tears
-  its children down afterward: a call ended `closed` precedes its child's release.
+- `agent.call.ended` -- the call ended: `request`; `outcome`, as `agent.request.ended` says it;
+  `usage`, the sum over attempts sent for this submission, or `null` when none reported any;
+  `invocation`, as on `agent.call.started`; and `value`, a preview of the accepted result, cut to
+  1,024 characters, or `null` when it was not accepted or the session's events are not observed.
+  If the call ended with an attempt in flight, this event waits for that attempt to settle.
+  A persistent function leaves its child resident, and this event does not count earlier calls'
+  usage. For a nonpersistent function it follows `agent.released`, except at session close, which
+  ends every call `closed` and tears its children down afterward.
 - `agent.instance.started` -- an instance of an agent class, a subclass of `outrig.Agent`, launched
   the subject, a child, to answer its requests: `instance`, the instance's id, which its other
   events carry; `parent`, the subject of the agent whose code constructed it, or `owner` for one the

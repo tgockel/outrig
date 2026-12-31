@@ -784,9 +784,10 @@ pub enum Payload {
     },
     /// The entry of `invocation` ended, `duration` after it was called:
     /// `result` names the type of what it returned and `exception` the type
-    /// of what it raised. `usage` is what the model requests of every child
-    /// made inside the invocation used, its parser's included, or `None` when
-    /// none reported anything.
+    /// of what it raised. `usage` counts attempts sent in its invocation context: its parser,
+    /// submissions to fresh or resident children, and descendants. Nested invocations count
+    /// toward their ancestors too. Attempts in flight when the entry ends delay this event until
+    /// their usage settles; `None` means none reported usage.
     #[non_exhaustive]
     SkillInvocationFinished {
         /// The invocation, as its `skill.invocation.started` numbered it.
@@ -802,8 +803,8 @@ pub enum Payload {
         /// The qualified name of the type of what it raised, or `None` when it
         /// did not raise.
         exception: Option<String>,
-        /// What the model requests of every child made inside the invocation
-        /// used, or `None` when none reported anything.
+        /// What attempts sent in the invocation's context used, or `None` when none reported
+        /// anything.
         usage: Option<Usage>,
     },
     /// A child agent was launched, by `parent`; the event's subject is the
@@ -1145,9 +1146,11 @@ pub enum Payload {
         /// The skill invocation the call was made inside, or `None`.
         invocation: Option<InvocationId>,
     },
-    /// The call ended and its child was released: how its submission ended,
-    /// what every model request the child made used, or `None` when none
-    /// reported anything, and the skill invocation it was made inside, if any.
+    /// The call ended: how its submission ended, what attempts sent for it used (not earlier
+    /// calls on a persistent child), or `None` when none reported anything, and the skill
+    /// invocation it was made inside, if any. An in-flight attempt delays this event until its
+    /// usage settles, even when the handle has already ended.
+    /// A nonpersistent child is released before this event; a persistent child stays resident.
     /// `value` is a bounded preview of the result it was accepted with, or
     /// `None` when it was not accepted or the session's events are not
     /// observed.
@@ -1157,7 +1160,7 @@ pub enum Payload {
         request: AgentRequestId,
         /// How the submission ended.
         outcome: RequestEnd,
-        /// What every model request the child made used, or `None` when none
+        /// What attempts sent for this submission used, or `None` when none
         /// reported anything.
         usage: Option<Usage>,
         /// The skill invocation the call was made inside, or `None`.

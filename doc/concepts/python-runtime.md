@@ -379,6 +379,34 @@ decoded and checked as above. The child is released once the call settles, await
 and the arguments, and names the child's model. A declaration missing a docstring or an
 annotation raises `TypeError` when it is made, naming it.
 
+### Keeping one child across calls
+
+Use `@outrig.agent(persistent=True)` to keep one child per declaration per calling agent. Calls
+still return handles immediately, but run in order on that child's submission queue, including
+calls made through `asyncio.gather`. Each call rebinds the arguments; other variables and the
+child's history remain. `validate=` and `model=` work as above. A failed or cancelled call does
+not release the child or undo its changes.
+
+```python
+@outrig.agent(persistent=True)
+async def city_fact(city: str) -> str:
+    """Give one short, verified fact about the city bound as `city`."""
+
+async with city_fact:
+    facts = await asyncio.gather(*(city_fact(c) for c in ["Boston", "Chicago", "Seattle"]))
+```
+
+The first call launches the child; exiting `async with` releases it, including on an exception.
+You can instead use `await city_fact.release()`. Release ends outstanding calls with
+`AgentReleased`; the next call after release starts a fresh child. Repeated releases are safe,
+and cancelling a release waiter does not stop release. Overlapping scopes share the child, not
+independent leases: the first exit releases it for every scope.
+
+An idle resident still counts against `children-max`. It is never evicted or replaced silently;
+release it when done. Dropping the declaration does not release it, but closing its parent or
+session always does. `requests-max` bounds unsettled calls on the child. `persistent` accepts
+only a bool, not a pool size, and is not an option on agent-class methods.
+
 ## Agent classes: `outrig.Agent`
 
 A subclass of `outrig.Agent` declares a long-lived child instead. Its docstring is the first part
