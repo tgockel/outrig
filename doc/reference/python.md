@@ -1474,8 +1474,10 @@ channel docstrings and parameter/return annotations that `outrig.schema` takes. 
 call checks its arguments and sends them as one request -- none as `None`, one as itself,
 several as a frozen dataclass the class holds, `<Class><Method>Message` -- and returns the
 request's handle at once: await it for the reply, of the return type. The body is never run.
-Methods not marked are ordinary ones. What a class cannot declare raises `TypeError` as the
-class is made, naming the member.
+Generated names starting with `__` get an `Agent` prefix; name collisions are refused.
+Methods not marked are ordinary ones. Invalid method declarations raise `TypeError` when
+the class is made; unsafe dataclass names are refused when an instance is constructed,
+before its child launches.
 
 `Reviewer(**inputs, model=None)` runs the class's `__init__` to its end, then its
 `__outrig_attach__`, and only then attaches the instance: binds each input, which must be data,

@@ -6269,6 +6269,61 @@ fn a_submission_is_assigned_completed_and_reports_progress() {
     );
 }
 
+/// Class names are checked before a submission or spawn is sent, even when a type is known
+/// only by an alias or nested in another result type.
+fn refuses_invalid_class_bindings(k: &mut Interpreter, action: &str) {
+    let source = py(r#"
+        import dataclasses, outrig
+        for name in ('runtime', 'asyncio', 'class', '__result__', '__hidden', 'not-a-name'):
+            Alias = dataclasses.make_dataclass('Result', [('value', int)])
+            Alias.__name__ = Alias.__qualname__ = name
+            Wrapper = dataclasses.make_dataclass('Wrapper', [('inner', Alias)])
+            for Result in (Alias, list[Alias], Wrapper):
+                try:
+                    ACTION
+                except TypeError as e:
+                    message = str(e)
+                    assert f'class {name}:' in message, message
+                    assert f'{name!r} cannot name a variable in the child' in message, message
+                else:
+                    raise AssertionError(f'accepted {name}: {Result}')
+        print('refused')
+    "#)
+    .replace("ACTION", action);
+    let (output, notices) = k.noted(PRIMARY, 10, &source);
+    assert_eq!(output, "refused\n");
+    assert!(notices.is_empty(), "validation sent messages: {notices:?}");
+}
+
+#[test]
+fn a_submission_refuses_invalid_class_bindings() {
+    let mut k = Interpreter::start();
+    k.spawn_as(1, "child = await runtime.spawn('w', prompt='p')", "c1");
+    refuses_invalid_class_bindings(&mut k, "child.submit({}, result=Result)");
+}
+
+#[test]
+fn request_channels_refuse_invalid_class_bindings() {
+    let mut k = Interpreter::start();
+    refuses_invalid_class_bindings(
+        &mut k,
+        "await runtime.spawn('r', prompt='p', requests={'query': (str, Result)})",
+    );
+    refuses_invalid_class_bindings(
+        &mut k,
+        "await runtime.spawn('r', prompt='p', requests={'query': (Result, str)})",
+    );
+}
+
+#[test]
+fn a_declaration_refuses_invalid_class_bindings() {
+    let mut k = Interpreter::start();
+    refuses_invalid_class_bindings(
+        &mut k,
+        "@outrig.agent\n            async def f() -> Result:\n                \"Return a result.\"",
+    );
+}
+
 /// Ending a child's kernel ends every request it holds `AgentReleased`, cancels its background
 /// tasks, and removes it, which it says; the session's close ends every open request with the
 /// closing error.
@@ -7368,6 +7423,107 @@ fn an_agent_class_is_checked_as_it_is_made() {
         k.output(200, &left_alone),
         "['f', 'g'] 3 True True\nskipped: True\n"
     );
+}
+
+/// A private class's generated request type must still be safe to bind in its child.
+#[test]
+fn a_private_agent_class_uses_a_child_safe_generated_request_name() {
+    let mut k = Interpreter::start();
+    k.output(
+        1,
+        &py(r#"
+        import outrig
+        class __Worker(outrig.Agent):
+            "Add numbers."
+            @outrig.agent
+            async def query(self, x: int, y: int) -> int:
+                "Add x and y."
+    "#),
+    );
+    let (_, notices) = k.noted(PRIMARY, 2, "worker = __Worker()\nh = worker.query(1, 2)");
+    let (_, asked) = k.until("agent.spawn", notices);
+    assert_eq!(
+        asked["channels"][0]["request_type"],
+        "Agent__WorkerQueryMessage"
+    );
+    k.instance_launched(&asked, "c1");
+    k.until("agent.request", Vec::new());
+    k.noted(
+        "c1",
+        3,
+        &py(r#"
+        d = await runtime.channels['query'].receive()
+        assert type(d.body) is Agent__WorkerQueryMessage
+        await d.reply(d.body.x + d.body.y)
+    "#),
+    );
+    assert_eq!(k.output(4, "await h"), "3\n");
+}
+
+/// Making a generated name safe must not overwrite a member or another bound class.
+#[test]
+fn a_private_agent_class_checks_generated_request_name_collisions() {
+    let mut k = Interpreter::start();
+    k.output(
+        1,
+        &py(r#"
+        import outrig
+        from dataclasses import dataclass
+        @dataclass
+        class Agent__WorkerQueryMessage:
+            value: int
+    "#),
+    );
+    for (i, (member, reply, expected)) in [
+        (
+            "Agent__WorkerQueryMessage = 1",
+            "int",
+            "already gives a member",
+        ),
+        ("", "Agent__WorkerQueryMessage", "use two classes named"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let source = format!(
+            "class __Worker(outrig.Agent):\n    'Add numbers.'\n    {member}\n    \
+             @outrig.agent\n    async def query(self, x: int, y: int) -> {reply}:\n        'Add.'"
+        );
+        let (result, notices) = k.exec_collecting(PRIMARY, i as u64 + 2, &source);
+        let error = text(&result["error"]);
+        assert!(
+            error.contains("TypeError:")
+                && error.contains(expected)
+                && error.contains("Agent__WorkerQueryMessage"),
+            "{error}"
+        );
+        assert!(notices.is_empty(), "nothing sent: {notices:?}");
+    }
+}
+
+/// Unlike a decorated function, a method's class binding names are checked at construction.
+#[test]
+fn an_agent_method_refuses_unsafe_user_types_when_constructed() {
+    let mut k = Interpreter::start();
+    k.output(
+        1,
+        &py(r#"
+        import dataclasses, outrig
+        Alias = dataclasses.make_dataclass('runtime', [('value', int)])
+        class Worker(outrig.Agent):
+            "Return a result."
+            @outrig.agent
+            async def query(self, x: int, y: int) -> Alias:
+                "Return x and y."
+    "#),
+    );
+    let (result, notices) = k.exec_collecting(PRIMARY, 2, "Worker()");
+    assert!(
+        text(&result["error"])
+            .contains("TypeError: class runtime: 'runtime' cannot name a variable in the child"),
+        "{result}"
+    );
+    assert!(notices.is_empty(), "nothing sent: {notices:?}");
 }
 
 /// An agent class is digested from the source that declared it: its module's file, a subclass's

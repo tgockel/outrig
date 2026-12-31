@@ -235,6 +235,12 @@ There are two kinds of child:
   `d = await runtime.channels["review"].receive()` and answers with `await d.reply(verdict)`, or
   ends it with `await d.fail(message)`.
 
+Dataclasses used by a submission or request channel are bound in the child under their class
+names, even when imported under aliases. Those names must be valid Python identifiers, not
+keywords, `runtime`, `asyncio`, or names beginning with `__`. Invalid names raise `TypeError`
+naming the class before anything is sent. Decorated functions check them at declaration time;
+methods on `outrig.Agent` subclasses check them when an instance is constructed.
+
 Each submission and request returns a handle at once, the work already sent. `await handle`
 gives the answer, an instance of the declared type, or raises an `outrig.AgentError` saying why
 there is none:

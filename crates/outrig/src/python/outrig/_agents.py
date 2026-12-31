@@ -581,12 +581,17 @@ def variable_name(name):
 
 
 def one_name_each(classes, names=(), named="an input"):
-    """Raise `TypeError` if two of `classes` share a `__name__`, or one shares a name in `names`,
-    each what `named` says it is: each is bound under its name in a child's namespace, where one
-    name holds one thing."""
+    """Raise `TypeError` if a class's `__name__` cannot name a variable in the child, two classes
+    share a name, or one shares a name in `names`, each what `named` says it is: each is bound
+    under its name in a child's namespace, where one name holds one thing."""
     seen = {name: None for name in names}
     for cls in classes:
         name = cls.__name__
+        if not variable_name(name):
+            raise TypeError(
+                f"class {schema._type_qualname(cls)}: "
+                f"{name!r} cannot name a variable in the child"
+            )
         if name in seen:
             other = seen[name]
             if other is cls:
@@ -1104,8 +1109,10 @@ class Agent(metaclass=_Attaching):
     call checks its arguments and sends them as one request -- none as `None`, one as itself,
     several as a frozen dataclass the class holds, `<Class><Method>Message` -- and returns the
     request's handle at once: await it for the reply, of the return type. The body is never run.
-    Methods not marked are ordinary ones. What a class cannot declare raises `TypeError` as the
-    class is made, naming the member.
+    Generated names starting with `__` get an `Agent` prefix; name collisions are refused.
+    Methods not marked are ordinary ones. Invalid method declarations raise `TypeError` when
+    the class is made; unsafe dataclass names are refused when an instance is constructed,
+    before its child launches.
 
     `Reviewer(**inputs, model=None)` runs the class's `__init__` to its end, then its
     `__outrig_attach__`, and only then attaches the instance: binds each input, which must be data,
@@ -1468,6 +1475,10 @@ def _method(cls, member, marked, base):
         return dataclasses.replace(base, doc=doc)
     if len(parameters) > 1:
         title = cls.__name__ + "".join(part[:1].upper() + part[1:] for part in member.split("_"))
+        # A private agent class is allowed, but its generated dataclass is bound as a child
+        # global. Keep the original name intact after a safe prefix, then check collisions.
+        if title.startswith("__"):
+            title = "Agent" + title
         if title + "Message" in vars(cls):
             raise TypeError(f"{name}: its request is the dataclass {title}Message, a name "
                             f"{cls.__qualname__} already gives a member of its own")
