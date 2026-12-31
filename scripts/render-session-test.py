@@ -2230,6 +2230,253 @@ class RenderSession(unittest.TestCase):
         self.assertNotIn('<h3 id="agent-', html)
         self.assertLess(html.rindex("Round 1 -- completed"), html.rindex("closing"))
 
+    def test_continuation_section_interprets_all_lifecycle_events(self) -> None:
+        page = self.page(every_event())
+        section = page.split('<h2 id="continuation">', 1)[1].split('<h2 id="timeline">', 1)[0]
+        for kind, _, _ in every_event():
+            if kind.startswith("continuation."):
+                self.assertIn(f'<span class="kind">{kind}</span>', section)
+        self.assertNotIn("does not interpret", section)
+        for detail in ("not preparation or a save", "not proof of capture", "not publication",
+                       "prior effects are not rolled back", "Unproven writers",
+                       "First-round resume notice", "notice entries omitted", "restored (1)",
+                       "omitted (1)", "kept (1)", "lost (1)", "changed (1)",
+                       "refusals_omitted", "reviewed_at", "alias_fallback"):
+            self.assertIn(detail, section)
+        self.assertIn('href="#continuation"', page)
+        targets = re.findall(r'id="(continuation-event-[0-9]+)"', page)
+        self.assertEqual(len(targets), 9)
+        self.assertEqual(len(set(targets)), len(targets))
+        for target in targets:
+            self.assertIn(f'href="#{target}"', page)
+
+    def test_resume_updates_share_checkpoint_but_keep_each_notice(self) -> None:
+        checkpoint = {"session": "saved", "sequence": 2, "since": 17, "digest": "digest",
+                      "resumed_from": None}
+        page = self.page([
+            ("continuation.resumed", {"outcome": {"checkpoint": checkpoint, "notice": "first notice"}}, None),
+            ("continuation.resumed", {"outcome": {"checkpoint": checkpoint, "notice": "updated notice",
+                                                 "future_field": "future outcome detail"}}, None),
+        ])
+        self.assertEqual(len(re.findall(r'id="checkpoint-[a-f0-9]+"', page)), 1)
+        self.assertEqual(page.count('First-round resume notice'), 2)
+        self.assertIn("first notice", page)
+        self.assertIn("updated notice", page)
+        self.assertIn("future outcome detail", page)
+
+    def test_continuation_tolerates_missing_and_wrong_typed_fields(self) -> None:
+        events = []
+        for kind, _, _ in every_event():
+            if kind.startswith("continuation."):
+                events.extend([(kind, {}, None), (kind, None, None)])
+        events.extend([
+            ("continuation.published", {"checkpoint": {"session": "../<bad>", "sequence": True,
+              "since": [], "digest": "digest"}, "acknowledged": []}, None),
+            ("continuation.resumed", {"outcome": {"checkpoint": [], "restored": {},
+              "notice": ["<notice>"], "changed": None}}, None),
+        ])
+        page = self.page(events)
+        self.assertIn("acknowledgement unknown", page)
+        self.assertIn("&lt;notice&gt;", page)
+        self.assertNotRegex(page, r'id="checkpoint-')
+
+    def checkpoint_pair(self, name: str = "resuming") -> tuple[dict, Path]:
+        checkpoint = {"session": "saving", "sequence": 2, "since": 17,
+                      "digest": "checkpoint-content", "resumed_from": None}
+        sibling = self.record(self.dir.parent / name)
+        self.write([("continuation.published", {"checkpoint": checkpoint, "acknowledged": True}, None)])
+        self.write([("continuation.resumed", {"outcome": {"checkpoint": checkpoint,
+                    "notice": "resume here"}}, None)], where=sibling)
+        return checkpoint, sibling
+
+    def test_checkpoint_links_connect_both_reports_and_respect_out(self) -> None:
+        checkpoint, sibling = self.checkpoint_pair()
+        missing = self.page()
+        self.assertIn("Resume recorded in resuming", missing)
+        self.assertIn("report.html not generated", missing)
+        self.assertNotIn('href="./../resuming/', missing)
+        result = self.run_renderer(sibling)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        page = self.page()
+        target, = re.findall(r'id="(checkpoint-[a-f0-9]+)"', page)
+        self.assertIn(f'href="./../resuming/report.html#{target}"', page)
+        resumed_page = (sibling / REPORT).read_text()
+        self.assertIn(f'href="./../session/report.html#{target}"', resumed_page)
+        self.assertIn(f'id="{target}"', resumed_page)
+        # Moving the output changes the relative URL, not the report it names.
+        out = self.dir.parent / "elsewhere.html"
+        result = self.run_renderer(self.dir, "--out", out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'href="./resuming/report.html#{target}"', out.read_text())
+
+    def test_stale_sibling_reports_need_regeneration_before_linking(self) -> None:
+        checkpoint, sibling = self.checkpoint_pair()
+        # A report from before the resume event, and one from the old renderer, both exist
+        # but neither contains the target. The log alone must not authorize a fragment link.
+        self.write(ordinary(), where=sibling)
+        result = self.run_renderer(sibling)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stale = (sibling / REPORT).read_text()
+        self.write([("continuation.resumed", {"outcome": {"checkpoint": checkpoint}}, None)], where=sibling)
+        for report in (stale, "<html><body>Older renderer without checkpoints</body></html>"):
+            with self.subTest(report=report[:40]):
+                (sibling / REPORT).write_text(report)
+                page = self.page()
+                self.assertIn("regenerate this report", page)
+                self.assertNotIn('href="./../resuming/', page)
+        result = self.run_renderer(sibling)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        page = self.page()
+        self.assertIn('href="./../resuming/report.html#checkpoint-', page)
+        self.assertNotIn("regenerate this report", page)
+
+    def test_sibling_checkpoint_index_reuses_unchanged_logs_and_invalidates_changes(self) -> None:
+        self.checkpoint_pair()
+        # Probe the cache through uv with the renderer's dependency installed, counting actual
+        # JSONL reads rather than relying on request timing or filesystem access timestamps.
+        source = r"""
+import importlib.util
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+spec = importlib.util.spec_from_file_location("renderer", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = m
+spec.loader.exec_module(m)
+directory = Path(sys.argv[2])
+log = directory.parent / "resuming" / m.EVENTS
+original = log.read_bytes()
+index = m.CheckpointIndex()
+with patch.object(m, "read_jsonl", wraps=m.read_jsonl) as read:
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        results = list(workers.map(lambda _: index.matches(directory), range(4)))
+    assert read.call_count == 1, read.call_count
+    assert all(result == results[0] for result in results)
+    assert results[0][0][1]
+    # Appended data, including completion of a partial final line, invalidates the entry.
+    with log.open("ab") as f:
+        f.write(b'{')
+    index.matches(directory)
+    assert read.call_count == 2
+    with log.open("ab") as f:
+        f.write(original[1:])
+    index.matches(directory)
+    assert read.call_count == 3
+    # An atomic replacement with the same size and mtime must not reuse the old inode's data.
+    stamp = log.stat()
+    replacement = log.with_suffix(".replacement")
+    replacement.write_bytes(b' ' * stamp.st_size)
+    os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    replacement.replace(log)
+    assert index.matches(directory)[0][1] == []
+    assert read.call_count == 4
+    log.write_bytes(original)
+    assert index.matches(directory)[0][1]
+    assert read.call_count == 5
+    log.write_bytes(b'')
+    assert index.matches(directory)[0][1] == []
+    assert read.call_count == 6
+    log.unlink()
+    assert index.matches(directory) == []
+    assert not index.entries
+    log.write_bytes(original)
+    assert index.matches(directory)[0][1]
+    assert read.call_count == 7
+    # Do not cache a read that raced a writer, even when it returned useful records.
+    index.entries.clear()
+    real_read = m.read_jsonl
+    def changing(path, **kw):
+        result = real_read(path, **kw)
+        with path.open("ab") as f:
+            f.write(b'\n')
+        return result
+    with patch.object(m, "read_jsonl", side_effect=changing):
+        assert index.matches(directory)[0][1]
+        assert not index.entries
+"""
+        result = subprocess.run(
+            [UV, "run", "--quiet", "--with", "jinja2>=3.1", "python", "-c", source,
+             str(RENDERER), str(self.dir)],
+            capture_output=True, text=True, env=self.environment(), timeout=300,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_hosted_reload_discovers_appended_new_and_removed_sibling_matches(self) -> None:
+        checkpoint, sibling = self.checkpoint_pair()
+        self.write(ordinary(), where=sibling)
+        resume = ("continuation.resumed", {"outcome": {"checkpoint": checkpoint}}, None)
+        with self.serving("--host") as url:
+            def page() -> str:
+                with urllib.request.urlopen(url, timeout=10) as response:
+                    return response.read().decode()
+            self.assertNotIn("Resume recorded in resuming", page())
+            with (sibling / EVENTS).open("a") as f:
+                f.write(json.dumps(envelope(999, *resume)) + "\n")
+            self.assertIn("Resume recorded in resuming", page())
+            other = self.record(self.dir.parent / "new-resume")
+            self.write([resume], where=other)
+            self.assertIn("Resume recorded in new-resume", page())
+            (sibling / EVENTS).unlink()
+            self.assertNotIn("Resume recorded in resuming", page())
+            self.assertIn("Resume recorded in new-resume", page())
+
+    def test_checkpoint_links_match_full_identity_and_deduplicate_resume_updates(self) -> None:
+        checkpoint, sibling = self.checkpoint_pair()
+        self.write([
+            ("continuation.resumed", {"outcome": {"checkpoint": checkpoint, "notice": "first"}}, None),
+            ("continuation.resumed", {"outcome": {"checkpoint": checkpoint, "notice": "updated"}}, None),
+        ], where=sibling)
+        for field, value in (("session", "other"), ("sequence", 3), ("since", 18),
+                             ("digest", "other-content")):
+            other = self.record(self.dir.parent / f"different-{field}")
+            self.write([("continuation.resumed", {"outcome": {
+                "checkpoint": checkpoint | {field: value}}}, None)], where=other)
+        damaged = self.record(self.dir.parent / "damaged")
+        (damaged / EVENTS).write_bytes(b'[]\nnot JSON\n{"partial":')
+        page = self.page()
+        self.assertEqual(page.count("Resume recorded in resuming"), 1)
+        self.assertNotIn("Resume recorded in different-", page)
+        self.assertNotIn("Resume recorded in damaged", page)
+        # Missing checkpoint lineage (a raw package restore) never joins a publication by name.
+        self.write([("continuation.resumed", {"outcome": {"identity": "saving-2"}}, None)], where=sibling)
+        self.assertNotIn("Resume recorded in", self.page())
+
+    def test_checkpoint_link_paths_are_discovered_not_taken_from_event_text(self) -> None:
+        checkpoint, sibling = self.checkpoint_pair('resume?query#fragment%"<tag>')
+        hostile = checkpoint | {"session": "javascript:alert(1)/../../outside", "digest": payload("CHECKPOINT")}
+        self.write([("continuation.published", {"checkpoint": hostile}, None)])
+        self.write([("continuation.resumed", {"outcome": {"checkpoint": hostile}}, None)], where=sibling)
+        result = self.run_renderer(sibling)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        page = self.page()
+        self.assertIn('href="./../resume%3Fquery%23fragment%25%22%3Ctag%3E/report.html#checkpoint-', page)
+        self.assertNotIn('href="javascript:', page)
+        self.assertNotIn('href="./../outside', page)
+        self.assert_escaped(page, "CHECKPOINT")
+        self.assertIn("resume?query#fragment%&#34;&lt;tag&gt;", page)
+
+    def test_hosted_checkpoint_relations_do_not_expose_other_sessions(self) -> None:
+        _, sibling = self.checkpoint_pair()
+        result = self.run_renderer(sibling)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with self.serving("--host") as url:
+            with urllib.request.urlopen(url, timeout=10) as response:
+                page = response.read().decode()
+            self.assertIn("Resume recorded in resuming", page)
+            self.assertIn("--host serves only this session", page)
+            self.assertNotIn('href="./', page)
+            with self.assertRaises(urllib.error.HTTPError) as failure:
+                urllib.request.urlopen(url + "resuming/report.html", timeout=10)
+            self.assertEqual(failure.exception.code, 404)
+            failure.exception.close()
+
+    def test_logs_without_continuation_have_no_section(self) -> None:
+        page = self.page(ordinary())
+        self.assertNotIn('id="continuation"', page)
+        self.assertNotIn('href="#continuation"', page)
+
     def test_publication_event_shows_identity_and_acknowledgement_safely(self) -> None:
         page = self.page(every_event())
         self.assertIn("continuation.published", page)

@@ -496,6 +496,29 @@ outputs and archiving. If the prior revision is missing, it shows the whole list
 plan text is model-written and HTML-escaped. These are end-of-record lists, like "Waiting now":
 they come only from `events.jsonl`, not from a running session's live plan API.
 
+The **Continuation** section collects assessments, designated selections, cut dispositions,
+staging and refusal diagnostics, storage outcomes, publication acknowledgements, and resumes.
+Timeline entries link to their details. Preparation and staging are not publication; these
+recorded diagnostics are not proof of durable storage. Checkpoints show their session, cut and
+stream sequences, digest, and lineage. A resume shows its first-round notice openly, the number
+of entries omitted from that bounded notice, and the full recorded restored, omitted, kept, lost,
+and changed lists. Updated outcomes from the same restore keep each notice without inventing a
+second checkpoint. Older logs without continuation events have no Continuation section.
+
+For checkpoints with all four identity fields, the renderer also reads sibling session logs
+(directories beside the selected session, including session-root symlinks) for matching
+publication and resume events. File reports link both ways to those sessions' `report.html`
+checkpoint sections; matching uses the session, cut sequence, stream sequence, and digest, not
+just a package label. Missing reports are noted without a link; existing reports without the
+target checkpoint section are marked for regeneration instead of receiving a broken fragment
+link. Render each related session, then regenerate earlier reports to pick up the links. `--out`
+adjusts links relative to that output file; related reports are still looked up as
+`report.html`. Sessions outside this directory are not searched. A hosted page names the related
+reports but does not link to or serve them: `--host` still exposes only the selected session.
+Hosted reloads reuse cached sibling checkpoint identities while the logs are unchanged; new,
+appended, replaced, or truncated logs are read again, and removed logs leave the cache.
+Checkpoint identity and lineage remain visible even with no related session log.
+
 Each request builds the page again, so a reload follows a session still being written. Only `/`
 is served; nothing else in the session directory is. Serving writes no file unless `--out` is
 given as well, in which case the page is written first and then served.

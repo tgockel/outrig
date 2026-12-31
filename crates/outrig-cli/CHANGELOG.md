@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Render continuation lifecycle events and first-round resume notices in a dedicated session-report
+  section, with full recorded restore outcomes and checkpoint identity links between sibling
+  session reports (#769). Hosted reports describe related sessions without exposing their pages.
+  Verify destination checkpoint sections before linking and flag stale reports for regeneration.
+  Cache sibling checkpoint matches across hosted reloads, invalidating them when logs change.
+
 - Leave an absent temporary fallback root absent for session commands. Keep `ls` and orphan
   cleanup working when the temporary directory is not writable, while still refusing unsafe
   existing roots and requiring root creation for launches (#639).

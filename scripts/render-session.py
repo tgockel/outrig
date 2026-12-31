@@ -21,9 +21,10 @@ Everything the page shows was written by a model, by code a model wrote, by a us
 container -- source, tracebacks, captured output, message bodies, the host a connection claimed
 -- so all of it is hostile-shaped text going into HTML. It reaches the page only through Jinja
 with autoescaping enabled, which is not Jinja's default, and only into text and quoted
-attributes: never through `|safe` or `Markup`, never into a URL or a `<style>`. Links are built
-here, from integer ids alone. A Content-Security-Policy that allows no script is a second line,
-not the first.
+attributes: never through `|safe` or `Markup`, never into a `<style>`. In-page links use
+validated ids or encoded identities. Cross-report URLs use only discovered filesystem paths,
+percent-encoded and relative to the output file; event text never supplies a path or URL. A
+Content-Security-Policy that allows no script is a second line, not the first.
 
 `--host` serves the page over HTTP instead of writing it, until Ctrl-C, and prints the URL it
 bound. Bare, it binds `127.0.0.1:0`: the loopback, on a port the kernel picks. `--host :9090`
@@ -47,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import ipaddress
 import json
 import math
@@ -56,12 +58,14 @@ import socket
 import socketserver
 import sys
 import tempfile
+import threading
 import tomllib
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import quote_from_bytes
 
 from jinja2 import Environment, StrictUndefined
 
@@ -248,10 +252,11 @@ class Skipped:
     why: str
 
 
-def read_jsonl(path: Path) -> tuple[list[dict], list[Skipped]]:
+def read_jsonl(path: Path, *, kinds: tuple[str, ...] | None = None) -> tuple[list[dict], list[Skipped]]:
     """Each whole line's object, and the lines that were not one.
 
     Decoded a line at a time, so a final line cut off mid-character costs that line alone.
+    With `kinds`, retain only matching records when looking for related checkpoints.
     """
     records: list[dict] = []
     skipped: list[Skipped] = []
@@ -271,7 +276,8 @@ def read_jsonl(path: Path) -> tuple[list[dict], list[Skipped]]:
                 skipped.append(Skipped(number, why))
                 continue
             if isinstance(record, dict):
-                records.append(record)
+                if kinds is None or record.get("type") in kinds:
+                    records.append(record)
             else:
                 skipped.append(Skipped(number, "not a JSON object"))
     return records, skipped
@@ -289,6 +295,14 @@ class Part:
     body: str = ""
     open: bool = False
     href: str = ""
+
+
+@dataclass
+class CheckpointView:
+    anchor: str
+    label: str
+    body: str
+    links: list[Part] = field(default_factory=list)
 
 
 @dataclass
@@ -423,6 +437,23 @@ def question_anchor(value: object) -> str:
     return anchor("question", value)
 
 
+def checkpoint_anchor(value: object) -> str:
+    """Match the four scalar identity fields, not display labels or lineage encodings.
+    Hashing gives arbitrary recorded names a fixed-size, URL-safe fragment, not authority."""
+    c = obj(value)
+    if not isinstance(c.get("session"), str) or not isinstance(c.get("digest"), str):
+        return ""
+    if not c["session"] or not c["digest"]:
+        return ""
+    for name in ("sequence", "since"):
+        n = ident(c.get(name))
+        if n is None or n < 0:
+            return ""
+    identity = [c[name] for name in ("session", "sequence", "since", "digest")]
+    encoded = json.dumps(identity, ensure_ascii=True).encode("ascii")
+    return "checkpoint-" + hashlib.sha256(encoded).hexdigest()
+
+
 def link(to: str) -> str:
     return f"#{to}" if to else ""
 
@@ -553,6 +584,8 @@ class Builder:
         self.messages: dict[int | str, Msg] = {}
         self.requests: dict[int | str, Request] = {}
         self.questions: dict[int | str, tuple[Item, str]] = {}
+        self.continuation: list[Item] = []
+        self.checkpoints: dict[str, CheckpointView] = {}
         # Each outbound request on an external channel, by the item its send was given: what
         # became of that send is the request's, not a message's.
         self.request_items: dict[int | str, Request] = {}
@@ -1230,12 +1263,82 @@ class Builder:
     def on_session_state(self, d: dict) -> None:
         self.add(text(d.get("state")))
 
-    def on_continuation_published(self, d: dict) -> None:
-        checkpoint = obj(d.get("checkpoint"))
-        acknowledged = d.get("acknowledged")
+    def continuation_event(self, summary: str, parts: list[Part] | None = None) -> None:
+        """Keep the full record in Continuation, with a pointer at its timeline position."""
+        target = f"continuation-event-{len(self.continuation)}"
+        timeline = self.add(summary, href=link(target))
+        item = Item(
+            self.time, self.kind, summary, anchor=target, parts=parts or [],
+            subject=timeline.subject, record_ids=timeline.record_ids,
+        )
+        self.continuation.append(item)
+        self.last = item
+
+    def checkpoint(self, value: object) -> list[Part]:
+        checkpoint = obj(value)
+        target = checkpoint_anchor(checkpoint)
+        if not target:
+            return [Part("checkpoint", text(value))]
         label = f"checkpoint {text(checkpoint.get('session'))}-{text(checkpoint.get('sequence'))}"
-        state = "acknowledged" if acknowledged is True else "not acknowledged"
-        self.add(f"{label}: {state}", parts=[Part("checkpoint", text(checkpoint))])
+        if target not in self.checkpoints:
+            self.checkpoints[target] = CheckpointView(target, label, text(checkpoint))
+        return [Part(label, href=link(target)), Part("checkpoint", text(checkpoint))]
+
+    def on_continuation_assessed(self, d: dict) -> None:
+        self.continuation_event(
+            f"Advisory assessment at event {text(d.get('sequence'))}; "
+            "not preparation or a save"
+        )
+
+    def on_continuation_designated(self, d: dict) -> None:
+        self.continuation_event(
+            f"{text(d.get('operation'))}: selection revision {text(d.get('revision'))}; "
+            "not proof of capture"
+        )
+
+    def on_continuation_disposition(self, d: dict) -> None:
+        self.continuation_event(
+            f"{text(d.get('kind'))} {text(d.get('id'))}: {text(d.get('disposition'))}"
+        )
+
+    def on_continuation_cut_staged(self, d: dict) -> None:
+        self.continuation_event(f"Package {text(d.get('identity'))} staged; not publication")
+
+    def on_continuation_cut_refused(self, d: dict) -> None:
+        self.continuation_event("Cut refused; no staging confirmed; prior effects are not rolled back")
+
+    def on_continuation_cut_degraded(self, d: dict) -> None:
+        self.continuation_event("Unproven writers explicitly accepted")
+
+    def on_continuation_storage(self, d: dict) -> None:
+        self.continuation_event(
+            f"Package {text(d.get('identity'))}: {text(d.get('method'))} -- "
+            f"{text(d.get('outcome'))}"
+        )
+
+    def on_continuation_published(self, d: dict) -> None:
+        parts = self.checkpoint(d.get("checkpoint"))
+        acknowledged = d.get("acknowledged")
+        if acknowledged is True:
+            state = "acknowledged"
+        elif acknowledged is False:
+            state = "not acknowledged"
+        else:
+            state = "acknowledgement unknown"
+        self.continuation_event(f"Publication: {state}", parts)
+
+    def on_continuation_resumed(self, d: dict) -> None:
+        outcome = Read(obj(d.get("outcome")))
+        parts = self.checkpoint(outcome.get("checkpoint"))
+        identity = text(outcome.get("identity"))
+        parts.append(Part("First-round resume notice", text(outcome.get("notice")), open=True))
+        parts.append(Part("notice entries omitted", text(outcome.get("notice_omitted")), open=True))
+        for name in ("restored", "omitted", "kept", "lost", "changed"):
+            value = outcome.get(name)
+            count = f" ({len(value)})" if isinstance(value, list) else ""
+            parts.append(Part(name + count, text(value)))
+        parts.extend(outcome.unread())
+        self.continuation_event(f"Resumed package {identity}; no saved execution replayed", parts)
 
     def on_session_report(self, d: dict) -> None:
         closed, stopped = obj(d.get("closed_by")), obj(d.get("stopped"))
@@ -2105,7 +2208,124 @@ def usage_text(usage: dict[str, int | float] | None) -> str:
     return "" if usage is None else f"{tokens(usage['input_tokens'])} in, {tokens(usage['output_tokens'])} out"
 
 
-def build(directory: Path) -> dict:
+class CheckpointIndex:
+    """Cache only checkpoint identities/roles, not notices or other sibling event contents.
+    Each hosted reload stats the logs; changed, replaced and new logs are read again. A lock
+    shares the cache across concurrent HTTP requests without duplicate scans or partial entries.
+    """
+
+    def __init__(self) -> None:
+        self.entries: dict[Path, tuple[tuple[int, ...], list[tuple[str, str]]]] = {}
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def stamp(path: Path) -> tuple[int, ...]:
+        st = path.stat()
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    def matches(self, directory: Path) -> list[tuple[Path, list[tuple[str, str]]]]:
+        with self.lock:
+            return self.scan(directory)
+
+    def scan(self, directory: Path) -> list[tuple[Path, list[tuple[str, str]]]]:
+        matches = []
+        retained = {}
+        try:
+            siblings = sorted(directory.absolute().parent.iterdir())
+        except OSError:
+            self.entries.clear()
+            return matches
+        for sibling in siblings:
+            path = sibling / EVENTS
+            try:
+                if not sibling.is_dir() or sibling.samefile(directory) or not path.is_file():
+                    continue
+                stamp = self.stamp(path)
+                cached = self.entries.get(path)
+                if cached is not None and cached[0] == stamp:
+                    found = cached[1]
+                else:
+                    records, _ = read_jsonl(path, kinds=(
+                        PREFIX + "continuation.published", PREFIX + "continuation.resumed",
+                    ))
+                    found = []
+                    for record in records:
+                        data = obj(record.get("data"))
+                        if record.get("type") == PREFIX + "continuation.published":
+                            value, role = data.get("checkpoint"), "Publication recorded in"
+                        else:
+                            value = obj(data.get("outcome")).get("checkpoint")
+                            role = "Resume recorded in"
+                        target = checkpoint_anchor(value)
+                        if target:
+                            found.append((target, role))
+                    found = list(dict.fromkeys(found))
+                # If the writer changed the file during the read, use what was observed this
+                # time but do not cache it. The next reload must read it again.
+                if self.stamp(path) == stamp:
+                    retained[path] = stamp, found
+                matches.append((sibling, found))
+            except OSError:
+                # Do not keep cached matches for a deleted or newly unreadable log.
+                continue
+        self.entries = retained
+        return matches
+
+
+def report_checkpoints(path: Path) -> set[str]:
+    """The checkpoint headings a generated report actually contains, read once per sibling.
+    An old renderer's report, an unreadable report, or a stale one cannot supply a target."""
+    try:
+        if not path.is_file():
+            return set()
+        with path.open("rb") as f:
+            return {
+                match.decode("ascii") for line in f
+                for match in re.findall(rb'<h3 id="(checkpoint-[a-f0-9]{64})">', line)
+            }
+    except OSError:
+        return set()
+
+
+def connect_checkpoints(
+    directory: Path, checkpoints: dict[str, CheckpointView], output: Path | None,
+    index: CheckpointIndex,
+) -> None:
+    """Find matching publication/resume records in sibling sessions, never paths from events.
+    A hosted page describes the related reports but does not expose them over HTTP."""
+    if not checkpoints:
+        return
+    for sibling, matches in index.matches(directory):
+        relevant = [(target, role) for target, role in matches if target in checkpoints]
+        if not relevant:
+            continue
+        report = sibling / REPORT
+        anchors = report_checkpoints(report) if output is not None else set()
+        for target, role in relevant:
+            label = f"{role} {sibling.name}"
+            if output is None:
+                part = Part(
+                    label, f"Related report: {report}; --host serves only this session.", open=True,
+                )
+            elif not report.is_file():
+                part = Part(label, "report.html not generated; render this session first.", open=True)
+            elif target not in anchors:
+                part = Part(
+                    label, "Checkpoint section unavailable in report.html; regenerate this report.",
+                    open=True,
+                )
+            else:
+                # Prefixing ./ prevents a colon or leading slash in a filename from making a
+                # scheme or authority. Quote ?, #, %, backslashes and all markup characters.
+                relative = Path(os.path.relpath(report, output.absolute().parent)).as_posix()
+                href = "./" + quote_from_bytes(os.fsencode(relative), safe="/") + link(target)
+                part = Part(label, href=href)
+            checkpoints[target].links.append(part)
+
+
+def build(
+    directory: Path, *, output: Path | None = None, index: CheckpointIndex | None = None,
+) -> dict:
     records, skipped = read_jsonl(directory / EVENTS)
     # Decided before the pass: a session-level event's section joins `agent/primary` only when
     # the record actually has one, the way `SessionBuilder::no_primary` says it might not.
@@ -2114,6 +2334,7 @@ def build(directory: Path) -> dict:
     for record in records:
         builder.feed(record)
     builder.finish(records)
+    connect_checkpoints(directory, builder.checkpoints, output, index or CheckpointIndex())
 
     for sec in builder.sections.values():
         sec.title = agent_label(builder, sec.subject)
@@ -2186,6 +2407,8 @@ def build(directory: Path) -> dict:
         "rounds": rounds,
         "session_row": session_row,
         "sections": list(builder.sections.values()),
+        "continuation": builder.continuation,
+        "checkpoints": list(builder.checkpoints.values()),
         "agents": agents,
         "waiting": builder.waiting,
         "messages": list(builder.messages.values()),
@@ -2312,6 +2535,8 @@ def handler(directory: Path) -> type[BaseHTTPRequestHandler]:
     """A handler answering `/` with `directory` built and rendered again, and anything else with
     404. Nothing from the request reaches the page: not the path, not a header, not a query."""
 
+    index = CheckpointIndex()
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "render-session"
         sys_version = ""
@@ -2335,7 +2560,7 @@ def handler(directory: Path) -> type[BaseHTTPRequestHandler]:
                 self.respond(404, b"nothing here; the session is at /\n", TEXT)
                 return
             try:
-                page = render(build(directory)).encode()
+                page = render(build(directory, index=index)).encode()
             except Exception as e:  # noqa: BLE001 - one bad render ends the request, not the run
                 self.log_error("rendering %s: %s", directory, e)
                 self.respond(500, b"the session could not be rendered; see the terminal\n", TEXT)
@@ -2491,7 +2716,7 @@ def main(argv: list[str]) -> int:
         return fail(f"{out} is a directory")
 
     try:
-        html = render(build(directory))
+        html = render(build(directory, output=out))
     except OSError as e:
         return fail(f"reading {directory}: {e}")
     try:
@@ -2577,6 +2802,7 @@ nav a { margin-right: 1rem; }
 <h1>OutRig session {{ title }}</h1>
 <nav>
 <a href="#health">Record</a>{% if waiting %}<a href="#waiting">Waiting</a>{% endif %}{% if sections|selectattr("plans")|list %}<a href="#plans">Plans</a>{% endif %}
+{% if continuation %}<a href="#continuation">Continuation</a>{% endif %}
 <a href="#tokens">Tokens</a><a href="#timeline">Timeline</a>
 <a href="#executions">Executions</a><a href="#messages">Messages</a>
 <a href="#requests">Requests</a>
@@ -2675,6 +2901,18 @@ on whether reported input counts cached input: Anthropic's does not, OpenAI's do
 {{ usage(session_row) }}</tr>
 </tbody>
 </table>
+
+{% if continuation %}
+<h2 id="continuation">Continuation</h2>
+<p>Recorded diagnostics, not proof of durable storage. Repeated resume outcomes may update the
+same restore. The bounded notice is the first-round opening; the outcome lists give the full details.</p>
+{% for c in checkpoints %}
+<h3 id="{{ c.anchor }}">{{ c.label }}</h3>
+<details><summary>checkpoint identity and lineage</summary><pre>{{ c.body }}</pre></details>
+{% for p in c.links %}{{ part(p) }}{% endfor %}
+{% endfor %}
+{% for i in continuation %}{{ row(i) }}{% endfor %}
+{% endif %}
 
 <h2 id="timeline">Timeline</h2>
 {% for sec in sections %}
