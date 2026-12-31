@@ -117,6 +117,44 @@ The handle is what a Rust owner holds for an instance it constructed (brief voca
 The handle is reachable from the `Session` by the instance's id under `0003-46`'s fork 4, since
 the roster names ids.
 
+### A typed request surface for Rust owners (proposed)
+
+[Issue #776](https://github.com/tgockel/outrig/issues/776) asks what to preserve before
+0.3.0 fixes the public API. Keep `RootHandle` usable on its own: an owner can inspect
+`channels()`, send a `serde_json::Value` by name and read checked JSON text from
+`RequestHandle::outcome()`. A typed handle would wrap that pair, not introduce another way to
+construct a root, deliver work or settle a request.
+
+For example, suppose `Reviewer` declares `review(path: str) -> Verdict`. The proposed owner
+call looks like this (illustrative names, not shipping Rust API):
+
+```rust,ignore
+let reviewer = Reviewer::bind(&root)?;
+let pending = reviewer.review("src/main.py".to_owned())?;
+let verdict: Verdict = pending.outcome().await?;
+```
+
+The method fixes **both** types: the owner cannot pass a number as the path or pick a different
+reply type at the call site. Serialize the argument before sending; return a typed request handle
+immediately, retaining the underlying request's id and cancellation. Decode only a successful
+outcome. Preserve `RootError` on refusal or unsuccessful settlement; a local encoding or decoding
+failure is a separate error, not a reason to retry. Readiness, stops and release still belong to
+the same `root`.
+
+Prefer generating these methods and serde types from a saved kernel declaration: the Python
+class already owns the contract, and Rust compilation need not start its kernel. An alternative
+is a derive on owner-side types when the application already has a Rust `Verdict`. That avoids a
+generation step but leaves two declarations to keep in sync. Either way, binding must check each
+method it exposes against the live `RequestChannel` name and parsed request **and** reply schemas,
+not the Python type spellings. Missing methods, unsupported shapes or a changed wire type must
+fail before the first send; unrelated extra methods need not prevent binding. The kernel still
+checks the wire values. A dynamic owner need not bind at all.
+
+The 0.3.0 requirement is the existing inspection and request surface, not a generator, derive or
+new wire format. Before adopting either approach, try the example against a real declaration:
+check that a wrong argument fails to compile, that changing `Verdict` in Python alone rejects the
+old binding, and that cancellation reports the same outcome as on the untyped request.
+
 ## The stop read
 
 The owner must act on why an instance is at rest -- park it, hold a claim, fail a task, wait --
