@@ -24,7 +24,7 @@ async fn writes_minimal_openai_config() {
     let tmp = tempfile::tempdir().unwrap();
     let target = tmp.path().join("config.toml");
 
-    // 12 prompts, all defaults: style=chat-completions, name=openai, base-url, env-var,
+    // 12 prompts, all defaults: style=responses, name=openai, base-url, env-var,
     // no extra provider, define a model, model name + provider + identifier,
     // max-tokens (blank), no extra models, use as default-model.
     let script = b"\n\n\n\n\n\n\n\n\n\n\n\n";
@@ -44,8 +44,8 @@ async fn writes_minimal_openai_config() {
         "missing default-model:\n{text}"
     );
     assert!(
-        text.contains("[providers.openai]"),
-        "missing providers.openai:\n{text}"
+        text.contains("[providers.openai]\nstyle = \"responses\""),
+        "missing default Responses provider:\n{text}"
     );
     assert!(
         text.contains("api-key = \"${OPENAI_API_KEY}\""),
@@ -272,8 +272,8 @@ async fn a_repeated_provider_name_is_asked_again() {
         .unwrap();
 
     for expected in [
-        "[providers.openai]\nstyle = \"chat-completions\"\nbase-url = \"https://a.example/v1\"",
-        "[providers.openai-2]\nstyle = \"chat-completions\"\nbase-url = \"https://b.example/v1\"",
+        "[providers.openai]\nstyle = \"responses\"\nbase-url = \"https://a.example/v1\"",
+        "[providers.openai-2]\nstyle = \"responses\"\nbase-url = \"https://b.example/v1\"",
     ] {
         assert!(text.contains(expected), "missing {expected}:\n{text}");
     }
@@ -721,8 +721,7 @@ async fn equivalent_config_spellings_work_in_a_real_casefold_directory() {
     assert_eq!(std::fs::metadata(&lock_path).unwrap().ino(), original_ino);
 }
 
-/// #282: accepting defaults must keep the pre-prompt output byte-for-byte for
-/// every style. Fixtures were captured before adding the generic ceiling prompt.
+/// Explicit style selections retain their wire format and suggested provider name.
 #[tokio::test]
 async fn model_defaults_preserve_config_for_every_style() {
     for (style, expected) in [

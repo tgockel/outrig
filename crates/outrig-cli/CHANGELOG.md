@@ -412,6 +412,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `outrig config init` and `outrig init` now offer `responses` first for new OpenAI providers.
+  Both `responses` and `chat-completions` suggest the provider name `openai`; existing configs
+  are unchanged (#828).
+
 - `run-new` uses an agent-supplied question name when present, adding a suffix on collision.
   `/answer` and line-mode output support JSON-quoted names containing spaces or punctuation;
   unnamed questions retain random IDs.

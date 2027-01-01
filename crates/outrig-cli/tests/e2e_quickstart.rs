@@ -5,8 +5,7 @@
 //!
 //! - `quickstart_mocked` always runs. After `outrig init` writes the global
 //!   config, the test surgically patches `[providers.openai].base-url` to
-//!   point at a hand-rolled mock OpenAI server (the same one `run_smoke.rs`
-//!   uses). Deterministic, free, fast — the always-on signal that the
+//!   point at a mock Responses endpoint. Deterministic, free, fast — the always-on signal that the
 //!   binary's piped-stdin / build / run paths agree end-to-end.
 //! - `quickstart_real_api` is opt-in via `OUTRIG_E2E_REAL_API=1`. Skips the
 //!   patch and runs against the real OpenAI endpoint, retrying the run leg
@@ -30,13 +29,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
 use toml_edit::{DocumentMut, value};
 
 use outrig::config::Config;
+
+use common::{CannedResponse, drain_recorded, start_mock_http};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(60);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(600);
@@ -106,10 +106,19 @@ async fn run_quickstart(backend: Backend) {
 
     let (api_key, mock) = match backend {
         Backend::Mocked => {
-            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
-            let addr = listener.local_addr().expect("mock addr");
-            let handle = tokio::spawn(run_mock_openai(listener));
-            ("test-key".to_string(), Some((addr, handle)))
+            let mock = start_mock_http(vec![
+                responses_reply("resp_1", json!({
+                    "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                    "status": "completed", "name": "fs__list_directory",
+                    "arguments": json!({"path": "/workspace"}).to_string(),
+                })),
+                responses_reply("resp_2", json!({
+                    "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "annotations": [],
+                                 "text": format!("Workspace contents: {MARKER}")}],
+                })),
+            ]).await;
+            ("test-key".to_string(), Some(mock))
         }
         Backend::RealApi => {
             let key = std::env::var("OPENAI_API_KEY").expect(
@@ -210,8 +219,24 @@ async fn run_quickstart(backend: Backend) {
         "no session record written under {sessions:?}"
     );
 
-    if let Some((_, handle)) = mock {
-        handle.abort();
+    if let Some((_, mut recorded)) = mock {
+        let requests = drain_recorded(&mut recorded);
+        assert_eq!(requests.len(), 2, "expected a tool round and a final round");
+        for request in &requests {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/v1/responses");
+        }
+        let input = requests[1].body["input"]
+            .as_array()
+            .expect("Responses input");
+        assert!(
+            input
+                .iter()
+                .any(|item| item["type"] == "function_call_output"
+                    && item["call_id"] == "call_1"
+                    && item["output"].to_string().contains(MARKER)),
+            "missing directory listing for call_1: {input:?}"
+        );
     }
 }
 
@@ -408,109 +433,14 @@ fn patch_global_for_mock(global_text: &str, mock_addr: &str) -> String {
     doc.to_string()
 }
 
-/// Hand-rolled mock OpenAI server: one canned tool-call, then a canned reply
-/// that echoes MARKER. Mirrors `tests/run_smoke.rs:run_mock_openai`, with
-/// the second response tuned to include the marker filename so the test's
-/// stdout assertion finds it.
-async fn run_mock_openai(listener: TcpListener) {
-    let mut request_count = 0u32;
-    loop {
-        let Ok((mut sock, _)) = listener.accept().await else {
-            return;
-        };
-        request_count += 1;
-        let body = if request_count == 1 {
-            json!({
-                "id": "chatcmpl-1",
-                "object": "chat.completion",
-                "created": 0,
-                "model": "gpt-4o-mini",
-                "choices": [{
-                    "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": null,
-                        "tool_calls": [{
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {
-                                "name": "fs__list_directory",
-                                "arguments": "{\"path\":\"/workspace\"}"
-                            }
-                        }]
-                    },
-                    "finish_reason": "tool_calls"
-                }],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
-            })
-        } else {
-            // Echo the marker filename in the assistant's text reply so the
-            // test's `stdout.contains(MARKER)` assertion passes regardless
-            // of what the (real) MCP server actually returned to the agent.
-            let content = format!("Workspace contents: {MARKER}");
-            json!({
-                "id": "chatcmpl-2",
-                "object": "chat.completion",
-                "created": 0,
-                "model": "gpt-4o-mini",
-                "choices": [{
-                    "index": 0,
-                    "message": { "role": "assistant", "content": content },
-                    "finish_reason": "stop"
-                }],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
-            })
-        };
-        let _ = drain_request(&mut sock).await;
-        let body_str = serde_json::to_string(&body).unwrap_or_default();
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body_str.len(),
-            body_str
-        );
-        let _ = sock.write_all(response.as_bytes()).await;
-        let _ = sock.flush().await;
-        let _ = sock.shutdown().await;
-    }
-}
-
-async fn drain_request(sock: &mut tokio::net::TcpStream) -> Option<Value> {
-    let mut buf = vec![0u8; 8192];
-    let mut total = Vec::new();
-    let mut content_length: usize = 0;
-
-    let header_end = loop {
-        let n = sock.read(&mut buf).await.ok()?;
-        if n == 0 {
-            return None;
-        }
-        total.extend_from_slice(&buf[..n]);
-        if let Some(idx) = find_subseq(&total, b"\r\n\r\n") {
-            break idx + 4;
-        }
-        if total.len() > 1 << 20 {
-            return None;
-        }
-    };
-    let header_buf = String::from_utf8_lossy(&total[..header_end]).into_owned();
-    for line in header_buf.lines() {
-        if let Some(rest) = line.strip_prefix("Content-Length:") {
-            content_length = rest.trim().parse().unwrap_or(0);
-        } else if let Some(rest) = line.strip_prefix("content-length:") {
-            content_length = rest.trim().parse().unwrap_or(0);
-        }
-    }
-    while total.len() < header_end + content_length {
-        let n = sock.read(&mut buf).await.ok()?;
-        if n == 0 {
-            break;
-        }
-        total.extend_from_slice(&buf[..n]);
-    }
-    let body = &total[header_end..(header_end + content_length).min(total.len())];
-    serde_json::from_slice(body).ok()
-}
-
-fn find_subseq(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+fn responses_reply(id: &str, item: Value) -> CannedResponse {
+    CannedResponse::ok(json!({
+        "id": id, "object": "response", "created_at": 0, "status": "completed",
+        "model": "gpt-4o-mini", "output": [item], "tools": [],
+        "usage": {
+            "input_tokens": 1, "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": 1, "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": 2,
+        },
+    }))
 }

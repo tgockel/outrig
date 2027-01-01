@@ -49,7 +49,7 @@ A provider is an endpoint + API key + the wire format its models speak by defaul
 
 ```toml
 [providers.openai]
-style    = "chat-completions"
+style    = "responses"
 base-url = "https://api.openai.com/v1"
 api-key  = "${OPENAI_API_KEY}"
 ```
@@ -65,6 +65,9 @@ read as their replacements, each with a warning. `base-url` is the HTTPS
 endpoint. `api-key` **must** be the `${ENV_VAR}` form -- outrig resolves it at run time,
 never reads a key from disk. See
 [Reference -> Config](../reference/config.md#api-key-syntax) for the exact rules.
+
+Choose `responses` for OpenAI, Azure OpenAI and xAI, `chat-completions` for local servers and most
+gateways, and `messages` for Claude (set it on the model if a gateway serves several models).
 
 You can declare as many providers as you want in your global config -- one per account, one
 per local Ollama install, one per OpenAI-compatible aggregator. Names you pick (e.g. `openai`,
@@ -716,7 +719,7 @@ base-url = "https://api.together.xyz/v1"
 api-key  = "${TOGETHER_API_KEY}"
 
 [providers.expensive]
-style    = "chat-completions"
+style    = "responses"
 base-url = "https://api.openai.com/v1"
 api-key  = "${OPENAI_API_KEY}"
 ```

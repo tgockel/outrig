@@ -72,12 +72,13 @@ pub async fn run_with(force: bool, path: &Path, prompt: &mut impl PromptSource) 
 
 const STYLES: &[(&str, &str)] = &[
     (
-        "chat-completions",
-        "OpenAI Chat Completions wire format. Works with OpenAI, OpenRouter, vLLM.",
+        "responses",
+        "OpenAI Responses wire format. Works with OpenAI, Azure OpenAI, xAI.",
     ),
     (
-        "responses",
-        "OpenAI Responses wire format. Works with OpenAI, Ollama, LM Studio.",
+        "chat-completions",
+        "OpenAI Chat Completions wire format. Works with vLLM, llama.cpp, Ollama, \
+         LM Studio, OpenRouter and most gateways.",
     ),
     (
         "messages",
@@ -283,11 +284,10 @@ async fn prompt_provider_body(
     }
 }
 
-/// The provider name a style's row is offered under: the style's own, except
-/// Chat Completions, whose rows are named for the service they usually reach.
+/// Both OpenAI styles suggest the name of their default service.
 fn suggested_provider_name(style: &str) -> &str {
     match style {
-        "chat-completions" => "openai",
+        "responses" | "chat-completions" => "openai",
         other => other,
     }
 }

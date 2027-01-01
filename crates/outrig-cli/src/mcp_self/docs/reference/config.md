@@ -815,11 +815,6 @@ that declares one is refused.
 ### `style = "chat-completions"`
 
 ```toml
-[providers.openai]
-style    = "chat-completions"
-base-url = "https://api.openai.com/v1"
-api-key  = "${OPENAI_API_KEY}"
-
 [providers.local-ollama]
 style    = "chat-completions"
 base-url = "http://localhost:11434/v1"
@@ -896,7 +891,7 @@ Ollama (0.13.3 and later) and LM Studio (0.3.29 and later) serve it at `/v1/resp
 appends `/responses`.
 
 ```toml
-[providers.openai-responses]
+[providers.openai]
 style    = "responses"
 base-url = "https://api.openai.com/v1"
 api-key  = "${OPENAI_API_KEY}"
@@ -2200,7 +2195,7 @@ deny  = ["*:22"]                                 # optional; global only
 env-allow = ["GITHUB_TOKEN"]                     # optional; global only
 
 [providers.openai]
-style    = "chat-completions"
+style    = "responses"
 base-url = "https://api.openai.com/v1"
 api-key  = "${OPENAI_API_KEY}"
 
