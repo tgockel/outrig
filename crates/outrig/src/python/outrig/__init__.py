@@ -2,6 +2,7 @@
 
 `outrig.schema` declares types, decodes JSON into them strictly, and renders their JSON Schema:
 see `help(outrig.schema)`.
+`outrig.code` prints bounded, line-numbered code views: see `help(outrig.code)`.
 
 In an agent's kernel, `outrig.runtime` is the runtime of the execution reading it -- what the
 `runtime` global is, reachable from a module's code too -- and `outrig.bindings[name]` is that
@@ -43,7 +44,7 @@ these records assert progress without checking files, criteria, or request compl
 `help(outrig.skills)`.
 """
 
-from . import schema, skills
+from . import code, schema, skills
 from ._plans import Item, ExpectedOutput, ReportedOutput
 from ._questions import Question, Choice, Answer, QuestionContext, QuestionReference
 from ._agents import (
@@ -101,6 +102,7 @@ from ._services import Service, ServiceError, ServiceMethod
 __all__ = [
     "Item", "ExpectedOutput", "ReportedOutput",
     "Question", "Choice", "Answer", "QuestionContext", "QuestionReference",
+    "code",
     "schema",
     "skills",
     "AdmissionClosed",

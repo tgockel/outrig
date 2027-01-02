@@ -801,6 +801,9 @@ Python tries to allocate fails as well. Programs it starts inherit the same ceil
 itself, and one that needs more can raise its own with `ulimit -d unlimited`. Python that calls
 `os._exit` still ends the session.
 
+`outrig.code` prints bounded, line-numbered files and search results with `lines`, `grep`, `block`,
+and `symbols`; `help(outrig.code)` describes them.
+
 **Bindings.** Each [`[bindings.<name>]`](config.md#bindingsname) the config declares is an
 object a process on the host holds for the agent, one process for all of them: `run-new`
 installs their packages, starts that process before the interpreter -- `starting bindings`,

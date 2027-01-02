@@ -20,6 +20,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   trees, and record guarantees separately from quiescence. Uncovered writers and unfinished
   calls retain their existing refusal/degradation rules (#770).
 
+- Name Rust impl symbols for their implementing type, not the trait or namespace. Follow
+  qualified and absolute paths, ignore nested `for` binders and where clauses, and retain
+  full type selections for reference, array, tuple, and function-pointer targets (#688).
+
+- Keep complete Rust const/static initializer spans through the outer semicolon in `outrig.code`.
+  Balance leading impl generics before selecting a symbol name, and skip the optional `mut`
+  qualifier on statics, including declarations whose names appear on later lines (#688).
+
+- Keep Rust const-generic braces out of `outrig.code` body detection. Search invalid UTF-8
+  through the same replacement-text matcher across backends, make bytes-path continuations
+  reopenable, and escape filename controls without altering returned paths (#688).
+
+- Recognize Rust raw byte and C strings and multiline Markdown setext headings in `outrig.code`.
+  Align CRLF search anchors across backends, validate regexes on empty selections, preserve
+  non-UTF-8 path identities while escaping their display, and show all symbols when their
+  rows and footer fit the byte budget (#688).
+
+- Keep `outrig.code` views within UTF-8 byte budgets and return only displayed lines from
+  `block`. Share file selection and binary detection between search backends. Correct Rust
+  signature and nested-comment scanning, TOML comment handling, and Markdown setext headings
+  after fenced code (#688).
+
+- Add `outrig.code` for bounded, line-numbered file ranges, searches, enclosing definitions, and
+  lexical symbols, with lazy source spans and ripgrep or pure-Python search backends (#688).
+
 - End accepted work rounds before assigning queued submissions, without a trailing model request.
   Attribute persistent-call and skill-invocation usage at attempt dispatch and wait for in-flight
   usage before publishing their final totals. Refresh the generated Python API reference (#687).

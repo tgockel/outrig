@@ -16,6 +16,7 @@ OutRig's own package, imported by agent code in a kernel and by a program on the
 
 `outrig.schema` declares types, decodes JSON into them strictly, and renders their JSON Schema:
 see `help(outrig.schema)`.
+`outrig.code` prints bounded, line-numbered code views: see `help(outrig.code)`.
 
 In an agent's kernel, `outrig.runtime` is the runtime of the execution reading it -- what the
 `runtime` global is, reachable from a module's code too -- and `outrig.bindings[name]` is that
@@ -1945,6 +1946,122 @@ class RequestEnded(AgentError):
 
 An answer to a request that had already ended -- answered, rejected, failed, released, or
 closed -- refused. `ended` says how it had ended.
+
+## `outrig.code`
+
+Code navigation works both in a kernel and in a host program, on that program's files.
+
+Bounded, line-numbered source reading: lines, grep, block, symbols.
+
+Each helper prints (at most limit UTF-8 bytes, including newlines) and returns locations,
+not its rendering. Lines are 1-based and inclusive; columns, when set, are 1-based too.
+Source lines over 500 characters are clipped. Returned lists have a one-line count repr;
+index or iterate them for the values. Span.text reads the file lazily, without clipping.
+Paths accept strings, bytes, and path-like objects. Displayed filenames escape nonprintable
+characters and backslashes; returned paths still open the original files.
+
+Search uses rg when installed, otherwise git's file list or a Python walk. The footer
+names the backend. Use regex syntax common to rg and Python re, or fixed=True for literal
+text. Both backends search the same files: git's tracked and unignored files in a
+repository, otherwise a walk skipping common build/dependency directories. Hidden files
+are included; tracked files stay searchable even if later ignored. Ripgrep's .ignore and
+.rgignore files do not change this selection. A glob filters paths (e.g. '*.rs'); both
+backends skip files with a NUL in the first 8 KiB. Invalid UTF-8 uses replacement characters
+for matching too: even with rg installed, those files use Python (footer: rg+python).
+
+Blocks and symbols are lexical navigation, not a parser: braces for brace languages,
+indentation otherwise, Markdown headings and TOML tables. Symbols lists top-level items
+(all Markdown headings). Span, Match and Symbol are plain location records; help each
+class for its constructor. Missing matches print a notice; missing paths raise as open does.
+
+### `outrig.code.lines`
+
+```python
+def lines(path, start=1, end=None, *, limit=LIMIT) -> Span: ...
+```
+
+Print an inclusive range (default: through EOF); return the displayed span.
+
+A cut names the next start. Out-of-range starts report the file length and return
+an empty span. Positive limits smaller than the header/notice clip even that text.
+
+### `outrig.code.grep`
+
+```python
+def grep(pattern, path='.', *, context=0, before=None, after=None, ignore_case=False, fixed=False,
+         glob=None, limit=LIMIT) -> list[Match]: ...
+```
+
+Search a file/tree. Print matches plus context, or per-file counts if too large.
+
+before/after override context on that side. No match returns an empty list.
+All matches are returned, even when only a bounded count summary is printed.
+
+### `outrig.code.block`
+
+```python
+def block(path, at, *, limit=LIMIT) -> Span | None: ...
+```
+
+Print the smallest enclosing lexical definition at a line or first regex match.
+
+Includes attached doc comments, attributes and decorators; returns the displayed span.
+A cut names the next range. No match/definition prints a notice and returns None.
+
+### `outrig.code.symbols`
+
+```python
+def symbols(path, *, limit=LIMIT) -> list[Symbol]: ...
+```
+
+Print top-level lexical definitions with line numbers; return their locations.
+
+Multiline Markdown names join lines with spaces; selections retain the source layout.
+Rust impls use the target type's final path component, or a compact source spelling for
+non-path types such as references, arrays and tuples.
+
+### `outrig.code.Span`
+
+```python
+class Span:
+    def __init__(self, path, start, end, col=None, end_col=None): ...
+```
+
+A file region, inclusive lines; optional columns select within its end lines.
+
+#### `outrig.code.Span.text`
+
+```python
+@property
+def text(self): ...
+```
+
+Read the current file region, not a cached or clipped rendering.
+
+### `outrig.code.Match`
+
+```python
+class Match:
+    def __init__(self, path, line, text): ...
+```
+
+One matching line, with its unabridged text (without the line ending).
+
+### `outrig.code.Symbol`
+
+```python
+class Symbol:
+    def __init__(self, name, kind, span, selection, parent=None, signature=None,
+                 backend='lexical'): ...
+```
+
+A definition: full span, name selection, optional parent, signature and backend.
+
+### `outrig.code.LIMIT`
+
+```python
+LIMIT = 12 * 1024
+```
 
 ## `outrig.schema`
 

@@ -79,4 +79,7 @@ mod hosted_tests;
 mod schema_tests;
 
 #[cfg(test)]
+mod code_tests;
+
+#[cfg(test)]
 mod github_tests;

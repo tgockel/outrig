@@ -83,6 +83,7 @@ const PACKAGE: &[(&str, &str)] = &[
     ("outrig/_mcp.py", include_str!("outrig/_mcp.py")),
     ("outrig/_serve.py", include_str!("outrig/_serve.py")),
     ("outrig/_services.py", include_str!("outrig/_services.py")),
+    ("outrig/code.py", include_str!("outrig/code.py")),
     ("outrig/schema.py", include_str!("outrig/schema.py")),
     ("outrig/skills.py", include_str!("outrig/skills.py")),
     (
